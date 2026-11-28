@@ -4,12 +4,14 @@
 # workspace with path remaps, packages with qa-release-package and refuses a binary that holds a host
 # path. The assembly job downloads each build by artifact id, checks its artifact digest, rehashes
 # every file, reads the frozen sample from S when samples/tally/ exists (it is optional for now) and writes
-# SHA256SUMS over exactly the three archives and that sample. The budget job adds up this release's gate time
-# against release/gate-budget.json: over the target it opens an issue and the release goes on; over the ceiling
-# it refuses the release. The sign job then signs that SHA256SUMS once
-# with the release key in AWS KMS through OIDC (environment release-sign-ci). Nothing here needs a secret or
-# writes code or a ref to the repository; only the budget job may open an issue. A reserved or released
-# version never builds again.
+# SHA256SUMS over exactly the three archives and that sample. The budget job estimates one gate pass of this
+# release against release/gate-budget.json and opens or updates an issue when it is over the target or the
+# ceiling; its result never stops the signature. The sign job then signs that SHA256SUMS once, after the source
+# check and the assembly passed, with the release key in AWS KMS through OIDC (environment release-sign-ci).
+# Each native install job then installs the signed archive of its target with the install checker that its
+# build job built, on the target's own runner; a failed install leaves the final timing report incomplete and
+# never retracts the signature. Nothing here needs a secret or writes code or a ref to the repository; only the
+# budget job may open an issue. A reserved or released version never builds again.
 name: release-candidate
 on:
   push:
@@ -58,13 +60,15 @@ jobs:
     name: Native candidate (aarch64-apple-darwin)
     needs: check
     runs-on: macos-26
-    timeout-minutes: 20
+    # a hang guard, not a budget verdict: the budget job measures the time
+    timeout-minutes: 30
     permissions:
       actions: read
       contents: read
     outputs:
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
       artifact_digest: ${{ steps.upload.outputs.artifact-digest }}
+      checker_artifact_id: ${{ steps.checker.outputs.artifact-id }}
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
@@ -113,17 +117,29 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 90
+      - name: Build the install checker
+        # The install job runs it on the signed archive. It is its own artifact, never part of the candidate.
+        run: cargo build --locked --release -p rdy-qa --bin qa-release-install
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: checker
+        with:
+          name: rdy-checker-aarch64-apple-darwin-a${{ github.run_attempt }}
+          path: target/release/qa-release-install
+          if-no-files-found: error
+          retention-days: 90
   build-linux:
     name: Native candidate (x86_64-unknown-linux-gnu)
     needs: check
     runs-on: ubuntu-26.04
-    timeout-minutes: 20
+    # a hang guard, not a budget verdict: the budget job measures the time
+    timeout-minutes: 30
     permissions:
       actions: read
       contents: read
     outputs:
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
       artifact_digest: ${{ steps.upload.outputs.artifact-digest }}
+      checker_artifact_id: ${{ steps.checker.outputs.artifact-id }}
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
@@ -199,17 +215,29 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 90
+      - name: Build the install checker
+        # The install job runs it on the signed archive. It is its own artifact, never part of the candidate.
+        run: cargo build --locked --release -p rdy-qa --bin qa-release-install
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: checker
+        with:
+          name: rdy-checker-x86_64-unknown-linux-gnu-a${{ github.run_attempt }}
+          path: target/release/qa-release-install
+          if-no-files-found: error
+          retention-days: 90
   build-windows:
     name: Native candidate (x86_64-pc-windows-msvc)
     needs: check
     runs-on: windows-2025
-    timeout-minutes: 20
+    # a hang guard, not a budget verdict: the budget job measures the time
+    timeout-minutes: 30
     permissions:
       actions: read
       contents: read
     outputs:
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
       artifact_digest: ${{ steps.upload.outputs.artifact-digest }}
+      checker_artifact_id: ${{ steps.checker.outputs.artifact-id }}
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
@@ -262,6 +290,17 @@ jobs:
           path: ${{ runner.temp }}/candidate-out
           if-no-files-found: error
           compression-level: 0
+          retention-days: 90
+      - name: Build the install checker
+        # The install job runs it on the signed archive. It is its own artifact, never part of the candidate.
+        shell: pwsh
+        run: cargo build --locked --release -p rdy-qa --bin qa-release-install
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: checker
+        with:
+          name: rdy-checker-x86_64-pc-windows-msvc-a${{ github.run_attempt }}
+          path: target/release/qa-release-install.exe
+          if-no-files-found: error
           retention-days: 90
   assemble:
     name: Candidate manifest
@@ -336,16 +375,15 @@ jobs:
             echo "artifact rdy-candidate-a$GITHUB_RUN_ATTEMPT id $ARTIFACT_ID digest $ARTIFACT_DIGEST"
           } >> "$GITHUB_STEP_SUMMARY"
   budget:
-    # The release's gate time (release/gate-budget.json) at release commit S, the commit the check job
-    # verified: every gate.yml and security.yml run on rel/<V> and every run of this workflow on
-    # candidate/v<V> whose head SHA is S, every attempt: the time their jobs ran, as GitHub timed them (time
-    # spent waiting for a runner is shown, not counted), plus the signing and install-check lines. A run at
-    # an earlier commit does not count; the receipt lists it.
-    # At or under the target (1,800 s) it passes. Over the target and at or under the ceiling (2,700 s) it
-    # passes and opens a gate-time-over-target issue: the release goes on, and the slow step is fixed after
-    # it. Over the ceiling, or when the file, the control test and the repository variables
-    # RDY_GATE_TARGET_SECONDS and RDY_GATE_CEILING_SECONDS differ, it fails and opens the breach issue for the
-    # founder; sign needs it, so nothing is signed. It holds no key and no OIDC token.
+    # One gate pass of the release (release/gate-budget.json) at release commit S, the commit the check job
+    # verified: the newest passing gate.yml push attempt on rel/<V> and this run's attempt, each copied job counted
+    # once as the job that ran it, as GitHub timed them, plus the signing and install-check allowances (an
+    # estimate; the orchestrator reads the actual sign and install jobs with --final after they finish). Every
+    # other run and attempt at S is waste: its own row, never a verdict. Over the target (1,800 s) it opens or
+    # updates the gate-time-over-target issue; over the ceiling (2,700 s) the gate-budget-breach issue. It exits 0
+    # in every state. A controller error (the file, the control test and the repository variables
+    # RDY_GATE_TARGET_SECONDS and RDY_GATE_CEILING_SECONDS differ, or GitHub cannot be read) fails it with a
+    # warning; sign does not depend on it. It holds no key and no OIDC token.
     name: Release gate budget
     needs: [check, assemble]
     runs-on: ubuntu-24.04
@@ -368,11 +406,10 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           TARGET_SECONDS: ${{ vars.RDY_GATE_TARGET_SECONDS }}
           CEILING_SECONDS: ${{ vars.RDY_GATE_CEILING_SECONDS }}
-          BUDGET_OVERRIDE: ${{ vars.RDY_GATE_BUDGET_OVERRIDE }}
         run: >-
           python3 -B scripts/release/gate_budget.py check --version "$VERSION" --repo "$GITHUB_REPOSITORY"
           --commit "$COMMIT" --budget-file release/gate-budget.json --target-variable "$TARGET_SECONDS"
-          --ceiling-variable "$CEILING_SECONDS" --override "$BUDGET_OVERRIDE"
+          --ceiling-variable "$CEILING_SECONDS" --candidate-run-id "$GITHUB_RUN_ID" --candidate-attempt "$GITHUB_RUN_ATTEMPT"
           --out "$RUNNER_TEMP/gate-budget/gate-budget.json" --summary "$GITHUB_STEP_SUMMARY"
           --issue-body "$RUNNER_TEMP/gate-budget-issue.md" --target-issue-body "$RUNNER_TEMP/gate-target-issue.md"
           --github-output "$GITHUB_OUTPUT"
@@ -383,48 +420,38 @@ jobs:
           path: ${{ runner.temp }}/gate-budget/gate-budget.json
           if-no-files-found: warn
           retention-days: 90
-      - name: Open the over-target issue
-        # The release goes on; the slow step is fixed after it. A failed issue call is a warning on the run
-        # page and does not stop the release.
-        if: steps.budget.outputs.state == 'over_target'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          body="$RUNNER_TEMP/gate-target-issue.md"
-          echo "Run: $RUN_URL" >> "$body"
-          if ! { gh label create gate-time-over-target --repo "$GITHUB_REPOSITORY" --color FBCA04 \
-                   --description "A release gate took longer than its target" --force \
-                 && gh issue create --repo "$GITHUB_REPOSITORY" --label gate-time-over-target \
-                   --title "Gate time over target: v$VERSION" --body-file "$body"; }; then
-            echo "::warning::The gate-time-over-target issue for v$VERSION was not opened"
-          fi
-      - name: Open the breach issue for the founder
-        # Only the founder closes it; the driver starts no plan while one is open.
+      - name: Release timing could not be measured
         if: failure()
+        run: echo "::warning::Release timing could not be measured. Signing continues after the required checks pass."
+      - name: Open or update the timing issue
+        # Matched by its label and the exact version title, so a rerun updates it; nothing closes it here. A
+        # failed write is a warning on the run page.
+        if: steps.budget.outputs.state == 'over_target' || steps.budget.outputs.state == 'over_ceiling'
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          body="$RUNNER_TEMP/gate-budget-issue.md"
-          if [ ! -s "$body" ]; then echo "The budget job of v$VERSION failed before it wrote its table." > "$body"; fi
-          echo "Run: $RUN_URL" >> "$body"
-          gh label create gate-budget-breach --repo "$GITHUB_REPOSITORY" --color B60205 \
-            --description "A release went over its gate ceiling" --force
-          gh issue create --repo "$GITHUB_REPOSITORY" --label gate-budget-breach \
-            --title "E_GATE_BUDGET: v$VERSION is over its gate ceiling" --body-file "$body"
+          STATE: ${{ steps.budget.outputs.state }}
+        run: >-
+          python3 -B scripts/release/gate_budget.py issue --version "$VERSION" --repo "$GITHUB_REPOSITORY"
+          --state "$STATE" --issue-body "$RUNNER_TEMP/gate-budget-issue.md"
+          --target-issue-body "$RUNNER_TEMP/gate-target-issue.md" --run-url "$RUN_URL"
   sign:
     # The one signature. This job builds nothing: it signs the SHA256SUMS that the assembly job wrote.
     # Its OIDC token (environment release-sign-ci, a candidate/v* tag) is the only way to the release
     # key in AWS KMS. The result is checked with ssh-keygen against the release key before upload.
+    # It starts after the budget estimate, but only the source check and the assembly gate it: no timing
+    # result stops the signature.
     name: Sign SHA256SUMS
     needs: [check, assemble, budget]
+    if: ${{ !cancelled() && needs.check.result == 'success' && needs.assemble.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 1
     environment: release-sign-ci
     permissions:
       contents: read
       id-token: write
+    outputs:
+      signature_artifact_id: ${{ steps.signature.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -459,8 +486,176 @@ jobs:
         if: always()
         run: rm -f "$RUNNER_TEMP/oidc-token"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: signature
         with:
           name: rdy-candidate-signature-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/out/SHA256SUMS.sig
           if-no-files-found: error
           retention-days: 90
+  install-mac:
+    # The signed aarch64-apple-darwin archive, installed and run on its own runner by the checker its build job built.
+    name: Native install (aarch64-apple-darwin)
+    needs: [check, build-mac, assemble, sign]
+    if: ${{ !cancelled() && needs.sign.result == 'success' }}
+    runs-on: macos-26
+    # a hang guard, not a budget verdict
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      COMMIT: ${{ needs.check.outputs.commit }}
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.check.outputs.commit }}
+          persist-credentials: false
+      - name: Download the signed candidate
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.assemble.outputs.artifact_id }}
+          path: ${{ runner.temp }}/candidate
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Download its signature
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.sign.outputs.signature_artifact_id }}
+          path: ${{ runner.temp }}/signature
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Download the install checker
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build-mac.outputs.checker_artifact_id }}
+          path: ${{ runner.temp }}/checker
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Install the signed archive and run it
+        # The checker verifies the signature with the release key's public line, then the archive hash, then
+        # installs into a new prefix and runs the installed CLI and MCP paths.
+        run: |
+          umask 077
+          work="$RUNNER_TEMP/rdy-install"
+          mkdir -m 700 "$work" "$work/download"
+          cp "$RUNNER_TEMP/candidate/SHA256SUMS" "$RUNNER_TEMP/candidate/rdy-$VERSION-aarch64-apple-darwin.tar.gz" "$work/download/"
+          cp "$RUNNER_TEMP"/signature/* "$work/download/"
+          chmod 700 "$RUNNER_TEMP/checker/qa-release-install"
+          line="$(python3 -I -B -c 'import sys; sys.path.insert(0, "scripts/release"); import kms_sshsig; print(kms_sshsig.ALLOWED_SIGNERS)')"
+          "$RUNNER_TEMP/checker/qa-release-install" --download "$work/download" --signer-line "$line" \
+            --version "$VERSION" --commit "$COMMIT" --target aarch64-apple-darwin \
+            --unpack "$work/unpack" --prefix "$work/rdy-$VERSION"
+  install-linux:
+    # The signed x86_64-unknown-linux-gnu archive, installed and run on its own runner by the checker its build job built.
+    name: Native install (x86_64-unknown-linux-gnu)
+    needs: [check, build-linux, assemble, sign]
+    if: ${{ !cancelled() && needs.sign.result == 'success' }}
+    runs-on: ubuntu-26.04
+    # a hang guard, not a budget verdict
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      COMMIT: ${{ needs.check.outputs.commit }}
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.check.outputs.commit }}
+          persist-credentials: false
+      - name: Download the signed candidate
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.assemble.outputs.artifact_id }}
+          path: ${{ runner.temp }}/candidate
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Download its signature
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.sign.outputs.signature_artifact_id }}
+          path: ${{ runner.temp }}/signature
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Download the install checker
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build-linux.outputs.checker_artifact_id }}
+          path: ${{ runner.temp }}/checker
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Install the signed archive and run it
+        # The checker verifies the signature with the release key's public line, then the archive hash, then
+        # installs into a new prefix and runs the installed CLI and MCP paths.
+        run: |
+          umask 077
+          work="$RUNNER_TEMP/rdy-install"
+          mkdir -m 700 "$work" "$work/download"
+          cp "$RUNNER_TEMP/candidate/SHA256SUMS" "$RUNNER_TEMP/candidate/rdy-$VERSION-x86_64-unknown-linux-gnu.tar.gz" "$work/download/"
+          cp "$RUNNER_TEMP"/signature/* "$work/download/"
+          chmod 700 "$RUNNER_TEMP/checker/qa-release-install"
+          line="$(python3 -I -B -c 'import sys; sys.path.insert(0, "scripts/release"); import kms_sshsig; print(kms_sshsig.ALLOWED_SIGNERS)')"
+          "$RUNNER_TEMP/checker/qa-release-install" --download "$work/download" --signer-line "$line" \
+            --version "$VERSION" --commit "$COMMIT" --target x86_64-unknown-linux-gnu \
+            --unpack "$work/unpack" --prefix "$work/rdy-$VERSION"
+  install-windows:
+    # The signed x86_64-pc-windows-msvc archive, installed and run on its own runner by the checker its build job
+    # built. The download folder is in the runner's profile, which only that account and the administrators reach.
+    name: Native install (x86_64-pc-windows-msvc)
+    needs: [check, build-windows, assemble, sign]
+    if: ${{ !cancelled() && needs.sign.result == 'success' }}
+    runs-on: windows-2025
+    # a hang guard, not a budget verdict
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      COMMIT: ${{ needs.check.outputs.commit }}
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.check.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.13"
+      - name: Download the signed candidate
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.assemble.outputs.artifact_id }}
+          path: ${{ runner.temp }}/candidate
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Download its signature
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.sign.outputs.signature_artifact_id }}
+          path: ${{ runner.temp }}/signature
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Download the install checker
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build-windows.outputs.checker_artifact_id }}
+          path: ${{ runner.temp }}/checker
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Install the signed archive and run it
+        # The checker verifies the signature with the release key's public line, then the archive hash, then
+        # installs into a new prefix and runs the installed CLI and MCP paths.
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $work = Join-Path $env:USERPROFILE "rdy-install-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $download = Join-Path $work 'download'
+          New-Item -ItemType Directory -Path $download | Out-Null
+          Copy-Item (Join-Path $env:RUNNER_TEMP 'candidate\SHA256SUMS') $download
+          Copy-Item (Join-Path $env:RUNNER_TEMP "candidate\rdy-$env:VERSION-x86_64-pc-windows-msvc.tar.gz") $download
+          Copy-Item (Join-Path $env:RUNNER_TEMP 'signature\*') $download
+          $line = python -I -B -c "import sys; sys.path.insert(0, 'scripts/release'); import kms_sshsig; print(kms_sshsig.ALLOWED_SIGNERS)"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $checker = Join-Path $env:RUNNER_TEMP 'checker\qa-release-install.exe'
+          & $checker --download $download --signer-line $line --version $env:VERSION --commit $env:COMMIT `
+            --target x86_64-pc-windows-msvc --unpack (Join-Path $work 'unpack') --prefix (Join-Path $work "rdy-$env:VERSION")
+          if ($LASTEXITCODE -ne 0) { exit 1 }

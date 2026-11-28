@@ -933,14 +933,20 @@ def extract_member(archive, name, dest, limit, mode=0o644):
 
 
 def check_build_receipt(receipt, target, version, commit, run_id, run_attempt, name_of=None):
-    """A downloaded build receipt names exactly this run, attempt, commit, version and target."""
+    """A downloaded build receipt names exactly this run, commit, version and target, and an attempt of this
+    run up to `run_attempt`, the assembly's: a rerun of the failed jobs keeps a build that passed in an
+    earlier attempt, and that build's receipt names the attempt that made it."""
     keys = ('schema', 'repository', 'version', 'commit', 'target', 'run_id', 'run_attempt', 'archive',
             'fast_gate', 'host_paths', 'sources')
     closed(receipt, keys, 'the ' + target + ' build receipt')
     want = {'schema': 1, 'repository': REPOSITORY, 'version': version, 'commit': commit, 'target': target,
-            'run_id': run_id, 'run_attempt': run_attempt, 'host_paths': 0}
+            'run_id': run_id, 'host_paths': 0}
     for key in ('schema', 'repository', 'version', 'commit', 'target', 'run_id', 'run_attempt', 'host_paths'):
-        if receipt[key] != want[key] or type(receipt[key]) is not type(want[key]):
+        if key == 'run_attempt':
+            matches = is_int(receipt[key], 1) and receipt[key] <= run_attempt
+        else:
+            matches = receipt[key] == want[key] and type(receipt[key]) is type(want[key])
+        if not matches:
             raise ControllerError('the ' + target + ' build receipt does not match ' + key)
     file_entry(receipt['archive'], 'the ' + target + ' build receipt archive')
     if receipt['archive']['name'] != (name_of or archive_name)(version, target):
@@ -1058,8 +1064,9 @@ def assemble_into(inputs, version, commit, run_id, run_attempt, out, targets, sa
         if actual != (receipt['archive']['sha256'], receipt['archive']['size']):
             raise ControllerError('the ' + target + ' archive does not match its build receipt')
         files.append({'name': name, 'sha256': actual[0], 'size': actual[1]})
+        # the build artifact's name holds the attempt that built it; the record's run_attempt is the assembly's
         builds.append({'target': target,
-                       'artifact': {'id': ident, 'name': artifact_name(target, run_attempt),
+                       'artifact': {'id': ident, 'name': artifact_name(target, receipt['run_attempt']),
                                     'digest': artifact_digest, 'size': artifact_size},
                        'receipt_sha256': hashlib.sha256(raw).hexdigest(),
                        'fast_gate': receipt['fast_gate'], 'sources': receipt['sources']})

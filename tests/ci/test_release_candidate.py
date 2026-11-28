@@ -311,7 +311,10 @@ class rsig4_Candidate(Fixture):
                 ({'commit': 'b' * 40}, 'the aarch64-apple-darwin build receipt does not match commit'),
                 ({'version': '0.43.0'}, 'the aarch64-apple-darwin build receipt does not match version'),
                 ({'target': LINUX}, 'the aarch64-apple-darwin build receipt does not match target'),
-                ({'run_attempt': 1}, 'the aarch64-apple-darwin build receipt does not match run_attempt'),
+                # an earlier attempt of this run is a reused build; a later one, zero or a bool is not
+                ({'run_attempt': 3}, 'the aarch64-apple-darwin build receipt does not match run_attempt'),
+                ({'run_attempt': 0}, 'the aarch64-apple-darwin build receipt does not match run_attempt'),
+                ({'run_attempt': True}, 'the aarch64-apple-darwin build receipt does not match run_attempt'),
                 ({'run_id': 1}, 'the aarch64-apple-darwin build receipt does not match run_id'),
                 ({'archive': {'name': CANDIDATE.archive_name(V, MAC), 'sha256': 'd' * 64, 'size': len(archive)}},
                  'the aarch64-apple-darwin archive does not match its build receipt'),
@@ -424,7 +427,8 @@ class rsig4_Candidate(Fixture):
         self.assertEqual(str(caught.exception), "duplicate field 'pass'")
 
         jobs = workflow_jobs(WORKFLOW)
-        self.assertEqual(sorted(jobs), ['assemble', 'budget', 'build-linux', 'build-mac', 'build-windows', 'check', 'sign'])
+        self.assertEqual(sorted(jobs), ['assemble', 'budget', 'build-linux', 'build-mac', 'build-windows', 'check',
+                                        'install-linux', 'install-mac', 'install-windows', 'sign'])
         self.assertIn('\npermissions: {}\n', WORKFLOW)
         self.assertNotIn('continue-on-error', WORKFLOW)
         self.assertNotIn('secrets.', WORKFLOW)
@@ -439,11 +443,12 @@ class rsig4_Candidate(Fixture):
             if line.strip().startswith('- uses:') or line.strip().startswith('uses:'):
                 self.assertRegex(line, r'uses: [\w./-]+@[0-9a-f]{40} # v')
         # The build jobs run no test (plan Task 1): each reads its target's counts from the gate.yml run that
-        # the check job found at S, and builds from git archive within its 12-minute line.
+        # the check job found at S, and builds from git archive within its 12-minute line; 30 minutes is its
+        # hang guard, not a budget verdict.
         for name, runner in (('build-mac', 'macos-26'), ('build-linux', 'ubuntu-26.04')):
             job = jobs[name]
             self.assertIn('    runs-on: ' + runner + '\n', job)
-            self.assertIn('    timeout-minutes: 20\n', job)
+            self.assertIn('    timeout-minutes: 30\n', job)
             self.assertIn('    needs: check\n', job)
             self.assertIn('    permissions:\n      actions: read\n      contents: read\n    outputs:', job)
             self.assertIn('candidate.py check-ref', job)
@@ -460,7 +465,7 @@ class rsig4_Candidate(Fixture):
             self.assertIn('artifact_digest: ${{ steps.upload.outputs.artifact-digest }}', job)
         windows = jobs['build-windows']
         self.assertIn('    runs-on: windows-2025\n', windows)
-        self.assertIn('    timeout-minutes: 20\n', windows)
+        self.assertIn('    timeout-minutes: 30\n', windows)
         self.assertIn('    needs: check\n', windows)
         self.assertIn('    permissions:\n      actions: read\n      contents: read\n    outputs:', windows)
         self.assertIn('actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0', windows)
@@ -520,6 +525,108 @@ class rsig4_Candidate(Fixture):
         self.assertIn('group: rdy-core-candidate-${{ github.ref }}\n  cancel-in-progress: false\n', WORKFLOW)
         self.assertNotIn('rdy-core-release-authority', WORKFLOW)
         self.assertNotIn('rehearse', WORKFLOW)
+
+    def test_r6201_failed_job_rerun_keeps_earlier_receipts(self):
+        # A rerun of the failed jobs on the Release 1 path (three targets, schema 2): the macOS build passed in
+        # attempt 1 and was copied, Linux built again in attempt 2 and Windows in attempt 3, where the assembly ran.
+        self.archives = {t: release_archive(t, preview=False) for t in (MAC, WINDOWS, LINUX)}
+        source = self.tmp / 'source'
+        source.mkdir()
+        ids = {MAC: 100, WINDOWS: 300, LINUX: 200}
+
+        def input_for(which, attempt, archive=None, **change):
+            name = CANDIDATE.release_archive_name(V, which)
+            data = self.archives[which]
+            receipt = build_receipt(which, data, run_attempt=attempt,
+                                    archive={'name': name, 'sha256': sha(data), 'size': len(data)})
+            receipt.update(change)
+            if archive is not None:
+                self.archives[which] = archive
+            try:
+                return self.build_input(which, receipt=receipt, name=name, artifact_id=ids[which])
+            finally:
+                self.archives[which] = data
+
+        def assemble(inputs, out):
+            return CANDIDATE.assemble(inputs, version=V, commit=S, run_id=RUN_ID, run_attempt=3, out=out,
+                                      source=source)
+
+        attempts = {MAC: 1, WINDOWS: 3, LINUX: 2}
+        record = assemble({t: input_for(t, a) for t, a in attempts.items()}, self.tmp / 'candidate')
+        # the candidate keeps the assembly attempt; each build artifact keeps the attempt that built it
+        self.assertEqual((record['schema'], record['run_id'], record['run_attempt']), (2, RUN_ID, 3))
+        self.assertEqual([(b['target'], b['artifact']['id'], b['artifact']['name']) for b in record['builds']],
+                         [(MAC, 100, 'rdy-candidate-' + MAC + '-a1'), (WINDOWS, 300, 'rdy-candidate-' + WINDOWS + '-a3'),
+                          (LINUX, 200, 'rdy-candidate-' + LINUX + '-a2')])
+        self.assertEqual([f['name'] for f in record['artifacts']], CANDIDATE.release_files(V, False))
+        out = self.tmp / 'candidate'
+        self.assertEqual(CANDIDATE.load_release_candidate((out / 'candidate.json').read_bytes()), record)
+        for target in (MAC, WINDOWS, LINUX):
+            self.assertEqual((out / CANDIDATE.release_archive_name(V, target)).read_bytes(), self.archives[target])
+
+        def refused(which, reason, attempt=None, archive=None, **change):
+            inputs = {t: input_for(t, a) for t, a in attempts.items()}
+            inputs[which] = input_for(which, attempts[which] if attempt is None else attempt, archive, **change)
+            with self.assertRaises(ControllerError) as caught:
+                assemble(inputs, self.tmp / ('out-' + str(len(list(self.tmp.iterdir())))))
+            self.assertEqual(str(caught.exception), reason)
+
+        refused(MAC, 'the aarch64-apple-darwin build receipt does not match commit', commit='b' * 40)
+        refused(LINUX, 'the x86_64-unknown-linux-gnu build receipt does not match run_id', run_id=RUN_ID + 1)
+        refused(MAC, 'the aarch64-apple-darwin build receipt does not match target', target=LINUX)
+        refused(WINDOWS, 'the x86_64-pc-windows-msvc build receipt does not match run_attempt', attempt=4)
+        refused(LINUX, 'the x86_64-unknown-linux-gnu build receipt does not match run_attempt', attempt=-1)
+        refused(MAC, 'the aarch64-apple-darwin archive does not match its build receipt',
+                archive=release_archive(MAC, b'another binary', preview=False))
+        self.assertFalse(any(p.name.startswith('out-') and any(p.iterdir()) for p in self.tmp.iterdir()
+                             if p.is_dir()))
+
+    def test_r6201_native_guards_are_thirty_minutes(self):
+        jobs = workflow_jobs(WORKFLOW)
+        for name, target, runner in (('build-mac', MAC, 'macos-26'), ('build-linux', LINUX, 'ubuntu-26.04'),
+                                     ('build-windows', WINDOWS, 'windows-2025')):
+            with self.subTest(job=name):
+                job = jobs[name]
+                self.assertIn('    name: Native candidate (' + target + ')\n', job)
+                self.assertIn('    runs-on: ' + runner + '\n', job)
+                self.assertIn('    timeout-minutes: 30\n', job)
+                # the existing required status and fast-gate checks stay
+                self.assertIn('    needs: check\n', job)
+                self.assertIn('candidate.py check-ref', job)
+                self.assertIn('name: fast-gate-' + target + '\n', job)
+                self.assertIn('run-id: ${{ needs.check.outputs.gate_run_id }}\n', job)
+                self.assertIn('digest-mismatch: error\n', job)
+                # the install checker: built here and uploaded on its own, never into the candidate artifact
+                self.assertIn('cargo build --locked --release -p rdy-qa --bin qa-release-install', job)
+                self.assertIn('name: rdy-checker-' + target + '-a${{ github.run_attempt }}', job)
+                self.assertIn('checker_artifact_id: ${{ steps.checker.outputs.artifact-id }}', job)
+                self.assertEqual(job.count('path: ${{ runner.temp }}/candidate-out\n'), 1)
+                self.assertLess(job.index('candidate.py build'), job.index('qa-release-install'))
+        for name, target, runner, build in (('install-mac', MAC, 'macos-26', 'build-mac'),
+                                            ('install-linux', LINUX, 'ubuntu-26.04', 'build-linux'),
+                                            ('install-windows', WINDOWS, 'windows-2025', 'build-windows')):
+            with self.subTest(job=name):
+                job = jobs[name]
+                self.assertIn('    name: Native install (' + target + ')\n', job)
+                self.assertIn('    runs-on: ' + runner + '\n', job)
+                self.assertIn('    timeout-minutes: 30\n', job)
+                self.assertIn('    needs: [check, ' + build + ', assemble, sign]\n', job)
+                self.assertIn("    if: ${{ !cancelled() && needs.sign.result == 'success' }}\n", job)
+                self.assertIn('    permissions:\n      contents: read\n', job)
+                self.assertNotIn('environment:', job)
+                # the signed candidate, its signature and the checker, each by artifact id with a digest check
+                self.assertEqual(job.count('digest-mismatch: error'), 3)
+                self.assertIn('artifact-ids: ${{ needs.assemble.outputs.artifact_id }}', job)
+                self.assertIn('artifact-ids: ${{ needs.sign.outputs.signature_artifact_id }}', job)
+                self.assertIn('artifact-ids: ${{ needs.' + build + '.outputs.checker_artifact_id }}', job)
+                self.assertIn('rdy-' + ('$env:VERSION' if target == WINDOWS else '$VERSION') + '-' + target + '.tar.gz',
+                              job)
+                self.assertIn('--target ' + target, job)
+                self.assertIn('--version ' + ('$env:VERSION' if target == WINDOWS else '"$VERSION"'), job)
+                self.assertIn('--commit ' + ('$env:COMMIT' if target == WINDOWS else '"$COMMIT"'), job)
+        self.assertIn('signature_artifact_id: ${{ steps.signature.outputs.artifact-id }}', jobs['sign'])
+        # the assembly reads the same three build artifacts as before: the candidate is unchanged
+        self.assertNotIn('checker', jobs['assemble'])
 
     def test_rsig4_host_paths_refuse_the_candidate(self):
         flags = CANDIDATE.remap_flags(home='/Users/runner', cargo_home='/Users/runner/.cargo',

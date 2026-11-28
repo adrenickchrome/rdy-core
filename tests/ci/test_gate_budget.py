@@ -2,10 +2,12 @@
 
 The target is 1,800 s and the ceiling 2,700 s. Each is held here as a literal, in release/gate-budget.json
 and in a repository variable (RDY_GATE_TARGET_SECONDS, RDY_GATE_CEILING_SECONDS) that only the founder
-sets. The candidate's budget job fails when the three differ. Over the target, the release goes on and
-an issue asks for the fix; over the ceiling, nothing is signed. These tests fail when the file's lines do
-not add up to the target, when a job limit is under its line, when a gate run has no clock inside its
-hang guard, or when a job that reaches the key runs on our own machines.
+sets. The candidate's budget job fails when the three differ. The verdict reads one gate pass: the newest
+passing gate attempt at S and the candidate run being signed. Every other run and attempt at S is waste,
+reported and never a verdict. Over the target or the ceiling an issue asks for the repair; signing goes on
+either way. These tests fail when the file's lines do not add up to the target, when a job limit is under
+its line, when a gate run has no clock inside its hang guard, or when a job that reaches the key runs on our
+own machines.
 
 Nothing here reaches the network or GitHub. Every identity below is synthetic.
 """
@@ -21,10 +23,10 @@ from contextlib import redirect_stderr, redirect_stdout
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / '.github/workflows'
-# The release gate's two lines. The target is the time we work to: over it, the release goes on and an issue
-# asks for the fix. The ceiling is the hard stop: over it, nothing is signed. Changing either here alone fails
-# these tests; changing it with the budget file fails every release until the founder sets
-# RDY_GATE_TARGET_SECONDS or RDY_GATE_CEILING_SECONDS to match.
+# The release gate's two lines. The target is the time we work to: over it, an issue puts the repair first in
+# the next plan. Over the ceiling, the breach issue lets only a gate-repair plan start. Signing goes on in
+# both cases. Changing either here alone fails these tests; changing it with the budget file fails every
+# budget check until the founder sets RDY_GATE_TARGET_SECONDS or RDY_GATE_CEILING_SECONDS to match.
 RELEASE_GATE_TARGET_SECONDS = 1800
 RELEASE_GATE_CEILING_SECONDS = 2700
 
@@ -242,8 +244,12 @@ JOB_LINES = {
     ('release-candidate.yml', 'assemble'): 'manifest',
     ('release-candidate.yml', 'budget'): 'budget',
     ('release-candidate.yml', 'sign'): 'sign',
+    ('release-candidate.yml', 'install-mac'): 'install_check',
+    ('release-candidate.yml', 'install-linux'): 'install_check',
+    ('release-candidate.yml', 'install-windows'): 'install_check',
 }
-HANG_GUARD_MINUTES = {'gate': 45, 'candidate_build': 20, 'candidate_check': 1, 'manifest': 1, 'budget': 1, 'sign': 1}
+HANG_GUARD_MINUTES = {'gate': 45, 'candidate_build': 30, 'candidate_check': 1, 'manifest': 1, 'budget': 1, 'sign': 1,
+                      'install_check': 30}
 
 
 def timeout_seconds(job):
@@ -334,11 +340,11 @@ class HardStops(unittest.TestCase):
 
     def test_the_budget_job_not_a_job_limit_holds_the_ceiling(self):
         # The longest path of job limits is longer than the target, so the target never stops a healthy run;
-        # the budget job alone refuses a release over the ceiling.
+        # the budget job alone reports a release over the ceiling, and no job limit is a budget verdict.
         path = longest_path(workflow('gate.yml')) + longest_path(workflow('release-candidate.yml'))
-        self.assertGreater(path, RELEASE_GATE_TARGET_SECONDS)
-        # check, the slowest build, assemble, budget, sign: the path the signature waits on
-        self.assertEqual(longest_path(workflow('release-candidate.yml')), 60 + 1200 + 60 + 60 + 60)
+        self.assertGreater(path, RELEASE_GATE_CEILING_SECONDS)
+        # check, the slowest build, assemble, budget, sign, the slowest install: the candidate's longest path
+        self.assertEqual(longest_path(workflow('release-candidate.yml')), 60 + 1800 + 60 + 60 + 60 + 1800)
 
     def test_every_gate_run_has_the_release_tier_and_a_clock_inside_its_hang_guard(self):
         gate_line = budget_file()['lines']['gate']
@@ -383,7 +389,11 @@ class HardStops(unittest.TestCase):
 
     def test_sign_waits_on_the_budget_job(self):
         jobs = workflow('release-candidate.yml')['jobs']
+        # Sign still starts after the estimate, but only the source check and the assembly gate it: a budget
+        # job that fails (an overrun never fails it; a controller error does) never stops the signature.
         self.assertEqual(jobs['sign']['needs'], ['check', 'assemble', 'budget'])
+        self.assertEqual(jobs['sign']['if'],
+                         "${{ !cancelled() && needs.check.result == 'success' && needs.assemble.result == 'success' }}")
         budget = jobs['budget']
         self.assertEqual(budget['needs'], ['check', 'assemble'])
         self.assertEqual(budget['runs-on'], 'ubuntu-24.04')
@@ -393,28 +403,37 @@ class HardStops(unittest.TestCase):
         self.assertEqual(run['id'], 'budget')
         self.assertEqual(run['env'], {'GITHUB_TOKEN': '${{ github.token }}',
                                       'TARGET_SECONDS': '${{ vars.RDY_GATE_TARGET_SECONDS }}',
-                                      'CEILING_SECONDS': '${{ vars.RDY_GATE_CEILING_SECONDS }}',
-                                      'BUDGET_OVERRIDE': '${{ vars.RDY_GATE_BUDGET_OVERRIDE }}'})
+                                      'CEILING_SECONDS': '${{ vars.RDY_GATE_CEILING_SECONDS }}'})
         self.assertIn('scripts/release/gate_budget.py check --version "$VERSION" --repo "$GITHUB_REPOSITORY"',
                       run['run'])
         self.assertIn('--budget-file release/gate-budget.json --target-variable "$TARGET_SECONDS" '
                       '--ceiling-variable "$CEILING_SECONDS"', run['run'])
+        # the estimate names this run and attempt: the candidate being signed
+        self.assertIn('--candidate-run-id "$GITHUB_RUN_ID" --candidate-attempt "$GITHUB_RUN_ATTEMPT"', run['run'])
+        self.assertNotIn('--final', run['run'])
         self.assertIn('--github-output "$GITHUB_OUTPUT"', run['run'])
-        over, breach = budget['steps'][-2:]
-        # Over the target: one issue, and the release goes on.
-        self.assertEqual(over['if'], "steps.budget.outputs.state == 'over_target'")
-        self.assertNotIn('continue-on-error', over)
-        self.assertRegex(over['run'], r'if ! \{ gh label create gate-time-over-target')
-        self.assertIn('::warning::', over['run'])
-        self.assertIn('--label gate-time-over-target', over['run'])
-        self.assertIn('gate-target-issue.md', over['run'])
-        # Over the ceiling: the job fails, so sign does not start.
-        self.assertEqual(breach['if'], 'failure()')
-        self.assertIn('--label gate-budget-breach', breach['run'])
-        # the budget script never runs where the key is
+        warn, issue = budget['steps'][-2:]
+        # A controller failure is a warning on the run page.
+        self.assertEqual(warn['if'], 'failure()')
+        self.assertEqual(warn['run'], 'echo "::warning::Release timing could not be measured. Signing continues '
+                                      'after the required checks pass."')
+        # Over the target or the ceiling: one issue, opened or updated by the script; a failed write is a warning.
+        self.assertEqual(issue['if'], "steps.budget.outputs.state == 'over_target' || "
+                                      "steps.budget.outputs.state == 'over_ceiling'")
+        self.assertIn('scripts/release/gate_budget.py issue --version "$VERSION" --repo "$GITHUB_REPOSITORY"',
+                      issue['run'])
+        self.assertIn('--state "$STATE"', issue['run'])
+        self.assertEqual(issue['env']['STATE'], '${{ steps.budget.outputs.state }}')
+        self.assertEqual(issue['env']['GH_TOKEN'], '${{ github.token }}')
+        self.assertIn('gate-target-issue.md', issue['run'])
+        self.assertIn('gate-budget-issue.md', issue['run'])
+        # the budget script never runs where the key is, and the override is gone everywhere
         self.assertNotIn('gate_budget', json.dumps(jobs['sign']))
         for job_id, job in jobs.items():
             self.assertEqual('vars.RDY_GATE_' in json.dumps(job), job_id == 'budget', job_id)
+        text = (WORKFLOWS / 'release-candidate.yml').read_text()
+        for word in ('OVERRIDE', '--override', 'No signature', 'nothing is signed'):
+            self.assertNotIn(word, text, word)
 
     def test_the_guard_watches_the_budget_and_the_files_that_enforce_it(self):
         doc = workflow('budget-guard.yml')
@@ -447,7 +466,8 @@ T0 = BUDGET.utc_seconds(at(0))
 
 class TimedClient(FakeClient):
     """workflow_runs from a table, and attempt_job_times from (run id, attempt) -> job tuples
-    (status, conclusion, queued at, started at, completed at, runner id)."""
+    (status, conclusion, queued at, started at, completed at, runner id[, job name]). A job with no name is
+    `job <n>`, its place in the attempt."""
 
     def __init__(self, runs, attempts):
         FakeClient.__init__(self, runs)
@@ -456,10 +476,9 @@ class TimedClient(FakeClient):
 
     def attempt_job_times(self, run_id, attempt):
         self.read.append((run_id, attempt))
-        return [GITHUB.JobTimeFact(run_id * 100 + n, run_id, attempt, 'job ' + str(n), status, conclusion, runner,
-                                   created, started, completed)
-                for n, (status, conclusion, created, started, completed, runner)
-                in enumerate(self.attempts[(run_id, attempt)], 1)]
+        return [GITHUB.JobTimeFact(run_id * 100 + n, run_id, attempt, (row[6:] or ('job ' + str(n),))[0], row[0],
+                                   row[1], row[5], row[2], row[3], row[4])
+                for n, row in enumerate(self.attempts[(run_id, attempt)], 1)]
 
 
 def release(gate=(), security=(), candidate=()):
@@ -488,43 +507,124 @@ def done(start, end, conclusion='success', queued=None):
     return [job(start, end, conclusion, queued)]
 
 
+def ts(seconds):
+    """The UTC time `seconds` after T0 (10:00:00)."""
+    return BUDGET.utc_text(T0 + seconds)
+
+
+def named(name, start, end, conclusion='success', queued=None, status='completed', runner=7):
+    """One named job, in seconds after T0: run from `start` to `end`, queued at `queued` (default: `start`).
+    `end` None is a job still running."""
+    return (status, conclusion, ts(start if queued is None else queued), None if start is None else ts(start),
+            None if end is None else ts(end), runner, name)
+
+
+def copied(name, start, end, at_seconds):
+    """A job that a rerun of the failed jobs copied into a later attempt: a new creation time, its old times."""
+    return named(name, start, end, queued=at_seconds)
+
+
+MAC_T, LINUX_T, WINDOWS_T = 'aarch64-apple-darwin', 'x86_64-unknown-linux-gnu', 'x86_64-pc-windows-msvc'
+TARGETS = (MAC_T, LINUX_T, WINDOWS_T)
+CHECK_JOB, MANIFEST_JOB, BUDGET_JOB, SIGN_JOB = ('Candidate source and version', 'Candidate manifest',
+                                                 'Release gate budget', 'Sign SHA256SUMS')
+
+
+def build(target):
+    return 'Native candidate (' + target + ')'
+
+
+def install(target):
+    return 'Native install (' + target + ')'
+
+
 class GateTime(unittest.TestCase):
-    def check(self, client, target='1800', ceiling='2700', override='', now=T0 + 3600, commit=S):
+    def check(self, client, target='1800', ceiling='2700', now=T0 + 3600, commit=S, candidate=None, final=False):
         return BUDGET.check(client, V, commit, budget_file(),
-                            (RELEASE_GATE_TARGET_SECONDS, RELEASE_GATE_CEILING_SECONDS), target, ceiling, override,
-                            now)
+                            (RELEASE_GATE_TARGET_SECONDS, RELEASE_GATE_CEILING_SECONDS), target, ceiling, now,
+                            candidate=candidate, final=final)
 
     def test_two_runs_at_the_same_time_count_once(self):
         # the gate (0:00 to 0:09) and security (0:01 to 0:15) overlap; the candidate runs 0:20 to 0:34, all at S
         client = release(gate=[(1, [done((0,), (9,))], {'sha': S})], security=[(2, [done((1,), (15,))], {'sha': S})],
                          candidate=[(3, [done((20,), (34,))], {'sha': S})])
         record = self.check(client, commit=S)
+        # every run at S, security too, is the waste telemetry: their union, once
         self.assertEqual(record['gate_seconds'], 15 * 60 + 14 * 60)
+        self.assertEqual(record['retry_seconds'], 15 * 60 + 14 * 60)
         self.assertEqual(record['following_seconds'], 240)
-        self.assertEqual(record['total_seconds'], 29 * 60 + 240)
-        self.assertEqual((record['state'], record['pass']), ('over_target', True))
+        # the verdict reads the gate pass and the candidate only: security time is telemetry
+        self.assertEqual(record['total_seconds'], (9 + 14) * 60 + 240)
+        self.assertEqual((record['state'], record['pass'], record['measurement']), ('on_target', True, 'estimate'))
         self.assertEqual([(line['line'], line['seconds']) for line in record['lines']][:1], [('gate', 9 * 60)])
         self.assertEqual([(r['workflow'], r['run_id'], r['attempt']) for r in record['runs']],
                          [('gate.yml', 1, 1), ('security.yml', 2, 1), ('release-candidate.yml', 3, 1)])
         self.assertEqual(client.queries, [('gate.yml', {'branch': 'rel/' + V}), ('security.yml', {'branch': 'rel/' + V}),
                                           ('release-candidate.yml', {'branch': 'candidate/v' + V})])
 
-    def test_a_failed_attempt_and_its_rerun_both_count(self):
-        client = release(gate=[(1, [done((0,), (8,), 'failure'), done((10,), (18,))], {'sha': S})],
-                         candidate=[(3, [done((20,), (30,))], {'sha': S})])
-        record = self.check(client, commit=S)
-        self.assertEqual(record['gate_seconds'], (8 + 8 + 10) * 60)
-        self.assertEqual([r['result'] for r in record['runs']], ['failure', 'success', 'success'])
-        self.assertTrue(record['pass'])
-        self.assertEqual(record['total_seconds'], 26 * 60 + 240)
+    def test_r6201_single_pass_ignores_failed_attempts(self):
+        # A 4150-second history at S: a failed gate attempt (0 to 2680 s), its passing rerun (2780 to 3580 s),
+        # a candidate attempt whose manifest failed (3590 to 4190 s) and a rerun of the failed jobs that copied
+        # the check and the three builds and ran the manifest again; its budget job is running now.
+        f = 2680
+        first = [named(CHECK_JOB, f + 910, f + 920)] + [named(build(t), f + 920, f + 1500) for t in TARGETS] + [
+            named(MANIFEST_JOB, f + 1500, f + 1510, 'failure')]
+        second = [copied(CHECK_JOB, f + 910, f + 920, f + 2000)] + [
+            copied(build(t), f + 920, f + 1500, f + 2000) for t in TARGETS] + [
+            named(MANIFEST_JOB, f + 2000, f + 2010), named(BUDGET_JOB, f + 2010, None, None, status='in_progress')]
+        client = release(gate=[(1, [[named('Release gate', 0, f, 'failure')], [named('Release gate', f + 100, f + 900)]])],
+                         candidate=[(5, [first, second], {'status': 'in_progress', 'conclusion': None})])
+        record = self.check(client, now=T0 + f + 2070, candidate=(5, 2))
+        self.assertEqual(record['retry_seconds'], 4150)
+        self.assertEqual(record['gate_seconds'], 4150)
+        # the selection: gate attempt 2, then the check and builds of candidate attempt 1, the manifest and the
+        # running budget job of attempt 2
+        self.assertEqual(record['total_seconds'], 800 + 590 + 10 + 60 + 240)
+        self.assertEqual(record['total_seconds'], 1700)
+        self.assertEqual((record['state'], record['pass'], record['timing_complete']), ('on_target', True, True))
+        self.assertEqual(record['gate_run'], {'run_id': 1, 'attempt': 2})
+        self.assertEqual(record['candidate_run'], {'run_id': 5, 'attempt': 2})
+        picked = [(j['workflow'], j['attempt'], j['name']) for j in record['selected_jobs']]
+        self.assertEqual(sorted(picked), sorted(
+            [('gate.yml', 2, 'Release gate'), ('release-candidate.yml', 1, CHECK_JOB)]
+            + [('release-candidate.yml', 1, build(t)) for t in TARGETS]
+            + [('release-candidate.yml', 2, MANIFEST_JOB), ('release-candidate.yml', 2, BUDGET_JOB)]))
+        # the copies resolve to the jobs that ran: the ids of attempt 1
+        self.assertEqual(sorted(j['job_id'] for j in record['selected_jobs'] if j['attempt'] == 1),
+                         [501, 502, 503, 504])
+        # the same history under the old all-attempt rule would be over the ceiling
+        self.assertGreater(record['retry_seconds'] + record['following_seconds'], RELEASE_GATE_CEILING_SECONDS)
+
+    def test_r6201_parallel_jobs_count_once(self):
+        # Three gate jobs at once (0-600, 100-500 and 300-900 s); the third retried a test inside its own
+        # interval, which stays one interval. The three builds overlap too.
+        gate = [named('Release gate (linux)', 0, 600), named('Release gate (macos)', 100, 500),
+                named('Release gate (windows)', 300, 900)]
+        cand = [named(CHECK_JOB, 900, 910), named(build(MAC_T), 910, 1300), named(build(LINUX_T), 910, 1200),
+                named(build(WINDOWS_T), 950, 1400), named(MANIFEST_JOB, 1400, 1410)]
+        record = self.check(release(gate=[(1, [gate])], candidate=[(2, [cand])]))
+        self.assertEqual(record['total_seconds'], 900 + 10 + 490 + 10 + 240)
+        lines = {line['line']: line for line in record['lines']}
+        self.assertEqual((lines['gate']['seconds'], lines['gate']['selected_seconds']), (900, 900))
+        self.assertEqual(lines['candidate_build']['selected_seconds'], 490)
+        self.assertEqual(BUDGET.union_seconds([(0, 600), (100, 500), (300, 900)]), 900)
+        self.assertEqual(record['runs'][0]['seconds'], 900)
 
     def test_a_cancelled_run_counts_and_a_running_attempt_ends_now(self):
-        client = release(gate=[(1, [done((0,), (5,), 'cancelled')]), (2, [done((6,), (15,))])],
-                         candidate=[(3, [[('in_progress', None, at(16), at(16), None, 7)]])])
+        client = release(gate=[(1, [done((0,), (5,), 'cancelled')], {'conclusion': 'cancelled'}),
+                               (2, [done((6,), (15,))])],
+                         candidate=[(3, [[('in_progress', None, at(16), at(16), None, 7, BUDGET_JOB)]],
+                                     {'status': 'in_progress', 'conclusion': None})])
         record = self.check(client, now=T0 + 25 * 60)
+        # every attempt is waste telemetry; a running attempt ends now
         self.assertEqual(record['gate_seconds'], (5 + 9 + 9) * 60)
         self.assertEqual(record['runs'][-1]['ended_at'], at(25))
         self.assertEqual(record['runs'][-1]['result'], 'running')
+        # with no candidate named and none passed, the estimate is the gate pass and the allowances
+        self.assertEqual((record['total_seconds'], record['candidate_run']), (9 * 60 + 240, None))
+        # the running candidate named as the one being signed: its budget job counts to now
+        record = self.check(client, now=T0 + 25 * 60, candidate=(3, 1))
+        self.assertEqual(record['total_seconds'], (9 + 9) * 60 + 240)
 
     def test_time_in_the_queue_is_shown_and_not_spent(self):
         # The gate waits 0:00 to 0:20 behind a nightly run on our machine, then runs 0:20 to 0:29. A second job
@@ -554,13 +654,13 @@ class GateTime(unittest.TestCase):
         self.assertEqual(BUDGET.union_seconds([]), 0)
 
     def test_the_target_and_the_ceiling_are_two_lines(self):
-        # 240 s of signing and the install check follow; the gate time is the rest.
+        # 240 s of signing and the install check follow; the gate time is the rest. Every state passes.
         for gate_end, state in (((26,), 'on_target'), ((26, 1), 'over_target'), ((41,), 'over_target'),
                                 ((41, 1), 'over_ceiling')):
             with self.subTest(gate_end=gate_end):
                 record = self.check(release(gate=[(1, [done((0,), gate_end)])]))
                 self.assertEqual(record['state'], state)
-                self.assertEqual(record['pass'], state != 'over_ceiling')
+                self.assertEqual((record['pass'], record['timing_complete']), (True, True))
                 self.assertEqual((record['target_seconds'], record['ceiling_seconds'], record['limit_seconds']),
                                  (1800, 2700, 2700))
 
@@ -569,31 +669,40 @@ class GateTime(unittest.TestCase):
                          candidate=[(3, [[('completed', 'success', at(12), at(12), at(13), 7)]])])
         record = self.check(client)
         gate = [line for line in record['lines'] if line['line'] == 'gate'][0]
-        self.assertEqual((gate['target_seconds'], gate['seconds']), (660, 720))
+        self.assertEqual((gate['target_seconds'], gate['seconds'], gate['selected_seconds']), (660, 720, 720))
         self.assertEqual([line['seconds'] for line in record['lines'] if line['line'] in BUDGET.FOLLOWING], [None, None])
         text = BUDGET.table(record)
         self.assertIn('| gate | 660 | 720 (over) |', text)
         self.assertIn('| sign | 60 | after this check |', text)
+        # the waste has its own row
+        self.assertIn('| waste | - | 780 |', text)
+        self.assertIn('Measurement: estimate.', text)
         self.assertIn('Total: ' + str(record['total_seconds']) + ' s. Target 1800 s; ceiling 2700 s.', text)
         self.assertEqual(BUDGET.line_of('release-candidate.yml', 'Native candidate (x86_64-pc-windows-msvc)'),
                          'candidate_build')
         self.assertEqual(BUDGET.line_of('release-candidate.yml', 'Release gate budget'), 'budget')
+        self.assertEqual(BUDGET.line_of('release-candidate.yml', 'Sign SHA256SUMS'), 'sign')
+        self.assertEqual(BUDGET.line_of('release-candidate.yml', 'Native install (aarch64-apple-darwin)'),
+                         'install_check')
         self.assertIsNone(BUDGET.line_of('security.yml', 'Core security'))
 
-    def test_an_override_names_one_version_and_raises_its_ceiling(self):
-        client = release(gate=[(1, [done((0,), (50,))])])
-        record = self.check(client, override='0.58.0:4000')
-        self.assertFalse(record['override'])
-        self.assertEqual(record['limit_seconds'], 2700)
-        self.assertEqual(record['state'], 'over_ceiling')
-        record = self.check(client, override=V + ':4000')
-        self.assertTrue(record['override'])
-        self.assertEqual((record['limit_seconds'], record['ceiling_seconds']), (4000, 2700))
-        self.assertEqual((record['state'], record['pass']), ('over_target', True))
-        self.assertIn('OVERRIDE: RDY_GATE_BUDGET_OVERRIDE sets the ceiling of v0.59.0 to 4000 s', BUDGET.table(record))
-        with self.assertRaises(ControllerError) as caught:
-            self.check(client, override='all')
-        self.assertEqual(str(caught.exception), 'the repository variable RDY_GATE_BUDGET_OVERRIDE is not <V>:<seconds>')
+    def test_r6201_the_override_is_gone(self):
+        # No variable raises the ceiling of one version: over the ceiling is a state, never a stop.
+        record = self.check(release(gate=[(1, [done((0,), (50,))])]))
+        self.assertEqual((record['state'], record['pass'], record['limit_seconds']), ('over_ceiling', True, 2700))
+        self.assertNotIn('override', record)
+        for name in ('OVERRIDE_VARIABLE', 'OVERRIDE_RE', 'BREACH_EXIT', 'override_for'):
+            self.assertFalse(hasattr(BUDGET, name), name)
+        source = (ROOT / 'scripts/release/gate_budget.py').read_text()
+        for word in ('RDY_GATE_BUDGET_OVERRIDE', '--override', 'No signature', 'nothing is signed', 'exit 31'):
+            self.assertNotIn(word, source, word)
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as caught:
+                BUDGET.main(['check', '--version', V, '--repo', REPO, '--commit', S, '--budget-file',
+                             str(ROOT / 'release/gate-budget.json'), '--target-variable', '1800',
+                             '--ceiling-variable', '2700', '--override', V + ':4000', '--out', '/nonexistent/x'],
+                            environ={}, client=release())
+        self.assertEqual(caught.exception.code, 2)
 
     def test_a_rerun_of_the_failed_jobs_counts_the_copied_jobs_once(self):
         # Attempt 1: the build runs 0:00 to 0:10 and the budget job fails 0:11 to 0:12. At 0:30 a rerun of the
@@ -605,17 +714,23 @@ class GateTime(unittest.TestCase):
         self.assertEqual(record['queue_seconds'], 0)
         rerun = record['runs'][1]
         self.assertEqual((rerun['attempt'], rerun['jobs'], rerun['seconds'], rerun['result']), (2, 2, 60, 'success'))
-        # in the first attempt, the same times still refuse
-        client = release(candidate=[(3, [[job((0,), (10,), queued=(30,))]])])
-        with self.assertRaises(ControllerError) as caught:
-            self.check(client)
-        self.assertEqual(str(caught.exception), 'job 301 has times out of order')
+        # the selected attempt is 2: the copy counts once, as the job of attempt 1 that ran it
+        self.assertEqual([(j['attempt'], j['job_id'], j['seconds']) for j in record['selected_jobs']],
+                         [(1, 301, 600), (2, 302, 60)])
+        self.assertEqual(record['candidate_run'], {'run_id': 3, 'attempt': 2})
+        # in the first attempt, the same times are clock skew: the job counts and waited no time
+        client = release(gate=[(1, [done((0,), (1,))])], candidate=[(3, [[job((0,), (10,), queued=(30,))]])])
+        record = self.check(client)
+        self.assertEqual((record['gate_seconds'], record['queue_seconds'], record['timing_complete']),
+                         (10 * 60, 0, True))
 
     def test_a_run_of_another_branch_or_a_backward_attempt_refuses(self):
+        # A job that ran and ended before it started is invalid time: left out, and the measurement incomplete.
         client = release(gate=[(1, [done((5,), (4,))])])
-        with self.assertRaises(ControllerError) as caught:
-            self.check(client)
-        self.assertEqual(str(caught.exception), 'job 101 has times out of order')
+        record = self.check(client)
+        self.assertEqual((record['state'], record['pass'], record['timing_complete']), (None, None, False))
+        self.assertEqual((record['invalid_time_jobs'], record['gate_seconds']), ([101], 0))
+        # a missing timestamp is still a controller error
         client = release(gate=[(1, [[('completed', 'success', at(0), at(1), None, 7)]])])
         with self.assertRaises(ControllerError) as caught:
             self.check(client)
@@ -625,6 +740,138 @@ class GateTime(unittest.TestCase):
         with self.assertRaises(ControllerError) as caught:
             self.check(client)
         self.assertEqual(str(caught.exception), 'GitHub listed a gate.yml run of another branch')
+
+    def test_r6201_copied_jobs_and_clock_skew(self):
+        # Gate attempt 1: A ran 0-300 s; B failed 0-200 s. Attempt 2, a rerun of the failed jobs made at 1000 s:
+        # A is a copy with its old times; B ran 1000-1200 s but GitHub created it 5 s after it started; C was
+        # cancelled in the queue; D was skipped, took no runner, and GitHub gave it an end one second before its
+        # start (the real case of a skipped sign job).
+        first = [named('A', 0, 300), named('B', 0, 200, 'failure')]
+        second = [copied('A', 0, 300, 1000), named('B', 1000, 1200, queued=1005),
+                  named('C', 1000, 1100, 'cancelled', runner=None),
+                  ('completed', 'skipped', ts(1200), ts(1201), ts(1200), None, 'D')]
+        client = release(gate=[(1, [first, second])])
+        record = self.check(client)
+        self.assertEqual((record['timing_complete'], record['invalid_time_jobs'], record['state']),
+                         (True, [], 'on_target'))
+        self.assertEqual(record['total_seconds'], 300 + 200 + 240)
+        self.assertEqual([(j['attempt'], j['job_id'], j['name']) for j in record['selected_jobs']],
+                         [(1, 101, 'A'), (2, 102, 'B')])
+        # attempt 2's own time is B alone: the copy is attempt 1's
+        self.assertEqual([r['seconds'] for r in record['runs']], [300, 200])
+        self.assertEqual(record['retry_seconds'], 500)
+        # C waited 100 s; B's skew waits nothing; D adds no run time
+        self.assertEqual(record['queue_seconds'], 100)
+        # a job that ran and ended before it started: left out, listed, and the report cannot claim a state
+        second[1] = named('B', 1100, 1050, queued=1000)
+        record = self.check(release(gate=[(1, [first, second])]))
+        self.assertEqual((record['timing_complete'], record['state'], record['pass']), (False, None, None))
+        self.assertEqual(record['invalid_time_jobs'], [102])
+        self.assertEqual([j['name'] for j in record['selected_jobs']], ['A'])
+        self.assertIn('Timing incomplete', BUDGET.table(record))
+        # a copy with no earlier run of its job is missing evidence
+        record = self.check(release(gate=[(1, [[named('Z', 0, 10)], [copied('A', 0, 300, 1000)]])]))
+        self.assertEqual((record['timing_complete'], record['state']), (False, None))
+        self.assertEqual(record['missing_evidence'], [{'workflow': 'gate.yml', 'job': 'A',
+                                                       'reason': 'a copied job has no earlier run'}])
+
+    def final_release(self, install_attempts=None, windows_rerun=None):
+        """A candidate run 5 at S whose attempt 1 ran every job and failed the Windows install, and whose
+        attempt 2 (a rerun of the failed jobs at 2000 s) copied the rest and ran the Windows install again."""
+        gate = [named('Release gate (linux)', 0, 600)]
+        first = ([named(CHECK_JOB, 610, 620), named(build(MAC_T), 620, 1200), named(build(LINUX_T), 620, 1100),
+                  named(build(WINDOWS_T), 620, 1300), named(MANIFEST_JOB, 1300, 1310), named(BUDGET_JOB, 1310, 1320),
+                  named(SIGN_JOB, 1320, 1330), named(install(MAC_T), 1330, 1500),
+                  named(install(LINUX_T), 1330, 1450), named(install(WINDOWS_T), 1330, 1600, 'failure')])
+        second = [copied(row[6], BUDGET.utc_seconds(row[3]) - T0, BUDGET.utc_seconds(row[4]) - T0, 2000)
+                  for row in first[:-1]]
+        second.append(windows_rerun or named(install(WINDOWS_T), 2000, 2200))
+        attempts = install_attempts or [first, second]
+        return release(gate=[(1, [gate])], candidate=[(5, attempts)])
+
+    def test_r6201_final_report_uses_actual_sign_and_install(self):
+        client = self.final_release()
+        # the estimate never reads sign or install time: it uses the allowances and says so
+        record = self.check(client, candidate=(5, 2))
+        self.assertEqual((record['measurement'], record['following_seconds']), ('estimate', 240))
+        self.assertEqual(record['total_seconds'], 600 + 10 + 680 + 10 + 10 + 240)
+        self.assertNotIn(SIGN_JOB, [j['name'] for j in record['selected_jobs']])
+        self.assertEqual([line['selected_seconds'] for line in record['lines'] if line['line'] in BUDGET.FOLLOWING],
+                         [None, None])
+        # the final report reads the sign job and the three install jobs, once each, at the attempts that ran them
+        record = self.check(client, candidate=(5, 2), final=True)
+        self.assertEqual((record['measurement'], record['following_seconds'], record['timing_complete']),
+                         ('final', 0, True))
+        self.assertEqual(record['total_seconds'], 600 + 10 + 680 + 10 + 10 + 10 + 170 + 200)
+        self.assertEqual(record['state'], 'on_target')
+        picked = [(j['name'], j['attempt']) for j in record['selected_jobs'] if j['name'] in
+                  (SIGN_JOB,) + tuple(install(t) for t in TARGETS)]
+        self.assertEqual(sorted(picked), sorted([(SIGN_JOB, 1), (install(MAC_T), 1), (install(LINUX_T), 1),
+                                                 (install(WINDOWS_T), 2)]))
+        self.assertEqual(len(record['selected_jobs']), len({(j['run_id'], j['job_id']) for j in record['selected_jobs']}))
+        lines = {line['line']: line for line in record['lines']}
+        self.assertEqual((lines['sign']['selected_seconds'], lines['install_check']['selected_seconds']), (10, 370))
+        self.assertIn('Measurement: final.', BUDGET.table(record))
+        # a failed install (attempt 1), a missing one, or one with invalid time leaves the final report incomplete
+        record = self.check(client, candidate=(5, 1), final=True)
+        self.assertEqual((record['timing_complete'], record['state'], record['pass']), (False, None, None))
+        self.assertEqual(record['missing_evidence'], [{'workflow': 'release-candidate.yml', 'job': install(WINDOWS_T),
+                                                       'reason': 'did not pass'}])
+        client = self.final_release()
+        client.attempts[(5, 2)] = client.attempts[(5, 2)][:-1]
+        record = self.check(client, candidate=(5, 2), final=True)
+        self.assertEqual(record['missing_evidence'], [{'workflow': 'release-candidate.yml', 'job': install(WINDOWS_T),
+                                                       'reason': 'missing'}])
+        self.assertIsNone(record['state'])
+        record = self.check(self.final_release(windows_rerun=named(install(WINDOWS_T), 2200, 2100, queued=2000)),
+                            candidate=(5, 2), final=True)
+        self.assertEqual((record['timing_complete'], record['invalid_time_jobs'], record['state']),
+                         (False, [510], None))
+        # the candidate named must be a run of this version at S, with that attempt
+        for candidate, reason in (((6, 1), 'candidate run 6 is not a release-candidate.yml run of v' + V),
+                                  ((5, 3), 'candidate run 5 has no attempt 3')):
+            with self.assertRaises(ControllerError) as caught:
+                self.check(self.final_release(), candidate=candidate, final=True)
+            self.assertEqual(str(caught.exception), reason)
+        client = self.final_release()
+        client.runs['release-candidate.yml'] = [listed(5, sha=OTHER, branch='candidate/v' + V, attempt=2,
+                                                       workflow='release-candidate.yml')]
+        with self.assertRaises(ControllerError) as caught:
+            self.check(client, candidate=(5, 2), final=True)
+        self.assertEqual(str(caught.exception), 'candidate run 5 is not at the release commit')
+        # the workflow: three install jobs, one per release target, each after a successful signature
+        jobs = workflow('release-candidate.yml')['jobs']
+        names = {job_id: job['name'] for job_id, job in jobs.items() if job['name'].startswith('Native install (')}
+        self.assertEqual(sorted(names.values()), sorted(install(t) for t in TARGETS))
+        for job_id in names:
+            self.assertIn('sign', jobs[job_id]['needs'])
+            self.assertEqual(jobs[job_id]['if'], "${{ !cancelled() && needs.sign.result == 'success' }}")
+
+    def test_r6201_final_needs_the_candidate_pair(self):
+        def refused(extra):
+            stderr = io.StringIO()
+            client = release(gate=[(1, [done((0,), (9,))])])
+            with redirect_stdout(io.StringIO()), redirect_stderr(stderr):
+                status = BUDGET.main(['check', '--version', V, '--repo', REPO, '--commit', S, '--budget-file',
+                                      str(ROOT / 'release/gate-budget.json'), '--target-variable', '1800',
+                                      '--ceiling-variable', '2700', '--out', '/nonexistent/x'] + extra,
+                                     environ={}, client=client)
+            self.assertEqual(client.queries, [])
+            return status, stderr.getvalue()
+        self.assertEqual(refused(['--final']),
+                         (1, 'gate budget: pass candidate-run-id and candidate-attempt with --final\n'))
+        for extra in (['--candidate-run-id', '5'], ['--candidate-attempt', '2'],
+                      ['--candidate-run-id', '5', '--final']):
+            self.assertEqual(refused(extra), (1, 'gate budget: pass candidate-run-id and candidate-attempt together\n'))
+        for extra in (['--candidate-run-id', '0', '--candidate-attempt', '1'],
+                      ['--candidate-run-id', 'x', '--candidate-attempt', '1'],
+                      ['--candidate-run-id', '5', '--candidate-attempt', '65'],
+                      ['--candidate-run-id', '5', '--candidate-attempt', '0']):
+            with self.subTest(extra=extra):
+                with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit) as caught:
+                        refused(extra)
+                self.assertEqual(caught.exception.code, 2)
 
     def test_r611_counts_only_s(self):
         # Runs at two earlier commits of the same version branch (one of them at the same time as the runs at S)
@@ -641,7 +888,8 @@ class GateTime(unittest.TestCase):
             {'run_id': 9, 'head_sha': THIRD, 'reason': 'different release commit'},
             {'run_id': 100, 'head_sha': OTHER, 'reason': 'different release commit'}])
         self.assertEqual(record['gate_seconds'], (10 + 10) * 60)
-        self.assertEqual(record['total_seconds'], 20 * 60 + 240)
+        # the verdict: the gate pass at S (9 min) and the candidate (10 min); security is telemetry
+        self.assertEqual(record['total_seconds'], 19 * 60 + 240)
         self.assertEqual(record['queue_seconds'], 0)
         self.assertEqual([(line['line'], line['seconds']) for line in record['lines']][:3],
                          [('gate', 9 * 60), ('candidate_check', 0), ('candidate_build', 0)])
@@ -650,10 +898,13 @@ class GateTime(unittest.TestCase):
         # the listing is read as before: every run of each branch, and GitHub does not filter by SHA
         self.assertEqual(client.queries, [('gate.yml', {'branch': 'rel/' + V}), ('security.yml', {'branch': 'rel/' + V}),
                                           ('release-candidate.yml', {'branch': 'candidate/v' + V})])
-        # with no run at S, nothing counts and every run is listed as excluded
+        # with no run at S, nothing counts, every run is listed as excluded, and with no gate pass the
+        # measurement is incomplete
         record = self.check(release(gate=[(100, [done((0,), (20,))], {'sha': OTHER})]), commit=S)
-        self.assertEqual((record['gate_seconds'], record['runs'], record['state']), (0, [], 'on_target'))
+        self.assertEqual((record['gate_seconds'], record['runs'], record['state']), (0, [], None))
         self.assertEqual([r['run_id'] for r in record['excluded_runs']], [100])
+        self.assertEqual(record['missing_evidence'], [{'workflow': 'gate.yml', 'job': None,
+                                                       'reason': 'no gate run passed at the release commit'}])
         # exclusion does not hide a malformed listing: another branch or too many attempts at an old SHA refuses
         client = release(gate=[(12, [done((0,), (4,))])])
         client.runs['gate.yml'].append(listed(100, sha=OTHER, branch='main'))
@@ -666,7 +917,7 @@ class GateTime(unittest.TestCase):
             self.check(client)
         self.assertEqual(str(caught.exception), 'run 100 has more than 64 attempts')
 
-    def test_r611_failed_and_cancelled_attempts_at_s_count(self):
+    def test_r6201_failed_and_cancelled_attempts_at_s_are_waste(self):
         # At S: a gate run that failed, was cancelled, then passed (three attempts); a manual security run that
         # failed; a candidate run still running at now (0:30). A failed gate run at an earlier commit is left out.
         client = release(gate=[(19, [done((0,), (25,), 'failure')], {'sha': OTHER}),
@@ -680,10 +931,15 @@ class GateTime(unittest.TestCase):
         self.assertEqual([(r['run_id'], r['attempt'], r['seconds'], r['result']) for r in record['runs']],
                          [(20, 1, 8 * 60, 'failure'), (20, 2, 2 * 60, 'failure'), (20, 3, 6 * 60, 'success'),
                           (21, 1, 2 * 60, 'failure'), (22, 1, 5 * 60, 'running')])
+        # every attempt is waste: telemetry only
         self.assertEqual(record['gate_seconds'], (8 + 2 + 6 + 2 + 5) * 60)
-        self.assertEqual(record['total_seconds'], 23 * 60 + 240)
+        self.assertEqual(record['retry_seconds'], (8 + 2 + 6 + 2 + 5) * 60)
         self.assertEqual(record['runs'][-1]['ended_at'], at(30))
         self.assertEqual([line['seconds'] for line in record['lines'] if line['line'] == 'gate'], [16 * 60])
+        # the verdict reads the passing third attempt only
+        self.assertEqual(record['gate_run'], {'run_id': 20, 'attempt': 3})
+        self.assertEqual(record['total_seconds'], 6 * 60 + 240)
+        self.assertEqual([line['selected_seconds'] for line in record['lines'] if line['line'] == 'gate'], [6 * 60])
         self.assertEqual(record['excluded_runs'], [{'run_id': 19, 'head_sha': OTHER,
                                                     'reason': 'different release commit'}])
         self.assertNotIn((19, 1), client.read)
@@ -716,7 +972,7 @@ class GateTime(unittest.TestCase):
 
 
 class CheckCommand(unittest.TestCase):
-    def run_check(self, client, target='1800', ceiling='2700', override=''):
+    def run_check(self, client, target='1800', ceiling='2700', extra=()):
         folder = Path(tempfile.mkdtemp())
         self.addCleanup(__import__('shutil').rmtree, str(folder))
         files = {name: folder / name for name in ('summary', 'breach.md', 'target.md', 'output')}
@@ -725,10 +981,10 @@ class CheckCommand(unittest.TestCase):
         with redirect_stdout(stdout), redirect_stderr(stderr):
             status = BUDGET.main(['check', '--version', V, '--repo', REPO, '--commit', S, '--budget-file',
                                   str(ROOT / 'release/gate-budget.json'), '--target-variable', target,
-                                  '--ceiling-variable', ceiling, '--override', override, '--out', str(out),
+                                  '--ceiling-variable', ceiling, '--out', str(out),
                                   '--summary', str(files['summary']), '--issue-body', str(files['breach.md']),
                                   '--target-issue-body', str(files['target.md']),
-                                  '--github-output', str(files['output'])],
+                                  '--github-output', str(files['output'])] + list(extra),
                                  environ={}, client=client, now=T0 + 3600)
         read = lambda path: path.read_text() if path.exists() else None  # noqa: E731
         return dict({name: read(path) for name, path in files.items()}, status=status, stdout=stdout.getvalue(),
@@ -745,25 +1001,57 @@ class CheckCommand(unittest.TestCase):
 
     def test_over_the_target_it_passes_and_writes_the_target_issue(self):
         r = self.run_check(release(gate=[(1, [done((0,), (30,))])]))
-        line = 'Gate time over target: v0.59.0 spent 2040 s in gates; the target is 1800 s'
+        first = ('Single-pass gate time was 2040 s. The target is 1800 s and the ceiling is 2700 s. '
+                 'Signing continues.')
         self.assertEqual((r['status'], r['stderr'], r['breach.md']), (0, '', None))
         self.assertEqual(r['output'], 'state=over_target\n')
-        self.assertTrue(r['target.md'].startswith(line + '\n\nThe release goes on: the ceiling is 2700 s.'))
+        self.assertTrue(r['target.md'].startswith(
+            first + '\nWaste: every run and attempt on this commit took 1800 s. Waste never stops a release.\n'
+            'Put the repair first in the next plan.\n\n## Release gate time: v0.59.0\n'))
         self.assertIn('| gate.yml | [1]', r['target.md'])
-        self.assertIn('**' + line + '**', r['summary'])
+        self.assertIn('**' + first + '**', r['summary'])
         self.assertTrue(json.loads(r['out'])['pass'])
 
-    def test_over_the_ceiling_it_exits_31_and_writes_the_breach_issue(self):
-        r = self.run_check(release(gate=[(1, [done((0,), (50,))])]))
-        line = 'E_GATE_BUDGET: v0.59.0 spent 3240 s in gates; the ceiling is 2700 s'
-        self.assertEqual((r['status'], r['stderr'], r['target.md']), (31, line + '\n', None))
+    def test_r6201_over_ceiling_still_signs(self):
+        # 2461 s of gate and the 240 s allowance: 2701 s, one second over the ceiling.
+        r = self.run_check(release(gate=[(1, [[named('Release gate', 0, 2461)]])]))
+        first = ('Single-pass gate time was 2701 s. The target is 1800 s and the ceiling is 2700 s. '
+                 'Signing continues.')
+        self.assertEqual((r['status'], r['stderr'], r['target.md']), (0, '', None))
         self.assertEqual(r['output'], 'state=over_ceiling\n')
-        self.assertFalse(json.loads(r['out'])['pass'])
-        self.assertTrue(r['breach.md'].startswith(line + '\n\nNo signature was made'))
-        self.assertIn('| gate.yml | [1]', r['breach.md'])
-        self.assertIn('**' + line + '**', r['summary'])
+        record = json.loads(r['out'])
+        self.assertEqual((record['total_seconds'], record['state'], record['pass']), (2701, 'over_ceiling', True))
+        self.assertTrue(r['breach.md'].startswith(
+            first + '\nWaste: every run and attempt on this commit took 2461 s. Waste never stops a release.\n'
+            'Only a gate-repair plan may start until this issue closes.\n\n## Release gate time: v0.59.0\n'))
+        self.assertNotIn('Put the repair first', r['breach.md'])
+        self.assertIn('| waste | - | 2461 |', r['breach.md'])
+        self.assertIn('**' + first + '**', r['summary'])
+        # the workflow signs whatever the budget job's result, once the source check and the assembly passed
+        sign = workflow('release-candidate.yml')['jobs']['sign']
+        condition = sign['if']
+        self.assertNotIn('budget', condition)
+
+        def signs(results, cancelled=False):
+            match = re.fullmatch(r'\$\{\{ (.*) \}\}', condition)
+            for term in match.group(1).split(' && '):
+                if term == '!cancelled()':
+                    if cancelled:
+                        return False
+                    continue
+                need, want = re.fullmatch(r"needs\.([a-z-]+)\.result == '([a-z]+)'", term).groups()
+                if results[need] != want:
+                    return False
+            return True
+        for budget in ('success', 'failure', 'cancelled'):
+            self.assertTrue(signs({'check': 'success', 'assemble': 'success', 'budget': budget}), budget)
+        self.assertFalse(signs({'check': 'success', 'assemble': 'failure', 'budget': 'success'}))
+        self.assertFalse(signs({'check': 'failure', 'assemble': 'success', 'budget': 'success'}))
+        self.assertFalse(signs({'check': 'success', 'assemble': 'success', 'budget': 'success'}, cancelled=True))
 
     def test_a_variable_that_differs_fails_and_writes_the_issue(self):
+        # A controller failure exits 1 and writes no record and no issue body: the workflow warns, and signing
+        # still depends only on the source check and the assembly.
         for target, ceiling, reason in (('60', '2700', 'the target differs'), ('1800', '1800', 'the ceiling differs')):
             with self.subTest(reason=reason):
                 r = self.run_check(release(), target=target, ceiling=ceiling)
@@ -771,7 +1059,16 @@ class CheckCommand(unittest.TestCase):
                 self.assertTrue(r['stderr'].startswith('gate budget: ' + reason))
                 self.assertIsNone(r['out'])
                 self.assertIsNone(r['output'])
-                self.assertIn('refused: ' + reason, r['breach.md'])
+                self.assertIsNone(r['breach.md'])
+                self.assertIsNone(r['target.md'])
+
+    def test_r6201_incomplete_timing_writes_no_state(self):
+        r = self.run_check(release(gate=[(1, [done((5,), (4,))])]))
+        record = json.loads(r['out'])
+        self.assertEqual((r['status'], record['state'], record['pass'], record['timing_complete']),
+                         (0, None, None, False))
+        self.assertEqual(r['output'], 'state=incomplete\n')
+        self.assertEqual((r['breach.md'], r['target.md']), (None, None))
 
     def test_r611_check_commit_reaches_workflow_and_receipt(self):
         # The budget job passes the check job's verified commit; the check job takes it from check-ref.
@@ -821,6 +1118,98 @@ class CheckCommand(unittest.TestCase):
                                   '--ceiling-variable', '2700', '--out', '/nonexistent/x'],
                                  environ={}, client=release())
         self.assertEqual((status, stderr.getvalue()), (1, 'gate budget: the repository is not ' + REPO + '\n'))
+
+
+class FakeGh(object):
+    """The gh CLI: an issue list per label, and a record of every call. `fail` names a call that fails."""
+
+    def __init__(self, issues=None, fail=None):
+        self.issues = issues or {}
+        self.calls = []
+        self.fail = fail
+        self.next = 40
+
+    def __call__(self, argv, stdin):
+        self.calls.append((list(argv), stdin))
+        if self.fail and argv[:2] == self.fail:
+            return 1, ''
+        if argv[:2] == ['issue', 'list']:
+            label = argv[argv.index('--label') + 1]
+            return 0, json.dumps([{'number': n, 'title': t} for n, t in self.issues.get(label, [])])
+        if argv[:2] == ['issue', 'create']:
+            label = argv[argv.index('--label') + 1]
+            self.issues.setdefault(label, []).append((self.next, argv[argv.index('--title') + 1]))
+            self.next += 1
+        return 0, ''
+
+
+class TimingIssue(unittest.TestCase):
+    def issue(self, gh, state, body='Single-pass gate time was 2040 s.\n', version=V):
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(__import__('shutil').rmtree, str(folder))
+        (folder / 'target.md').write_text(body)
+        (folder / 'breach.md').write_text('breach ' + body)
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            status = BUDGET.main(['issue', '--version', version, '--repo', REPO, '--state', state,
+                                  '--issue-body', str(folder / 'breach.md'),
+                                  '--target-issue-body', str(folder / 'target.md'),
+                                  '--run-url', 'https://github.com/' + REPO + '/actions/runs/9'],
+                                 environ={}, gh=gh)
+        return status, stdout.getvalue(), stderr.getvalue()
+
+    def test_r6201_retry_issue_is_idempotent(self):
+        gh = FakeGh({'gate-time-over-target': [(3, 'Gate time over target: v0.58.0')]})
+        # the estimate opens the version's issue; another version's issue with the same label is not it
+        self.assertEqual(self.issue(gh, 'over_target'), (0, '', ''))
+        creates = [c for c in gh.calls if c[0][:2] == ['issue', 'create']]
+        self.assertEqual(len(creates), 1)
+        argv, body = creates[0]
+        self.assertEqual(argv, ['issue', 'create', '--repo', REPO, '--label', 'gate-time-over-target',
+                                '--title', 'Gate time over target: v0.59.0', '--body-file', '-'])
+        self.assertEqual(body, b'Single-pass gate time was 2040 s.\n\nRun: https://github.com/' + REPO.encode()
+                         + b'/actions/runs/9\n')
+        self.assertIn(['label', 'create', 'gate-time-over-target', '--repo', REPO, '--color', 'FBCA04',
+                       '--description', 'A release gate took longer than its target', '--force'],
+                      [c[0] for c in gh.calls])
+        # a rerun, or the final report, updates that same issue
+        gh.calls = []
+        self.assertEqual(self.issue(gh, 'over_target', body='final\n'), (0, '', ''))
+        self.assertEqual([c[0][:3] for c in gh.calls], [['issue', 'list', '--repo'], ['issue', 'edit', '40']])
+        self.assertEqual(gh.calls[-1][0], ['issue', 'edit', '40', '--repo', REPO, '--body-file', '-'])
+        self.assertTrue(gh.calls[-1][1].startswith(b'final\n'))
+        self.assertEqual(gh.calls[0][0], ['issue', 'list', '--repo', REPO, '--label', 'gate-time-over-target',
+                                          '--state', 'open', '--json', 'number,title', '--limit', '100'])
+        # over the ceiling: the breach issue only, opened once and then updated
+        gh.calls = []
+        self.assertEqual(self.issue(gh, 'over_ceiling'), (0, '', ''))
+        self.assertEqual(self.issue(gh, 'over_ceiling'), (0, '', ''))
+        labels = [c[0][c[0].index('--label') + 1] for c in gh.calls if '--label' in c[0]]
+        self.assertEqual(set(labels), {'gate-budget-breach'})
+        self.assertEqual(gh.issues['gate-budget-breach'], [(41, 'E_GATE_BUDGET: v0.59.0 is over its gate ceiling')])
+        self.assertEqual([c[0][:2] for c in gh.calls].count(['issue', 'edit']), 1)
+        self.assertTrue([c for c in gh.calls if c[0][:2] == ['issue', 'edit']][0][1].startswith(b'breach '))
+        # nothing closes an issue, and an on-target or incomplete report writes none
+        self.assertNotIn('close', [c[0][1] for c in gh.calls])
+        for state in ('on_target', 'incomplete'):
+            gh.calls = []
+            self.assertEqual(self.issue(gh, state), (0, '', ''))
+            self.assertEqual(gh.calls, [])
+        # a failed API call is a warning, exit 0: it never vetoes signing
+        warning = ('::warning::The release timing issue could not be opened. Record the table before the next '
+                   'preflight.\n')
+        for fail in (['issue', 'list'], ['label', 'create'], ['issue', 'create']):
+            with self.subTest(fail=fail):
+                self.assertEqual(self.issue(FakeGh(fail=fail), 'over_target'), (0, warning, ''))
+        self.assertEqual(self.issue(FakeGh({'gate-time-over-target': [(40, 'Gate time over target: v0.59.0')]},
+                                           fail=['issue', 'edit']), 'over_target'), (0, warning, ''))
+
+    def test_r6201_the_issue_step_runs_after_an_overrun_only(self):
+        budget = workflow('release-candidate.yml')['jobs']['budget']
+        issue = budget['steps'][-1]
+        self.assertNotIn('continue-on-error', issue)
+        self.assertIn('--run-url "$RUN_URL"', issue['run'])
+        self.assertNotIn('gh issue', issue['run'])
 
 
 if __name__ == '__main__':

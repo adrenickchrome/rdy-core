@@ -1474,6 +1474,42 @@ def releases_of(*published, drafts=()):
             for i, v in enumerate(published + tuple(drafts))]
 
 
+    def test_r6201_reused_receipt_remains_eligible(self):
+        # A rerun of the failed jobs assembles the candidate in attempt 2 from builds whose artifacts carry
+        # attempt 1. The record, the request and the candidate name attempt 2; the per-build artifact names keep
+        # the attempt that built them. This guards compatibility; it does not prove the final measurement.
+        def rerun(**changes):
+            w = World()
+            w.runs[(CAND_RUN, 2)] = dict(w.runs[(CAND_RUN, 1)], run_attempt=2)
+            w.jobs[(CAND_RUN, 2)] = [dict(j, run_attempt=2) for j in w.jobs[(CAND_RUN, 1)]]
+            w.artifacts[CAND_ART] = dict(w.artifacts[CAND_ART], name='rdy-candidate-a2')
+            w.candidate.update(run_attempt=2, **changes)
+            w.members[(CAND_ART, 'candidate.json')] = canon(w.candidate)
+            w.e['candidate']['run_attempt'] = 2
+            w.e['candidate']['artifact']['name'] = 'rdy-candidate-a2'
+            for entry in w.e['targets']:
+                for job in (entry['build'], entry['package'], entry['fast_gate']['job']):
+                    job['run_attempt'] = 2
+            w.seal()
+            return w, w.request(candidate_run_attempt=2)
+
+        w, request = rerun()
+        self.assertEqual([b['artifact']['name'] for b in w.candidate['builds']],
+                         ['rdy-candidate-' + MAC + '-a1', 'rdy-candidate-' + LINUX + '-a1'])
+        self.assertEqual(self.qualifies(w, request=request).candidate_run[:3], (CAND_RUN, 2, CAND_ART))
+        # the candidate of another run or another commit still refuses
+        for change in ({'run_id': CAND_RUN + 1}, {'commit': '5' * 40}):
+            with self.subTest(change=change):
+                w, request = rerun(**change)
+                self.refuses(w, 'evidence mismatch: candidate.json does not name this candidate run at the '
+                                'release commit', request=request)
+        # the job, signature and evidence checks still hold: a build job outside the named attempt refuses
+        w, request = rerun()
+        w.e['targets'][0]['build']['run_attempt'] = 1
+        w.seal()
+        self.refuses(w, 'evidence mismatch: the ' + MAC + ' build job is not its native candidate job',
+                     request=w.request(candidate_run_attempt=2))
+
 class ReleaseKind(Base):
     """The cards a release needs come from authenticated facts: S's PREVIEW declaration, the shipped key
     boundary and the admitted target set. They accumulate; none of them comes from the caller."""
