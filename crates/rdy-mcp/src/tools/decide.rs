@@ -13,6 +13,7 @@ pub struct DecideParams {
     pub view: Option<String>,
     /// The doc, section or folder to record the decision in (id, key or path). Omit parent to record it in the decision home, or at the project root when the project names none.
     pub parent: Option<String>,
+    /// Write the content that applies the decision in the same proposal, or it raises its own confirm card.
     pub statement: String,
     /// The card's plain-words title: what a person is asked to confirm, in 80 characters or fewer. A decision with no title gets a W_CARD_WORDS warning.
     pub title: Option<String>,
@@ -25,6 +26,7 @@ pub struct DecideParams {
     pub options: Option<Vec<String>>,
     pub authority_basis: Option<String>,
     pub attested_by: Option<String>,
+    /// two_way or one_way. one_way means the decision cannot be taken back; it raises its own confirm card beside the approve card.
     pub reversibility: Option<String>,
     pub kind: Option<String>,
     pub review_by: Option<String>,
