@@ -1244,20 +1244,19 @@ fn filter(
                     .and_then(|p| keep.get(p));
             }
         }
-        // a section with children before the filter and no content after it is hidden with
-        // everything under it, whatever its own status; one that never had a child keeps its
-        // treatment (a planned one is hidden, as before)
+        // an unplanned section with children before the filter and no content after it is
+        // hidden with everything under it; one that never had a child keeps its treatment
         let mut emptied: Vec<BlockId> = vec![];
         for id in keep {
             let Some(b) = m.get(id) else { continue };
             if b.block_type != SECTION || b.is_redacted() || hidden.contains(id) {
                 continue;
             }
-            if content.contains(id) {
+            // a planned section keeps its shell rule below
+            if planned.contains(id) || content.contains(id) {
                 continue;
             }
-            let had_children = m.children(Some(id)).iter().any(|c| keep.contains(&c.id));
-            if planned.contains(id) || had_children {
+            if m.children(Some(id)).iter().any(|c| keep.contains(&c.id)) {
                 emptied.push(id.clone());
             }
         }
@@ -1269,8 +1268,8 @@ fn filter(
                 }
             }
         }
-        // the kept ancestors of every other shown block hold a shown block: a planned doc that
-        // holds one is a shell (a planned section does when it holds content)
+        // the kept ancestors of every other shown block hold a shown block: a planned doc or
+        // section that holds one is a shell, and one that holds none is hidden
         let mut holds: BTreeSet<&BlockId> = BTreeSet::new();
         for id in keep {
             if planned.contains(id) || hidden.contains(id) {
@@ -1289,8 +1288,7 @@ fn filter(
             if hidden.contains(id) {
                 continue;
             }
-            let is_section = m.get(id).is_some_and(|b| b.block_type == SECTION);
-            if (is_section && content.contains(id)) || (!is_section && holds.contains(id)) {
+            if holds.contains(id) {
                 shells.insert(id.clone());
             } else {
                 hidden.insert(id.clone());
