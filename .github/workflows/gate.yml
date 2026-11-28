@@ -1,12 +1,12 @@
 # The release gate: the release tier of `cargo qa` on release commit S, once per platform, three jobs at
 # once on our own three machines (GitHub self-hosted runners: rdy-gate on the Mac and Windows, rdy-core-gate on Linux). GitHub starts and
 # times every run. The candidate reads the fast-gate counts of the run that passed on a push of S to
-# rel/<V> (scripts/release/gate_budget.py gate-run), and its budget job counts every run of this workflow
-# on rel/<V>. The gate line of release/gate-budget.json (660 s) is a target, not a limit: a slow but
-# healthy run finishes, and the budget job reports it. The gate's own clock has a target (--budget-secs
-# 1080: past it the run finishes with an OVER TARGET row) and a ceiling (--ceiling-secs 2400: the run
-# stops, exit 30). The 45-minute job limit only stops a job that hangs; the release ceiling (2,700 s
-# over every run) is the budget job's. A failed run may retry its failed test binaries once, in the
+# rel/<V> (scripts/release/gate_budget.py gate-run). The budget job counts every attempt at release commit S
+# on rel/<V>; it excludes earlier commits. The gate line of release/gate-budget.json (660 s) is a
+# target, not a limit: a slow but healthy run finishes, and the budget job reports it. The gate's own
+# clock has a target (--budget-secs 1080: past it the run finishes with an OVER TARGET row) and a
+# ceiling (--ceiling-secs 2400: the run stops, exit 30). The 45-minute job limit only stops a job that
+# hangs; the release ceiling (2,700 s over every run) is the budget job's. A failed run may retry its failed test binaries once, in the
 # time left before the ceiling.
 #
 # Before the founder registers the runners, a manual run with `hosted: true` proves the workflow on

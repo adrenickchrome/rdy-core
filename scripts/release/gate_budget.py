@@ -5,11 +5,14 @@ Subcommands (each refusal is one `gate budget: <reason>` line on stderr and exit
 arguments exit 2):
   gate-run  the newest gate.yml run that passed on S: a push of S to rel/<V>. Its id goes to
             GITHUB_OUTPUT as `gate_run_id`; the candidate builds read its fast-gate artifacts.
-  check     the gate time of release V against its budget (the candidate's budget job). It reads
-            every attempt of every gate.yml and security.yml run on rel/<V> and of every
-            release-candidate.yml run on candidate/v<V>, this one included, takes the length of the
-            union of their jobs' run intervals (GitHub's own job start and end times; a running job
-            ends now), adds the signing and install-check lines, and compares the sum with two lines.
+  check     the gate time of release V at release commit S (--commit, the commit the candidate's
+            check job verified) against its budget (the candidate's budget job). It reads every
+            gate.yml and security.yml run on rel/<V> and every release-candidate.yml run on
+            candidate/v<V>, this one included. A run counts only when its head SHA is S, and then
+            every attempt counts, whatever its result or trigger; a run at another commit is left
+            out and listed in excluded_runs. It takes the length of the union of the counted jobs'
+            run intervals (GitHub's own job start and end times; a running job ends now), adds the
+            signing and install-check lines, and compares the sum with two lines.
             Time a job waits for a runner (a gate queued behind a nightly run) is not spent: the
             table shows it as queue time, for information only.
             The target (1,800 s) is the time we work to; the ceiling (2,700 s) is the hard stop. Each
@@ -52,6 +55,7 @@ LINES = ('gate', 'candidate_check', 'candidate_build', 'manifest', 'budget', 'si
 FOLLOWING = ('sign', 'install_check')
 BUDGET_MAX = 86400
 ATTEMPTS_MAX = 64
+EXCLUDED_REASON = 'different release commit'
 SECONDS_RE = re.compile(r'[1-9][0-9]{0,4}')
 OVERRIDE_RE = re.compile(r'(0\.[1-9][0-9]*\.0):([1-9][0-9]{0,4})')
 TARGET_LITERAL_RE = re.compile(r'^RELEASE_GATE_TARGET_SECONDS = ([0-9]+)$', re.M)
@@ -71,11 +75,17 @@ def gate_branch(version):
     return 'rel/' + version
 
 
+def full_commit(commit):
+    """`commit`, when it is a full 40-hex SHA."""
+    if not (isinstance(commit, str) and cand.COMMIT_RE.fullmatch(commit)):
+        raise ControllerError('the commit is not a full 40-hex SHA')
+    return commit
+
+
 def gate_run(client, version, commit):
     """The id of the newest gate.yml run that passed on `commit`, pushed to rel/<version>."""
     branch = gate_branch(version)
-    if not (isinstance(commit, str) and cand.COMMIT_RE.fullmatch(commit)):
-        raise ControllerError('the commit is not a full 40-hex SHA')
+    full_commit(commit)
     runs = client.workflow_runs(GATE_WORKFLOW, branch=branch, event=GATE_EVENT, head_sha=commit, status='success')
     passed = [run.run_id for run in runs
               if (run.head_sha, run.head_branch, run.event, run.status, run.conclusion)
@@ -199,10 +209,12 @@ def line_of(workflow, job_name):
     return None
 
 
-def release_attempts(client, version, now):
-    """Every attempt of every run that counts for `version`, with the run and queue intervals of its jobs."""
+def release_attempts(client, version, commit, now):
+    """(rows, excluded): every attempt of every run of `version` at release commit `commit`, with the run and
+    queue intervals of its jobs, and the runs at another commit, which do not count (by run id)."""
     branch = gate_branch(version)
-    rows = []
+    full_commit(commit)
+    rows, excluded = [], []
     for workflow, ref in ((GATE_WORKFLOW, branch), (SECURITY_WORKFLOW, branch),
                           (CANDIDATE_WORKFLOW, 'candidate/v' + version)):
         for run in client.workflow_runs(workflow, branch=ref):
@@ -210,6 +222,9 @@ def release_attempts(client, version, now):
                 raise ControllerError('GitHub listed a ' + workflow + ' run of another branch')
             if run.run_attempt > ATTEMPTS_MAX:
                 raise ControllerError('run ' + str(run.run_id) + ' has more than ' + str(ATTEMPTS_MAX) + ' attempts')
+            if run.head_sha != commit:
+                excluded.append({'run_id': run.run_id, 'head_sha': run.head_sha, 'reason': EXCLUDED_REASON})
+                continue
             for attempt in range(1, run.run_attempt + 1):
                 jobs = client.attempt_job_times(run.run_id, attempt)
                 ran, waited, lines = [], [], []
@@ -224,8 +239,9 @@ def release_attempts(client, version, now):
                 rows.append({'workflow': workflow, 'run_id': run.run_id, 'attempt': attempt, 'jobs': len(jobs),
                              'ran': ran, 'waited': waited, 'lines': lines, 'result': attempt_result(jobs),
                              'url': run.html_url})
-    return sorted(rows, key=lambda row: (min([s for s, _ in row['ran'] + row['waited']] or [0]),
-                                         row['run_id'], row['attempt']))
+    rows.sort(key=lambda row: (min([s for s, _ in row['ran'] + row['waited']] or [0]), row['run_id'],
+                               row['attempt']))
+    return rows, sorted(excluded, key=lambda run: run['run_id'])
 
 
 def union_seconds(intervals):
@@ -241,14 +257,15 @@ def union_seconds(intervals):
     return total
 
 
-def check(client, version, budget, literals, target_variable, ceiling_variable, override, now):
-    """The release's gate time against the target and the ceiling: the record. `pass` is false only
-    over the ceiling; `state` says which line the total is under."""
+def check(client, version, commit, budget, literals, target_variable, ceiling_variable, override, now):
+    """The gate time of the release at release commit `commit` against the target and the ceiling: the
+    record. `pass` is false only over the ceiling; `state` says which line the total is under."""
     gate_branch(version)
+    full_commit(commit)
     target, ceiling = agreed_lines(budget, literals, target_variable, ceiling_variable)
     allowed = override_for(version, override)
     limit = ceiling if allowed is None else allowed
-    rows = release_attempts(client, version, now)
+    rows, excluded = release_attempts(client, version, commit, now)
     spent = union_seconds([interval for row in rows for interval in row['ran']])
     queued = union_seconds([interval for row in rows for interval in row['waited']])
     following = sum(budget['lines'][name] for name in FOLLOWING)
@@ -269,10 +286,10 @@ def check(client, version, budget, literals, target_variable, ceiling_variable, 
                       'seconds': None if name in FOLLOWING else union_seconds(intervals)})
     state = 'on_target' if total <= target else 'over_target' if total <= limit else 'over_ceiling'
     return {
-        'schema': 1, 'version': version, 'target_seconds': target, 'ceiling_seconds': ceiling,
+        'schema': 1, 'version': version, 'commit': commit, 'target_seconds': target, 'ceiling_seconds': ceiling,
         'limit_seconds': limit, 'override': allowed is not None, 'gate_seconds': spent, 'queue_seconds': queued,
         'following_seconds': following, 'total_seconds': total, 'state': state, 'pass': state != 'over_ceiling',
-        'checked_at': utc_text(now), 'lines': lines, 'runs': runs,
+        'checked_at': utc_text(now), 'lines': lines, 'runs': runs, 'excluded_runs': excluded,
     }
 
 
@@ -292,7 +309,9 @@ def table(record):
         mark = '' if seconds is None or seconds <= line['target_seconds'] else ' (over)'
         lines.append('| ' + line['line'] + ' | ' + str(line['target_seconds']) + ' | '
                      + ('after this check' if seconds is None else str(seconds) + mark) + ' |')
-    lines += ['', 'Gate time (the union of the job times above): ' + str(record['gate_seconds']) + ' s.',
+    lines += ['', 'Release commit: ' + record['commit'] + '.',
+              'Runs at another commit (not counted): ' + str(len(record['excluded_runs'])) + '.',
+              'Gate time (the union of the job times above): ' + str(record['gate_seconds']) + ' s.',
               'Queue time (jobs that waited for a runner; not counted): ' + str(record['queue_seconds']) + ' s.',
               'Signing and the install check: ' + str(record['following_seconds']) + ' s.',
               'Total: ' + str(record['total_seconds']) + ' s. Target ' + str(record['target_seconds'])
@@ -329,6 +348,7 @@ def main(argv=None, environ=None, client=None, now=None):
     p = sub.add_parser('check')
     p.add_argument('--version', required=True)
     p.add_argument('--repo', required=True)
+    p.add_argument('--commit', required=True)
     p.add_argument('--budget-file', type=Path, required=True)
     p.add_argument('--control-test', type=Path)
     p.add_argument('--target-variable', required=True)
@@ -376,8 +396,8 @@ def main_check(args, environ, client, now):
             literals = control_literals(Path(control).read_text(encoding='utf-8'))
             client = client or client_from(environ)
             moment = int(datetime.now(timezone.utc).timestamp()) if now is None else now
-            record = check(client, args.version, budget, literals, args.target_variable, args.ceiling_variable,
-                           args.override, moment)
+            record = check(client, args.version, args.commit, budget, literals, args.target_variable,
+                           args.ceiling_variable, args.override, moment)
         except OSError:
             raise ControllerError('a file operation failed')
         text = table(record)

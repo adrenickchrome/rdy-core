@@ -865,16 +865,23 @@ pub fn list_command(exe: &Path, dir: &Path) -> Command {
 }
 
 /// The guarded defect ids of every listed executable, and one line for each executable whose
-/// listing failed (its name and exit status).
+/// listing failed (its name and exit status), in the order of `exes`. The listings run at once,
+/// [`BINARY_JOBS`] at a time, on the [`run_areas`] pool: one `--list` start costs about 3 s on
+/// Windows, and there is one per test binary.
 pub fn list_guarded(
     exes: &[TestExe],
     dir: &Path,
-    mut run: impl FnMut(Command) -> ChildOutput,
+    run: impl Fn(Command) -> ChildOutput + Sync,
 ) -> (BTreeMap<String, BTreeSet<String>>, Vec<String>) {
+    let outs = run_areas(
+        exes,
+        |_| false,
+        BINARY_JOBS,
+        |exe| run(list_command(&exe.path, dir)),
+    );
     let mut guarded = BTreeMap::new();
     let mut problems = vec![];
-    for exe in exes {
-        let out = run(list_command(&exe.path, dir));
+    for (exe, out) in exes.iter().zip(outs) {
         if out.ok {
             report::add_guarded_listing(&mut guarded, &exe.name, &out.stdout);
         } else {
@@ -2291,19 +2298,24 @@ not json at all
                 .ends_with("engine_read-1a2b.exe")
         );
         // a listing keeps its binary name, and a failed child is named with its status
-        let mut seen = vec![];
+        let seen = std::sync::Mutex::new(vec![]);
         let (guarded, problems) = list_guarded(
             &[exe("engine_read"), exe("daemon"), exe("cli")],
             Path::new("/w"),
             |c| {
-                seen.push(c.get_program().to_string_lossy().into_owned());
+                seen.lock()
+                    .unwrap()
+                    .push(c.get_program().to_string_lossy().into_owned());
                 match c.get_program().to_str().unwrap() {
                     "/t/daemon" => done(false, 101, ""),
                     _ => done(true, 0, "m::ord1_a: test\r\nm::plain: test\r\n"),
                 }
             },
         );
-        assert_eq!(seen, ["/t/engine_read", "/t/daemon", "/t/cli"]);
+        // the listings run at once, so only the set of programs is fixed, not their order
+        let mut seen = seen.into_inner().unwrap();
+        seen.sort();
+        assert_eq!(seen, ["/t/cli", "/t/daemon", "/t/engine_read"]);
         assert_eq!(guarded["engine"].iter().collect::<Vec<_>>(), ["ord1"]);
         assert_eq!(guarded["cli"].iter().collect::<Vec<_>>(), ["ord1"]);
         assert_eq!(problems.len(), 1);
@@ -2317,6 +2329,82 @@ not json at all
             "{e}"
         );
         assert_eq!(discovered(&done(true, 0, ARTIFACTS)).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn r611_guarded_listings_run_at_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Condvar, Mutex};
+        // Twice as many executables as workers. Each listing waits until BINARY_JOBS listings have
+        // started: one at a time, the first never sees the others and the wait gives up.
+        let names: Vec<String> = (0..2 * BINARY_JOBS)
+            .map(|n| format!("area{n:02}"))
+            .collect();
+        let exes: Vec<TestExe> = names.iter().map(|n| exe(n)).collect();
+        let started = Mutex::new(0usize);
+        let all_in = Condvar::new();
+        let (now, most, gave_up) = (
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+        );
+        let (guarded, problems) = list_guarded(&exes, Path::new("/w"), |c| {
+            let n = now.fetch_add(1, Ordering::SeqCst) + 1;
+            most.fetch_max(n, Ordering::SeqCst);
+            {
+                let mut s = started.lock().unwrap();
+                *s += 1;
+                all_in.notify_all();
+                // a guard against a hang, not a timing check: it passes as soon as the others start
+                let (_s, wait) = all_in
+                    .wait_timeout_while(s, Duration::from_secs(60), |s| *s < BINARY_JOBS)
+                    .unwrap();
+                if wait.timed_out() {
+                    gave_up.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            now.fetch_sub(1, Ordering::SeqCst);
+            let program = c.get_program().to_string_lossy().into_owned();
+            assert_eq!(args_of(&c), ["--list"]);
+            assert_eq!(c.get_current_dir(), Some(Path::new("/w")));
+            // two listings fail; their lines keep the order of the executables
+            if program == "/t/area03" || program == "/t/area09" {
+                done(false, 101, "")
+            } else {
+                let id = &program["/t/area".len()..];
+                done(true, 0, &format!("m::ord{id}_a: test\nm::plain: test\n"))
+            }
+        });
+        assert_eq!(gave_up.load(Ordering::SeqCst), 0, "a listing waited alone");
+        assert_eq!(
+            most.load(Ordering::SeqCst),
+            BINARY_JOBS,
+            "BINARY_JOBS workers"
+        );
+        assert_eq!(problems.len(), 2);
+        assert!(
+            problems[0].starts_with("`area03` listing exited with exit 101"),
+            "{problems:?}"
+        );
+        assert!(
+            problems[1].starts_with("`area09` listing exited with exit 101"),
+            "{problems:?}"
+        );
+        // every other listing is read, each under its own binary name
+        let listed: Vec<(&str, Vec<&str>)> = guarded
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.iter().map(String::as_str).collect()))
+            .collect();
+        let want: Vec<(String, Vec<String>)> = names
+            .iter()
+            .filter(|n| *n != "area03" && *n != "area09")
+            .map(|n| (n.clone(), vec![format!("ord{}", &n["area".len()..])]))
+            .collect();
+        let want: Vec<(&str, Vec<&str>)> = want
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.iter().map(String::as_str).collect()))
+            .collect();
+        assert_eq!(listed, want);
     }
 
     #[test]

@@ -336,9 +336,11 @@ jobs:
             echo "artifact rdy-candidate-a$GITHUB_RUN_ATTEMPT id $ARTIFACT_ID digest $ARTIFACT_DIGEST"
           } >> "$GITHUB_STEP_SUMMARY"
   budget:
-    # The release's gate time (release/gate-budget.json): every gate.yml and security.yml run on rel/<V> and
-    # every run of this workflow on candidate/v<V>, every attempt: the time their jobs ran, as GitHub timed
-    # them (time spent waiting for a runner is shown, not counted), plus the signing and install-check lines.
+    # The release's gate time (release/gate-budget.json) at release commit S, the commit the check job
+    # verified: every gate.yml and security.yml run on rel/<V> and every run of this workflow on
+    # candidate/v<V> whose head SHA is S, every attempt: the time their jobs ran, as GitHub timed them (time
+    # spent waiting for a runner is shown, not counted), plus the signing and install-check lines. A run at
+    # an earlier commit does not count; the receipt lists it.
     # At or under the target (1,800 s) it passes. Over the target and at or under the ceiling (2,700 s) it
     # passes and opens a gate-time-over-target issue: the release goes on, and the slow step is fixed after
     # it. Over the ceiling, or when the file, the control test and the repository variables
@@ -354,6 +356,7 @@ jobs:
       issues: write
     env:
       VERSION: ${{ needs.check.outputs.version }}
+      COMMIT: ${{ needs.check.outputs.commit }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -368,7 +371,7 @@ jobs:
           BUDGET_OVERRIDE: ${{ vars.RDY_GATE_BUDGET_OVERRIDE }}
         run: >-
           python3 -B scripts/release/gate_budget.py check --version "$VERSION" --repo "$GITHUB_REPOSITORY"
-          --budget-file release/gate-budget.json --target-variable "$TARGET_SECONDS"
+          --commit "$COMMIT" --budget-file release/gate-budget.json --target-variable "$TARGET_SECONDS"
           --ceiling-variable "$CEILING_SECONDS" --override "$BUDGET_OVERRIDE"
           --out "$RUNNER_TEMP/gate-budget/gate-budget.json" --summary "$GITHUB_STEP_SUMMARY"
           --issue-body "$RUNNER_TEMP/gate-budget-issue.md" --target-issue-body "$RUNNER_TEMP/gate-target-issue.md"

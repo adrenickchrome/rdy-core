@@ -1158,6 +1158,7 @@ fn main() {
     };
 
     // Each executable lists its own tests, run directly (no shell); its stdout is the listing.
+    // The listings run BINARY_JOBS at a time (gate_steps::list_guarded).
     let guarded = if plan.guarded && discovery_ran {
         eprintln!("==> list guarded tests");
         let dir = root().join("crates/rdy-qa");
