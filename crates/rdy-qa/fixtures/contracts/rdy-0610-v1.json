@@ -21527,6 +21527,7 @@
       "PAGE_MESSAGE": "\"There is no page at this address. It may have moved, or the link may be wrong.\"",
       "PAGE_STALE_FIX": "\"the read, briefing, search, diff or query moved; start again without a cursor\"",
       "PIN_CLASH_FIX": "\"use the pinned version, or read the bare id with a scope\"",
+      "PIN_REFRESH_MESSAGE": "\"refresh pins written by this proposal\"",
       "PLAN_ANSWER_LAPSED_FIX": "\"answer the item again\"",
       "PLAN_GATE_FIX": "\"close or defer each item, and answer each tension item with confirm or dismiss: rdy_plan / rdy plan\"",
       "PLAN_ITEM_FIX": "\"read the plan again after each write. Check counts.open and read every page before answering. An already_written consequence may have no item. One unmatched item or group refuses the whole call.\"",
