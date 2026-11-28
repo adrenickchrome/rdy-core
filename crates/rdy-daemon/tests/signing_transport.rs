@@ -1976,3 +1976,144 @@ async fn plb3_daemon_loss_after_stdin_eof_still_fails() {
     p.output.read_to_string(&mut out).await.unwrap();
     assert_one_gone_reply(&out);
 }
+
+/// A tool call of the read tool `rdy_log`, id `id`.
+fn read_call(id: u64) -> String {
+    json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "rdy_log", "arguments": {}}})
+        .to_string()
+        + "\n"
+}
+
+/// The JSON-RPC error the proxy writes for a read request the daemon left unanswered.
+fn read_gone_error() -> Value {
+    json!({
+        "code": -32000,
+        "message": "E_DAEMON_GONE: the daemon closed the connection before answering",
+        "data": {
+            "code": "E_DAEMON_GONE",
+            "fix": "nothing was written; run the command again"
+        }
+    })
+}
+
+/// Sends `lines` as the host, reads each back at the daemon's end, and returns the proxy's
+/// output after the daemon goes: its exit code and the reply lines.
+async fn lose_daemon(lines: &[String], replies: &[&str]) -> (i32, Vec<Value>, usize) {
+    let fake = Fake::open(vec![key(1)]);
+    let (mut p, proxy) = raw(fake.clone());
+    let proxy = tokio::spawn(proxy);
+    for l in lines {
+        p.input.write_all(l.as_bytes()).await.unwrap();
+    }
+    for _ in lines {
+        host_json(&mut p).await;
+    }
+    for r in replies {
+        p.host
+            .get_mut()
+            .write_all(format!("{r}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut forwarded = Vec::new();
+        p.output.read_until(b'\n', &mut forwarded).await.unwrap();
+    }
+    // the daemon goes while stdin stays open
+    let mut extra = String::new();
+    drop(p.host);
+    let code = proxy.await.unwrap();
+    p.output.read_to_string(&mut extra).await.unwrap();
+    drop(p.input);
+    let out = extra
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    (code, out, lines.len())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r6110_mcp_mixed_requests_keep_their_own_effect() {
+    let lines = [read_call(1), tool_call(2), read_call(3)];
+    let (code, out, _) = lose_daemon(&lines, &[]).await;
+    assert_eq!(code, 1);
+    assert_eq!(
+        out,
+        vec![
+            json!({"jsonrpc": "2.0", "id": 1, "error": read_gone_error()}),
+            json!({"jsonrpc": "2.0", "id": 2, "error": gone_error()}),
+            json!({"jsonrpc": "2.0", "id": 3, "error": read_gone_error()}),
+        ]
+    );
+    // a lone read: the read wording
+    let (code, out, _) = lose_daemon(&[read_call(1)], &[]).await;
+    assert_eq!(code, 1);
+    assert_eq!(
+        out,
+        vec![json!({"jsonrpc": "2.0", "id": 1, "error": read_gone_error()})]
+    );
+    // a lone write keeps its bytes
+    let (_, out, _) = lose_daemon(&[tool_call(1)], &[]).await;
+    assert_eq!(
+        out,
+        vec![json!({"jsonrpc": "2.0", "id": 1, "error": gone_error()})]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r6110_replies_out_of_order_and_duplicate_ids_keep_each_effect() {
+    // the answer to id 2 first: only the read of id 1 is left, and it is worded as a read
+    let lines = [read_call(1), tool_call(2)];
+    let (_, out, _) = lose_daemon(&lines, &[r#"{"jsonrpc":"2.0","id":2,"result":{}}"#]).await;
+    assert_eq!(
+        out.last().unwrap(),
+        &json!({"jsonrpc": "2.0", "id": 1, "error": read_gone_error()})
+    );
+    assert_eq!(out.len(), 1);
+    // two requests with one id: the first matching answer forgets the first sent (the read);
+    // the write stays unanswered and keeps the write wording
+    let lines = [read_call(1), tool_call(1)];
+    let (_, out, _) = lose_daemon(&lines, &[r#"{"jsonrpc":"2.0","id":1,"result":{}}"#]).await;
+    assert_eq!(
+        out,
+        vec![json!({"jsonrpc": "2.0", "id": 1, "error": gone_error()})]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r6110_a_cancelled_read_is_still_worded_as_a_read() {
+    let fake = Fake::open(vec![key(1)]);
+    let (mut p, proxy) = raw(fake.clone());
+    let proxy = tokio::spawn(proxy);
+    p.input.write_all(read_call(1).as_bytes()).await.unwrap();
+    p.input.write_all(cancelled(1).as_bytes()).await.unwrap();
+    host_json(&mut p).await;
+    host_json(&mut p).await;
+    drop(p.host);
+    assert_eq!(proxy.await.unwrap(), 1);
+    let mut out = String::new();
+    p.output.read_to_string(&mut out).await.unwrap();
+    assert_eq!(
+        out.lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .collect::<Vec<_>>(),
+        vec![json!({"jsonrpc": "2.0", "id": 1, "error": read_gone_error()})]
+    );
+    drop(p.input);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r6110_no_lost_request_is_retried() {
+    let fake = Fake::open(vec![key(1)]);
+    let (mut p, proxy) = raw(fake.clone());
+    let proxy = tokio::spawn(proxy);
+    p.input.write_all(read_call(1).as_bytes()).await.unwrap();
+    p.input.write_all(tool_call(2).as_bytes()).await.unwrap();
+    host_json(&mut p).await;
+    host_json(&mut p).await;
+    // the daemon's end closes at once; nothing the proxy wrote after is another copy
+    let mut rest = Vec::new();
+    p.host.get_mut().shutdown().await.unwrap();
+    assert_eq!(proxy.await.unwrap(), 1);
+    p.host.read_to_end(&mut rest).await.unwrap_or(0);
+    assert!(rest.is_empty(), "{}", String::from_utf8_lossy(&rest));
+    drop(p.input);
+}

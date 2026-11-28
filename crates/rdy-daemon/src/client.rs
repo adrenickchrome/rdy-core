@@ -52,6 +52,148 @@ const START_FIX: &str = "look at .rdy/run/daemon.log; run rdy serve in the foreg
 const VERSION_FIX: &str =
     "the rdy that starts the daemon must be this client's version: check which rdy is on PATH";
 const GONE_FIX: &str = "check rdy status; a write may or may not have committed; it is not retried";
+/// The fix of a lost reply to a request that changes no project state.
+pub(crate) const READ_GONE_FIX: &str = "nothing was written; run the command again";
+
+/// The ctl operations that never change the project, whatever their arguments. Read means no
+/// durable project record: an output file, the brief registry, the site build and transport
+/// state are not project writes.
+const ALWAYS_READ: &[&str] = &[
+    "session",
+    "status",
+    "show",
+    "ls",
+    "log",
+    "impact",
+    "trace",
+    "suspects",
+    "tags",
+    "block",
+    "brief",
+    "instructions",
+    "links",
+    "search",
+    "diff",
+    "query",
+    "render",
+    "publication_check",
+    "publication_baseline",
+    "export",
+    "dump",
+    "check",
+    "wc_view",
+    "wc_nonce",
+    "tensions",
+    "coverage",
+    "site_url",
+    "pending",
+    "key_show",
+];
+
+/// Whether the ctl request `op` with `args` changes no project state. False means a write or
+/// uncertain: an unknown op, an unknown suboperation, a malformed discriminator, and every
+/// operation not named as a read. Conditional operations are tested by exact value, never by
+/// truthiness.
+pub(crate) fn project_read(op: &str, args: &Value) -> bool {
+    if ALWAYS_READ.contains(&op) {
+        return true;
+    }
+    let Some(a) = args.as_object() else {
+        return false;
+    };
+    let sub = |names: &[&str]| {
+        a.get("op")
+            .and_then(Value::as_str)
+            .is_some_and(|o| names.contains(&o))
+    };
+    let is_true = |key: &str| a.get(key) == Some(&Value::Bool(true));
+    let absent_or_false = |key: &str| matches!(a.get(key), None | Some(Value::Bool(false)));
+    match op {
+        "fsck" => absent_or_false("clean_quarantine"),
+        "compact" | "redact" | "import" => is_true("dry_run"),
+        "plan" => match a.get("answers") {
+            None | Some(Value::Null) => true,
+            Some(Value::Array(v)) => v.is_empty(),
+            Some(_) => false,
+        },
+        "view" => sub(&["list", "show", "compare"]),
+        "intent" | "dispute" | "remote" => sub(&["list"]),
+        "alt" => sub(&["list", "compare"]),
+        "inbox" => absent_or_false("ack"),
+        "review" => sub(&["checks", "list"]),
+        "hook" => sub(&["check"]),
+        "pull" => a.get("dump").is_some_and(Value::is_string),
+        _ => false,
+    }
+}
+
+/// Whether the MCP request `request` (one JSON-RPC object) changes no project state: the
+/// protocol requests `initialize`, `ping` and `tools/list`, and the audited read tools, mapped
+/// to the ctl rules of [`project_read`]. Anything else is a write or uncertain.
+pub(crate) fn mcp_project_read(request: &Value) -> bool {
+    match request.get("method").and_then(Value::as_str) {
+        Some("initialize" | "ping" | "tools/list") => true,
+        Some("tools/call") => {
+            let params = request.get("params");
+            let Some(name) = params.and_then(|p| p.get("name")).and_then(Value::as_str) else {
+                return false;
+            };
+            let empty = json!({});
+            let args = params.and_then(|p| p.get("arguments")).unwrap_or(&empty);
+            mcp_tool_read(name, args)
+        }
+        _ => false,
+    }
+}
+
+fn mcp_tool_read(name: &str, args: &Value) -> bool {
+    let ctl = match name {
+        "rdy_overview" => "status",
+        "rdy_context" => "show",
+        "rdy_read" => "block",
+        "rdy_log" => "log",
+        "rdy_tags" => "tags",
+        "rdy_impact" => "impact",
+        "rdy_trace" => "trace",
+        "rdy_suspects" => "suspects",
+        "rdy_brief" => "brief",
+        "rdy_instructions" => "instructions",
+        "rdy_links" => "links",
+        "rdy_search" => "search",
+        "rdy_diff" => "diff",
+        "rdy_query" => "query",
+        "rdy_render" => "render",
+        "rdy_export" => "export",
+        "rdy_publication_check" => "publication_check",
+        "rdy_publication_baseline" => "publication_baseline",
+        "rdy_dump" => "dump",
+        "rdy_coverage" => "coverage",
+        "rdy_pending" => "pending",
+        "rdy_tensions" => "tensions",
+        "rdy_key_show" => "key_show",
+        "rdy_session" => "session",
+        "rdy_site" => "site_url",
+        "rdy_schema" | "rdy_stream_check" => return true,
+        "rdy_plan" => "plan",
+        "rdy_view" => "view",
+        "rdy_intent" => "intent",
+        "rdy_alternatives" => "alt",
+        "rdy_dispute" => "dispute",
+        "rdy_inbox" => "inbox",
+        "rdy_remote" => "remote",
+        "rdy_compact" => "compact",
+        "rdy_review" => "review",
+        "rdy_hook" => "hook",
+        "rdy_redact" => "redact",
+        "rdy_import" => "import",
+        "rdy_pull" => "pull",
+        "rdy_upgrade" => {
+            return args.get("dry_run") == Some(&Value::Bool(true));
+        }
+        _ => return false,
+    };
+    project_read(ctl, args)
+}
 
 fn start_error(message: String) -> ErrorReply {
     ErrorReply::new(E_DAEMON_START, message, START_FIX)
@@ -291,7 +433,12 @@ impl Client {
     /// The daemon's signing callbacks before the reply are answered with this client's agent; a
     /// `SIGINT` (or the client's interrupt) while the agent is asked cancels that ask.
     pub async fn ctl(&mut self, op: &str, args: Value) -> Result<Value, ErrorReply> {
-        let gone = |message: String| ErrorReply::new(E_DAEMON_GONE, message, GONE_FIX);
+        let fix = if project_read(op, &args) {
+            READ_GONE_FIX
+        } else {
+            GONE_FIX
+        };
+        let gone = |message: String| ErrorReply::new(E_DAEMON_GONE, message, fix);
         let closed = || gone(format!("the daemon closed the connection during {op}"));
         self.notice = None;
         if self.gone {
@@ -1383,5 +1530,387 @@ mod tests {
                 dir.display()
             )
         );
+    }
+
+    const T_ALWAYS_READ: &[&str] = &[
+        "session",
+        "status",
+        "show",
+        "ls",
+        "log",
+        "impact",
+        "trace",
+        "suspects",
+        "tags",
+        "block",
+        "brief",
+        "instructions",
+        "links",
+        "search",
+        "diff",
+        "query",
+        "render",
+        "publication_check",
+        "publication_baseline",
+        "export",
+        "dump",
+        "check",
+        "wc_view",
+        "wc_nonce",
+        "tensions",
+        "coverage",
+        "site_url",
+        "pending",
+        "key_show",
+    ];
+    const T_CONDITIONAL: &[&str] = &[
+        "fsck", "compact", "plan", "view", "intent", "alt", "dispute", "inbox", "remote", "review",
+        "redact", "import", "hook", "pull",
+    ];
+    const T_UNCERTAIN: &[&str] = &[
+        "clone",
+        "new_folder",
+        "new_doc",
+        "new_profile",
+        "new_finding",
+        "new_source",
+        "new_instruction",
+        "new_repo_link",
+        "rule",
+        "keys_assign",
+        "edit_block",
+        "adopt_upstream",
+        "propose",
+        "approve",
+        "land",
+        "policy",
+        "tag",
+        "reindex",
+        "wc_commit",
+        "resolve",
+        "wc_put_blob",
+        "reaffirm",
+        "repin",
+        "answer",
+        "sign",
+        "key_bind",
+        "key_retire",
+        "key_revoke",
+        "publish",
+        "push",
+        "restore",
+    ];
+
+    /// Every one of the 74 ctl operations has an explicit effect; a new op fails here until it is
+    /// classified.
+    #[test]
+    fn r6110_every_ctl_op_has_an_explicit_effect() {
+        use crate::ops::OPS;
+        assert_eq!(T_ALWAYS_READ.len(), 29);
+        assert_eq!(T_CONDITIONAL.len(), 14);
+        assert_eq!(T_UNCERTAIN.len(), 31);
+        assert_eq!(OPS.len(), 74);
+        for op in OPS {
+            let n = [T_ALWAYS_READ, T_CONDITIONAL, T_UNCERTAIN]
+                .iter()
+                .filter(|set| set.contains(op))
+                .count();
+            assert_eq!(n, 1, "{op} must be in exactly one effect set");
+        }
+        for set in [T_ALWAYS_READ, T_CONDITIONAL, T_UNCERTAIN] {
+            for op in set {
+                assert!(OPS.contains(op), "{op} is not an op");
+            }
+        }
+        for op in T_ALWAYS_READ {
+            assert!(project_read(op, &json!({})), "{op}");
+            assert!(project_read(op, &Value::Null), "{op}");
+            assert!(project_read(op, &json!({"dry_run": false})), "{op}");
+        }
+        for op in T_UNCERTAIN {
+            for args in [
+                json!({}),
+                Value::Null,
+                json!({"dry_run": true, "op": "list"}),
+            ] {
+                assert!(!project_read(op, &args), "{op} {args}");
+            }
+        }
+        assert!(!project_read("not_an_op", &json!({})));
+    }
+
+    /// A conditional op is a read only for its exact named values.
+    #[test]
+    fn r6110_conditional_effects_require_exact_arguments() {
+        let read = |op: &str, a: Value| project_read(op, &a);
+        // defaults that are reads
+        assert!(read("fsck", json!({})));
+        assert!(read("fsck", json!({"clean_quarantine": false})));
+        assert!(!read("fsck", json!({"clean_quarantine": true})));
+        assert!(!read("fsck", json!({"clean_quarantine": "false"})));
+        assert!(!read("fsck", json!({"clean_quarantine": null})));
+        assert!(read("compact", json!({"dry_run": true})));
+        for bad in [
+            json!({}),
+            json!({"dry_run": false}),
+            json!({"dry_run": "true"}),
+            json!({"dry_run": 1}),
+        ] {
+            for op in ["compact", "redact", "import"] {
+                assert!(!read(op, bad.clone()), "{op} {bad}");
+            }
+        }
+        assert!(read("redact", json!({"dry_run": true})));
+        assert!(read("import", json!({"dry_run": true})));
+        assert!(read("plan", json!({})));
+        assert!(read("plan", json!({"answers": null})));
+        assert!(read("plan", json!({"answers": []})));
+        assert!(!read("plan", json!({"answers": [{"item": 1}]})));
+        assert!(!read("plan", json!({"answers": {}})));
+        assert!(!read("plan", json!({"answers": ""})));
+        assert!(read("inbox", json!({})));
+        assert!(read("inbox", json!({"ack": false})));
+        assert!(!read("inbox", json!({"ack": true})));
+        assert!(!read("inbox", json!({"ack": 1})));
+        for (op, reads) in [
+            ("view", &["list", "show", "compare"][..]),
+            ("intent", &["list"]),
+            ("alt", &["list", "compare"]),
+            ("dispute", &["list"]),
+            ("remote", &["list"]),
+            ("review", &["checks", "list"]),
+            ("hook", &["check"]),
+        ] {
+            for r in reads {
+                assert!(read(op, json!({"op": r})), "{op} {r}");
+            }
+            for bad in [
+                json!({"op": "write"}),
+                json!({"op": "LIST"}),
+                json!({"op": ["list"]}),
+                json!({"op": null}),
+                json!({}),
+                Value::Null,
+                json!([]),
+                json!("list"),
+            ] {
+                assert!(!read(op, bad.clone()), "{op} {bad}");
+            }
+        }
+        assert!(!read("view", json!({"op": "exclude"})));
+        assert!(!read("alt", json!({"op": "show"})));
+        assert!(read("pull", json!({"dump": "d.rdy"})));
+        assert!(!read("pull", json!({})));
+        assert!(!read("pull", json!({"dump": null})));
+        assert!(!read("pull", json!({"dump": true})));
+        // non-object input of a conditional op is uncertain
+        for op in T_CONDITIONAL {
+            assert!(!read(op, json!([])), "{op}");
+            assert!(!read(op, json!("x")), "{op}");
+        }
+    }
+
+    /// The MCP mapping follows the same rules.
+    #[test]
+    fn r6110_mcp_requests_map_to_the_ctl_effects() {
+        let call = |name: &str, args: Value| {
+            mcp_project_read(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": name, "arguments": args}}))
+        };
+        for m in ["initialize", "ping", "tools/list"] {
+            assert!(mcp_project_read(&json!({"id": 1, "method": m})), "{m}");
+        }
+        assert!(!mcp_project_read(
+            &json!({"id": 1, "method": "resources/list"})
+        ));
+        assert!(!mcp_project_read(&json!({"id": 1})));
+        assert!(!mcp_project_read(&json!({"id": 1, "method": "tools/call"})));
+        assert!(!mcp_project_read(
+            &json!({"id": 1, "method": "tools/call", "params": {"name": 3}})
+        ));
+        for t in [
+            "rdy_overview",
+            "rdy_context",
+            "rdy_read",
+            "rdy_log",
+            "rdy_tags",
+            "rdy_impact",
+            "rdy_trace",
+            "rdy_suspects",
+            "rdy_brief",
+            "rdy_instructions",
+            "rdy_links",
+            "rdy_search",
+            "rdy_diff",
+            "rdy_query",
+            "rdy_render",
+            "rdy_export",
+            "rdy_publication_check",
+            "rdy_publication_baseline",
+            "rdy_dump",
+            "rdy_coverage",
+            "rdy_pending",
+            "rdy_tensions",
+            "rdy_key_show",
+            "rdy_session",
+            "rdy_site",
+            "rdy_schema",
+            "rdy_stream_check",
+        ] {
+            assert!(call(t, json!({})), "{t}");
+        }
+        assert!(call("rdy_plan", json!({})));
+        assert!(!call("rdy_plan", json!({"answers": [1]})));
+        assert!(call("rdy_view", json!({"op": "show"})));
+        assert!(!call("rdy_view", json!({"op": "exclude"})));
+        assert!(call("rdy_alternatives", json!({"op": "compare"})));
+        assert!(call("rdy_review", json!({"op": "checks"})));
+        assert!(!call("rdy_review", json!({"op": "submit"})));
+        assert!(call("rdy_hook", json!({"op": "check"})));
+        assert!(call("rdy_inbox", json!({})));
+        assert!(!call("rdy_inbox", json!({"ack": true})));
+        assert!(call("rdy_compact", json!({"dry_run": true})));
+        assert!(!call("rdy_compact", json!({})));
+        for t in ["rdy_redact", "rdy_import", "rdy_upgrade"] {
+            assert!(call(t, json!({"dry_run": true})), "{t}");
+            assert!(!call(t, json!({})), "{t}");
+            assert!(!call(t, json!({"dry_run": "true"})), "{t}");
+        }
+        assert!(call("rdy_pull", json!({"dump": "d"})));
+        assert!(!call("rdy_pull", json!({})));
+        for t in [
+            "rdy_review_next",
+            "rdy_review_submit",
+            "rdy_auth",
+            "rdy_asset",
+            "rdy_load",
+            "rdy_clone",
+            "rdy_write",
+            "rdy_sign",
+            "rdy_land",
+            "rdy_unknown",
+        ] {
+            assert!(!call(t, json!({"dry_run": true, "op": "list"})), "{t}");
+        }
+        // missing arguments: the default of a conditional op decides
+        assert!(mcp_project_read(
+            &json!({"id": 1, "method": "tools/call", "params": {"name": "rdy_plan"}})
+        ));
+        assert!(!mcp_project_read(
+            &json!({"id": 1, "method": "tools/call", "params": {"name": "rdy_view"}})
+        ));
+    }
+
+    /// How a fake daemon ends a request it received.
+    #[derive(Clone, Copy)]
+    enum Lost {
+        Eof,
+        WrongId,
+        Malformed,
+    }
+
+    /// Runs one ctl of `op` against a daemon that loses its reply as `how`; returns the first
+    /// error, the error of a second call, the request lines the daemon saw and whether the client
+    /// connected again.
+    async fn lose_reply(op: &str, how: Lost) -> (ErrorReply, ErrorReply, String, bool) {
+        use crate::hello::read_hello;
+        use tokio::io::AsyncBufReadExt;
+
+        let d = tempfile::tempdir().unwrap();
+        fs::create_dir(d.path().join(".rdy")).unwrap();
+        let run = RunDir::of_project(d.path());
+        let (mut listener, _, project) = crate::socket::bind(&run).await.unwrap();
+        let (done, finished) = tokio::sync::oneshot::channel::<()>();
+        let daemon = tokio::spawn(async move {
+            let mut stream = listener.accept().await.unwrap();
+            read_hello(&mut stream).await.unwrap();
+            let ready = HelloReply::Ready {
+                version: "1.0.0".into(),
+                build: crate::BUILD.into(),
+                session: SessionId(1),
+            };
+            let mut line = serde_json::to_vec(&ready).unwrap();
+            line.push(b'\n');
+            stream.write_all(&line).await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut request = String::new();
+            stream.read_line(&mut request).await.unwrap();
+            match how {
+                Lost::Eof => {}
+                Lost::WrongId => {
+                    stream
+                        .get_mut()
+                        .write_all(b"{\"id\":99,\"ok\":{}}\n")
+                        .await
+                        .unwrap();
+                }
+                Lost::Malformed => {
+                    stream.get_mut().write_all(b"not json\n").await.unwrap();
+                }
+            }
+            let mut rest = String::new();
+            // the client sends nothing more: its second call goes nowhere
+            drop(stream);
+            let connected_again = tokio::select! {
+                _ = listener.accept() => true,
+                _ = finished => false,
+            };
+            rest.push_str(&request);
+            (rest, connected_again)
+        });
+        let hello = Hello {
+            rdy: PROTO_VERSION,
+            version: "1.0.0".into(),
+            build: crate::BUILD.into(),
+            proto: Proto::Ctl,
+            cwd: d.path().to_path_buf(),
+            project,
+        };
+        let Attempt::Ready(mut client) = connect(&run, &hello).await else {
+            panic!("the daemon answers ready");
+        };
+        let first = client.ctl(op, json!({})).await.unwrap_err();
+        let second = client.ctl(op, json!({})).await.unwrap_err();
+        done.send(()).unwrap();
+        let (request, again) = daemon.await.unwrap();
+        (first, second, request, again)
+    }
+
+    #[tokio::test]
+    async fn r6110_ctl_read_and_write_eof_have_distinct_fixes() {
+        for how in [Lost::Eof, Lost::WrongId, Lost::Malformed] {
+            let (e, again, request, _) = lose_reply("status", how).await;
+            assert_eq!(e.code, E_DAEMON_GONE);
+            assert_eq!(e.fix, "nothing was written; run the command again");
+            // the already-gone client keeps the effect of the call it refuses
+            assert_eq!(again.fix, e.fix);
+            assert_eq!(
+                again.message,
+                "the daemon closed the connection during status"
+            );
+            assert!(request.contains(r#""op":"status""#), "{request}");
+            let (w, w_again, _, _) = lose_reply("land", how).await;
+            assert_eq!(w.code, E_DAEMON_GONE);
+            assert_eq!(
+                w.fix,
+                "check rdy status; a write may or may not have committed; it is not retried"
+            );
+            assert_eq!(w_again.fix, w.fix);
+            // only the fix differs between the two classes
+            assert_eq!(
+                w.message.replace("land", "status"),
+                e.message,
+                "the message is unchanged"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn r6110_no_lost_request_is_retried_by_the_client() {
+        for op in ["status", "land"] {
+            let (_, _, request, connected_again) = lose_reply(op, Lost::Eof).await;
+            assert_eq!(request.lines().count(), 1, "{request}");
+            assert!(!connected_again);
+        }
     }
 }

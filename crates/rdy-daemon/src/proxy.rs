@@ -29,7 +29,7 @@
 //! without its caller's agent. Whenever the proxy exits, it stops the ask in flight and waits
 //! for its signing worker first: no worker outlives the proxy.
 
-use crate::client::{StartOptions, connect_or_start};
+use crate::client::{READ_GONE_FIX, StartOptions, connect_or_start, mcp_project_read};
 use crate::ctl::MAX_CTL_LINE_BYTES;
 use crate::layout::RunDir;
 use crate::session::Proto;
@@ -57,9 +57,10 @@ const STDIN_GRACE: Duration = Duration::from_millis(150);
 /// before it went.
 const REPLY_DRAIN: Duration = Duration::from_secs(2);
 
-/// The ids of the JSON-RPC requests sent to the daemon and not yet answered, in send order.
+/// The ids of the JSON-RPC requests sent to the daemon and not yet answered, in send order, each
+/// with whether it changes no project state (a lost reply to it is then safe to ask again).
 #[derive(Debug, Default)]
-pub struct InFlight(Vec<Value>);
+pub struct InFlight(Vec<(Value, bool)>);
 
 fn object(line: &[u8]) -> Option<serde_json::Map<String, Value>> {
     match serde_json::from_slice::<Value>(line) {
@@ -84,19 +85,20 @@ impl InFlight {
     /// Records the id of `line` when it is a request: a JSON object with a `method` and an `id`
     /// (a number or a string). Notifications, responses and anything unreadable are ignored.
     pub fn sent(&mut self, line: &[u8]) {
-        if let Some(m) = object(line) {
-            self.sent_object(&m);
+        if let Ok(v @ Value::Object(_)) = serde_json::from_slice::<Value>(line) {
+            self.sent_value(&v);
         }
     }
 
-    fn sent_object(&mut self, m: &Map<String, Value>) {
-        if !m.contains_key("method") {
+    /// Records the request `v`, a JSON object, with the effect its method and tool name give.
+    fn sent_value(&mut self, v: &Value) {
+        if v.get("method").is_none() {
             return;
         }
-        if let Some(id) = m.get("id")
+        if let Some(id) = v.get("id")
             && (id.is_number() || id.is_string())
         {
-            self.0.push(id.clone());
+            self.0.push((id.clone(), mcp_project_read(v)));
         }
     }
 
@@ -116,9 +118,14 @@ impl InFlight {
 
     /// Forgets the first recorded request with the id `id`.
     fn answered_id(&mut self, id: &Value) {
-        if let Some(i) = self.0.iter().position(|x| x == id) {
+        if let Some(i) = self.0.iter().position(|(x, _)| x == id) {
             self.0.remove(i);
         }
+    }
+
+    /// Whether some request is unanswered and every unanswered request is a read.
+    pub fn all_read(&self) -> bool {
+        !self.0.is_empty() && self.0.iter().all(|(_, read)| *read)
     }
 
     /// How many requests are unanswered.
@@ -134,17 +141,25 @@ impl InFlight {
     pub fn gone_lines(&self) -> Vec<String> {
         self.0
             .iter()
-            .map(|id| {
+            .map(|(id, read)| {
+                let (message, fix) = if *read {
+                    (
+                        "E_DAEMON_GONE: the daemon closed the connection before answering",
+                        READ_GONE_FIX,
+                    )
+                } else {
+                    (
+                        "E_DAEMON_GONE: the daemon closed the connection before answering; a write may or may not have committed",
+                        "check rdy status; a write may or may not have committed; it is not retried",
+                    )
+                };
                 json!({
                     "jsonrpc": "2.0",
                     "id": id,
                     "error": {
                         "code": -32000,
-                        "message": "E_DAEMON_GONE: the daemon closed the connection before answering; a write may or may not have committed",
-                        "data": {
-                            "code": "E_DAEMON_GONE",
-                            "fix": "check rdy status; a write may or may not have committed; it is not retried"
-                        }
+                        "message": message,
+                        "data": {"code": "E_DAEMON_GONE", "fix": fix}
                     }
                 })
                 .to_string()
@@ -175,8 +190,9 @@ impl Tracked {
     /// Records a line the host sent. For a `notifications/cancelled` of a tool call still
     /// awaited, the call is forgotten and its cancel returned, to be cancelled.
     fn sent(&mut self, line: &[u8]) -> Option<Arc<CallCancel>> {
-        let m = object(line)?;
-        self.inflight.sent_object(&m);
+        let v = serde_json::from_slice::<Value>(line).ok()?;
+        let m = v.as_object()?;
+        self.inflight.sent_value(&v);
         let id = m.get("id").filter(|id| id.is_number() || id.is_string());
         match (m.get("method").and_then(Value::as_str), id) {
             (Some("tools/call"), Some(id)) => {
@@ -428,6 +444,7 @@ async fn answer_callbacks(
 }
 
 const GONE: &str = "rdy mcp: the daemon closed the connection (E_DAEMON_GONE); check rdy status; a write may or may not have committed";
+const GONE_READ: &str = "rdy mcp: the daemon closed the connection (E_DAEMON_GONE); nothing was written; run the command again";
 
 /// Runs the proxy for `project` until stdin's EOF (then the daemon's session ends and the socket
 /// drains: exit code 0) or until the daemon closes the connection first, or cannot be reached
@@ -584,6 +601,7 @@ where
             }
         }
     };
+    let all_read = locked(&shared.tracked).inflight.all_read();
     if gone {
         answer_gone(&shared, &output).await;
     }
@@ -593,7 +611,7 @@ where
     shared.stop.send_replace(true);
     let _ = answerer.await;
     if gone {
-        eprintln!("{GONE}");
+        eprintln!("{}", if all_read { GONE_READ } else { GONE });
         return 1;
     }
     0
