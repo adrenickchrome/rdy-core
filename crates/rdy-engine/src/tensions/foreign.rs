@@ -95,7 +95,8 @@ impl Cited {
 }
 
 /// One local block a run reads: its block and its involved item (a live write's change side in
-/// flight, canon's side in the canon scope), with the base the write started from.
+/// flight, canon's side in the canon scope), with the base the write's content started from
+/// ([`super::Writes::content_base`]).
 struct Local {
     block: Arc<Block>,
     item: Involved,
@@ -222,7 +223,7 @@ impl<'c, 'a> Across<'c, 'a> {
                     out.push(Local {
                         item: cx.of_write(&w),
                         block: b,
-                        base: w.base,
+                        base: cx.writes.content_base(&w),
                         change: Some(w.change),
                     });
                 }

@@ -877,3 +877,155 @@ fn r6113_refresh_is_one_change_and_idempotent() {
     );
     assert_eq!(log_state(&r3), before);
 }
+
+// ---- fix round 1: tensions across the refresh ----
+
+/// Canon holds a deprecated doc with claim `x` (the old rule).
+fn deprecated_claim(r: &mut Rdy) -> BlockId {
+    let w = put(
+        r,
+        "old",
+        json!([
+            {"op": "create", "type": "doc", "id": "$od", "fields": {"name": "old", "title": "Old", "doc_type": "overview", "lifecycle": "deprecated"}},
+            {"op": "create", "type": "section", "id": "$o", "parent": "$od", "fields": {"title": "Old rules"}},
+            {"op": "create", "type": "claim", "id": "$x", "parent": "$o", "body": "X is the old rule."}
+        ]),
+    );
+    land(r, "old");
+    id(&w.created["$x"])
+}
+
+/// The deprecated-reference tensions on `d` that the landing of `v` has.
+fn deprecated_on(
+    r: &Rdy,
+    v: &str,
+    d: &BlockId,
+) -> Vec<std::sync::Arc<rdy_engine::tensions::Tension>> {
+    let st = r.read();
+    let changes = st.included(v);
+    st.landing_tensions(v, &changes)
+        .unwrap()
+        .into_iter()
+        .filter(|t| {
+            t.kind == rdy_engine::tensions::TensionKind::DeprecatedReference
+                && t.blocks().contains(d)
+        })
+        .collect()
+}
+
+/// The tension rows of plan `v`, as (state, kind count).
+fn tension_rows(v: &Value) -> Vec<Value> {
+    v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["kind"] == "tension")
+        .cloned()
+        .collect()
+}
+
+/// View `w`: decision `d` created on `t` and the deprecated `x`, then `t` edited, so propose
+/// refreshes `d`'s pin of `t`. Returns `d` and the tension the plan lists before propose.
+fn deprecated_decision(r: &mut Rdy) -> (BlockId, std::sync::Arc<rdy_engine::tensions::Tension>) {
+    let fx = fixture(r);
+    let x = deprecated_claim(r);
+    let d = decide(r, "w", "T follows the old X", &fx.sec, &[&fx.t, &x]);
+    edit(r, "w", &fx.t, "T holds 7 days.");
+    let mut before = deprecated_on(r, "w", &d);
+    assert_eq!(before.len(), 1, "{before:#?}");
+    let plan = whole(r, "w");
+    let rows = tension_rows(&plan);
+    assert_eq!(rows.len(), 1, "{plan:#}");
+    assert_eq!(
+        rows[0]["id"],
+        rdy_engine::tensions::tension_label(&before[0].id)
+    );
+    assert_eq!(rows[0]["state"], "open", "{plan:#}");
+    (d, before.pop().unwrap())
+}
+
+/// Fix round 1: the refresh, a pin-only write of the decision, resolves no tension the
+/// decision's own write raised. Unanswered, the deprecated-reference tension stays an open
+/// item after the refresh, so the version is not ready and does not land.
+#[test]
+fn r6113_refresh_keeps_an_unanswered_tension_open() {
+    let (_dir, mut r) = project();
+    let (d, _) = deprecated_decision(&mut r);
+
+    let p = propose(&mut r, "w");
+    assert_eq!(refreshes(&r, &p).len(), 1, "{p:?}");
+    assert_eq!(deprecated_on(&r, "w", &d).len(), 1, "the tension stays");
+    assert_eq!(
+        serde_json::to_value(p.plan.by_kind["tension"]).unwrap(),
+        json!({"open": 1, "closed": 0, "deferred": 0}),
+        "{:#?}",
+        p.plan
+    );
+    assert!(!p.ready, "{:#?}", p.issues);
+    let plan = whole(&r, "w");
+    let rows = tension_rows(&plan);
+    assert_eq!(rows.len(), 1, "{plan:#}");
+    assert_eq!(rows[0]["state"], "open", "{plan:#}");
+    common::confirm_exceptions(&mut r, &approver(), &p);
+    let e = r.land(&approver(), &p.id).unwrap_err();
+    assert_eq!(e.code, rdy_engine::E_PROPOSAL_NOT_READY, "{e}");
+}
+
+/// Fix round 1: an answer to the tension the plan listed before propose holds after the
+/// refresh: as a propose plan answer and as an answer the view recorded first. The version is
+/// ready, its tension item closed, and the landing seals the confirm. Nothing is refused after
+/// a write.
+#[test]
+fn r6113_refresh_carries_an_answer_to_a_listed_tension() {
+    for recorded in [false, true] {
+        let (_dir, mut r) = project();
+        let (d, t) = deprecated_decision(&mut r);
+        let answer = PlanAnswerInput {
+            item: rdy_engine::tensions::tension_label(&t.id),
+            act: PlanAct::Confirm,
+            reason: Some("D keeps the old rule as history".into()),
+        };
+        let inputs = if recorded {
+            r.answer_plan(&writer(), "w", std::slice::from_ref(&answer))
+                .unwrap();
+            vec![]
+        } else {
+            vec![answer]
+        };
+        let p = r
+            .propose_plan(
+                &writer(),
+                ProposePlanRequest {
+                    summary: Some(common::TEST_SUMMARY),
+                    plan_answers: &inputs,
+                    ..ProposePlanRequest::new("w", "w")
+                },
+            )
+            .unwrap_or_else(|e| panic!("propose (recorded {recorded}): {e} {:?}", e.issues));
+        assert_eq!(refreshes(&r, &p).len(), 1, "{p:?}");
+        assert_eq!(p.changes, 3, "{p:?}");
+        assert_eq!(deprecated_on(&r, "w", &d).len(), 1);
+        assert_eq!(
+            serde_json::to_value(p.plan.by_kind["tension"]).unwrap(),
+            json!({"open": 0, "closed": 1, "deferred": 0}),
+            "recorded {recorded}: {:#?}",
+            p.plan
+        );
+        assert!(p.ready, "recorded {recorded}: {:#?}", p.issues);
+        land_version(&mut r, &p);
+        assert_eq!(pin(&r, &Scope::Canon, &d, &fixture_t(&r, &d)), {
+            let t = fixture_t(&r, &d);
+            Some(content(&r, &Scope::Canon, &t))
+        });
+    }
+}
+
+/// The local pin target of `d` that is not deprecated: the fixture's `t`.
+fn fixture_t(r: &Rdy, d: &BlockId) -> BlockId {
+    let b = block(r, &Scope::Canon, d);
+    b.pins
+        .keys()
+        .find(|k| block(r, &Scope::Canon, k).body.starts_with("T holds"))
+        .cloned()
+        .unwrap()
+}

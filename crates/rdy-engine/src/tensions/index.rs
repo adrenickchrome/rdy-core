@@ -651,6 +651,33 @@ impl Writes {
             .collect()
     }
 
+    /// The base the content of write `w` starts from, for a check of what `w` adds: `w`'s base,
+    /// followed back through each write on `w`'s block that wrote that base, of a change the
+    /// later change lists in its deps, while the later write changes only pin values of that
+    /// write's block ([`pin_values_only`]); never one change twice. Such a write (the pin
+    /// refresh propose adds, D-XF2HP) writes no content, so it neither adds nor resolves a
+    /// reference: a tension of the write before it stays a tension of the version.
+    pub fn content_base(&self, w: &Write) -> Option<Hash> {
+        let (mut base, mut new, mut at) = (w.base, w.new.as_deref(), w.change);
+        let mut used = BTreeSet::from([w.change]);
+        while let Some(x) = self.on(&w.block).iter().find(|x| {
+            base.is_some()
+                && x.version == base
+                && !used.contains(&x.change)
+                && self
+                    .changes
+                    .get(&at)
+                    .is_some_and(|f| f.deps.contains(&x.change))
+                && matches!((x.new.as_deref(), new), (Some(o), Some(n)) if pin_values_only(o, n))
+        }) {
+            used.insert(x.change);
+            base = x.base;
+            new = x.new.as_deref();
+            at = x.change;
+        }
+        base
+    }
+
     /// Whether changes `a` and `b` share an open view.
     pub fn common_view(&self, a: &Hash, b: &Hash) -> bool {
         match (self.changes.get(a), self.changes.get(b)) {
@@ -704,6 +731,23 @@ fn writes_of(change: &Change) -> ChangeWrites {
             .or_insert((op.base(), new));
     }
     blocks
+}
+
+/// Whether `new` is `old` with only the values of its local pins changed: the same targets, and
+/// the same id, type, parent, order, fields, body, links and foreign parts. A redacted version's
+/// removed parts are unknown, so it is never one.
+pub(crate) fn pin_values_only(old: &Block, new: &Block) -> bool {
+    old.read_identity.is_none()
+        && new.read_identity.is_none()
+        && old.id == new.id
+        && old.block_type == new.block_type
+        && old.parent == new.parent
+        && old.order == new.order
+        && old.body == new.body
+        && old.fields == new.fields
+        && old.links == new.links
+        && old.foreign == new.foreign
+        && old.pins.keys().eq(new.pins.keys())
 }
 
 /// The blocks decision `b` supersedes or revokes (none for another block type), each once.

@@ -92,7 +92,8 @@ impl DeprecatedReference {
             if seen.contains(&key) {
                 continue;
             }
-            let base = match w.base {
+            // a pin-only successor adds no edge: the content its chain starts from decides
+            let base = match cx.writes.content_base(&w) {
                 Some(v) => Some(cx.st.reader().get_block(&v)?),
                 None => None,
             };
@@ -233,7 +234,7 @@ impl DeprecatedReference {
                     continue;
                 }
                 if base_names.is_none() {
-                    base_names = Some(match w.base {
+                    base_names = Some(match cx.writes.content_base(&w) {
                         Some(v) => lexicon
                             .mentions(&cx.st.reader().get_block(&v)?)
                             .into_iter()
