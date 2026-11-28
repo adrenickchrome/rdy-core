@@ -2684,6 +2684,17 @@ impl Rdy {
                 block,
             });
         }
+        // D-ME2HD (O3): the refresh briefs the blocks it updates and records that briefing, as
+        // rdy's key change and a resolve do, so a refresh of stable content is ready
+        let briefing = st.brief(
+            &Scope::View(view.to_string()),
+            &Coverage {
+                ids: sources.iter().map(ToString::to_string).collect(),
+                path: None,
+            },
+            None,
+        )?;
+        briefing.register(&self.briefs);
         let mut change = Change {
             view: view.to_string(),
             ops,
@@ -2693,6 +2704,7 @@ impl Rdy {
             message: PIN_REFRESH_MESSAGE.to_string(),
             links: ChangeLinks {
                 alternative,
+                briefing: Some(briefing.record.token),
                 ..ChangeLinks::default()
             },
             read_identity: None,
@@ -3579,6 +3591,8 @@ impl Rdy {
     /// neighbours, so a new or removed neighbour changes its input. The record keeps one reach,
     /// so in such a pack the check covers the filter rules' reach too; a move it adds there is
     /// one more retry, the safe direction. A pack with no module rule keeps the earlier check.
+    /// A landing since the base that carries a removal request naming a block of the `reach`
+    /// counts as one that wrote it.
     /// Then a pack, then a gate config other than the assessment's, refuses with
     /// `E_PROPOSAL_MOVED` and a fresh card ([`Rdy::moved_fresh`], RULING F1). M3c O16 adds, for every lander: (1) a live policy other than the assessment's;
     /// (2) under `coverage.gate: no_lower`, a landing since the base that wrote a block of one of
@@ -3623,6 +3637,18 @@ impl Rdy {
                         || (module_pack && moves_reach_edges(st, op, &reach)?)
                     {
                         hit.insert(op.block_id().to_string());
+                    }
+                }
+            }
+            // a removal the landing approved erases content of its targets with no op on them:
+            // a target block of the reach moves the version too, so the person sees it again
+            for request in crate::redaction::requests_carried(st, &rec.changes)? {
+                for t in &st.reader().redaction_request(&request)?.targets {
+                    if let rdy_model::redaction::RedactTarget::AllVersions(id)
+                    | rdy_model::redaction::RedactTarget::Version { id, .. } = t
+                        && reach.contains(id)
+                    {
+                        hit.insert(id.to_string());
                     }
                 }
             }
