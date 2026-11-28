@@ -769,7 +769,7 @@ fn r614_mixed_neighbor_repin_is_atomic() {
         .iter()
         .map(|op| op.block_id().to_string())
         .collect();
-    assert_eq!(repinned, std::slice::from_ref(&p));
+    assert_eq!(repinned, std::slice::from_ref(p));
     let stored = r.read().reader().plan(&h).unwrap();
     let mut got: Vec<Hash> = stored.answers.iter().map(|a| a.item).collect();
     got.sort();
