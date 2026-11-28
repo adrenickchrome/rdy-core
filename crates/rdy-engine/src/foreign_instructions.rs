@@ -20,8 +20,8 @@
 use crate::error::RdyError;
 use crate::foreign_refs::RepoLinks;
 use crate::instructions::{
-    Bounds, Contribution, InstructionRow, Layer, LoadRequest, MenuEntry, Reason, estimate_tokens,
-    exceeded, link_handle, selectors, text_of,
+    Bounds, Contribution, InstructionRow, Inventory, InventoryBuilder, Layer, LoadRequest,
+    MenuEntry, Reason, RowSource, estimate_tokens, exceeded, link_handle, selectors, text_of,
 };
 use crate::pending::adopt::adopted_set;
 use crate::query::source_body;
@@ -49,11 +49,13 @@ struct Part<'a> {
     sets: Vec<Set>,
 }
 
-/// One ruleset of a link: its doc and its adopted rules.
+/// One ruleset of a link: its doc and its adopted rules. A set whose doc the delivery does not
+/// hold is a standalone instruction group: it has a handle and no session value.
 struct Set {
     doc: BlockId,
     title: String,
     required: bool,
+    standalone: bool,
     rules: Vec<Rule>,
 }
 
@@ -68,6 +70,85 @@ pub(crate) fn collect(
     load: &LoadRequest,
     b: &Bounds,
 ) -> Result<Vec<Contribution>, RdyError> {
+    let parts = parts(state, b)?;
+    let mut seen: BTreeSet<(RepoId, BlockId)> = BTreeSet::new();
+    let mut out: BTreeMap<Layer, (Vec<MenuEntry>, Vec<InstructionRow>)> = BTreeMap::new();
+    for part in &parts {
+        let (menu, rows) = out.entry(part.layer.clone()).or_default();
+        for set in &part.sets {
+            let handle = link_handle(&part.layer, &part.alias, &set.doc);
+            let whole = set.required || load.names(&part.layer, Some(&part.alias), &set.doc);
+            let mut bytes = 0u64;
+            let mut hints: Vec<String> = vec![];
+            let mut hinted = BTreeSet::new();
+            for r in &set.rules {
+                let text = text_of(&r.block);
+                bytes = bytes.saturating_add(text.len() as u64);
+                let sels = selectors(&r.block);
+                for s in &sels {
+                    if hinted.insert(s.to_string()) {
+                        hints.push(s.to_string());
+                    }
+                }
+                if (whole || sels.contains(&ALL)) && seen.insert((part.repo, r.block.id.clone())) {
+                    rows.push(InstructionRow {
+                        id: r.block.id.to_string(),
+                        ruleset: handle.clone(),
+                        text: text.into_owned(),
+                        layer: part.layer.clone(),
+                        locked: r.block.fields.get(LOCKED) == Some(&FieldValue::Bool(true)),
+                        reason: reasons(state, part.view, part.repo, &r.block)?,
+                    });
+                }
+            }
+            menu.push(MenuEntry {
+                id: handle,
+                name: set.title.clone(),
+                when: String::new(),
+                layer: part.layer.clone(),
+                required: set.required,
+                tokens: estimate_tokens(bytes),
+                hints,
+            });
+        }
+    }
+    out.into_iter()
+        .map(|(layer, (menu, rows))| Contribution::assemble(layer, menu, rows, b))
+        .collect()
+}
+
+/// The inventory of the project's repo links: every ruleset [`collect`] lists, in its layer,
+/// link and doc order, with all its adopted rules in their order. No rule text is copied; the
+/// counts are bounded as [`collect`] bounds them, and the inventory's JSON as a reply's.
+pub(crate) fn inventory(state: &ReadState, b: &Bounds) -> Result<Inventory, RdyError> {
+    let parts = parts(state, b)?;
+    let mut out = InventoryBuilder::new(b);
+    for part in &parts {
+        for set in &part.sets {
+            let rows = set
+                .rules
+                .iter()
+                .map(|r| RowSource {
+                    id: r.block.id.as_str(),
+                    text: text_of(&r.block),
+                    selectors: selectors(&r.block),
+                })
+                .collect();
+            out.add(
+                link_handle(&part.layer, &part.alias, &set.doc),
+                part.layer.clone(),
+                set.required,
+                !set.standalone,
+                rows,
+            );
+        }
+    }
+    out.finish()
+}
+
+/// Each link's adopted rulesets, sorted by layer, then alias. Every count is checked before
+/// anything is copied (`E_LIMIT`).
+fn parts<'a>(state: &'a ReadState, b: &Bounds) -> Result<Vec<Part<'a>>, RdyError> {
     let foreign = state.foreign()?;
     if foreign.is_empty() {
         return Ok(vec![]);
@@ -148,6 +229,7 @@ pub(crate) fn collect(
             }
             let head = doc_block(state, view, row.repo, &doc)?;
             sets.push(Set {
+                standalone: head.is_none(),
                 title: head
                     .as_ref()
                     .and_then(|d| d.field_str("title"))
@@ -175,50 +257,7 @@ pub(crate) fn collect(
             .then(x.layer.cmp(&y.layer))
             .then(x.alias.cmp(&y.alias))
     });
-    let mut seen: BTreeSet<(RepoId, BlockId)> = BTreeSet::new();
-    let mut out: BTreeMap<Layer, (Vec<MenuEntry>, Vec<InstructionRow>)> = BTreeMap::new();
-    for part in &parts {
-        let (menu, rows) = out.entry(part.layer.clone()).or_default();
-        for set in &part.sets {
-            let handle = link_handle(&part.layer, &part.alias, &set.doc);
-            let whole = set.required || load.names(&part.layer, Some(&part.alias), &set.doc);
-            let mut bytes = 0u64;
-            let mut hints: Vec<String> = vec![];
-            let mut hinted = BTreeSet::new();
-            for r in &set.rules {
-                let text = text_of(&r.block);
-                bytes = bytes.saturating_add(text.len() as u64);
-                let sels = selectors(&r.block);
-                for s in &sels {
-                    if hinted.insert(s.to_string()) {
-                        hints.push(s.to_string());
-                    }
-                }
-                if (whole || sels.contains(&ALL)) && seen.insert((part.repo, r.block.id.clone())) {
-                    rows.push(InstructionRow {
-                        id: r.block.id.to_string(),
-                        ruleset: handle.clone(),
-                        text: text.into_owned(),
-                        layer: part.layer.clone(),
-                        locked: r.block.fields.get(LOCKED) == Some(&FieldValue::Bool(true)),
-                        reason: reasons(state, part.view, part.repo, &r.block)?,
-                    });
-                }
-            }
-            menu.push(MenuEntry {
-                id: handle,
-                name: set.title.clone(),
-                when: String::new(),
-                layer: part.layer.clone(),
-                required: set.required,
-                tokens: estimate_tokens(bytes),
-                hints,
-            });
-        }
-    }
-    out.into_iter()
-        .map(|(layer, (menu, rows))| Contribution::assemble(layer, menu, rows, b))
-        .collect()
+    Ok(parts)
 }
 
 /// The block that the source holds as member `id`, at its delivered version.

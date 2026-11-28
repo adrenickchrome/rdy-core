@@ -20,6 +20,7 @@ mod embedded_guide;
 mod instructions_config;
 mod kungfu;
 mod kungfu_counts;
+mod kungfu_session;
 mod lint;
 mod policy_model;
 mod policy_signing;

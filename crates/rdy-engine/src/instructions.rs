@@ -23,9 +23,11 @@ use rdy_model::{Block, BlockId, FieldValue, decision};
 use rdy_schema::instruction::{ALL, APPLIES_TO, INSTRUCTION, LOCKED, REQUIRED_FIELD};
 use rdy_schema::{Issue, Severity, validate_read_block};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -557,89 +559,7 @@ pub fn collect_with(
         ));
     }
     let m = state.materialized(&Scope::Canon)?;
-    if m.len() > b.visits {
-        return Err(exceeded(
-            b.visits as u64,
-            "blocks in one source",
-            m.len() as u64,
-        ));
-    }
-    // the walk: depth first, in order; each block knows the doc it is in
-    let mut docs: Vec<DocAcc> = vec![];
-    let mut stack: Vec<(&Block, Option<usize>)> = m
-        .children(None)
-        .into_iter()
-        .rev()
-        .map(|c| (c, None))
-        .collect();
-    let mut visited = 0usize;
-    while let Some((blk, inside)) = stack.pop() {
-        visited += 1;
-        if visited > b.visits {
-            return Err(exceeded(
-                b.visits as u64,
-                "blocks in one source",
-                visited as u64,
-            ));
-        }
-        let here = if blk.block_type == rdy_model::tree::DOC {
-            docs.push(DocAcc {
-                doc: blk,
-                lead: None,
-                rules: vec![],
-            });
-            Some(docs.len() - 1)
-        } else {
-            inside
-        };
-        if let Some(i) = here.filter(|_| blk.block_type != rdy_model::tree::DOC) {
-            let acc = &mut docs[i];
-            if blk.block_type == INSTRUCTION {
-                acc.rules.push(blk);
-            } else if blk.block_type == "prose"
-                && acc.lead.is_none()
-                && !source_body(blk).trim().is_empty()
-            {
-                acc.lead = Some(blk);
-            }
-        }
-        stack.extend(
-            m.children(Some(&blk.id))
-                .into_iter()
-                .rev()
-                .map(|c| (c, here)),
-        );
-    }
-    let sets: Vec<&DocAcc> = docs.iter().filter(|d| !d.rules.is_empty()).collect();
-    if sets.len() > b.rulesets {
-        return Err(exceeded(b.rulesets as u64, "rulesets", sets.len() as u64));
-    }
-    // the selectors of every rule, bounded before any is copied
-    for set in &sets {
-        for r in &set.rules {
-            if let Some(FieldValue::List(items)) = r.fields.get(APPLIES_TO) {
-                if items.len() > b.selectors {
-                    return Err(exceeded(
-                        b.selectors as u64,
-                        "selectors in one instruction",
-                        items.len() as u64,
-                    ));
-                }
-                if let Some(n) = items
-                    .iter()
-                    .filter_map(FieldValue::as_str)
-                    .map(str::len)
-                    .find(|n| *n > b.selector_bytes)
-                {
-                    return Err(exceeded(
-                        b.selector_bytes as u64,
-                        "bytes in one selector",
-                        n as u64,
-                    ));
-                }
-            }
-        }
-    }
+    let sets = rulesets_of(&m, b)?;
     let pack = state.pack();
     let mut menu: Vec<MenuEntry<Cow<str>>> = Vec::with_capacity(sets.len());
     let mut rows: Vec<InstructionRow<Cow<str>>> = vec![];
@@ -695,6 +615,96 @@ pub fn collect_with(
         menu: menu.into_iter().map(owned_entry).collect(),
         instructions: rows.into_iter().map(owned_row).collect(),
     })
+}
+
+/// The rulesets of the canon `m`, in doc order: each doc that holds an instruction, with its
+/// lead and its instructions in walk order. The walk visits at most `b.visits` blocks; the
+/// rulesets and every instruction's selectors are bounded before anything is copied (`E_LIMIT`).
+fn rulesets_of<'m>(m: &'m crate::Materialized, b: &Bounds) -> Result<Vec<DocAcc<'m>>, RdyError> {
+    if m.len() > b.visits {
+        return Err(exceeded(
+            b.visits as u64,
+            "blocks in one source",
+            m.len() as u64,
+        ));
+    }
+    // the walk: depth first, in order; each block knows the doc it is in
+    let mut docs: Vec<DocAcc> = vec![];
+    let mut stack: Vec<(&Block, Option<usize>)> = m
+        .children(None)
+        .into_iter()
+        .rev()
+        .map(|c| (c, None))
+        .collect();
+    let mut visited = 0usize;
+    while let Some((blk, inside)) = stack.pop() {
+        visited += 1;
+        if visited > b.visits {
+            return Err(exceeded(
+                b.visits as u64,
+                "blocks in one source",
+                visited as u64,
+            ));
+        }
+        let here = if blk.block_type == rdy_model::tree::DOC {
+            docs.push(DocAcc {
+                doc: blk,
+                lead: None,
+                rules: vec![],
+            });
+            Some(docs.len() - 1)
+        } else {
+            inside
+        };
+        if let Some(i) = here.filter(|_| blk.block_type != rdy_model::tree::DOC) {
+            let acc = &mut docs[i];
+            if blk.block_type == INSTRUCTION {
+                acc.rules.push(blk);
+            } else if blk.block_type == "prose"
+                && acc.lead.is_none()
+                && !source_body(blk).trim().is_empty()
+            {
+                acc.lead = Some(blk);
+            }
+        }
+        stack.extend(
+            m.children(Some(&blk.id))
+                .into_iter()
+                .rev()
+                .map(|c| (c, here)),
+        );
+    }
+    let sets: Vec<DocAcc> = docs.into_iter().filter(|d| !d.rules.is_empty()).collect();
+    if sets.len() > b.rulesets {
+        return Err(exceeded(b.rulesets as u64, "rulesets", sets.len() as u64));
+    }
+    // the selectors of every rule, bounded before any is copied
+    for set in &sets {
+        for r in &set.rules {
+            if let Some(FieldValue::List(items)) = r.fields.get(APPLIES_TO) {
+                if items.len() > b.selectors {
+                    return Err(exceeded(
+                        b.selectors as u64,
+                        "selectors in one instruction",
+                        items.len() as u64,
+                    ));
+                }
+                if let Some(n) = items
+                    .iter()
+                    .filter_map(FieldValue::as_str)
+                    .map(str::len)
+                    .find(|n| *n > b.selector_bytes)
+                {
+                    return Err(exceeded(
+                        b.selector_bytes as u64,
+                        "bytes in one selector",
+                        n as u64,
+                    ));
+                }
+            }
+        }
+    }
+    Ok(sets)
 }
 
 /// A block's text as a source read shows it: its body, or the notice of removed content.
@@ -968,6 +978,299 @@ pub fn builtin_with(load: &LoadRequest, b: &Bounds) -> Result<Contribution, RdyE
         menu,
         instructions: rows,
     })
+}
+
+/// One instruction as an inventory lists it: its id, its string selectors in order, and the
+/// lower-case hex SHA-256 of its text as a source read shows it (a removed body's notice). An
+/// inventory row never holds the text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InventoryRow {
+    pub id: String,
+    pub selectors: Vec<String>,
+    pub digest: String,
+}
+
+/// One ruleset as an inventory lists it: its load handle, its layer, whether it is required,
+/// whether it has a session value, the digest of its handle and rows, and its rows in delivery
+/// order. A built-in ruleset that owns no tool and a standalone instruction (a cited rule whose
+/// doc the delivery does not hold) have no value. The digest is the lower-case hex SHA-256 of
+/// [`RULESET_DOMAIN`], then the handle, the row count and each row's id and text, each string
+/// as its UTF-8 bytes after their length, every length and the count unsigned 64-bit
+/// little-endian. `rows` serializes last.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InventoryEntry {
+    pub handle: String,
+    pub layer: Layer,
+    pub required: bool,
+    pub valued: bool,
+    pub digest: String,
+    pub rows: Vec<InventoryRow>,
+}
+
+/// The domain of a ruleset digest in an inventory.
+pub const RULESET_DOMAIN: &[u8] = b"rdy-instruction-ruleset-1\0";
+
+/// The rulesets of one or more sources, without their text: each layer in layer order, each
+/// source's rulesets in its delivery order. A host carries one between processes as JSON; it is
+/// not a tool reply and not a stored object. Its JSON is bounded like a reply's (`E_LIMIT`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Inventory {
+    entries: Vec<InventoryEntry>,
+}
+
+impl Inventory {
+    pub fn entries(&self) -> &[InventoryEntry] {
+        &self.entries
+    }
+
+    /// The ruleset with load handle `handle`.
+    pub fn entry(&self, handle: &str) -> Option<&InventoryEntry> {
+        self.entries.iter().find(|e| e.handle == handle)
+    }
+
+    /// The inventories `parts` as one, in layer order, each part's order kept within its
+    /// layers. Two parts that hold one layer are a host error; the merged JSON is bounded by
+    /// `b.reply_bytes` (`E_LIMIT`).
+    pub fn merge(parts: Vec<Inventory>, b: &Bounds) -> Result<Inventory, RdyError> {
+        let mut owner: Vec<(&Layer, usize)> = vec![];
+        for (i, part) in parts.iter().enumerate() {
+            for e in &part.entries {
+                match owner.iter().find(|(l, _)| **l == e.layer) {
+                    Some((_, j)) if *j != i => {
+                        return Err(RdyError::new(
+                            E_INTERNAL,
+                            format!("two instruction sources are layer {}", e.layer),
+                            "report this as a bug in the host",
+                        ));
+                    }
+                    Some(_) => {}
+                    None => owner.push((&e.layer, i)),
+                }
+            }
+        }
+        let mut entries: Vec<InventoryEntry> = parts.into_iter().flat_map(|p| p.entries).collect();
+        entries.sort_by(|x, y| {
+            x.layer
+                .precedence()
+                .cmp(&y.layer.precedence())
+                .then(x.layer.cmp(&y.layer))
+        });
+        let merged = Inventory { entries };
+        let n = json_len(&merged);
+        if n > b.reply_bytes {
+            return Err(exceeded(b.reply_bytes, "bytes of reply JSON", n));
+        }
+        Ok(merged)
+    }
+}
+
+/// One instruction a source hands to an [`InventoryBuilder`], borrowed from the source.
+pub(crate) struct RowSource<'r> {
+    pub(crate) id: &'r str,
+    pub(crate) text: Cow<'r, str>,
+    pub(crate) selectors: Vec<&'r str>,
+}
+
+/// The borrowed shape of an [`InventoryRow`], for counting its JSON before anything is copied.
+#[derive(Serialize)]
+struct RowView<'a> {
+    id: &'a str,
+    selectors: &'a [&'a str],
+    digest: &'a str,
+}
+
+/// Builds an inventory under one reply-byte bound. It counts the exact JSON bytes of every
+/// entry before copying it and keeps no entry once the count passes the bound, so a refused
+/// inventory holds at most one ruleset's borrowed selectors at a time; the refusal still names
+/// the whole count.
+pub(crate) struct InventoryBuilder<'b> {
+    b: &'b Bounds,
+    total: u64,
+    added: usize,
+    entries: Vec<InventoryEntry>,
+}
+
+impl<'b> InventoryBuilder<'b> {
+    pub(crate) fn new(b: &'b Bounds) -> InventoryBuilder<'b> {
+        InventoryBuilder {
+            b,
+            total: json_len(&Inventory::default()),
+            added: 0,
+            entries: vec![],
+        }
+    }
+
+    /// Adds the ruleset `handle` of `layer` with the instructions `rows`, in their order.
+    pub(crate) fn add(
+        &mut self,
+        handle: String,
+        layer: Layer,
+        required: bool,
+        valued: bool,
+        rows: Vec<RowSource<'_>>,
+    ) {
+        let mut set = Sha256::new();
+        set.update(RULESET_DOMAIN);
+        prefixed(&mut set, &handle);
+        set.update((rows.len() as u64).to_le_bytes());
+        let mut digests = Vec::with_capacity(rows.len());
+        let mut row_bytes: u64 = 0;
+        for r in &rows {
+            prefixed(&mut set, r.id);
+            prefixed(&mut set, &r.text);
+            let digest = hex(&Sha256::digest(r.text.as_bytes()));
+            row_bytes = row_bytes.saturating_add(json_len(&RowView {
+                id: r.id,
+                selectors: &r.selectors,
+                digest: &digest,
+            }));
+            digests.push(digest);
+        }
+        let mut entry = InventoryEntry {
+            handle,
+            layer,
+            required,
+            valued,
+            digest: hex(&set.finalize()),
+            rows: vec![],
+        };
+        // the entry's bytes: its head with empty rows, the rows, the commas between them, and the
+        // comma before it
+        let bytes = json_len(&entry)
+            .saturating_add(row_bytes)
+            .saturating_add(rows.len().saturating_sub(1) as u64)
+            .saturating_add(u64::from(self.added > 0));
+        self.added += 1;
+        self.total = self.total.saturating_add(bytes);
+        if self.total > self.b.reply_bytes {
+            self.entries = vec![];
+            return;
+        }
+        entry.rows = rows
+            .into_iter()
+            .zip(digests)
+            .map(|(r, digest)| InventoryRow {
+                id: r.id.to_string(),
+                selectors: r.selectors.into_iter().map(str::to_string).collect(),
+                digest,
+            })
+            .collect();
+        self.entries.push(entry);
+    }
+
+    pub(crate) fn finish(self) -> Result<Inventory, RdyError> {
+        if self.total > self.b.reply_bytes {
+            return Err(exceeded(
+                self.b.reply_bytes,
+                "bytes of reply JSON",
+                self.total,
+            ));
+        }
+        let inv = Inventory {
+            entries: self.entries,
+        };
+        debug_assert_eq!(json_len(&inv), self.total);
+        Ok(inv)
+    }
+}
+
+fn prefixed(h: &mut Sha256, s: &str) {
+    h.update((s.len() as u64).to_le_bytes());
+    h.update(s.as_bytes());
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+/// [`inventory_with`] under [`BOUNDS`].
+pub fn inventory(state: &ReadState, layer: Layer) -> Result<Inventory, RdyError> {
+    inventory_with(state, layer, &BOUNDS)
+}
+
+/// The inventory of the source `state` as layer `layer`: the rulesets [`collect_with`] lists, in
+/// its menu order, each with every instruction in its row order, under the collector's bounds
+/// and with its refusals. It copies no instruction text and delivers nothing, so it checks no
+/// read schema.
+pub fn inventory_with(state: &ReadState, layer: Layer, b: &Bounds) -> Result<Inventory, RdyError> {
+    if layer == Layer::Rdy {
+        return Err(RdyError::new(
+            E_INTERNAL,
+            "a stored source cannot be the rdy layer",
+            "report this as a bug in the host",
+        ));
+    }
+    let m = state.materialized(&Scope::Canon)?;
+    let sets = rulesets_of(&m, b)?;
+    let mut out = InventoryBuilder::new(b);
+    for set in &sets {
+        let rows = set
+            .rules
+            .iter()
+            .map(|r| RowSource {
+                id: r.id.as_str(),
+                text: text_of(r),
+                selectors: selectors(r),
+            })
+            .collect();
+        out.add(
+            handle(&layer, &set.doc.id),
+            layer.clone(),
+            set.doc.fields.get(REQUIRED_FIELD) == Some(&FieldValue::Bool(true)),
+            true,
+            rows,
+        );
+    }
+    out.finish()
+}
+
+/// [`cited_inventory_with`] under [`BOUNDS`].
+pub fn cited_inventory(state: &ReadState) -> Result<Inventory, RdyError> {
+    cited_inventory_with(state, &BOUNDS)
+}
+
+/// The inventory of the layers the project's repo links add: the rulesets their delivery lists,
+/// in its order, under its bounds.
+pub fn cited_inventory_with(state: &ReadState, b: &Bounds) -> Result<Inventory, RdyError> {
+    crate::foreign_instructions::inventory(state, b)
+}
+
+/// [`builtin_inventory_with`] under [`BOUNDS`].
+pub fn builtin_inventory() -> Result<Inventory, RdyError> {
+    builtin_inventory_with(&BOUNDS)
+}
+
+/// The inventory of the built-in guide: all its compiled rulesets in catalogue order, each row's
+/// digest taken over its source text (a value line is never part of it). Only the rulesets that
+/// own tools have a value.
+pub fn builtin_inventory_with(b: &Bounds) -> Result<Inventory, RdyError> {
+    let mut out = InventoryBuilder::new(b);
+    for set in embedded_guide::RULESETS {
+        let rows = set
+            .rows
+            .iter()
+            .map(|r| RowSource {
+                id: r.id,
+                text: Cow::Borrowed(r.text),
+                selectors: vec![],
+            })
+            .collect();
+        out.add(
+            format!("rdy:{}", set.name),
+            Layer::Rdy,
+            set.required,
+            kungfu::owner(set.name).is_some(),
+            rows,
+        );
+    }
+    out.finish()
 }
 
 /// Who asks for instructions: the caller's actor and run. A host that reads another source
