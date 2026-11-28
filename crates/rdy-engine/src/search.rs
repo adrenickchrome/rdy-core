@@ -9,7 +9,8 @@ use crate::materialize::Materialized;
 use crate::suggest::{Suggestion, suggestion_id};
 use crate::tensions::index::is_deprecated;
 use crate::vectors::{
-    CANDIDATE_RECORD_BYTES, candidates, round3, score_operands, select_seeds, tf,
+    CANDIDATE_RECORD_BYTES, candidates, round3, score_operands, select_seeds, text_counts,
+    text_lexical, unit_of,
 };
 use crate::vectors::{
     Doc, Operand, VectorBudget, VectorWeights, WeightScope, WordCounts, reasons_of_operands,
@@ -959,7 +960,7 @@ impl ReadState {
                     }
                 }
                 Operand {
-                    lexical: text_lexical(&w, &counts)?,
+                    lexical: text_lexical(&w, &counts).map_err(|_| vector_work_refused())?,
                     link: unit_of(link),
                 }
             }
@@ -1138,7 +1139,7 @@ fn vector_work_refused() -> RdyError {
 fn relevance_scores(w: &VectorWeights, text: &str, hits: &mut [Hit<'_>]) -> Result<(), RdyError> {
     let counts = text_counts(text);
     let query = Operand {
-        lexical: text_lexical(w, &counts)?,
+        lexical: text_lexical(w, &counts).map_err(|_| vector_work_refused())?,
         link: vec![],
     };
     let mut budget = VectorBudget::search();
@@ -1164,44 +1165,6 @@ fn relevance_scores(w: &VectorWeights, text: &str, hits: &mut [Hit<'_>]) -> Resu
         h.score = Some(score);
     }
     Ok(())
-}
-
-/// How often each word of `text` occurs, as the lexicon reads a block's words.
-fn text_counts(text: &str) -> WordCounts {
-    WordCounts::of(rdy_model::entity::words(text).into_iter().map(|w| w.folded))
-}
-
-/// The lexical vector of a text whose words occur `counts` times: each word that a block of the
-/// scope holds, `tf × idf` under `w`, by word, divided by its length. Empty when no word is known.
-fn text_lexical<'c>(
-    w: &VectorWeights,
-    counts: &'c WordCounts,
-) -> Result<Vec<(&'c str, f64)>, RdyError> {
-    let mut lexical: Vec<(&str, f64)> = Vec::with_capacity(counts.len());
-    for (word, count) in counts.iter() {
-        if let Some(idf) = w.idf(word).map_err(|_| vector_work_refused())? {
-            lexical.push((word, tf(count) * idf));
-        }
-    }
-    Ok(unit_of(lexical))
-}
-
-/// `raw` divided by its length, summed in key order as a block's norm is; empty when the
-/// length is not above 0.
-fn unit_of<K>(mut raw: Vec<(K, f64)>) -> Vec<(K, f64)> {
-    let mut sum = 0.0;
-    for (_, x) in &raw {
-        sum += x * x;
-    }
-    let norm = sum.sqrt();
-    if norm > 0.0 {
-        for (_, x) in &mut raw {
-            *x /= norm;
-        }
-    } else {
-        raw.clear();
-    }
-    raw
 }
 
 /// One matching block before collapse.

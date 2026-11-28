@@ -27,3 +27,4 @@ mod brief_vector_writes;
 mod brief_vectors;
 mod brief_wasm_checks;
 mod brief_write;
+mod dogfood061_vectors;

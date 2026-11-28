@@ -4,6 +4,11 @@
 //! source nor its section or entity neighbor ([`crate::neighbors`]), and whose score with the
 //! source reaches the cut's floor. The score is the one scorer of [`crate::vectors`].
 //!
+//! A covered decision is a source too (D-HWBH0): its operand is its statement, then its body, as
+//! words with no link vector, and its candidates are the same eligible targets minus every block
+//! with an edge to or from it and every block it reaches (FW-LP6). A created decision keeps
+//! [`AdviceCut::decision_rows`] rows.
+//!
 //! The advice never refuses, never adds a consequence, a suspect or a plan item, and stores
 //! nothing. A source that a work guard stops gives no rows and counts once in
 //! [`Advice::skipped`] (D-0ZPAP); so does an eligible source past the cut's source limit. A
@@ -14,16 +19,17 @@ use crate::brief::{effective_lifecycle, own_lifecycle};
 use crate::neighbors::{Relation, takes_part};
 use crate::tensions::index::{DEPRECATED, ended, is_deprecated};
 use crate::vectors::{
-    Doc, Guard, Operand, Reasons, Scored, VectorBudget, VectorWeights, rank_rows,
-    reasons_of_operands, score_source,
+    Doc, Guard, Operand, Reasons, Scored, VectorBudget, VectorWeights, WordCounts, rank_rows,
+    reasons_of_operands, score_operand, score_source, text_counts, text_lexical,
 };
 use crate::{Materialized, lexicon};
 use rdy_graph::Graph;
+use rdy_model::decision::DECISION;
 use rdy_model::{Block, BlockId};
 use rdy_schema::Pack;
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
 /// The cut of one advice call: the lowest score that counts, the most rows each source keeps, the
@@ -33,8 +39,10 @@ use std::rc::Rc;
 pub struct AdviceCut {
     /// A row needs an exact score of at least this.
     pub floor: f64,
-    /// The most rows one source keeps.
+    /// The most rows one content source keeps.
     pub per_source: usize,
+    /// The most rows one decision source keeps (D-HWBH0).
+    pub decision_rows: usize,
     /// The most eligible sources the call scores, in the order given. Later ones count as skipped.
     pub max_sources: usize,
     /// D-5Y64F: each neighbor shows once, under its owner: the complete source where its exact
@@ -50,6 +58,7 @@ impl AdviceCut {
     pub const BRIEFING: AdviceCut = AdviceCut {
         floor: 0.25,
         per_source: 2,
+        decision_rows: 2,
         max_sources: 20,
         once: true,
     };
@@ -59,6 +68,7 @@ impl AdviceCut {
     pub const WRITE: AdviceCut = AdviceCut {
         floor: 0.25,
         per_source: 3,
+        decision_rows: 5,
         max_sources: 10,
         once: false,
     };
@@ -113,7 +123,49 @@ const OWNER_RECORD_BYTES: u64 =
 /// other than supporting, and has a containing doc. Content is the pack's own reading
 /// ([`lexicon::is_content`]), never the spelling of a type.
 pub fn eligible_source(m: &Materialized, pack: &Pack, b: &Block) -> bool {
-    takes_part(pack, b) && m.get(&b.id).is_some() && m.doc_of(&b.id).is_some()
+    is_decision_source(m, b)
+        || (takes_part(pack, b) && m.get(&b.id).is_some() && m.doc_of(&b.id).is_some())
+}
+
+/// Whether `b` is a decision source of vector advice (D-HWBH0): a decision of `m`, in a doc or at
+/// the root. It needs no containing doc.
+pub fn is_decision_source(m: &Materialized, b: &Block) -> bool {
+    b.block_type == DECISION && m.get(&b.id).is_some()
+}
+
+/// The text a decision's operand reads (D-HWBH0): its statement, then its body, separated by one
+/// newline, each as the model reads a text source: a reference blanked. Nothing else of the
+/// decision is read.
+fn decision_text(b: &Block) -> String {
+    let sources = rdy_model::entity::text_sources(b);
+    let part = |name: &str| {
+        sources
+            .iter()
+            .find(|(n, _)| n == name)
+            .map_or("", |(_, t)| t.as_str())
+    };
+    format!("{}\n{}", part("statement"), part("body"))
+}
+
+/// A decision source's lexical-only operand over `counts`: its words weighed as a text's, and no
+/// link vector (D-HWBH0).
+fn decision_operand<'c>(w: &VectorWeights, counts: &'c WordCounts) -> Result<Operand<'c>, Guard> {
+    Ok(Operand {
+        lexical: text_lexical(w, counts)?,
+        link: vec![],
+    })
+}
+
+/// The blocks a decision source shares no advice with: each end of an edge between it and the
+/// block (a reference or a named link, either way), and each block it reaches (FW-LP6).
+fn tied_or_reached(m: &Materialized, g: &Graph, id: &BlockId) -> BTreeSet<BlockId> {
+    let mut out: BTreeSet<BlockId> = BTreeSet::new();
+    out.extend(g.outgoing(id).iter().map(|e| e.to.clone()));
+    out.extend(g.incoming(id).iter().map(|e| e.from.clone()));
+    for (_, _, blocks) in crate::consequence::reached_blocks(m, g, id) {
+        out.extend(blocks);
+    }
+    out
 }
 
 /// Whether `b` is a target of vector advice: it is a live (not deprecated) content block of a class
@@ -284,19 +336,17 @@ impl<'m> Reader<'m> {
     }
 }
 
-/// [`crate::vectors::reasons`] of `source` and `block`, with the source's vectors read once
-/// into `source_vectors` for all its rows.
+/// [`crate::vectors::reasons`] of a source and `block`, with the source's vectors `source`
+/// read once for all its rows.
 fn row_reasons<'w>(
     w: &'w VectorWeights,
-    source_vectors: &mut Option<Operand<'w>>,
-    source: &BlockId,
+    source: &Operand<'_>,
     block: &BlockId,
 ) -> Result<Reasons, Guard> {
-    let a = match source_vectors {
-        Some(a) => a,
-        None => source_vectors.insert(Operand::of(w, Doc::Block(source))?),
-    };
-    Ok(reasons_of_operands(a, &Operand::of(w, Doc::Block(block))?))
+    Ok(reasons_of_operands(
+        source,
+        &Operand::of(w, Doc::Block(block))?,
+    ))
 }
 
 /// The vector neighbors of `sources`, the covered blocks in reading order.
@@ -344,33 +394,58 @@ pub fn vector_neighbors_except(
         .collect();
     let mut skipped = eligible.len().saturating_sub(cut.max_sources);
     let reader = Reader::new(m);
-    // the scored sources that finished: each with its place, its block, its doc and its rows (all
-    // at or over the floor with `once`, else its best `per_source`)
+    // the scored sources that finished: each with its place, its block, its doc, its rows (all
+    // at or over the floor with `once`, else its best rows) and whether it is a decision
     type Complete<'m, 'w> = (
         usize,
         &'m Block,
         Option<&'m BlockId>,
         Vec<(Scored<'w>, &'m Block)>,
+        bool,
     );
     let mut complete: Vec<Complete<'_, '_>> = Vec::new();
     let scratch = budget.source_limits().scratch;
     let mut held: u64 = 0;
     for &(index, src) in eligible.iter().take(cut.max_sources) {
+        let decision = is_decision_source(m, src);
+        let rows_cap = if decision {
+            cut.decision_rows
+        } else {
+            cut.per_source
+        };
+        // a content source's section and entity neighbors, or a decision's tied and reached blocks
         let relation = Relation::new(m, g, pack, src);
-        // the blocks `keep` accepts, in the order `score_source` scores them
+        let barred = if decision {
+            tied_or_reached(m, g, &src.id)
+        } else {
+            BTreeSet::new()
+        };
+        // the blocks `keep` accepts, in the order `score_operand` scores them
         let mut kept: Vec<&Block> = Vec::new();
         let keep = |id: &BlockId| {
             *id != src.id
                 && !except(id)
                 && m.get(id).is_some_and(|b| {
-                    let ok = reader.eligible_target(g, pack, b) && !relation.relates(b);
+                    let ok = reader.eligible_target(g, pack, b)
+                        && if decision {
+                            !barred.contains(id)
+                        } else {
+                            !relation.relates(b)
+                        };
                     if ok {
                         kept.push(b);
                     }
                     ok
                 })
         };
-        let Ok(scored) = score_source(w, Doc::Block(&src.id), keep, budget) else {
+        let scored = if decision {
+            let counts = text_counts(&decision_text(src));
+            budget.begin_source();
+            decision_operand(w, &counts).and_then(|op| score_operand(w, &op, keep, budget))
+        } else {
+            score_source(w, Doc::Block(&src.id), keep, budget)
+        };
+        let Ok(scored) = scored else {
             skipped += 1;
             continue;
         };
@@ -395,16 +470,16 @@ pub fn vector_neighbors_except(
                 scored.into_iter().zip(kept).collect(),
                 |(s, _)| s.score,
                 cut.floor,
-                cut.per_source,
+                rows_cap,
                 |(_, b)| reader.tie(source_doc, index, Cow::Borrowed(&b.id), Some(b)),
             )
         };
-        complete.push((index, src, source_doc, rows));
+        complete.push((index, src, source_doc, rows, decision));
     }
     if cut.once {
         // D-5Y64F: each candidate's owner, as its place in `complete` and its exact score
         let mut owner: HashMap<&BlockId, (usize, f64)> = HashMap::new();
-        for (at, (index, _, doc, rows)) in complete.iter().enumerate() {
+        for (at, (index, _, doc, rows, _)) in complete.iter().enumerate() {
             for (s, b) in rows {
                 let better = match owner.get(&b.id) {
                     None => true,
@@ -412,7 +487,7 @@ pub fn vector_neighbors_except(
                         std::cmp::Ordering::Greater => true,
                         std::cmp::Ordering::Less => false,
                         std::cmp::Ordering::Equal => {
-                            let (was_index, _, was_doc, _) = &complete[was];
+                            let (was_index, _, was_doc, _, _) = &complete[was];
                             reader.tie(*doc, *index, Cow::Borrowed(&b.id), Some(b))
                                 < reader.tie(*was_doc, *was_index, Cow::Borrowed(&b.id), Some(b))
                         }
@@ -423,7 +498,7 @@ pub fn vector_neighbors_except(
                 }
             }
         }
-        for (at, (index, _, doc, rows)) in complete.iter_mut().enumerate() {
+        for (at, (index, _, doc, rows, decision)) in complete.iter_mut().enumerate() {
             let owned: Vec<(Scored<'_>, &Block)> = std::mem::take(rows)
                 .into_iter()
                 .filter(|(_, b)| owner.get(&b.id).is_some_and(|(o, _)| *o == at))
@@ -432,18 +507,36 @@ pub fn vector_neighbors_except(
                 owned,
                 |(s, _)| s.score,
                 cut.floor,
-                cut.per_source,
+                if *decision {
+                    cut.decision_rows
+                } else {
+                    cut.per_source
+                },
                 |(_, b)| reader.tie(*doc, *index, Cow::Borrowed(&b.id), Some(b)),
             );
         }
     }
     let mut rows: Vec<AdviceRow> = Vec::new();
-    for (index, src, _, top) in complete {
+    for (index, src, _, top, decision) in complete {
         let mut mine = Vec::with_capacity(top.len());
-        let mut source_vectors = None;
+        let counts = decision.then(|| text_counts(&decision_text(src)));
+        // the source's vectors, read once for all its rows
+        let source_vectors = if top.is_empty() {
+            None
+        } else {
+            Some(match &counts {
+                Some(c) => decision_operand(w, c),
+                None => Operand::of(w, Doc::Block(&src.id)),
+            })
+        };
         for (s, _) in top {
             // a source stopped here gives no rows; the rows it owned go to no other source
-            let Ok(why) = row_reasons(w, &mut source_vectors, &src.id, s.block) else {
+            let why = match &source_vectors {
+                Some(Ok(a)) => row_reasons(w, a, s.block),
+                Some(Err(g)) => Err(*g),
+                None => continue,
+            };
+            let Ok(why) = why else {
                 mine.clear();
                 skipped += 1;
                 break;
@@ -591,6 +684,7 @@ mod tests {
     const SCORER: AdviceCut = AdviceCut {
         floor: 0.25,
         per_source: 10,
+        decision_rows: 10,
         max_sources: 20,
         once: false,
     };

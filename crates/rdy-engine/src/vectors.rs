@@ -833,7 +833,7 @@ fn heaviest<K: Ord + Copy>(
 /// `df <= 100` or `10 × df <= N` (`indeg` and `L` for a target). The source keeps its 64 heaviest
 /// seed words and its 64 heaviest seed targets, ties by word or target id. A feature that does not
 /// seed never takes a slot, and still counts in every score.
-pub fn select_seeds<'w>(w: &'w VectorWeights, source: &Operand<'w>) -> Seeds<'w> {
+pub fn select_seeds<'s>(w: &VectorWeights, source: &Operand<'s>) -> Seeds<'s> {
     Seeds {
         words: heaviest(&source.lexical, MAX_SEED_WORDS, |t| w.word_is_seed(t)),
         targets: heaviest(&source.link, MAX_SEED_TARGETS, |t| w.target_is_seed(t)),
@@ -846,7 +846,7 @@ pub fn select_seeds<'w>(w: &'w VectorWeights, source: &Operand<'w>) -> Seeds<'w>
 /// caller keeps or drops it. A feature below the seed cut finds nothing.
 pub fn candidates<'w>(
     w: &'w VectorWeights,
-    seeds: &Seeds<'w>,
+    seeds: &Seeds<'_>,
     budget: &mut VectorBudget,
 ) -> Result<Vec<&'w BlockId>, Guard> {
     let lexicon = w.lexicon();
@@ -949,12 +949,23 @@ pub fn score_pair(
 pub fn score_source<'w>(
     w: &'w VectorWeights,
     source: Doc<'_>,
-    mut keep: impl FnMut(&'w BlockId) -> bool,
+    keep: impl FnMut(&'w BlockId) -> bool,
     budget: &mut VectorBudget,
 ) -> Result<Vec<Scored<'w>>, Guard> {
     budget.begin_source();
     let src = Operand::of(w, source)?;
-    let seeds = select_seeds(w, &src);
+    score_operand(w, &src, keep, budget)
+}
+
+/// [`score_source`] for a source whose vectors the caller built: the seeds, the candidates, the
+/// work charges and the scoring are the same. The caller starts the source in `budget` first.
+pub fn score_operand<'w>(
+    w: &'w VectorWeights,
+    src: &Operand<'_>,
+    mut keep: impl FnMut(&'w BlockId) -> bool,
+    budget: &mut VectorBudget,
+) -> Result<Vec<Scored<'w>>, Guard> {
+    let seeds = select_seeds(w, src);
     if seeds.is_empty() {
         return Ok(Vec::new());
     }
@@ -966,10 +977,48 @@ pub fn score_source<'w>(
         }
         let candidate = Operand::of(w, Doc::Block(id))?;
         budget.count_pair();
-        let score = score_operands(&src, &candidate, budget)?;
+        let score = score_operands(src, &candidate, budget)?;
         scored.push(Scored { block: id, score });
     }
     Ok(scored)
+}
+
+/// How often each word of `text` occurs, as the lexicon reads a block's words.
+pub fn text_counts(text: &str) -> WordCounts {
+    WordCounts::of(rdy_model::entity::words(text).into_iter().map(|w| w.folded))
+}
+
+/// The lexical vector of a text whose words occur `counts` times: each word that a block of the
+/// scope holds, `tf × idf` under `w`, by word, divided by its length. Empty when no word is known.
+pub fn text_lexical<'c>(
+    w: &VectorWeights,
+    counts: &'c WordCounts,
+) -> Result<Vec<(&'c str, f64)>, Guard> {
+    let mut lexical: Vec<(&str, f64)> = Vec::with_capacity(counts.len());
+    for (word, count) in counts.iter() {
+        if let Some(idf) = w.idf(word)? {
+            lexical.push((word, tf(count) * idf));
+        }
+    }
+    Ok(unit_of(lexical))
+}
+
+/// `raw` divided by its length, summed in key order as a block's norm is; empty when the
+/// length is not above 0.
+pub fn unit_of<K>(mut raw: Vec<(K, f64)>) -> Vec<(K, f64)> {
+    let mut sum = 0.0;
+    for (_, x) in &raw {
+        sum += x * x;
+    }
+    let norm = sum.sqrt();
+    if norm > 0.0 {
+        for (_, x) in &mut raw {
+            *x /= norm;
+        }
+    } else {
+        raw.clear();
+    }
+    raw
 }
 
 /// The score as shown: rounded to three decimals. Never sort or filter on it.

@@ -309,6 +309,50 @@ pub(crate) fn refines_copied(g: &Graph, id: &BlockId) -> bool {
         })
 }
 
+/// FW-LP6: what decision `id` reaches through its `refines` links and part `supersedes` links:
+/// for each such link whose target still asserts something, (the target, `refines` or
+/// `supersedes`, the blocks the target governs), in link order. A block deleted here and a
+/// decision that asserts nothing live are never listed, nor an entry with no block. A full
+/// supersede does not reach through the refines links it copied ([`refines_copied`]). The
+/// briefing's `reaches` and the vector advice of a decision read it.
+pub(crate) fn reached_blocks(
+    m: &Materialized,
+    g: &Graph,
+    id: &BlockId,
+) -> Vec<(BlockId, &'static str, Vec<BlockId>)> {
+    let copied = refines_copied(g, id);
+    let mut out = vec![];
+    for e in g.outgoing(id) {
+        let via = match &e.kind {
+            EdgeKind::Link(n) if n == REFINES && !copied => REFINES,
+            EdgeKind::Link(n) if n == SUPERSEDES && e.part.is_some() => SUPERSEDES,
+            _ => continue,
+        };
+        if matches!(
+            g.status(&e.to),
+            Some(
+                DerivedStatus::Rejected
+                    | DerivedStatus::Superseded { .. }
+                    | DerivedStatus::Revoked { .. }
+            )
+        ) {
+            continue;
+        }
+        let all: Vec<BlockId> = g
+            .governed_by(&e.to)
+            .into_iter()
+            // never a block deleted here, or a decision that asserts nothing live
+            .filter(|b| {
+                m.get(b).is_some() && follow_up(g.status(b).as_ref(), false, false, false).is_some()
+            })
+            .collect();
+        if !all.is_empty() {
+            out.push((e.to.clone(), via, all));
+        }
+    }
+    out
+}
+
 /// `cq-` and the first 16 hex characters of the hash of the batch, kind and target.
 /// For a write, `batch` is the change hash; for a view op, the view op's hash.
 pub fn consequence_id(batch: &Hash, kind: &str, target: &BlockId) -> String {

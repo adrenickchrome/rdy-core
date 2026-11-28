@@ -1928,43 +1928,18 @@ impl ReadState {
         // supersedes link, at most `REACH_CAP` blocks in all
         let mut found: Vec<(String, String, &str, Vec<String>)> = vec![];
         for id in ids {
-            // a full supersede does not reach through the refines links it copied
-            let copied = crate::consequence::refines_copied(&g, id);
-            for e in g.outgoing(id) {
-                let via = match &e.kind {
-                    EdgeKind::Link(n) if n == decision::REFINES && !copied => decision::REFINES,
-                    EdgeKind::Link(n) if n == decision::SUPERSEDES && e.part.is_some() => {
-                        decision::SUPERSEDES
-                    }
-                    _ => continue,
-                };
-                if matches!(
-                    g.status(&e.to),
-                    Some(
-                        DerivedStatus::Rejected
-                            | DerivedStatus::Superseded { .. }
-                            | DerivedStatus::Revoked { .. }
-                    )
-                ) {
-                    continue;
-                }
-                let mut all: Vec<String> = g
-                    .governed_by(&e.to)
+            for (target, via, blocks) in crate::consequence::reached_blocks(&m, &g, id) {
+                // the covered blocks are not reached again
+                let mut all: Vec<String> = blocks
                     .into_iter()
-                    // as the consequences do: never a block deleted here, or a decision that
-                    // asserts nothing live
-                    .filter(|b| {
-                        !ids.contains(b)
-                            && m.get(b).is_some()
-                            && follow_up(g.status(b).as_ref(), false, false, false).is_some()
-                    })
+                    .filter(|b| !ids.contains(b))
                     .map(|b| b.to_string())
                     .collect();
                 if all.is_empty() {
                     continue;
                 }
                 all.sort();
-                found.push((e.to.to_string(), id.to_string(), via, all));
+                found.push((target.to_string(), id.to_string(), via, all));
             }
         }
         // a stable order, whatever the iteration order of the graph: target, decision, via; the
