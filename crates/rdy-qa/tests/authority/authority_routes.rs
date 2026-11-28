@@ -646,22 +646,18 @@ fn mg5_all_person_routes_land_only_the_card_the_person_saw() {
         assert_eq!(log[0]["approved"], v1b.r#ref, "{route:?}");
     }
 
-    // the same version, with a card that moved under it: an unrelated landing moved canon
+    // the same version after an unrelated landing moved canon: the card is bound to the
+    // version's own facts, so it keeps its hash, and the card the person saw lands the version
     for route in CARD_ROUTES {
         let (p, (_, [v1, v2])) = Project::new(ready);
         let shown = p.shown(route, &v1.r#ref).expect("shown");
         p.seed(|r| r.land(&approver(), &v2.id).map(|_| ()).unwrap());
         let before = p.log();
         let now = p.shown(Route::Relayed, &v1.r#ref).expect("still queued");
-        assert_ne!(now.card_hash, shown.card_hash, "{route:?}: the card moved");
-        let (code, reply) = p.answer(route, &shown, "approve").refused();
-        assert_eq!(code, "E_PROPOSAL_MOVED", "{route:?}: {reply:#}");
-        assert_eq!(p.log(), before, "{route:?}: a moved card lands nothing");
-        let fresh = corrected_of(route, &reply).expect("a fresh card");
-        assert_eq!(fresh.r#ref, now.r#ref, "{route:?}");
-        assert_eq!(fresh.card_hash, now.card_hash, "{route:?}");
-        p.answer(route, &fresh, "approve").done();
+        assert_eq!(now.card_hash, shown.card_hash, "{route:?}: the card holds");
+        p.answer(route, &shown, "approve").done();
         let log = p.log();
+        assert_eq!(log.len(), before.len() + 1, "{route:?}: one landing");
         assert_eq!(log[0]["approved"], v1.r#ref, "{route:?}");
         assert_eq!(
             log[0]["evidence"]["card_hash"].as_str().map(|_| ()),
@@ -671,7 +667,7 @@ fn mg5_all_person_routes_land_only_the_card_the_person_saw() {
             }
         );
         // the unrelated landing left the version's reach alone: its stored assessment still
-        // holds, and only the card the person saw moved
+        // holds
         assert_eq!(log[0]["assessment"], json!(v1.assessment), "{route:?}");
     }
 
