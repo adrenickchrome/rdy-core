@@ -596,10 +596,12 @@ const KEPT_TREES: [(&str, usize, &str); 12] = [
         10,
         "d151c47db80e1155976b92597b8862ee07e7d06dc1de80079d0cbad4fb767cdc",
     ),
+    // the Content-Length of the three approval page heads only: the Base fact lost its
+    // ", current" (0.61.0), 18 bytes on each page
     (
         "tests/golden/site_http",
         12,
-        "7aab0c5aec198927d709c1796a1feecca0861d3c666b67db7d6c96a6c3c2a579",
+        "b8a9c564f39cbb312fad9b5b6454ceaac0ab10730fd9db49274af56763d32539",
     ),
     (
         "tests/golden/snapshot-delta",
