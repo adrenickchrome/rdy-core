@@ -806,7 +806,7 @@ pub(crate) fn landing_readiness(
     let refusing: Vec<TensionInfo> = st
         .refusing_among(&p.changes, landing)
         .iter()
-        .filter(|t| conflicted.is_empty() || !t.blocks().iter().all(|b| conflicted.contains(b)))
+        .filter(|t| not_conflicted(t, &conflicted))
         .map(|t| st.tension_info_with(t, &mut cache))
         .collect();
     if !refusing.is_empty() {
@@ -950,6 +950,13 @@ fn unresolved(st: &ReadState, view: &str, blocking: &[Conflict]) -> Result<RdyEr
     Ok(e)
 }
 
+/// Whether tension `t` stands apart from a version's blocking conflicts (`conflicted`, the
+/// blocks they are on): a tension whose involved blocks all carry one is left to the conflict,
+/// which reports it.
+fn not_conflicted(t: &Tension, conflicted: &BTreeSet<BlockId>) -> bool {
+    conflicted.is_empty() || !t.blocks().iter().all(|b| conflicted.contains(b))
+}
+
 /// The most tensions a proposal lists; the rest are counted in `tensions_omitted`.
 pub const PROPOSAL_TENSIONS_MAX: usize = 50;
 
@@ -966,14 +973,15 @@ impl ReadState {
 
     /// The tensions that refuse landing `changes` (one version's changes, proposed from view
     /// `view`), of `tensions` (their [`ReadState::landing_tensions`]): each blocking, open (not
-    /// dismissed, not deviated), and with every side canon, cited from a linked project or one of
-    /// `changes`, so that landing them would put it into canon. By id.
+    /// dismissed, not deviated), with at least one side one of `changes`, and with every side
+    /// canon, cited from a linked project or one of `changes`, so that landing them would put it
+    /// into canon. By id.
     ///
     /// The gate judges what lands (tgat1): a change that another view also holds, or a write the
     /// view overwrites later but a subset leaves out, is read as the landing set has it, not as
     /// the in-flight set does. A tension whose sides are all canon (a fork, duplicate definition
     /// or deprecated reference standing in canon; FW-CH6, D-CRTJG) has no change side, so it
-    /// never refuses a landing.
+    /// never refuses a landing. A side of another change or of an intent is not in what lands.
     fn refusing_among(&self, changes: &[Hash], tensions: Vec<Arc<Tension>>) -> Vec<Arc<Tension>> {
         let mine: BTreeSet<&Hash> = changes.iter().collect();
         tensions
@@ -981,6 +989,9 @@ impl ReadState {
             .filter(|t| {
                 t.severity == TensionSeverity::Blocking
                     && self.tension_status(t) == TensionStatus::Open
+                    && t.sides
+                        .iter()
+                        .any(|s| matches!(s, SideRef::Change(h) if mine.contains(h)))
                     && t.sides.iter().all(|s| match s {
                         // a cited block stands as canon does (repo links, D-Y49PX)
                         SideRef::Canon { .. } | SideRef::Foreign { .. } => true,
@@ -989,6 +1000,31 @@ impl ReadState {
                     })
             })
             .collect()
+    }
+
+    /// D-067FH: the tensions that refuse landing `changes` (one version's changes, proposed from
+    /// view `view`) on canon as it is: check 2 of [`landing_readiness`], over the version's
+    /// landing form ([`ReadState::landing_tensions`]), never another view's in-flight form, less
+    /// the tensions its blocking conflicts report. A person's blocking resolve item stands for
+    /// exactly these. By id.
+    pub(crate) fn landing_blockers(
+        &self,
+        view: &str,
+        changes: &[Hash],
+    ) -> Result<Vec<Arc<Tension>>, RdyError> {
+        let refusing = self.refusing_among(changes, self.landing_tensions(view, changes)?);
+        // the conflicts are read only when a tension refuses: most versions have none
+        if refusing.is_empty() {
+            return Ok(refusing);
+        }
+        let conflicted: BTreeSet<BlockId> = blocking_conflicts(self, view, changes)?
+            .into_iter()
+            .map(|c| c.block)
+            .collect();
+        Ok(refusing
+            .into_iter()
+            .filter(|t| not_conflicted(t, &conflicted))
+            .collect())
     }
 
     /// The tensions a version of view `view` with changes `changes` lists: the event-derived
@@ -1054,7 +1090,7 @@ impl ReadState {
             if !seen.insert(t.id) {
                 continue;
             }
-            if !conflicted.is_empty() && t.blocks().iter().all(|b| conflicted.contains(b)) {
+            if !not_conflicted(&t, conflicted) {
                 continue;
             }
             listed.push((refuses.contains(&t.id), t));

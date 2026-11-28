@@ -16,6 +16,10 @@
 //! side of `X`, and `Y`). A citer can pin only content its own view sees, so a write in an
 //! unrelated view never hides a stale pin.
 //!
+//! A write that changes only tracking fields of canon's block (the same content without them,
+//! the same local and foreign pins) is no citer in the canon form (D-CTJF3): the stale pin it
+//! keeps is canon's own, a suspect. It is still a citer for the in-flight pair form.
+//!
 //! No all-canon form (FW-CH6a): in the canon scope this detector reports nothing. A canon block
 //! with a stale pin is a suspect, and the suspect covers it.
 use super::index::retired_by;
@@ -83,6 +87,7 @@ impl Detector for PremiseShift {
                 _ => None,
             };
             if canon_content != Some(pin)
+                && !tracking_only(&canon_m, &w, &mut content)
                 && !kept_deleted_citation(writes, &canon_m, &w, &x)
                 && !in_flight_content(writes, &w, &x, pin, &mut content)
             {
@@ -239,6 +244,23 @@ fn changers(writes: &Writes, canon_m: &Materialized, x: &BlockId) -> Vec<(Arc<Wr
             .map(|d| (d, true)),
     );
     out
+}
+
+/// D-CTJF3: whether citer `w` writes only tracking fields of canon's block: canon holds the
+/// block `w` writes (`w` is an update, not a create or delete), and the block `w` writes has
+/// canon's content without the tracking fields (body, fields and links), canon's local pins and
+/// canon's foreign pins. Such a write is no citer in the canon form: the stale pin it keeps is
+/// canon's own, and canon's suspect covers it. A text, link or pin edit is a citer.
+fn tracking_only(canon_m: &Materialized, w: &Write, content: &mut Contents<'_>) -> bool {
+    let (Some(_), Some(v), Some(mine)) = (w.base, w.version, w.new.as_deref()) else {
+        return false;
+    };
+    let (Some(cv), Some(canon)) = (canon_m.version_of(&w.block), canon_m.get(&w.block)) else {
+        return false;
+    };
+    mine.pins == canon.pins
+        && mine.foreign.pins == canon.foreign.pins
+        && content.of(v, mine) == content.of(cv, canon)
 }
 
 /// p-QMGB4 (task-5 R1): whether citer `w` keeps its citation of `x`, which `w`'s views do not

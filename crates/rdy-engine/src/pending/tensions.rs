@@ -7,11 +7,19 @@
 //! answers once for the batch: accept the advice or dismiss with a reason. Its `members` are one
 //! line a tension, with the reviewer's first citation, and its one fact is the advised digest.
 //!
-//! # Blocking tensions (D-562QR)
+//! # Blocking tensions (D-562QR, D-067FH)
 //!
-//! Each open blocking tension that involves the latest version of an open proposal gets one
-//! `resolve` item on its own, ref the tension's label (`tn-<12 hex>`), `blocking: true`. A
-//! blocking tension is dismissed by a reviewer-role or human session whose actor wrote none of
+//! Each tension that would refuse the landing of the latest version of an open proposal gets one
+//! `resolve` item on its own, ref the tension's label (`tn-<12 hex>`), `blocking: true`. The
+//! queue reads the gate's own predicate (`ReadState::landing_blockers`): an open blocking
+//! tension of the version's landing form, with a side of the version's changes and every side
+//! canon, cited from a linked project or one of those changes, less those its blocking conflicts
+//! report. A cross-view tension, whose other side is a change no proposed landing holds, is no
+//! item: it still blocks, and its authors see it in tensions, propose and on_change. When a
+//! landing rekeys it to canon and it refuses the version left, that version's item appears. The
+//! item names the versions it refuses, in ref order.
+//!
+//! A blocking tension is dismissed by a reviewer-role or human session whose actor wrote none of
 //! its sides, so an agent that wrote a side can never clear it alone. A relay with the person's
 //! words counts as the person. Its options are `dismiss` and `later`: the person has no
 //! "accept" for a tension that already blocks.
@@ -20,19 +28,21 @@
 //! it block, it does not resolve or dismiss it. The advice card is gone after the accept; this
 //! item stays while the tension is open.
 //!
-//! The list is closed. Two cases are no item:
+//! The list is closed. Three cases are no item:
 //! - a tension that is dismissed (it is not open);
-//! - a tension of a version whose proposal the person rejected.
+//! - a tension of a version whose proposal the person rejected;
+//! - a tension that refuses no open version's landing (a cross-view tension, or one of canon
+//!   blocks only).
 //!
 //! A version that is not ready is still searched: the person's dismissal may be what makes it
 //! ready.
 use super::item::{Fact, Item, ItemKind};
-use super::queue::{answered, item, later, open_tensions, option};
+use super::queue::{answered, item, later, option};
 use crate::ReadState;
 use crate::error::RdyError;
 use crate::gate::ProposalRef;
 use crate::session::{now_ms, rfc3339};
-use crate::tensions::{Tension, TensionSeverity, tension_label};
+use crate::tensions::{Tension, tension_label};
 use rdy_model::{AnswerAct, BlockId, Proposal};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -122,7 +132,7 @@ fn advice_item(
     Ok(Some((it, blocks.into_iter().collect())))
 }
 
-/// One blocking tension and the versions it involves, in ref order.
+/// One blocking tension and the versions whose landing it refuses, in ref order.
 struct Blocking {
     tension: Arc<Tension>,
     versions: Vec<String>,
@@ -130,8 +140,8 @@ struct Blocking {
     raised: Proposal,
 }
 
-/// The `resolve` item of each open blocking tension of an open proposal's latest version, in
-/// tension-id order, with the tension's blocks.
+/// The `resolve` item of each tension that refuses the landing of an open proposal's latest
+/// version ([`ReadState::landing_blockers`]), in tension-id order, with the tension's blocks.
 fn blocking_items(
     st: &ReadState,
     open: &[(ProposalRef, Proposal)],
@@ -143,10 +153,7 @@ fn blocking_items(
         if answered(st, &r, AnswerAct::RejectProposal)? {
             continue;
         }
-        for t in open_tensions(st, p)? {
-            if t.severity != TensionSeverity::Blocking {
-                continue;
-            }
+        for t in st.landing_blockers(&p.view, &p.changes)? {
             found
                 .entry(t.id)
                 .or_insert_with(|| Blocking {

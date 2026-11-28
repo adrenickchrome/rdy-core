@@ -12,7 +12,7 @@ use rdy_qa::fixtures::{land, version_of, write, writer};
 use rdy_qa::intake::*;
 use rdy_qa::tensions::{ag, created, open, put, upd};
 use rdy_render::render_site;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::path::Path;
 
 /// The queue of `r` for [`PERSON`] in chat session `session`, every card whole.
@@ -324,8 +324,9 @@ fn di6_advised_tensions_are_one_item_per_version() {
     assert_eq!(group.last().unwrap().r#ref, format!("advice:{}", v2.r#ref));
 }
 
-/// `batch_project` with a decision that depends on claim A and another view that edits A: an
-/// pair of open blocking tensions (a premise shift each way) that involve the batch. Their
+/// `batch_project` with a decision that depends on claims A and B, which another view's
+/// landing then edits: the batch's landing would put two stale premises into canon, a pair of
+/// open blocking tensions (a premise shift on A and one on B) that refuse the batch. Their
 /// labels, in id order.
 fn blocking_on_the_batch() -> (tempfile::TempDir, Rdy, Batch, Vec<String>) {
     let (dir, mut r, b) = batch_project();
@@ -333,11 +334,13 @@ fn blocking_on_the_batch() -> (tempfile::TempDir, Rdy, Batch, Vec<String>) {
         &mut r,
         BATCH_VIEW,
         DecisionInput {
-            depends_on: vec![b.spec.a.to_string()],
+            depends_on: vec![b.spec.a.to_string(), b.spec.b.to_string()],
             ..decision(&b.spec, "Guests rely on A", "Guests rely on A")
         },
     );
     put(&mut r, "other", upd(&b.spec.a, "A as other has it."));
+    put(&mut r, "other", upd(&b.spec.b, "B as other has it."));
+    land(&mut r, "other").unwrap();
     let (r, report) = propose_reported(dir.path(), r, BATCH_VIEW, BATCH_TITLE, Some(BATCH_SUMMARY));
     let b = Batch {
         r#ref: report["ref"].as_str().unwrap().to_string(),
@@ -350,7 +353,15 @@ fn blocking_on_the_batch() -> (tempfile::TempDir, Rdy, Batch, Vec<String>) {
         .map(|t| rdy_engine::tensions::tension_label(&t.id))
         .collect();
     labels.sort();
-    assert_eq!(labels.len(), 2, "one premise shift each way");
+    assert_eq!(labels.len(), 2, "one premise shift on A and one on B");
+    let refusing: Vec<&str> = b.report["tensions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|t| t["refuses"] == json!(true))
+        .map(|t| t["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(refusing, labels, "both refuse the batch's landing");
     (dir, r, b, labels)
 }
 
@@ -358,7 +369,16 @@ fn blocking_on_the_batch() -> (tempfile::TempDir, Rdy, Batch, Vec<String>) {
 fn di6_a_blocking_tension_on_a_proposal_is_a_resolve_item() {
     let (_d, mut r, b, labels) = blocking_on_the_batch();
     let q = queue(&r, None);
-    assert!(q.not_ready.is_empty(), "{:#?}", q.not_ready);
+    // the tensions refuse the batch's landing: it waits as not ready, and they are its items
+    assert_eq!(
+        q.not_ready
+            .iter()
+            .map(|n| n.r#ref.as_str())
+            .collect::<Vec<_>>(),
+        vec![b.r#ref.as_str()],
+        "{:#?}",
+        q.not_ready
+    );
     let label = labels[0].clone();
     let i = find(&q, &label).unwrap_or_else(|| panic!("{label} in {:?}", refs(&q)));
     assert_eq!(
@@ -398,6 +418,63 @@ fn di6_a_blocking_tension_that_no_open_proposal_holds_is_no_item() {
     // a premise shift whose decision no open proposal carries
     let (_d, r, _b) = batch_project();
     let q = queue(&r, None);
+    assert!(q.items.iter().all(|i| !i.blocking), "{:?}", refs(&q));
+}
+
+/// `batch_project` with a decision that depends on claim A and another view, not proposed, that
+/// edits A: a pair of open blocking tensions (a premise shift each way) that involve the batch,
+/// though its landing would put neither into canon (the batch stays ready). Their labels, in
+/// id order.
+fn cross_view_on_the_batch() -> (tempfile::TempDir, Rdy, Batch, Vec<String>) {
+    let (dir, mut r, b) = batch_project();
+    decide_in(
+        &mut r,
+        BATCH_VIEW,
+        DecisionInput {
+            depends_on: vec![b.spec.a.to_string()],
+            ..decision(&b.spec, "Guests rely on A", "Guests rely on A")
+        },
+    );
+    put(&mut r, "other", upd(&b.spec.a, "A as other has it."));
+    let (r, report) = propose_reported(dir.path(), r, BATCH_VIEW, BATCH_TITLE, Some(BATCH_SUMMARY));
+    let b = Batch {
+        r#ref: report["ref"].as_str().unwrap().to_string(),
+        report,
+        ..b
+    };
+    let mut labels: Vec<String> = open(&r)
+        .iter()
+        .filter(|t| t.severity == rdy_engine::tensions::TensionSeverity::Blocking)
+        .map(|t| rdy_engine::tensions::tension_label(&t.id))
+        .collect();
+    labels.sort();
+    assert_eq!(labels.len(), 2, "one premise shift each way");
+    (dir, r, b, labels)
+}
+
+/// r6112 (D-067FH): a cross-view tension blocks, and the batch's author sees it, but the
+/// batch's landing would not put it into canon: no proposed landing holds both sides, so it is
+/// no item, and the batch stays ready.
+#[test]
+fn r6112_a_cross_view_blocking_tension_that_no_landing_holds_is_no_item() {
+    let (_d, r, b, labels) = cross_view_on_the_batch();
+    // the author's report lists them, blocking, refusing nothing
+    let listed: Vec<&Value> = b.report["tensions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|t| labels.iter().any(|l| t["id"] == json!(l)))
+        .collect();
+    assert_eq!(listed.len(), labels.len(), "{:#}", b.report);
+    assert!(
+        listed
+            .iter()
+            .all(|t| t["severity"] == "blocking" && t["refuses"] == json!(false)),
+        "{listed:#?}"
+    );
+    let q = queue(&r, None);
+    assert!(q.not_ready.is_empty(), "{:#?}", q.not_ready);
+    assert!(find(&q, &b.r#ref).is_some(), "{:?}", refs(&q));
     assert!(q.items.iter().all(|i| !i.blocking), "{:?}", refs(&q));
 }
 
@@ -609,7 +686,7 @@ fn render(r: &Rdy, scope: &Scope) -> Vec<(String, String)> {
 fn di6_nothing_from_the_queue_reaches_the_site() {
     // guard (D-X61DT): the site has no item ref, card line or option label, and the open
     // questions page does not move when a person answers
-    let (dir, r, b, labels) = blocking_on_the_batch();
+    let (dir, r, b, labels) = cross_view_on_the_batch();
     let label = labels[0].clone();
     let (r, _q, item) = add_question(dir.path(), r, &b.spec, refund_question());
     let q = queue(&r, None);
