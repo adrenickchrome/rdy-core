@@ -2004,6 +2004,10 @@ const PIN_REFRESH_BOUNDS: PinRefreshBounds = PinRefreshBounds {
     pins: PIN_REFRESH_PINS,
 };
 
+/// One source decision's final block and its moved pins: each target with its final content
+/// hash.
+type PinMove = (Block, BTreeMap<BlockId, Hash>);
+
 /// D-XF2HP, O11: the pins the version's changes `candidate` (the ones at `applied`, in applied
 /// order) wrote and must move, by source decision in id order: for each, its final block in
 /// `next` (canon with the candidate) and each moved target, in id order, with the target's final
@@ -2029,7 +2033,7 @@ fn written_pin_moves(
     own: &dyn Fn(&BlockId) -> bool,
     tracking: &rdy_model::Tracking,
     bounds: PinRefreshBounds,
-) -> Result<Vec<(Block, BTreeMap<BlockId, Hash>)>, RdyError> {
+) -> Result<Vec<PinMove>, RdyError> {
     use rdy_model::engine_fields::reaffirmed_causes;
     let mut written: BTreeMap<BlockId, BTreeSet<BlockId>> = BTreeMap::new();
     let mut writes: BTreeSet<&BlockId> = BTreeSet::new();
@@ -2630,6 +2634,7 @@ impl Rdy {
     /// the changes that wrote each source: a written key change, or one of `ids`, the changes
     /// proposed (as `rekey_change`), else `E_DEPS_MISSING`. Bounded to one record and
     /// [`PIN_REFRESH_BOUNDS`] ([`pin_refresh_limit`]). Writes nothing.
+    #[allow(clippy::too_many_arguments)]
     fn pin_refresh(
         &self,
         st: &ReadState,

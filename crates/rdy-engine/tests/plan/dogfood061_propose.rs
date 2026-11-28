@@ -371,7 +371,9 @@ fn link_and_deliver(r: &mut Rdy, doc: &BlockId, b: &Block) {
             selection: selection_identity(sel.iter()).unwrap(),
         },
     };
-    r.store_mut().put_foreign(&entry, &[b.clone()]).unwrap();
+    r.store_mut()
+        .put_foreign(&entry, std::slice::from_ref(b))
+        .unwrap();
     r.publish_after_foreign_for_tests().unwrap();
 }
 
