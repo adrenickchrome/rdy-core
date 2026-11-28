@@ -1,6 +1,6 @@
 **Your intent, ready for anyone who needs it.** rdy stores what you intend and decided, and gives it to whoever needs it in a form they can use: a docs site for people, briefings and instructions for agents. Before an agent writes, rdy shows it what governs the change and what depends on it. After the write, rdy shows what the change affected. Nothing joins the accepted design until a person approves it.
 
-In this release, a clone by URL opens for work at the canon tip and fetches the older history after it, when the hub sends the canon state. rdy stores a repeated run of payload bytes once on disk, and stores a new version of a change plan as the answers that changed. Push and the first pull do less work. Search can rank hits by relevance, or find the blocks most like a block or a text, and a small briefing lists similar blocks as advice. Many refusals now name the next step. rdy 0.58.0 and rdy 0.59.0 were not published, so this release holds their changes. From 0.58.0, you can port landed changes from another project into a view, a land checks every pin, and the Linux archive runs on any x86-64 CPU. The first time rdy 0.60.0 opens a 0.57.0 project, even to read it, it upgrades the project after a backup. From then on, the project needs rdy 0.60.0. This release keeps the compatibility promise of Release 1. See "About Release 1" below.
+In this release, a change plan asks about each neighbor once, with all of its causes, and a review card keeps its hash until its proposal changes. A proposal refreshes the pins that its own decisions wrote. The review queue holds only what blocks a landing. A read can return the stored content that a pin names. Decisions join the similar-block advice, and a Markdown export counts the supporting blocks that it leaves out. The first change plan that rdy 0.61.0 writes in a project turns on the store feature `neighbor_plan`. From then on, the project needs rdy 0.61.0, and you can push it to a hub only when the hub supports that feature. This release keeps the compatibility promise of Release 1. See "About Release 1" below.
 
 ## What you get
 
@@ -27,26 +27,26 @@ To install from the archive instead:
 **macOS (Apple silicon):**
 
 ```sh
-curl -LO https://github.com/adrenickchrome/rdy-core/releases/download/v0.60.0/rdy-0.60.0-aarch64-apple-darwin.tar.gz
-tar -xzf rdy-0.60.0-aarch64-apple-darwin.tar.gz
-mkdir -p ~/.local/bin && mv rdy-0.60.0-aarch64-apple-darwin/rdy ~/.local/bin/
+curl -LO https://github.com/adrenickchrome/rdy-core/releases/download/v0.61.0/rdy-0.61.0-aarch64-apple-darwin.tar.gz
+tar -xzf rdy-0.61.0-aarch64-apple-darwin.tar.gz
+mkdir -p ~/.local/bin && mv rdy-0.61.0-aarch64-apple-darwin/rdy ~/.local/bin/
 ```
 
 **Linux (x86_64):**
 
 ```sh
-curl -LO https://github.com/adrenickchrome/rdy-core/releases/download/v0.60.0/rdy-0.60.0-x86_64-unknown-linux-gnu.tar.gz
-tar -xzf rdy-0.60.0-x86_64-unknown-linux-gnu.tar.gz
-mkdir -p ~/.local/bin && mv rdy-0.60.0-x86_64-unknown-linux-gnu/rdy ~/.local/bin/
+curl -LO https://github.com/adrenickchrome/rdy-core/releases/download/v0.61.0/rdy-0.61.0-x86_64-unknown-linux-gnu.tar.gz
+tar -xzf rdy-0.61.0-x86_64-unknown-linux-gnu.tar.gz
+mkdir -p ~/.local/bin && mv rdy-0.61.0-x86_64-unknown-linux-gnu/rdy ~/.local/bin/
 ```
 
 **Windows (x86_64), in PowerShell:**
 
 ```powershell
-Invoke-WebRequest -OutFile rdy-0.60.0-x86_64-pc-windows-msvc.tar.gz https://github.com/adrenickchrome/rdy-core/releases/download/v0.60.0/rdy-0.60.0-x86_64-pc-windows-msvc.tar.gz
-tar.exe -xzf rdy-0.60.0-x86_64-pc-windows-msvc.tar.gz
+Invoke-WebRequest -OutFile rdy-0.61.0-x86_64-pc-windows-msvc.tar.gz https://github.com/adrenickchrome/rdy-core/releases/download/v0.61.0/rdy-0.61.0-x86_64-pc-windows-msvc.tar.gz
+tar.exe -xzf rdy-0.61.0-x86_64-pc-windows-msvc.tar.gz
 New-Item -ItemType Directory -Force "$HOME\.local\bin" | Out-Null
-Move-Item -Force rdy-0.60.0-x86_64-pc-windows-msvc\rdy.exe "$HOME\.local\bin\"
+Move-Item -Force rdy-0.61.0-x86_64-pc-windows-msvc\rdy.exe "$HOME\.local\bin\"
 ```
 
 On macOS and Linux, if `~/.local/bin` is not on your PATH, add `export PATH="$HOME/.local/bin:$PATH"` to your shell profile. On Windows, add `$HOME\.local\bin` to your PATH. Then check:
@@ -55,7 +55,7 @@ On macOS and Linux, if `~/.local/bin` is not on your PATH, add `export PATH="$HO
 rdy --version
 ```
 
-It prints `rdy 0.60.0`.
+It prints `rdy 0.61.0`.
 
 On macOS, if you downloaded the archive in a browser instead of with curl, macOS may block the binary. Run `xattr -d com.apple.quarantine ~/.local/bin/rdy` once.
 
@@ -75,7 +75,7 @@ Each installer checks the release signature and the archive's SHA-256 before it 
 
 ## Release key
 
-This release is signed by rdy's machine release key, the same key that signed 0.46.0, 0.47.0, 0.48.0, 0.49.0, 0.50.0, 0.51.0, 0.52.0, 0.53.0, 0.54.0, 0.55.0, 0.56.0 and 0.57.0. To check the signature of your download, follow "Verify the download" in the README. The allowed-signers line for v0.60.0:
+This release is signed by rdy's machine release key, the same key that signed 0.46.0, 0.47.0, 0.48.0, 0.49.0, 0.50.0, 0.51.0, 0.52.0, 0.53.0, 0.54.0, 0.55.0, 0.56.0, 0.57.0 and 0.60.0. To check the signature of your download, follow "Verify the download" in the README. The allowed-signers line for v0.61.0:
 
 ```text
 rdy-release namespaces="rdy-release-v1" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIUyk+U70yjuD/Ixg86ti9BBo0Kc/NL0ps3KAOAIVC/8
@@ -83,7 +83,7 @@ rdy-release namespaces="rdy-release-v1" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIUy
 
 Fingerprint: `SHA256:Tj8hfra0U07asaeSZkt1b5e1HGJ+w8vMzLrn+G6/+/M`.
 
-Compare this line and fingerprint with the ones in the README at v0.60.0. Use the key only when both match.
+Compare this line and fingerprint with the ones in the README at v0.61.0. Use the key only when both match.
 
 ## Try it: your first project
 
@@ -159,80 +159,47 @@ Compare this line and fingerprint with the ones in the README at v0.60.0. Use th
 
    The site keeps running after `rdy site` exits. To stop it, close your agent's session first: quit the agent, or end the `rdy mcp` process that your client started. `rdy mcp` ends when its standard input closes. Then run `rdy serve --stop` in the project folder. An `rdy mcp` that is still open logs `E_DAEMON_GONE`. `rdy serve --stop` prints `stopped`, or `no daemon running` when none was running. Your meta project has its own daemon, which starts at the agent's first `rdy_instructions` call. Stop it with `rdy serve --stop --project <path>`. Use the path that `rdy setup` printed when it created the project. By default, the path is `.rdy/meta` in your home folder, such as `~/.rdy/meta`.
 
-## What changed since 0.57.0
+## What changed since 0.60.0
 
 ### New features
 
-- **A clone by URL is ready at the canon tip.** When the hub sends the canon state (sync stream format 5), `rdy clone <url>` and `rdy_clone` take the state of canon's tip first, and you can work at once. The CLI prints `ready: work in <dir> now; history arriving: <n> of <m> records`. Then the older history arrives, and rdy checks it as it comes. The CLI fetches it in the foreground and serves your other commands and MCP sessions while it does. `rdy_clone` gives the fetch to the project's daemon. A stop pauses the fetch, and the next `rdy pull` that names no view, or a daemon start, resumes it. From a hub that does not send the canon state, a clone takes the full history first, with the note `this hub sends history only; the clone waits for all of it`.
-- **While the history arrives.** A call that needs the older history refuses with `E_HISTORY_PENDING`, "the project's history is still arriving (<n> of <m> records)". The fix is "wait for the clone to finish, or run rdy pull to resume it". These calls refuse: `rdy push`, a pull that names views, `rdy push --restore` and its preview, `rdy publish` to a hub site, `rdy dump`, a local clone or fork of the project, a read of a version or landing before the history that the project holds, and a create with an explicit id that the view does not hold, unless the project holds a deletion of that id. Reads that leave out the older history give the warning `W_HISTORY_PENDING`: `rdy status`, `rdy_context`, `rdy_brief`, `rdy_read` in compact form, export, tensions and the log. While the history is incomplete, `rdy_log` replies `{items, warnings}`, and its last row is the oldest landing that the project holds. `rdy fsck` prints `history: partial (<n> of <m>)`, and its JSON gives `history` with `complete`, `held` and `total`. `rdy status --json` gives the same with `frontier`.
-- **Smaller stores on disk.** rdy stores an exact repeated run of payload bytes once on disk, and gives the space of each copy back to the file system. Records, hashes, dumps and the bytes that sync sends do not change. A pass runs after a write when at least 64 MiB of the log has been written since the last pass. A load, a clone or a take maps nothing, so a cloned or loaded store keeps its repeated bytes until `rdy compact`. `rdy compact` and `rdy_compact` report `deduplicated_bytes`, and `rdy fsck` prints `deduplicated bytes:`. Space comes back only where the file system can punch holes. Otherwise compact notes "hole punching is not supported for <n> mapped spans; they keep their disk space".
-- **Smaller change plans.** A new version of a change plan stores only the answers that changed since the version before it, when that is smaller. After 128 such versions in a row, rdy stores a whole version again.
-- **Rank search hits.** `rdy_search` with `sort: "relevance"` orders the hits inside each tier by their score against the query, and adds `score` to each hit. `sort: "reading"` names the default order. On the CLI: `rdy search --sort relevance`. The MCP server's instructions say to use it for ranked text search. A relevance search scores every hit against the whole query. When it keeps more than 50,000 hits, or their scratch passes 64 MiB, it refuses with `E_LIMIT`, "vector search exceeds its work limit", and does not rank part of them.
-- **Find blocks like a block or a text.** `rdy_search` with `like` (a block id) or `like_text` (a text of at most 16,384 bytes) ranks the blocks most like it, from a score of 0.10, highest first. Each hit gives `score`, and up to five shared `words` and `links`. Give exactly one of `query`, `like` and `like_text`. The ranked modes read canon or a view, not a past landing or a proposal version. On the CLI: `rdy search --like <ID>` and `rdy search --like-text <TEXT>`.
-- **Similar blocks as advice.** A briefing that covers at most 20 content blocks lists `vector_neighbors`: for each covered block, up to 2 other live content blocks whose words or links are close to its own, with each block shown once. A wider briefing lists none, and `vector_neighbors_skipped` counts its covered content blocks. A write or an import that creates content blocks lists up to 3 rows for each of the first 10 of them. These rows are advice. They give no consequence, plan item or suspect, and they change no briefing token. A word of digits only, such as `2026`, never starts a match, but it still counts in a score.
-- **Port changes from another project.** `rdy view replay <view> --from <project-or-dump> [--brief <token>] <change-or-landing>...` writes one new change into your open view for each change you name, or for each change of a landing you name. The source is another project on this machine, or a dump of one, and rdy opens it read-only. The changes must have landed there. The port is one act, and one undo removes it. Without `--from`, `rdy view replay` works as before.
-- **What a port copies.** Each new change keeps the ops, the message and the justification of its source change, and the blobs they need. It drops `intent` and `alternative`. Local pins and block links come as data, with no pin closure. An update whose base your project lacks becomes a create of its result, so it conflicts with a block that the project holds or deleted. A delete that your project already satisfies is dropped, and so is a delete whose base your project lacks, of a block that your project lacks too. A conflict stays in the view, as in any view. The limits of replay apply: 1,000 changes, 10,000 ops and 16,777,216 encoded bytes.
-- **Where a change came from.** Each ported change records its source in `ported_from`: the source project's repo id and the hash of the source change. `rdy view show` prints `ported from <repo_id> <change>` for it, with no `[wc]`. JSON view reads give `ported_from` on each ported change, and landing facts give `ported_changes`, in landing order.
-- **A port needs a briefing.** A port that touches a block of your project needs a briefing of the target blocks, also in a draft view. When you leave out `--brief`, your CLI session briefs the target itself. An agent session passes the token from `rdy brief`, or the port gives `E_BRIEF_REQUIRED` and writes nothing. A port that touches no block of your project needs no token.
-- **`rdy_view`** replay takes `from_file`, a dump of the source project on the server's machine, and `brief`, the target briefing token. `rdy_dump` makes the dump. `from` stays the input of a fork.
-- **New refusals.**
-    - A change that has not landed in the source gives `E_BAD_INPUT`, "change <hash> has not landed in <project>": land it there first, or replay it inside that project.
-    - `from` and `from_file` together give `E_BAD_INPUT`, "replay takes only one source". `brief` with no source gives `E_BAD_INPUT`, "replay without a source does not take brief".
-    - A delete whose base your project lacks, of a block that your project holds, gives `E_BAD_INPUT`, "the target line lacks the base of a ported delete". So does a port that would make two blocks each other's ancestors.
-    - A port whose block needs a parent that your project lacks, or holds in conflict, gives `E_DEPS_MISSING`, "the port needs parent <id> present and clean in the target": carry the change that creates the parent first, or resolve its conflict.
-    - A source blob that was removed gives `E_REDACTED_STATE`, "a source blob of the ported change was removed".
-    - A foreign pin that your project holds no delivery for gives `E_FOREIGN_VERSION`.
-- **A new store feature.** The first ported change in a project turns on the store feature `ported_change`. From then on, an rdy before 0.58.0 refuses the project with `E_STORE_FORMAT`, "store feature ported_change needs rdy 0.58.0". A removal of the ported change keeps the feature on. A dump of the project records it, and an older rdy refuses to load that dump by the same rule.
-- **For hub integrators (rdy-adapter):**
-    - `Snapshot::port_bundle(landings)` on a hub holder gives a `PortBundle`, form `rdy-port-bundle-1`, of 1 to 1,000 landings of the source hub canon, with at most 1,000 changes and 64 MiB. It holds no epoch, removal set or expiry: the hub makes it again for each attempt and keeps none.
-    - `StoreHandle::port_into_view(bundle, view, author)` writes a new pushed view on hub canon's tip, with one new change for each source change, under the run `hub-carry` and the person's actor. Canon, tags and held refs do not move, and the carry makes no landing and no request. A person pulls the view, lands it and pushes it, and that push opens the landing request. If the view exists, the call returns `PortOutcome::Behind { head }` and writes nothing.
-    - A carry copies foreign links and pins as written and checks no delivery for them. The delivery check runs when a person lands the view.
-    - A carry's refusals are `E_BAD_INPUT`, `E_DEPS_MISSING`, `E_REDACTED_STATE` and `E_BRIEF_REQUIRED`. It checks in a fixed order, and the first fault wins: length, family, same store, author, target hub canon, view head, target removals, ops, briefing.
-    - `Snapshot::compare_size(from, to, limit)` counts the rows of a compare up to `limit`, builds no entry, and refuses what `compare` refuses.
-    - `Snapshot::prepare_canon_state(root)` reads the state of the canon tip once, as stream format 5, and gives a `PreparedCanonState`. A root that the snapshot does not hold gives `E_UNRESOLVED_REF`.
-    - `Snapshot::prepare_pull` and `prepare_pull_with_base` prepare a first or an incremental pull with one walk. `prepare_pull_reply` and `prepare_pull_reply_with_base` give a `PullReply`, with `page(after, limit)` and `write_keys_encoded(keys, accept_zstd)`. Another purpose gives `E_STREAM_PURPOSE`, and a key outside the selection gives `E_UNRESOLVED_REF`.
-    - `Snapshot::check_quarantine_checked`, with `CheckedBatchFile` and `check_batch_file`, reuses core's check of each put. A file that changes during the take gives `E_BAD_RECORD`, "input changed during take".
-    - The client asks for get replies with `Accept-Encoding: zstd`, and reads a reply with no coding or with one zstd stream. It asks for the canon state only when the hub lists stream format 5. When a get refusal `E_HUB_VALIDATION` holds `args.get_batch_bytes`, the client splits the get's keys in two and asks again.
+- **Answer a neighbor once.** A change plan now gives one neighbor confirm item for each subject, and the item lists every cause in `causes`. `cause` stays, as the first cause. Every other item has a `causes` list of one. `rdy_plan`, `rdy_propose` and `rdy plan` show it, and `rdy plan` prints `(causes: <a>, <b>)` when an item has more than one cause. One answer covers all the causes. A new cause, or a change to any cause, makes the whole answer lapse. Counts and pages count these items.
+- **Confirm a neighbor update.** An open `update` item with edge `neighbor` takes `confirm` or `defer`. A confirm needs a reason of 1 to 2,000 characters, and it opens no deferral card. A group answer `{group: {edge: neighbor}, act: confirm}` matches the neighbor confirm and update items. With `repin: true`, rdy repins only the confirm items.
+- **Read the content that a pin names.** `rdy_read` and `rdy show` take `<block id>@<content hash>`, with 12 to 64 hex digits, and return the stored version of the block with that content hash, also when canon no longer holds it. A tag of the same name wins. The result gives `content_hash` and `pinned: true`, and the block alone, with no children or graph facts. `rdy show` ends with `pinned content: <hash>`. A content-hash read takes no scope, and needs the whole history of the project.
+- **Decisions in the similar-block advice.** A decision is now a source of `vector_neighbors`, scored on its statement and body. Its rows leave out every block that has a link to or from the decision, and every block that it reaches. A briefing lists up to 2 rows for each decision, and counts decisions with the content blocks in its limit of 20. `rdy_write`, `rdy_decide` and `rdy_supersede` list up to 5 rows for each created decision, from the first 10 created blocks. These rows are advice, as before.
+- **See an answer that has not landed.** In `rdy_pending` and `rdy pending`, a question that you answered in an open view gives `answered: {view, decision}`, while that view holds the new decision. `rdy pending` prints "You answered this in view <view>: <decision>. It lands with that view's next proposal." The question stays open until its decision lands. Another answer records a second decision.
+- **What an export leaves out.** A Markdown export gives `supporting_omitted`, with the number of `decisions` and of `other` supporting blocks in the selected state that it does not export. All four layouts give it. When a count is not 0, the CLI prints `not exported: <d> decisions, <o> other supporting blocks; rdy dump keeps them`.
+- **Print a profile from any scope.** An export through a publication profile now reads a view or a proposal version too, as well as canon, a tag or a landing. A publish to a site keeps the old rule.
 
 ### Changes
 
-- **Many refusals name the next step.** The codes and the cases that raise them do not change. The fix texts now say what to do. Some examples:
-    - A plan answer with an act that the item does not take names the acts it takes, such as "confirm items take: confirm or defer". `E_PLAN_ITEM` now says to read the plan again after each write, check `counts.open` and read every page, and gives the number of open items.
-    - A wrong card option lists the options of that card with their labels: "this <kind> card takes: <id> (<label>), .... Copy an option id from the current card; put the person's exact words in evidence."
-    - `E_EXCEPTION_OPEN` lists the exception cards to answer first, in order. `E_DEFERRAL_OPEN` names the deferral card. `E_CONFLICT_UNRESOLVED` says how to resolve each kind of block.
-    - A delete of a parent lists its children. A block that only an open view holds names that view. A frozen decision lists the ways to change it.
-    - A call with no MCP session says "state rdy/actor and rdy/run in _meta, or call rdy_session with your actor, run and role, then resend the call".
-    - A list in a fix text holds at most 32 entries, each of at most 256 characters, and says when it holds only part of the list.
-- **Tool descriptions with examples.** `rdy_brief` says that the token is in `base.token`, or in `briefing.base.token` in an `E_BRIEF_REQUIRED` or `E_BRIEF_STALE` refusal. `rdy_answer` lists the options of each kind of card. `rdy_plan` lists the acts that each kind of item takes. `rdy_view` gives the parameters of each op. `rdy_decide`, `rdy_supersede`, `rdy_propose`, `rdy_accept`, `rdy_links`, `rdy_resolve`, `rdy_tag` and `rdy_write` give an example call, and `rdy_read` gives its limits. The key rule in `rdy_schema` gives the length and the characters that a key can hold.
-- **Search texts.** A `sort` that is not valid gives "sort takes coverage, relevance or reading, not <value>". A `rdy_brief` page cursor from an earlier rdy is refused with "page is not a cursor from rdy_brief's next".
-- **Faster push and first pull.** A push prepares the next upload batch while the current one uploads, and checks the canon inputs while it walks canon. A pull and a clone walk the history once for each operation, decode each record once, and ask the hub for zstd get replies. A clone runs its last check on the store that took canon. When a hub is busy after a lost reply, rdy waits and asks for the outcome again, for at most 120 seconds, and never sends the write again. New refusals: `E_IO`, "the upload preparation could not start" or "the canon input check could not start", with the fix "retry the push", and `E_INTERNAL`, "the upload preparation failed" or "the canon input check failed". On a test project of 57,618 records, over the local loopback, a first push took 7.1 s, where it took 15.4 s before this release. A clone of the whole history took 13.3 s, where it took 57.2 s, and a clone by URL was ready for work after 2.6 s. A push of a small change took 2.3 s (3.4 s before), and a pull of 10 new landings took 3.0 s (5.5 s before).
-- **Sync stream format 5.** rdy reads sync stream formats 2, 3, 4 and 5. Format 5 holds the state of the canon tip, and rdy asks for it only when the hub lists it.
-- **The schema texts for ports.** The `rdy_schema` edit-loop text says that a port needs a briefing of the target blocks, also on drafts. The view schema lists `from_file` and `brief` for replay.
-- **Breaking for older rdy: rdy 0.60.0 adds the store feature `dedup_spans` (class incompatible, minimum rdy 0.59.0); store format 19 and dump format 4 stay.** Every store rdy 0.60.0 creates uses `dedup_spans` from the start. The first time rdy 0.60.0 opens a store made by rdy 0.57.0, even to read it, it upgrades the store to use `dedup_spans`, after a backup beside the store, and maps the repeated byte runs already in it. From then on rdy 0.57.0 refuses that store, and a dump of it, with `E_STORE_FORMAT` and names rdy 0.59.0. The way back is a dump made with rdy 0.57.0 before the first rdy 0.60.0 open. rdy 0.60.0 loads every earlier dump.
-- **Breaking for older rdy: rdy 0.60.0 adds the store feature `partial_history` (class incompatible, minimum rdy 0.59.0); store format 19 and dump format 4 stay.** A store starts to use `partial_history` only when its project first takes a canon state in a URL clone, before its history arrives, and only a store or dump that uses it needs rdy 0.59.0: rdy 0.57.0 refuses one with `E_STORE_FORMAT` and names rdy 0.59.0. rdy 0.60.0 opens a store made by rdy 0.57.0 as it is, and loads every earlier dump.
-- **Breaking for older rdy: rdy 0.60.0 adds the store feature `plan_delta` (class incompatible, minimum rdy 0.59.0); store format 19 and dump format 4 stay.** A store starts to use `plan_delta` only when its project first writes a plan with this rdy (every plan version it writes uses it), and only a store or dump that uses it needs rdy 0.59.0: rdy 0.57.0 refuses one with `E_STORE_FORMAT` and names rdy 0.59.0. rdy 0.60.0 opens a store made by rdy 0.57.0 as it is, and loads every earlier dump.
-- **Breaking for older rdy: rdy 0.60.0 adds the store feature `ported_change` (class incompatible, minimum rdy 0.58.0); store format 19 and dump format 4 stay.** A store starts to use `ported_change` only when its project first stores a ported change or a removed port's residue, and only a store or dump that uses it needs rdy 0.58.0: rdy 0.57.0 refuses one with `E_STORE_FORMAT` and names rdy 0.58.0. rdy 0.60.0 opens a store made by rdy 0.57.0 as it is, and loads every earlier dump.
-- **Moving to 0.60.0.** You need no step of your own. The first time rdy 0.60.0 opens a store from rdy 0.57.0, it upgrades the store, and it loads every earlier dump. Store format 19 and dump format 4 stay. You can also dump the project with rdy 0.57.0 and load the dump with rdy 0.60.0. The `partial_history`, `plan_delta` and `ported_change` lines below say that rdy 0.60.0 opens a store made by rdy 0.57.0 as it is. That is true for those features. The `dedup_spans` upgrade above still runs on every store from rdy 0.57.0. rdy 0.58.0 and rdy 0.59.0 were not published. Where a refusal names rdy 0.58.0 or rdy 0.59.0, use rdy 0.60.0.
-- **A hub must support this release.** Before you push or publish a project with rdy 0.60.0, make sure that your hub supports the store features `dedup_spans`, `plan_delta` and `partial_history`.
+- **Review cards keep their hash.** An approve card's Base fact is now `canon at <base>`, and its Exceptions fact lists the exception cards by ref. Both come from the proposal version, so a landing or a deferral answer that does not touch the version no longer changes the card's `card_hash`. Approve items in `rdy_pending` give `base_status` (`current` or `moved`), outside the card and its hash, and `exceptions`, the sorted refs of the batch's exception cards. `rdy pending` prints `canon is <status> since proposal` after each approve card.
+- **The first answer after the upgrade.** A card that an earlier rdy showed holds the old fact texts, so its `card_hash` changes once. An approval of a card shown before the upgrade is refused once with `E_PROPOSAL_MOVED`, with the new card in `corrected`. Show the new card, and send the same answer again with its `card_hash`.
+- **`all_recommended` checks every ref first.** Before it answers anything, it checks each listed ref. A ref with no recommended option gives `E_BAD_INPUT`, "<ref> has no recommended option", with the fix "answer it on its own". When there are more, the message names each of them. It takes at most 1,000 refs and 1,048,576 bytes of refs.
+- **The queue holds only landing blockers.** A `resolve` item now comes only for a tension that would refuse the landing of the latest version of an open proposal, by the same test that the land uses. A tension that blocks only against another view's change gives no item. It still blocks, and `rdy_tensions`, the propose result and `on_change` still show it.
+- **A body that repeats its statement.** A decision whose first paragraph is its statement, or starts with it, gives `W_CARD_WORDS`, "<id>'s body starts with its statement", with the fix "start the body after the statement, for example at Reason:". The warning never refuses a write.
+- **Tool descriptions.** `rdy_decide` and `rdy_supersede` say what `one_way` means, and that the content that applies a decision belongs in the same proposal. `rdy_plan` and `rdy_propose` give the acts of a neighbor update and what `repin` does. `rdy_pending`, `rdy_answer`, `rdy_read` and `rdy_export` describe the new fields and forms.
+- **Breaking for older rdy: rdy 0.61.0 adds the store feature `neighbor_plan` (class incompatible, minimum rdy 0.61.0); store format 19 and dump format 4 stay.** A store starts to use `neighbor_plan` only when its project first writes a plan with this rdy (every plan version it writes uses it), and only a store or dump that uses it needs rdy 0.61.0: rdy 0.60.0 refuses one with `E_STORE_FORMAT` and names rdy 0.61.0. rdy 0.61.0 opens a store made by rdy 0.60.0 as it is, and loads every earlier dump.
+- **Moving to 0.61.0.** You need no step of your own. rdy 0.61.0 opens a 0.60.0 project as it is, and loads every earlier dump. Store format 19 and dump format 4 stay. The first change plan that rdy 0.61.0 writes, at the first proposal, turns on `neighbor_plan`, and from then on rdy 0.60.0 refuses the project. To keep a way back, dump the project with rdy 0.60.0 before you propose with rdy 0.61.0.
+- **A hub must support this release.** You cannot push a project that uses `neighbor_plan` to rdyhub until the hub supports that store feature.
 
 ### Fixes
 
-- **A land checks every pin.** Before, a land of a pulled view could land a pin to a foreign version that the project held no delivery for. A land now checks the pins of every change that it writes, and refuses such a pin with `E_FOREIGN_VERSION`. The land works once the delivery is in the project.
-- **Linux on older CPUs.** The rdy 0.56.0 and 0.57.0 Linux archives needed an x86-64-v3 CPU, with AVX2, BMI2 and MOVBE (about 2013 and later). On an older CPU, rdy died with SIGILL at its first TLS contact with a hub, for example in `rdy auth sign-in`. The C code of ring and zstd in the Linux x86_64 archive is now built for baseline x86-64. ring and zstd still choose fast code by the CPU at run time.
-- **A clone of a hub project passes its check.** Before, `rdy clone <hub url>` of a project with intents, alternative sets or plan chains from other views failed its fsck with `E_IO`, "intent ... does not exist". A later fsck or upgrade after a full-history pull failed the same way. The store check now accepts these fetched records.
-- **A pull downloads each object once.** Before, a full-history pull or a clone by URL asked for every object in one get, dropped a reply that was past the hub's batch limit, and asked again for half. So a large history came down two or three times. A fetch now sizes each get from the bytes of each kind that earlier replies held.
-- **Reaffirm cards for a landing's own decisions.** Before, a proposal that confirmed decisions and edited the blocks that carry them out could open a reaffirm card for those decisions after it landed. rdy now leaves out a decision when the same landing wrote the change and the block's current version. Edits from another view still open the card. Suspects stay readable in `rdy_suspects` and in briefings.
-- **Daemon start on Windows.** About one daemon start in five failed when Windows refused to replace the socket record `daemon.sock` with "Access is denied". The daemon now tries the replace up to 20 times, 50 ms apart.
-- **A daemon of another version.** On Windows, a client that restarted the daemon with another version of rdy could reach the old daemon and lose its session with `E_DAEMON_GONE`. A daemon that is being replaced now takes no new session.
-- **A removal on Windows.** A stop during a removal could leave the project with no search index. The next open now builds the index again.
-- **A compact while another connection reads.** In the 0.59.0 candidate, a project's daemon could stop taking writes when `rdy compact`, or the pass that runs after 64 MiB of new log, ran while another connection read the inbox or replayed events. A reader now holds the span map's lock for one frame at a time. rdy 0.59.0 was not published, so no published release has this bug.
+- **A decision is not suspect right after it lands.** Before, when a proposal's decision pinned a block that a later change in the same view edited, the pin stayed on the earlier content, and the decision was suspect after the landing. A proposal now adds one change, "refresh pins written by this proposal", that moves those pins to the final content. It runs after the plan check, and only for pins of the proposal's own decisions. A proposal whose pins are current adds no change. Over 5,000 blocks, 100,000 pins or 16,777,216 bytes, `rdy propose` refuses with `E_LIMIT` and writes nothing.
+- **An edit of tracking fields only.** Before, a write that changed only the tracking fields of a canon block shifted the premise of the blocks that cite it. Now it does not. Text, link and pin edits still do.
+- **A reference edit makes no section neighbor.** Before, an edit that only changed the target, label or key mark of a reference made the section a neighbor. Now only changed text does.
+- **Profiles and policies apply decisions.** Before, a decision that only a `publication_profile` or an `authority_policy` block carried out stayed unapplied, with its own confirm card. These blocks now take `implements` links, and such a link applies the decision.
+- **No empty headings.** Before, an export or a site that hides planned content could show a planned section that held only decisions or other supporting blocks as an empty heading. rdy now hides such a section, and a section that the filter left with no content.
+- **A lost reply to a read.** Before, a lost daemon reply always said that a write may have committed. For a call that writes nothing, `E_DAEMON_GONE` now gives the fix "nothing was written; run the command again". `rdy mcp` says the same on standard error.
+- **`rdy edit --help`** no longer shows a decision id from rdy's own project.
 
 ### Project and build
 
-- **Build flags.** `.cargo/config.toml` sets `CFLAGS_x86_64_unknown_linux_gnu` and `CXXFLAGS_x86_64_unknown_linux_gnu` to `-march=x86-64 -mtune=generic`. The same variable set in your environment wins.
-- **A baseline CPU check.** The release candidate runs the packaged Linux binary in `qemu-x86_64` with a baseline x86-64 CPU: `--version`, then a load, a check and a dump of the sample project.
-- **Gate evidence.** A gate pass that needed a retry counts for a release only when each retried test binary names a flake issue: `qa-gate --retry-failed --flake-links <binary>=<issue id>,...`. The gate report names the failed tests and the panic text of each failed test binary.
-- **New performance rows.** `sync_push_500mb` and `sync_pull_full_history_500mb` measure a push and a full-history pull of a 500 MB project, with no target.
+- **Release gate.** The gate's time budget counts only the runs at the release commit, and its receipt names that commit and the runs that it left out. `qa-gate` lists the test binaries in parallel, so the gate takes less time.
+- **Tests.** Four daemon tests check outcomes, not elapsed time. A Windows daemon test waits for its removed fixture to stop before it restores.
+- **The 0.61.0 contract.** `crates/rdy-qa/fixtures/contracts/rdy-0610-v1.json` is the contract of this release. The 0.60.0 contract stays frozen. The tests pin the 40 changes from it.
+- **Crate metadata.** The workspace `Cargo.toml` gives `repository`, `homepage`, `description` and `readme`.
+- **No internal ids in rdy's text.** A gate step fails when a string that rdy shows people or agents names one of rdy's own task or decision ids. Code comments and tests may name them.
 - No new dependency.
 
 ## Feedback
@@ -361,13 +328,18 @@ This is early. Tell us what worked and what did not: https://github.com/adrenick
   - If you change the arguments of rdy's entry in `.claude/settings.local.json` and install the edit hook again, the file gets a second `PostToolUse` entry.
   - When the `commit-msg` launcher has lost its executable bit, installing the code hook again keeps it with no warning, and Git ignores it.
   - With `rdy mcp --no-daemon`, `rdy_hook` cannot install or remove a hook. Start `rdy mcp` without `--no-daemon`.
+- After a refusal for a change of reach, the corrected card keeps the old card hash.
+- When a later change in the same view edits the target of a claim, the claim's pin can stay on the earlier content. The pin refresh covers only the pins of decisions.
+- The corrected card in an `E_PROPOSAL_MOVED` refusal has no `base_status`. Read `rdy_pending` for it.
+- A print through a profile of your session's own view that is not recorded yet is refused as "no view". A recorded view works.
+- With `tensions.premise_shift` set to advisory, a valid confirm answer can get `E_PLAN_ITEM` after the pin refresh. Read the plan again, then answer.
 
 ## Third-party source (MPL-2.0)
 
 rdy is licensed MIT OR Apache-2.0. The binaries also contain two libraries under the [Mozilla Public License 2.0](https://www.mozilla.org/MPL/2.0/): `imbl` 7.0.2 and `imbl-sized-chunks` 0.2.0. This release attaches the exact source code of each, as its crates.io crate file. Each SHA-256 matches rdy's `Cargo.lock` at this release:
 
-- [imbl-7.0.2.crate](https://github.com/adrenickchrome/rdy-core/releases/download/v0.60.0/imbl-7.0.2.crate) — SHA-256: `46bad832b9b463ed9398b8506488cc2e3b897a9d44f13af115f382aac71f4fec`
-- [imbl-sized-chunks-0.2.0.crate](https://github.com/adrenickchrome/rdy-core/releases/download/v0.60.0/imbl-sized-chunks-0.2.0.crate) — SHA-256: `2a0813be332553f857953298749fa19549e8b61b80589757c29b4e2a804fa9c6`
+- [imbl-7.0.2.crate](https://github.com/adrenickchrome/rdy-core/releases/download/v0.61.0/imbl-7.0.2.crate) — SHA-256: `46bad832b9b463ed9398b8506488cc2e3b897a9d44f13af115f382aac71f4fec`
+- [imbl-sized-chunks-0.2.0.crate](https://github.com/adrenickchrome/rdy-core/releases/download/v0.61.0/imbl-sized-chunks-0.2.0.crate) — SHA-256: `2a0813be332553f857953298749fa19549e8b61b80589757c29b4e2a804fa9c6`
 
 Each archive's `THIRD-PARTY-NOTICES.txt` gives the license of every library in the binary.
 
@@ -426,11 +398,11 @@ cd '/path/to/download' &&
 'printf' '%s\n' 'rdy-release namespaces="rdy-release-v1" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIUyk+U70yjuD/Ixg86ti9BBo0Kc/NL0ps3KAOAIVC/8' > '/path/to/download/release-allowed-signers' &&
 'ssh-keygen' '-Y' 'verify' '-f' 'release-allowed-signers' '-I' 'rdy-release' '-n' 'rdy-release-v1' '-s' 'SHA256SUMS.sig' < '/path/to/download/SHA256SUMS' &&
 'shasum' '-a' '256' '-c' '--ignore-missing' 'SHA256SUMS' &&
-'mkdir' '/path/to/unpack' '/path/to/rdy-0.60.0' &&
-'tar' '-xzf' '/path/to/download/rdy-0.60.0-aarch64-apple-darwin.tar.gz' '-C' '/path/to/unpack' &&
-'mkdir' '-p' '/path/to/rdy-0.60.0/bin' &&
-'install' '-m' '755' '/path/to/unpack/rdy-0.60.0-aarch64-apple-darwin/rdy' '/path/to/rdy-0.60.0/bin/rdy' &&
-'/path/to/rdy-0.60.0/bin/rdy' '--version'
+'mkdir' '/path/to/unpack' '/path/to/rdy-0.61.0' &&
+'tar' '-xzf' '/path/to/download/rdy-0.61.0-aarch64-apple-darwin.tar.gz' '-C' '/path/to/unpack' &&
+'mkdir' '-p' '/path/to/rdy-0.61.0/bin' &&
+'install' '-m' '755' '/path/to/unpack/rdy-0.61.0-aarch64-apple-darwin/rdy' '/path/to/rdy-0.61.0/bin/rdy' &&
+'/path/to/rdy-0.61.0/bin/rdy' '--version'
 ```
 
 On Linux amd64:
@@ -440,11 +412,11 @@ cd '/path/to/download' &&
 'printf' '%s\n' 'rdy-release namespaces="rdy-release-v1" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIUyk+U70yjuD/Ixg86ti9BBo0Kc/NL0ps3KAOAIVC/8' > '/path/to/download/release-allowed-signers' &&
 'ssh-keygen' '-Y' 'verify' '-f' 'release-allowed-signers' '-I' 'rdy-release' '-n' 'rdy-release-v1' '-s' 'SHA256SUMS.sig' < '/path/to/download/SHA256SUMS' &&
 'sha256sum' '-c' '--ignore-missing' 'SHA256SUMS' &&
-'mkdir' '/path/to/unpack' '/path/to/rdy-0.60.0' &&
-'tar' '-xzf' '/path/to/download/rdy-0.60.0-x86_64-unknown-linux-gnu.tar.gz' '-C' '/path/to/unpack' &&
-'mkdir' '-p' '/path/to/rdy-0.60.0/bin' &&
-'install' '-m' '755' '/path/to/unpack/rdy-0.60.0-x86_64-unknown-linux-gnu/rdy' '/path/to/rdy-0.60.0/bin/rdy' &&
-'/path/to/rdy-0.60.0/bin/rdy' '--version'
+'mkdir' '/path/to/unpack' '/path/to/rdy-0.61.0' &&
+'tar' '-xzf' '/path/to/download/rdy-0.61.0-x86_64-unknown-linux-gnu.tar.gz' '-C' '/path/to/unpack' &&
+'mkdir' '-p' '/path/to/rdy-0.61.0/bin' &&
+'install' '-m' '755' '/path/to/unpack/rdy-0.61.0-x86_64-unknown-linux-gnu/rdy' '/path/to/rdy-0.61.0/bin/rdy' &&
+'/path/to/rdy-0.61.0/bin/rdy' '--version'
 ```
 
 On Windows amd64, in PowerShell:
@@ -457,16 +429,16 @@ $s = [IO.File]::Open('C:\path\to\download\release-allowed-signers', [IO.FileMode
 & 'cmd.exe' '/d' '/c' 'ssh-keygen.exe -Y verify -f release-allowed-signers -I rdy-release -n rdy-release-v1 -s SHA256SUMS.sig < SHA256SUMS'
 if ($LASTEXITCODE -ne 0) { throw 'a step failed' }
 $n = 0; foreach ($line in [IO.File]::ReadAllLines('C:\path\to\download\SHA256SUMS')) { $want = $line.Substring(0, 64); $name = $line.Substring(66); $file = [IO.Path]::Combine('C:\path\to\download', $name); if (Test-Path -LiteralPath $file) { $got = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLower(); if ($got -cne $want) { throw ($name + ': FAILED') }; [Console]::Out.Write($name + ': OK' + [char]10); $n++ } }; if ($n -eq 0) { throw 'no archive was checked' }
-foreach ($dir in @('C:\path\to\unpack', 'C:\path\to\rdy-0.60.0')) { if (Test-Path -LiteralPath $dir) { throw ($dir + ' exists') }; [void][IO.Directory]::CreateDirectory($dir) }
-& (Join-Path $env:SystemRoot 'System32\tar.exe') '-xzf' 'C:\path\to\download\rdy-0.60.0-x86_64-pc-windows-msvc.tar.gz' '-C' 'C:\path\to\unpack'
+foreach ($dir in @('C:\path\to\unpack', 'C:\path\to\rdy-0.61.0')) { if (Test-Path -LiteralPath $dir) { throw ($dir + ' exists') }; [void][IO.Directory]::CreateDirectory($dir) }
+& (Join-Path $env:SystemRoot 'System32\tar.exe') '-xzf' 'C:\path\to\download\rdy-0.61.0-x86_64-pc-windows-msvc.tar.gz' '-C' 'C:\path\to\unpack'
 if ($LASTEXITCODE -ne 0) { throw 'a step failed' }
-[void][IO.Directory]::CreateDirectory('C:\path\to\rdy-0.60.0\bin')
-[IO.File]::Copy('C:\path\to\unpack\rdy-0.60.0-x86_64-pc-windows-msvc\rdy.exe', 'C:\path\to\rdy-0.60.0\bin\rdy.exe')
-& 'C:\path\to\rdy-0.60.0\bin\rdy.exe' '--version'
+[void][IO.Directory]::CreateDirectory('C:\path\to\rdy-0.61.0\bin')
+[IO.File]::Copy('C:\path\to\unpack\rdy-0.61.0-x86_64-pc-windows-msvc\rdy.exe', 'C:\path\to\rdy-0.61.0\bin\rdy.exe')
+& 'C:\path\to\rdy-0.61.0\bin\rdy.exe' '--version'
 if ($LASTEXITCODE -ne 0) { throw 'a step failed' }
 }
 # Add the version's bin directory to PATH in this session:
-# $env:Path = 'C:\path\to\rdy-0.60.0\bin;' + $env:Path
+# $env:Path = 'C:\path\to\rdy-0.61.0\bin;' + $env:Path
 # rdy needs SSH_AUTH_SOCK, even when ssh works without it. Set it to the agent pipe:
 # $env:SSH_AUTH_SOCK = '\\.\pipe\openssh-ssh-agent'
 ```
@@ -480,16 +452,16 @@ cd '/path/to/download' &&
 'printf' '%s\n' 'rdy-release namespaces="rdy-release-v1" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIUyk+U70yjuD/Ixg86ti9BBo0Kc/NL0ps3KAOAIVC/8' > '/path/to/download/release-allowed-signers' &&
 'ssh-keygen' '-Y' 'verify' '-f' 'release-allowed-signers' '-I' 'rdy-release' '-n' 'rdy-release-v1' '-s' 'SHA256SUMS.sig' < '/path/to/download/SHA256SUMS' &&
 'shasum' '-a' '256' '-c' '--ignore-missing' 'SHA256SUMS' &&
-'xattr' '-d' 'com.apple.quarantine' '/path/to/download/rdy-0.60.0-aarch64-apple-darwin.tar.gz' &&
-'mkdir' '/path/to/unpack' '/path/to/rdy-0.60.0' &&
-'tar' '-xzf' '/path/to/download/rdy-0.60.0-aarch64-apple-darwin.tar.gz' '-C' '/path/to/unpack' &&
-'mkdir' '-p' '/path/to/rdy-0.60.0/bin' &&
-'install' '-m' '755' '/path/to/unpack/rdy-0.60.0-aarch64-apple-darwin/rdy' '/path/to/rdy-0.60.0/bin/rdy' &&
-'/path/to/rdy-0.60.0/bin/rdy' '--version'
+'xattr' '-d' 'com.apple.quarantine' '/path/to/download/rdy-0.61.0-aarch64-apple-darwin.tar.gz' &&
+'mkdir' '/path/to/unpack' '/path/to/rdy-0.61.0' &&
+'tar' '-xzf' '/path/to/download/rdy-0.61.0-aarch64-apple-darwin.tar.gz' '-C' '/path/to/unpack' &&
+'mkdir' '-p' '/path/to/rdy-0.61.0/bin' &&
+'install' '-m' '755' '/path/to/unpack/rdy-0.61.0-aarch64-apple-darwin/rdy' '/path/to/rdy-0.61.0/bin/rdy' &&
+'/path/to/rdy-0.61.0/bin/rdy' '--version'
 ```
 
 Add the version's bin directory to PATH in this shell.
-Replace `<version-prefix>` with the version prefix, such as `/path/to/rdy-0.60.0`:
+Replace `<version-prefix>` with the version prefix, such as `/path/to/rdy-0.61.0`:
 
 ```sh
 export PATH="<version-prefix>/bin:$PATH"
