@@ -425,26 +425,27 @@ fn spv9_mcp_checks_review_scopes_but_keeps_output_narrow() {
             "{against}"
         );
     }
-    // profiled static output still reads only canon, a tag or a landing
+    // a profiled static site still reads only canon, a tag or a landing; a printed profile reads
+    // the view and the proposal version as the live site does
     let scratch = short_tempdir();
-    for (tool, extra) in [
-        ("rdy_render", json!({})),
-        ("rdy_export", json!({"format": "html"})),
-    ] {
-        for (i, bad) in ["work", "view:work", scope.as_str()]
-            .into_iter()
-            .enumerate()
-        {
-            let target = scratch.path().join(format!("{tool}-{i}"));
-            let mut args =
-                json!({"out": target.to_str().unwrap(), "scope": bad, "profile": "guide"});
-            args.as_object_mut()
-                .unwrap()
-                .extend(extra.as_object().unwrap().clone());
-            let (code, ..) = refused(c.call(tool, args));
-            assert_eq!(code, "E_BAD_INPUT", "{tool} {bad}");
-            assert!(!target.exists(), "{tool} {bad}");
-        }
+    for (i, bad) in ["work", "view:work", scope.as_str()]
+        .into_iter()
+        .enumerate()
+    {
+        let target = scratch.path().join(format!("rdy_render-{i}"));
+        let (code, ..) = refused(c.call(
+            "rdy_render",
+            json!({"out": target.to_str().unwrap(), "scope": bad, "profile": "guide"}),
+        ));
+        assert_eq!(code, "E_BAD_INPUT", "rdy_render {bad}");
+        assert!(!target.exists(), "rdy_render {bad}");
+        let target = scratch.path().join(format!("rdy_export-{i}"));
+        c.call(
+            "rdy_export",
+            json!({"out": target.to_str().unwrap(), "scope": bad, "profile": "guide", "format": "html"}),
+        )
+        .ok();
+        assert!(target.exists(), "rdy_export {bad}");
     }
 }
 
