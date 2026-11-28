@@ -368,11 +368,30 @@ fn hb1_approving_across_a_sibling_rekey_warns() {
     let text = card["card"].as_str().unwrap();
     for line in [
         "  Change plan     2 open, 0 closed, 0 deferred\n",
-        ", moved\n",
         "recommended\n",
     ] {
         assert!(text.contains(line), "{line:?} in {text}");
     }
+    // D-P4ZQ7: whether canon moved is the queue item's base_status, outside the card (the
+    // corrected card is the ref, hash and text only)
+    let queue = r
+        .read()
+        .pending(&rdy_engine::pending::PendingQuery {
+            person: "human:qa".into(),
+            session_ref: None,
+            max_tokens: rdy_engine::pending::CARD_MAX_TOKENS,
+        })
+        .unwrap();
+    assert_eq!(
+        queue
+            .items
+            .iter()
+            .find(|i| i.r#ref == p.r#ref && i.kind == rdy_engine::pending::ItemKind::Approve)
+            .and_then(|i| i.base_status),
+        Some(rdy_engine::pending::BaseStatus::Moved),
+        "{:#?}",
+        queue.items
+    );
     // the frozen version lands as approved (FW-HB1) and the approver is told its siblings moved
     let info = r.land_report(&approver(), &p.r#ref).unwrap();
     assert_eq!(info.approved, p.r#ref);

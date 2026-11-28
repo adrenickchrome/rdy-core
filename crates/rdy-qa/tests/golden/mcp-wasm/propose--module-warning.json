@@ -1,7 +1,7 @@
 {
-  "assessment": "4cc503bbcfa2dca1a592a995814d427044d6517758c96de466952ec1b8172dde",
+  "assessment": "b5fd9e98bd935b1235df8a451cdfd9b9dcc0c52ac546e1af265f874b370ff72f",
   "blocking": [],
-  "canon_at": "2c136586a93659f32d663d65069fe89a83563af5bee2d40e03399532a3d88fa4",
+  "canon_at": "12aeea3c88daa196f624f50ed58310d25ea13864f8dd89ae955825e614d633cb",
   "changes": 1,
   "conflicts": [],
   "consequences": [],
@@ -17,7 +17,7 @@
       }
     ]
   },
-  "id": "869c5f57a987c2fb548505c614f616622126a37857fd8f12a636891532299811",
+  "id": "05568c1e800fb519b330708a482faa90400db1daf1831dd19b834672b6484d1b",
   "issues": [],
   "plan": {
     "by_kind": {
@@ -72,8 +72,8 @@
     "version": null
   },
   "ready": true,
-  "ref": "P-869c5f57a987@1",
-  "stable": "869c5f57a987c2fb548505c614f616622126a37857fd8f12a636891532299811",
+  "ref": "P-05568c1e800f@1",
+  "stable": "05568c1e800fb519b330708a482faa90400db1daf1831dd19b834672b6484d1b",
   "summary": "test summary",
   "tensions": [],
   "title": "A claim",

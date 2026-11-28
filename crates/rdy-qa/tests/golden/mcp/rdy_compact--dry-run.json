@@ -97,7 +97,7 @@
       "removed_bytes": 0
     },
     {
-      "bytes": 9741,
+      "bytes": 9687,
       "kind": 25,
       "name": "assessment",
       "removed_bytes": 0
@@ -116,7 +116,7 @@
     }
   ],
   "deduplicated_bytes": 0,
-  "log_bytes": 56617,
+  "log_bytes": 56563,
   "notes": [],
   "on_disk_bytes": 8192,
   "punched_bytes": 0,

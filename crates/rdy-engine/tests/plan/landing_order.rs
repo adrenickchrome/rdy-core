@@ -810,11 +810,30 @@ fn ok6_a_landing_rekey_respects_a_later_insert_past_a_deleted_sibling() {
         );
         for line in [
             "  Change plan     2 open, 0 closed, 0 deferred\n",
-            ", moved\n",
             "recommended\n",
         ] {
             assert!(text.contains(line), "{run}: {line:?} in {text}");
         }
+        // D-P4ZQ7: whether canon moved is the queue item's base_status, outside the card (the
+        // corrected card is the ref, hash and text only)
+        let queue = r
+            .read()
+            .pending(&rdy_engine::pending::PendingQuery {
+                person: "human:qa".into(),
+                session_ref: None,
+                max_tokens: rdy_engine::pending::CARD_MAX_TOKENS,
+            })
+            .unwrap();
+        assert_eq!(
+            queue
+                .items
+                .iter()
+                .find(|i| i.r#ref == pb.r#ref && i.kind == rdy_engine::pending::ItemKind::Approve)
+                .and_then(|i| i.base_status),
+            Some(rdy_engine::pending::BaseStatus::Moved),
+            "{run}: {:#?}",
+            queue.items
+        );
         approve(&mut r, &pb).unwrap_or_else(|e| panic!("{run}: land b: {e}"));
         let vk = kids(&r, &view("b"), &sec);
         assert_eq!(tied_pairs(&vk), 0, "{run}: no tie in b's view: {vk:?}");

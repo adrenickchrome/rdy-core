@@ -86,11 +86,20 @@ fn di12_rdy_pending_prints_the_cards() {
     let (ok, out) = text(&s.rdy(&["pending"]));
     assert!(ok, "{out}");
     // each card, one blank line between them; then each version that is not ready; then the count
-    let cards: Vec<&str> = q["items"]
+    // an approve card is followed by its presentation line, outside the card
+    let cards: Vec<String> = q["items"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|i| i["card"].as_str().unwrap())
+        .map(|i| {
+            let card = i["card"].as_str().unwrap();
+            if i["kind"] == "approve" {
+                let status = i["base_status"].as_str().unwrap();
+                format!("{card}\ncanon is {status} since proposal")
+            } else {
+                card.to_string()
+            }
+        })
         .collect();
     assert_eq!(cards.len(), 2, "{q}");
     assert_eq!(item(&q, &ready[0])["kind"], "approve");

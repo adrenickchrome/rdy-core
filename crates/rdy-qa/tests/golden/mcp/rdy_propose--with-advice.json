@@ -1,8 +1,8 @@
 {
-  "advised_digest": "88e4a4a3d4b4",
+  "advised_digest": "5c2917b1e862",
   "assessment": null,
   "blocking": [],
-  "canon_at": "82d8be923b52e9479b1ef2da38d74ba107d3af918504af88c3d27f5494a49bc4",
+  "canon_at": "1caee423d0c728457be6582493f3b3c9e76956d99fa2d5b69de5f2cf6e8a07ed",
   "changes": 1,
   "conflicts": [],
   "consequences": [
@@ -17,7 +17,7 @@
       },
       "block": "c-WKHEZ",
       "follow_up": "confirm",
-      "id": "cq-a7e41236b0372607",
+      "id": "cq-8fd6f020c5877b08",
       "kind": "suspect"
     }
   ],
@@ -33,13 +33,13 @@
       }
     ]
   },
-  "id": "0df5dfe60387431769fb9d9d0249170ea7fc3c2136916afda0c558e8e2ebbe76",
+  "id": "df06a56b488e05999e16a5b701f2a5733efe4418727f71874a75d4d3e782878d",
   "issues": [
     {
       "block": null,
       "code": "E_BLOCKING_TENSION",
       "fix": "resolve each with a change, repin the citation, or dismiss it (rdy resolve <tn-…> --dismiss <reason>; a reviewer of another actor or a human); rdy tensions --involving <change> lists them, a form only this landing gives with its proposal",
-      "message": "landing P-b724b17cbaf0@2 would put 2 blocking tension(s) into canon",
+      "message": "landing P-2f9d806800a5@2 would put 2 blocking tension(s) into canon",
       "severity": "error"
     },
     {
@@ -99,28 +99,28 @@
         "subject": "c-WKHEZ"
       },
       {
+        "cause": "D-REKH0",
+        "edge": "tension",
+        "id": "tn-81b728d2110f",
+        "kind": "tension",
+        "state": "open",
+        "subject": "81b728d2110fcfad7c6df2c74e174f644aadc258d861ae3411e7d9b64ed0ef95"
+      },
+      {
         "cause": "c-CFPE0",
         "edge": "references",
         "id": "pi-b1ac05f4f210a8a5",
         "kind": "confirm",
         "state": "open",
         "subject": "c-WKHEZ"
-      },
-      {
-        "cause": "D-REKH0",
-        "edge": "tension",
-        "id": "tn-72bb378813b7",
-        "kind": "tension",
-        "state": "open",
-        "subject": "72bb378813b74ec606b080bcd793c0ac401067478bfa1ed196b783e30d31fb48"
       }
     ],
     "open": 3
   },
   "policy": null,
   "ready": false,
-  "ref": "P-b724b17cbaf0@2",
-  "stable": "b724b17cbaf00b2efde75b82e52b349757dc9970db8e539479c3f6983efd3c33",
+  "ref": "P-2f9d806800a5@2",
+  "stable": "2f9d806800a5ca05e044064acff3c66854003bed9b5d379ed2c67fa9f5ae5b41",
   "summary": "Rewords A and C.",
   "tensions": [
     {
@@ -190,7 +190,7 @@
         "D-REKH0",
         "c-ZCQ17"
       ],
-      "id": "tn-72bb378813b7",
+      "id": "tn-81b728d2110f",
       "judged": {
         "actor": "agent:r",
         "advice": "it contradicts the gate rule",
@@ -200,7 +200,7 @@
             "note": "these two cannot both hold"
           }
         ],
-        "review": "66e24ae9c536314abdcabbc81682cc2c6d7088eb2934bbd22690f1e2a8a02d44",
+        "review": "4826b25461e149ceb6f0d482abae0d7eb0633083809c98dce41a6a71483aed19",
         "run": "r"
       },
       "kind": "semantic",
@@ -234,15 +234,15 @@
               "version": "8a49e301116bef42ff3e19d5bda609356d06d0c3dabb312c0a70d6c98c7b4995"
             }
           ],
-          "landing": "e1acf549212302bd2f4347d5bb12137010b42f5fb1c914d127cfdf65155291f4",
+          "landing": "6b28870fbc720b8818752775490e736037eb12329a1576157582efda8be154ef",
           "run": "cli",
-          "side": "canon@e1acf549212302bd2f4347d5bb12137010b42f5fb1c914d127cfdf65155291f4",
+          "side": "canon@6b28870fbc720b8818752775490e736037eb12329a1576157582efda8be154ef",
           "views": []
         }
       ],
       "status": "open",
       "summary": "a reviewer judged that D-REKH0 and c-ZCQ17 disagree",
-      "tension": "72bb378813b74ec606b080bcd793c0ac401067478bfa1ed196b783e30d31fb48"
+      "tension": "81b728d2110fcfad7c6df2c74e174f644aadc258d861ae3411e7d9b64ed0ef95"
     },
     {
       "blocks": [
