@@ -550,17 +550,19 @@ const EARLIER: [(&str, &str); 13] = [
 /// file count and digest ([`tree_digest`]) that the integrated predecessor holds. M5a leaves them
 /// as they were; its own goldens are `tests/golden/mcp-m5a` and `fixtures/vectors`.
 const KEPT_TREES: [(&str, usize, &str); 12] = [
+    // the landing and redaction hashes only: the neighbor plan records (0.61.0) changed the
+    // sealed PLAN ids that each landing names
     (
         "tests/golden/disclosure_review",
         4,
-        "a5003340beb5262e3fe2a7267c0164a9c24a554afd1e1a5268b979b8ce60ca79",
+        "08bcfabaebf6426a75eb0492e370bf1fc708d533e22762f2030a3e63d2c607ee",
     ),
-    // each page's cursor only: the span maps' manifest entries and the plan answer deltas
-    // (0.59.0) moved the log end; every entry is unchanged
+    // each page's cursor only: the span maps' manifest entries, the plan answer deltas
+    // (0.59.0) and the neighbor plan records (0.61.0) moved the log end; every entry is unchanged
     (
         "tests/golden/inbox",
         2,
-        "c2a0a6417df7aa76f544c94fba2452834be8f7792139fc1c30df10be5585b830",
+        "25697585b38a024167f3f6ab2c0e80adcb910512a64cb3861ef63d82d3767226",
     ),
     // less the four goldens that span maps (0.59.0) moved, [`LATER_OWNED`]
     (

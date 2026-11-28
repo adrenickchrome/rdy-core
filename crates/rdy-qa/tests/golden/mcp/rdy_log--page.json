@@ -3,7 +3,7 @@
     "approved": "P-9d2f52446bf9@1",
     "approved_by": "human:qa",
     "approved_version": "9d2f52446bf99a300ef282fa3399efbc93e084e9e3dc23905071b4dd2f39cf1c",
-    "assessment": "de5739293d82729488d850392cf0407349b87a5ae67eb3af5180ba7eb431452f",
+    "assessment": "963dfcc8df4929f04f8a5f6430ba8fd96688afcb99f6c7e0fa51f805382e8a05",
     "assurance": "local",
     "at": "2025-10-09T08:53:20Z",
     "at_ms": 1760000000033,
@@ -13,7 +13,7 @@
       "state": "none"
     },
     "evidence": null,
-    "landing": "82d8be923b52e9479b1ef2da38d74ba107d3af918504af88c3d27f5494a49bc4",
+    "landing": "b63677c1a38d4b607bd4c448b94313b670b31ef01432a0062d44a63bba7bffeb",
     "policy": null,
     "prev": "6176491408377821907a93efb1ff8a5dd3e5b06baa62abf7b56505369d429889",
     "proposal": "9d2f52446bf99a300ef282fa3399efbc93e084e9e3dc23905071b4dd2f39cf1c",

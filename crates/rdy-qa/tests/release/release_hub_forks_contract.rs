@@ -1379,8 +1379,9 @@ fn tree_digest(dir: &Path) -> (usize, String) {
     }
     let mut files = vec![];
     walk(dir, "", &mut files);
-    // the first-use fixtures of `ported_change` (hub ports), `dedup_spans` (span maps) and
-    // `plan_delta` (plan deltas) came after this plan's release
+    // the first-use fixtures of `ported_change` (hub ports), `dedup_spans` (span maps),
+    // `plan_delta` (plan deltas) and `neighbor_plan` (neighbor plan items) came after this
+    // plan's release
     files.retain(|(path, _)| {
         ![
             "v4-f1-e1-ported-change",
@@ -1389,6 +1390,8 @@ fn tree_digest(dir: &Path) -> (usize, String) {
             "dedup-spans-1",
             "v4-f1-reduction",
             "reduction-1",
+            "v4-f1-neighbor-plan",
+            "neighbor-plan-1",
         ]
         .iter()
         .any(|later| path.starts_with(later))
@@ -1483,8 +1486,9 @@ fn hfp5_no_format_or_feature_moves() {
     // format 5 (the canon state) came later; this release read 2, 3 and 4
     assert_eq!(rdy_store::sync_stream::READ_FORMATS[..3], [2, 3, 4]);
     // the registry less the features later plans registered (hub ports, `ported_change`; span
-    // maps, `dedup_spans`; plan deltas, `plan_delta`; canon states, `partial_history`) is the 12
-    // features of this plan, and those are the only additions
+    // maps, `dedup_spans`; plan deltas, `plan_delta`; canon states, `partial_history`; neighbor
+    // plan items, `neighbor_plan`) is the 12 features of this plan, and those are the only
+    // additions
     let live: Vec<&str> = rdy_store::format::REGISTERED_FEATURES
         .iter()
         .copied()
@@ -1493,13 +1497,15 @@ fn hfp5_no_format_or_feature_moves() {
                 && *n != "dedup_spans"
                 && *n != "plan_delta"
                 && *n != "partial_history"
+                && *n != "neighbor_plan"
         })
         .collect();
     assert_eq!(live.len(), 12);
     assert_eq!(
         rdy_store::format::REGISTERED_FEATURES.len(),
-        live.len() + 4,
-        "ported_change, dedup_spans, plan_delta and partial_history are the only additions"
+        live.len() + 5,
+        "ported_change, dedup_spans, plan_delta, partial_history and neighbor_plan are the only \
+         additions"
     );
     assert!(rdy_store::format::REGISTERED_FEATURES.contains(&"hub_canon"));
     let (was, now) = (read(PREDECESSOR), read(CURRENT));

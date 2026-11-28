@@ -1173,34 +1173,18 @@ fn mg9_neighbours_and_group_answers_use_the_complete_displayed_set() {
         )
         .unwrap(),
     ];
-    // the group holds an update item that confirm cannot answer: the answer refuses whole
-    let update_item = r
-        .read()
-        .view_plan("edit")
-        .unwrap()
-        .items
+    // the group holds a neighbor update, which confirm answers with the same reason (D-XDWH6):
+    // the answer closes every displayed member
+    r.answer_plan_specs(&writer(), "edit", &spec).unwrap();
+    let closed: Vec<_> = want
         .iter()
-        .find_map(|row| match row {
-            PlanRow::Live(i) if i.edge == NEIGHBOR_EDGE && i.kind == PlanKind::Update => {
-                Some(i.id.clone())
-            }
-            _ => None,
-        })
-        .unwrap();
-    let err = r.answer_plan_specs(&writer(), "edit", &spec).unwrap_err();
+        .map(|(c, s, k, _)| (c.clone(), s.clone(), *k, ItemState::Closed))
+        .collect();
     assert_eq!(
-        (err.code, err.message.as_str(), err.fix.as_str()),
-        (
-            "E_PLAN_ITEM",
-            format!("confirm does not answer 1 items of the group: {update_item}").as_str(),
-            format!(
-                "narrow the group, or answer those items one by one ({})",
-                rdy_engine::plan::api::ACTS_BY_KIND
-            )
-            .as_str()
-        )
+        neighbor_items(&r, "edit"),
+        closed,
+        "every member was answered"
     );
-    assert_eq!(neighbor_items(&r, "edit"), want, "nothing was answered");
     // a create and a delete confirm the unchanged section neighbors
     write(
         &mut r,

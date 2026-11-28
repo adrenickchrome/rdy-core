@@ -346,7 +346,15 @@ fn cp11_cli_answers_use_the_same_atomic_request() {
         "w",
     ]);
     assert!(!ok, "{e}");
-    assert_eq!(e["message"], "done does not answer a confirm item", "{e}");
+    let subject = items_of(&v, "confirm")[0]["subject"].as_str().unwrap();
+    assert_eq!(
+        e["message"],
+        format!(
+            "plan item {} for {subject} (confirm, open) does not allow done",
+            confirm[0]
+        ),
+        "{e}"
+    );
     // no items is the grammar's refusal, not a read
     let none = s.rdy(&["plan", "defer", "--reason", "x"]);
     assert!(!none.status.success());

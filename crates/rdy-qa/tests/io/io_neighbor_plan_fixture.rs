@@ -31,9 +31,9 @@ use std::path::{Path, PathBuf};
 
 /// The blake3 of the inventory text of the native store files, set when they were written. A
 /// change here needs a founder decision, and after publication it is never allowed.
-const INVENTORY_BLAKE3: &str = "<unset>";
+const INVENTORY_BLAKE3: &str = "f0d5910e943d607d4fc4154622f485d34a5ab31679826a1238901a0ef57498b8";
 /// The blake3 of the native store's `expect.json`, set when it was written.
-const EXPECT_BLAKE3: &str = "<unset>";
+const EXPECT_BLAKE3: &str = "39b3448278b58e8c807cd6c2446d8b6c3d7f2911f0fc0c601fcb49e49e097122";
 
 /// The frozen dump the world starts from: it holds PLAN 0 and PLAN 1 records.
 const SOURCE: &str = "v4-f1-reduction.rdydump";

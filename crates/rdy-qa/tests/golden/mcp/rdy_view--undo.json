@@ -32,7 +32,7 @@
       "conflict": "ad90a84506823d267f5362e2f14e5ad88515f2587cc24a9867ae63f04897f73f",
       "fix": "write the block from the version you want (rdy_context lists the sides), or exclude one side's change",
       "follow_up": "resolve",
-      "id": "cq-06e91df596e11e46",
+      "id": "cq-0b1ba320f97e867d",
       "kind": "conflict"
     },
     {
@@ -43,7 +43,7 @@
       "block": "c-CFPE0",
       "fix": "resolve it with a change (rdy_tensions shows both sides), or ask a reviewer to dismiss it with rdy_resolve",
       "follow_up": "resolve",
-      "id": "cq-69bf06e9f2a010a2",
+      "id": "cq-324ac704b9043bdd",
       "kind": "tension",
       "tension": "tn-7ed8fe6e7017"
     },
@@ -58,7 +58,7 @@
       },
       "block": "c-WKHEZ",
       "follow_up": "confirm",
-      "id": "cq-51d25650852ecbd9",
+      "id": "cq-75dc5b9f9fde5b14",
       "kind": "dependent"
     }
   ],
@@ -120,9 +120,9 @@
       }
     ]
   },
-  "op": "bda2b8a343c45997170be7715c119872b819368deab5b8bb8aab80c4d62b8774",
+  "op": "4494628fab21608fdccb5f21e2138476ea6d0de66dec0711a954b5bd18ca380b",
   "rebased": false,
   "reopened": false,
-  "undone": "204856c1ebde821f4effebca9c2f90d543ec9b8908d1c0725da045fe31e4a4cd",
+  "undone": "bd8ca70e39a818adcbc48a77b9c5a6010a8220d35a377943d05e2412f8378044",
   "view": "a"
 }

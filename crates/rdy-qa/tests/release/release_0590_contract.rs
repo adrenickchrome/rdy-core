@@ -203,7 +203,7 @@ fn delta(was: &str, now: &str) -> BTreeMap<String, (String, Value)> {
 /// (`UPLOAD_*` and `CAPTURE_*`); and a partial history's store feature (`partial_history`, in
 /// the feature list and the registered names) and its sync history format 5: the canon-state
 /// purpose, its root, its read format, its wire fixture v6 and its first-use stream fixture.
-const RELEASE_DELTA: [&str; 51] = [
+const RELEASE_DELTA: [&str; 61] = [
     "added /cli/runtime/probes/compact/stdout/deduplicated_bytes",
     "added /cli/runtime/probes/fsck/stdout/deduplicated_bytes",
     "added /cli/runtime/probes/status/stdout/deduplicated_bytes",
@@ -255,6 +255,20 @@ const RELEASE_DELTA: [&str; 51] = [
     "changed /sync/history/read_formats",
     "changed /sync/history/roots",
     "changed /sync/purposes",
+    // the read operations' lost-reply fix text (0.61.0)
+    "added /errors_warnings/templates/READ_GONE_FIX",
+    // neighbor plan items (0.61.0): every plan row lists its causes, the act and repin words
+    // name the neighbor update's confirm, and the store registers neighbor_plan with its
+    // first-use dump pair
+    "added /cli/runtime/probes/plan/stdout/items/id=string/causes",
+    "added /mcp/result_fields/rdy_plan/ok/items/id=string/causes",
+    "added /mcp/result_fields/rdy_propose/ok/plan/items/id=string/causes",
+    "changed /mcp/tools/rdy_plan/input_schema/$defs/PlanAnswerSpecParams/properties/act/description",
+    "changed /mcp/tools/rdy_plan/input_schema/$defs/PlanAnswerSpecParams/properties/repin/description",
+    "changed /mcp/tools/rdy_propose/input_schema/$defs/PlanAnswerParams/properties/act/description",
+    "added /dump_load/fixture_digests/v4-f1-neighbor-plan.expect.json",
+    "added /dump_load/fixture_digests/v4-f1-neighbor-plan.rdydump",
+    "added /store/features/name=neighbor_plan",
 ];
 
 /// The codes a partial history adds (D-GGTYA): E_HISTORY_PENDING and W_HISTORY_PENDING, each with
@@ -410,6 +424,8 @@ fn descriptive(path: &str) -> bool {
 const ADDED_LEAVES: &[&str] = &[
     "length /mcp/refusal_error_rows",
     "member /mcp/result_fields/rdy_compact/ok/deduplicated_bytes",
+    "member /mcp/result_fields/rdy_plan/ok/items/0/causes",
+    "member /mcp/result_fields/rdy_propose/ok/plan/items/0/causes",
     "member /mcp/result_fields/rdy_schema/ok/errors?/E_HISTORY_PENDING",
     "member /mcp/result_fields/rdy_schema/ok/errors?/W_HISTORY_PENDING",
     "member /errors_warnings/codes/E_HISTORY_PENDING",
@@ -420,6 +436,7 @@ const ADDED_LEAVES: &[&str] = &[
     "member /errors_warnings/templates/CAPTURE_START_FIX",
     "member /errors_warnings/templates/CAPTURE_START_MESSAGE",
     "member /errors_warnings/templates/HISTORY_PENDING_FIX",
+    "member /errors_warnings/templates/READ_GONE_FIX",
     "member /errors_warnings/templates/UPLOAD_FAILED_FIX",
     "member /errors_warnings/templates/UPLOAD_FAILED_MESSAGE",
     "member /errors_warnings/templates/UPLOAD_START_FIX",
@@ -613,6 +630,8 @@ fn r5909_successor_contract_changes_only_refusal_text() {
         fields,
         [
             "added /mcp/result_fields/rdy_compact/ok/deduplicated_bytes",
+            "added /mcp/result_fields/rdy_plan/ok/items/id=string/causes",
+            "added /mcp/result_fields/rdy_propose/ok/plan/items/id=string/causes",
             "added /mcp/result_fields/rdy_schema/ok/errors?/E_HISTORY_PENDING",
             "added /mcp/result_fields/rdy_schema/ok/errors?/W_HISTORY_PENDING",
         ]

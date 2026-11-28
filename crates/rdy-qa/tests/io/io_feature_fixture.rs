@@ -697,8 +697,14 @@ const FIRST_USE: &[FirstUse] = &[
     FirstUse {
         name: "neighbor_plan",
         dump: &[
-            ("v4-f1-neighbor-plan.rdydump", "<unset>"),
-            ("v4-f1-neighbor-plan.expect.json", "<unset>"),
+            (
+                "v4-f1-neighbor-plan.rdydump",
+                "afc959fb5638dce10a18dc2075db30095c329fe23ec82f7d4ce917d7ae188a04",
+            ),
+            (
+                "v4-f1-neighbor-plan.expect.json",
+                "2b020310cc89fc6c47830741dcaa50687a12e64f51bd8418bae748e3be2fb52b",
+            ),
         ],
         sync: &[],
         native: Some("fixtures/store/neighbor-plan-1/expect.json"),
