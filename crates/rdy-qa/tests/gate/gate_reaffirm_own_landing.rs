@@ -1,8 +1,10 @@
 //! r59021 (p-WQB0V, D-CQMA4, D-EJBPD, D-GV465, D-KQ4CA, D-ZY24B): a landing's own edits open no
 //! re-affirmation card for the decisions it confirmed. A decision that the landing wrote, or that
 //! an earlier landing of the same view wrote before the view changed the block it rests on, is
-//! left out of that block's card. The suspect rows stay readable. A change from another view
-//! still opens the card, and so does a `one_way` decision whose block a later landing changed.
+//! left out of that block's card. A decision that the landing wrote is not suspect at all: the
+//! proposal's pin refresh moves its pin to the block's final content. A decision that an earlier
+//! landing wrote keeps its suspect row. A change from another view still opens the card, and so
+//! does a `one_way` decision whose block a later landing changed.
 use rdy_engine::pending::{CARD_MAX_TOKENS, Item, PendingQuery, PlanCardBinding, REAFFIRM_WHY};
 use rdy_engine::{DecisionInput, Rdy, Scope};
 use rdy_mcp::tools::{McpState, rdy_pending, rdy_session};
@@ -153,8 +155,8 @@ fn cli_reaffirm_refs(srv: &Served) -> Vec<String> {
 }
 
 /// The shape of one proposal that accepts two decisions and edits the block both rest on: the
-/// queue has no card for the block, over MCP and the command line, and each decision's suspect
-/// row on the block is still readable.
+/// queue has no card for the block, over MCP and the command line, and neither decision is
+/// suspect: the proposal refreshed their pins to the block's final content.
 #[test]
 fn r59021_own_landing_opens_no_reaffirm_card() {
     let (_d, mut r) = project();
@@ -166,8 +168,8 @@ fn r59021_own_landing_opens_no_reaffirm_card() {
     for d in [&d1, &d2] {
         assert_eq!(
             suspect_targets(&r, d),
-            vec![w.a.clone()],
-            "the suspect row of {d} on a stays readable"
+            Vec::<String>::new(),
+            "the pin refresh leaves {d} current on a"
         );
     }
     assert!(card(&r, &w.a).is_none(), "no card: {:#?}", queue_items(&r));
@@ -189,7 +191,8 @@ fn r59021_own_landing_opens_no_reaffirm_card() {
 
 /// The settle-fix shape: the view writes a decision, then edits the block after the decision was
 /// written. One landing carries both, or the decision lands first and a later landing of the same
-/// view carries the edit: no card in either case, and the suspect row stays.
+/// view carries the edit: no card in either case. In one landing the pin refresh leaves no
+/// suspect row; after a later landing the suspect row stays.
 #[test]
 fn r59021_settle_fix_in_the_round_opens_no_card() {
     // one landing: the edit comes after the decision
@@ -200,7 +203,11 @@ fn r59021_settle_fix_in_the_round_opens_no_card() {
     edit(&mut r, "round", &w.a, "A holds 60 days.");
     land(&mut r, "round").unwrap();
     assert!(card(&r, &w.a).is_none(), "{:#?}", queue_items(&r));
-    assert_eq!(suspect_targets(&r, &d), vec![w.a.clone()]);
+    assert_eq!(
+        suspect_targets(&r, &d),
+        Vec::<String>::new(),
+        "the pin refresh"
+    );
 
     // a later landing from the same view
     let (_d, mut r) = project();
@@ -258,7 +265,8 @@ fn r59021_another_landing_still_opens_the_card() {
     land(&mut r, "other").unwrap();
     assert_eq!(members(&card(&r, &w.a).expect("the card")), vec![d]);
 
-    // a cause that two decisions rest on: the one landed with the edit stays off the card
+    // a cause that two decisions rest on: the one landed with the edit stays off the card, and
+    // the pin refresh leaves it current
     let (_d, mut r) = project();
     let w = world(&mut r);
     let early = decide_in(&mut r, "early", &w.s, "Early rule", &[&w.a], "two_way");
@@ -270,7 +278,8 @@ fn r59021_another_landing_still_opens_the_card() {
         members(&card(&r, &w.a).expect("the early decision's card")),
         vec![early.clone()]
     );
-    assert_eq!(suspect_targets(&r, &own), vec![w.a.clone()]);
+    assert_eq!(suspect_targets(&r, &own), Vec::<String>::new());
+    assert_eq!(suspect_targets(&r, &early), vec![w.a.clone()]);
 }
 
 /// A `one_way` decision keeps its card when a later landing of the same view changed its block;
