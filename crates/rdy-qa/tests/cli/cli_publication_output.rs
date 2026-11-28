@@ -364,6 +364,10 @@ fn pub10_profile_never_falls_back_to_full_source() {
         assert_eq!(cv["fix"], fix.as_str(), "render {what}");
         assert!(code.starts_with("E_"), "{what}: {code}");
         for format in ["pdf", "html", "md"] {
+            // a printed profile reads a view as the live site does; only a static site refuses it
+            if *scope == "view:draftv" {
+                continue;
+            }
             let out = scratch.path().join(format!("print-{i}-{format}"));
             let (ok, cv) = s.json(&[
                 "--json",
@@ -389,6 +393,31 @@ fn pub10_profile_never_falls_back_to_full_source() {
     }
     // not one refusal wrote a file, a directory or a staging leftover
     assert_eq!(entries(scratch.path()), before);
+    // the view the print accepts: the same counts and bytes over the command line and the tool
+    let printed = short_tempdir();
+    let view_cli = printed.path().join("view-cli");
+    let view_tool = printed.path().join("view-tool");
+    let (ok, cv) = s.json(&[
+        "--json",
+        "export",
+        "--profile",
+        "orgp",
+        "--scope",
+        "view:draftv",
+        "--format",
+        "md",
+        "--out",
+        arg(&view_cli),
+    ]);
+    assert!(ok, "{cv}");
+    let tv = c
+        .call(
+            "rdy_export",
+            json!({"out": arg(&view_tool), "format": "md", "profile": "orgp", "scope": "view:draftv"}),
+        )
+        .ok();
+    assert_eq!(cv["supporting_omitted"], tv["supporting_omitted"]);
+    assert_eq!(cv["bytes"], tv["bytes"]);
     // the blocked public profile refuses the same way, and the full source is not the answer
     let blocked = scratch.path().join("blocked");
     let (ok, cv) = s.json(&[
@@ -459,7 +488,15 @@ fn pub10_local_output_has_no_publication_side_effect() {
         let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
         assert!(
             keys.iter().all(|k| [
-                "out", "format", "docs", "folders", "assets", "pages", "bytes", "warnings"
+                "out",
+                "format",
+                "docs",
+                "folders",
+                "assets",
+                "pages",
+                "bytes",
+                "warnings",
+                "supporting_omitted"
             ]
             .contains(k)),
             "{name}: {keys:?}"
