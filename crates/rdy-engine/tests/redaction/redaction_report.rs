@@ -3405,10 +3405,15 @@ fn r5906_historical_text_is_still_scanned() {
             ],
         ))
         .unwrap();
-    // v2 to v4 are deltas: each holds only what changed
+    // v2 to v4 are deltas: each holds only what changed (a new PLAN write uses encoding 2,
+    // whose body is the encoding-1 layout)
     for h in [v2, v3, v4] {
         let (version, body) = s.get_versioned_body(kinds::PLAN, &h).unwrap();
-        assert_eq!((version, body[0]), (1, 1), "{h} is a delta");
+        assert_eq!(
+            (version, body[0]),
+            (rdy_model::encoding::PLAN_NEIGHBOR_ENCODING, 1),
+            "{h} is a delta"
+        );
     }
     // a sealed item whose subject and edge hold the token, stored raw (no writer seals here)
     let sealed = Plan {
