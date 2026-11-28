@@ -314,6 +314,20 @@ pub(super) fn show(cx: &OpContext, a: ShowArgs) -> Result<Value, RdyError> {
             "text": read.entries.join(read.sep),
         }));
     }
+    // D-FP6Y1: `<id>@<content hash>` is the stored block alone, with no scope and no history to
+    // blame; an exact tag name and every other pin go on to the tag read below
+    if rdy_engine::tool_reads::content_pin(&st, &a.id)?.is_some() && a.blame {
+        return Err(RdyError::new(
+            E_BAD_INPUT,
+            "blame needs a scoped block, not a content-hash pin",
+            "drop --blame to read the pinned content",
+        ));
+    }
+    if let Some(sc) =
+        rdy_engine::tool_reads::resolve_stored_content(&st, &a.id, a.scope.as_deref())?
+    {
+        return Ok(rdy_engine::tool_reads::stored_content_show(&sc));
+    }
     // refv1: `id@version` or a ref line reads under that version; a clashing scope is refused
     let target = rdy_model::reference::parse_target(&a.id)
         .map_err(|m| RdyError::new(E_BAD_INPUT, m, rdy_model::reference::BAD_REF_FIX))?;

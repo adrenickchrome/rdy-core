@@ -6,7 +6,7 @@
 pub mod markdown;
 
 use crate::brief::BriefRegistry;
-use crate::error::{E_BAD_INPUT, E_INTERNAL, E_LIMIT, E_UNKNOWN_BLOCK};
+use crate::error::{E_BAD_INPUT, E_INTERNAL, E_LIMIT, E_NOT_FOUND, E_UNKNOWN_BLOCK};
 use crate::search::{DEFAULT_SEARCH_TOKENS, SearchInput, SearchQuery};
 use crate::{
     Coverage, RdyError, ReadState, Scope, block_to_yaml, code_lines, compact_summary, proposal_text,
@@ -337,6 +337,11 @@ pub fn read_entries(
     // repo links: `<alias>:<id>` reads a block cited from a linked project, read-only
     if let Some(cited) = rdy_model::reference::foreign_ref(id.trim()) {
         return crate::links::read_cited(st_, &cited, view, scope, format, pattern.as_ref());
+    }
+    // D-FP6Y1: `<id>@<content hash>` reads that stored block alone; an exact tag name, a suffix
+    // that is not hex and an unpinned id go on to the tag and scoped reads
+    if let Some(sc) = resolve_stored_content(st_, id, scope.as_deref())? {
+        return stored_content_entries(&sc, format, pattern.as_ref());
     }
     let (target, slug) = crate::section::split_address(id)?;
     let (scope, id) = read_target(view, st_, target, scope)?;
@@ -773,4 +778,423 @@ pub fn serialize_briefing<T: Serialize>(b: &T) -> Result<Value, RdyError> {
             "report this as a bug in rdy",
         )
     })
+}
+
+/// The most BLOCK objects a content-hash read visits (D-FP6Y1): a read past it is refused.
+pub const CONTENT_SCAN_MAX_OBJECTS: usize = 100_000;
+
+/// The most stored payload bytes a content-hash read charges, each object's before it is
+/// decoded: a read past it is refused.
+pub const CONTENT_SCAN_MAX_BYTES: u64 = 67_108_864;
+
+/// The fewest and the most hex digits of a content-hash pin.
+const CONTENT_PIN_DIGITS: std::ops::RangeInclusive<usize> = 12..=64;
+
+/// D-FP6Y1: the stored block a content pin `<id>@<content hash>` names, read alone: the latest
+/// stored version of the block with that content hash, before the read's boundary. It carries
+/// no live tree: no scope, descendants, ancestors or graph facts.
+#[derive(Clone, Debug)]
+pub struct StoredContent {
+    /// The stored version, or its stub when a redaction removed its content.
+    pub block: rdy_model::Block,
+    /// The hash of its BLOCK object: its version.
+    pub object_hash: rdy_model::Hash,
+    /// Its whole content hash, the one a pin records.
+    pub content_hash: rdy_model::Hash,
+}
+
+/// A content pin as the grammar reads it: the local block id and the lower-case hex prefix.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContentPin {
+    pub id: BlockId,
+    pub prefix: String,
+}
+
+/// The bounds and the content hash of one content-hash scan. Production uses
+/// [`ContentScan::default`]; a test may lower a bound or inject the hash. A bound above the
+/// production bound is read as the production bound.
+#[doc(hidden)]
+pub struct ContentScan<'a> {
+    pub max_objects: usize,
+    pub max_bytes: u64,
+    pub content_hash: &'a dyn Fn(&rdy_model::Block, &rdy_model::Tracking) -> rdy_model::Hash,
+}
+
+fn stored_content_hash(b: &rdy_model::Block, t: &rdy_model::Tracking) -> rdy_model::Hash {
+    b.content_hash_with(t)
+}
+
+impl Default for ContentScan<'static> {
+    fn default() -> Self {
+        ContentScan {
+            max_objects: CONTENT_SCAN_MAX_OBJECTS,
+            max_bytes: CONTENT_SCAN_MAX_BYTES,
+            content_hash: &stored_content_hash,
+        }
+    }
+}
+
+/// What one content-hash scan did (a test hook): the eligible objects it visited, the payload
+/// bytes it charged, the objects it decoded and the most distinct matching hashes it kept.
+#[doc(hidden)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ContentScanCounts {
+    pub visited: usize,
+    pub bytes: u64,
+    pub decoded: usize,
+    pub retained: usize,
+}
+
+fn content_pin_error(message: String, fix: impl Into<String>) -> RdyError {
+    RdyError::new(E_BAD_INPUT, message, fix)
+}
+
+/// D-FP6Y1's grammar: whether `input` is a content pin, `<id>@<12 to 64 hex digits>` (or a ref
+/// line with that head). None leaves the input to the tag and unpinned reads: no pin, a suffix
+/// that is not hex, or an exact existing tag name, which wins before the hash grammar. An all-hex
+/// suffix of another length, or a left side that is not one local block id (a path, key, foreign
+/// ref or section selector), is refused.
+pub fn content_pin(read: &ReadState, input: &str) -> Result<Option<ContentPin>, RdyError> {
+    // a malformed ref is the existing reads' to refuse
+    let Ok(t) = rdy_model::reference::parse_target(input) else {
+        return Ok(None);
+    };
+    let Some(version) = t.version.as_deref() else {
+        return Ok(None);
+    };
+    // `<id>@<hash>#<slug>`: the existing reads split the section before the pin, so the pin is
+    // the text before `#` (a ref line keeps its bracketed head whole)
+    let bracketed = input.trim_start().starts_with('[');
+    let (suffix, section) = match version.split_once('#') {
+        Some((pin, _)) if !bracketed => (pin, true),
+        _ => (version, false),
+    };
+    if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(None);
+    }
+    if read.reader().get_ref(&format!("tag/{suffix}"))?.is_some() {
+        return Ok(None);
+    }
+    if !CONTENT_PIN_DIGITS.contains(&suffix.len()) {
+        return Err(content_pin_error(
+            "a content hash needs 12 to 64 hex digits".into(),
+            "give a tag name or a content hash of 12 to 64 hex digits",
+        ));
+    }
+    match BlockId::parse(&t.id) {
+        Ok(id) if !section => Ok(Some(ContentPin {
+            id,
+            prefix: suffix.to_ascii_lowercase(),
+        })),
+        _ => Err(content_pin_error(
+            "a content-hash read needs a local block id".into(),
+            "use <id>@<content hash> with a local block id",
+        )),
+    }
+}
+
+/// D-FP6Y1: the stored block the content pin `input` names, or None when `input` is no content
+/// pin (see [`content_pin`]): the tag and unpinned reads take it. `scope` is the caller's
+/// explicit scope; a content pin takes none, canon included (a session's default view is not an
+/// explicit scope).
+pub fn resolve_stored_content(
+    read: &ReadState,
+    input: &str,
+    scope: Option<&str>,
+) -> Result<Option<StoredContent>, RdyError> {
+    resolve_stored_content_with(
+        read,
+        input,
+        scope,
+        &ContentScan::default(),
+        &mut ContentScanCounts::default(),
+    )
+}
+
+/// [`resolve_stored_content`] with the scan's bounds and content hash given, and its counts.
+#[doc(hidden)]
+pub fn resolve_stored_content_with(
+    read: &ReadState,
+    input: &str,
+    scope: Option<&str>,
+    scan: &ContentScan<'_>,
+    counts: &mut ContentScanCounts,
+) -> Result<Option<StoredContent>, RdyError> {
+    let Some(pin) = content_pin(read, input)? else {
+        return Ok(None);
+    };
+    if scope.is_some() {
+        return Err(content_pin_error(
+            format!(
+                "{}@{} reads pinned content and cannot take scope",
+                pin.id, pin.prefix
+            ),
+            format!(
+                "drop the scope; {}@<content hash> reads a pinned version",
+                pin.id
+            ),
+        ));
+    }
+    scan_stored_content(read, &pin, scan, counts).map(Some)
+}
+
+/// One matching content hash and its latest stored version so far.
+struct ContentMatch {
+    content: rdy_model::Hash,
+    at: rdy_store::segment::Location,
+    object: rdy_model::Hash,
+    block: rdy_model::Block,
+}
+
+/// The scan behind [`resolve_stored_content_with`]: every stored BLOCK object before the read's
+/// boundary, once each, its stored length charged before it is decoded. At most two distinct
+/// matching content hashes are kept; within one, the greatest log location wins.
+fn scan_stored_content(
+    read: &ReadState,
+    pin: &ContentPin,
+    scan: &ContentScan<'_>,
+    counts: &mut ContentScanCounts,
+) -> Result<StoredContent, RdyError> {
+    // an absent older match cannot be ruled out behind the frontier
+    read.require_complete_history()?;
+    let max_objects = scan.max_objects.min(CONTENT_SCAN_MAX_OBJECTS);
+    let max_bytes = scan.max_bytes.min(CONTENT_SCAN_MAX_BYTES);
+    let reader = read.reader();
+    let end = read.seq();
+    let tracking = std::sync::Arc::clone(reader.tracking());
+    let mut found: Vec<ContentMatch> = Vec::with_capacity(2);
+    let mut refusal: Option<RdyError> = None;
+    let over = |what: String| {
+        RdyError::new(
+            E_LIMIT,
+            format!("content-hash read exceeds {what}"),
+            "read a tagged version instead",
+        )
+    };
+    let walked = reader.for_each_object_of(rdy_store::kinds::BLOCK, |h| {
+        // a retained read sees only the objects before its boundary
+        let Some(at) = reader.kind_location(rdy_store::kinds::BLOCK, &h)? else {
+            return Ok(());
+        };
+        if at >= end {
+            return Ok(());
+        }
+        counts.visited += 1;
+        let stop = || rdy_store::StoreError::Decode("content-hash read stopped".into());
+        if counts.visited > max_objects {
+            refusal = Some(over(format!("{max_objects} block versions")));
+            return Err(stop());
+        }
+        let len = reader.stored_len(rdy_store::kinds::BLOCK, &h)?;
+        match counts.bytes.checked_add(len) {
+            Some(n) if n <= max_bytes => counts.bytes = n,
+            _ => {
+                refusal = Some(over(format!("{max_bytes} payload bytes")));
+                return Err(stop());
+            }
+        }
+        let block = match reader.get_block(&h) {
+            Ok(b) => b,
+            // removed content with no residue keeps no id or content to match
+            Err(rdy_store::StoreError::Redacted { .. }) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        counts.decoded += 1;
+        if block.id != pin.id {
+            return Ok(());
+        }
+        let content = (scan.content_hash)(&block, &tracking);
+        if !content.to_string().starts_with(&pin.prefix) {
+            return Ok(());
+        }
+        let next = ContentMatch {
+            content,
+            at,
+            object: h,
+            block,
+        };
+        match found.iter().position(|m| m.content == content) {
+            Some(i) if at > found[i].at => found[i] = next,
+            Some(_) => {}
+            // a third distinct hash adds nothing: two already make the prefix ambiguous
+            None if found.len() < 2 => found.push(next),
+            None => {}
+        }
+        counts.retained = found.len();
+        Ok(())
+    });
+    if let Some(e) = refusal {
+        return Err(e);
+    }
+    walked?;
+    let mut found = found.into_iter();
+    match (found.next(), found.next()) {
+        (Some(m), None) => Ok(StoredContent {
+            block: m.block,
+            object_hash: m.object,
+            content_hash: m.content,
+        }),
+        (None, _) => Err(RdyError::new(
+            E_NOT_FOUND,
+            format!("no stored content of {} matches {}", pin.id, pin.prefix),
+            "check the block id and content hash",
+        )),
+        (Some(_), Some(_)) => Err(content_pin_error(
+            format!(
+                "content hash {} matches more than one content hash of {}",
+                pin.prefix, pin.id
+            ),
+            "use the full content hash",
+        )),
+    }
+}
+
+/// The read of a stored content block alone, in `format`, after any pattern: the single-block
+/// formatters, with no scope facts (status, suspects, conflicts, justification or as-built) and
+/// a one-block tree, so no ancestor is invented and no descendant is read.
+pub fn stored_content_entries(
+    sc: &StoredContent,
+    format: &str,
+    pattern: Option<&Pattern>,
+) -> Result<ReadEntries, RdyError> {
+    if !["compact", "markdown", "yaml"].contains(&format) {
+        return Err(RdyError::new(
+            E_BAD_INPUT,
+            format!("unknown format {format:?}"),
+            "use compact, markdown or yaml",
+        ));
+    }
+    let b = &sc.block;
+    let one = crate::Materialized::build(
+        rdy_model::StateSnapshot {
+            blocks: [(b.id.clone(), sc.object_hash)].into(),
+        },
+        [(b.id.clone(), b.clone())].into(),
+    );
+    let markdown = || {
+        if b.is_redacted() {
+            return format!("`{}` {}", b.id, crate::source_body(b));
+        }
+        markdown::block_markdown(b, &one, markdown::doc_depth(&one, b), None)
+    };
+    // the same bound and matching as a scoped read: a /regex/ is refused before it runs on text
+    // over READ_REGEX_HAYSTACK_MAX, counted over every candidate line
+    let is_regex = matches!(pattern, Some(Pattern::Regex(_)));
+    let haystack = std::cell::Cell::new(0usize);
+    let entry = |counting: bool| -> Option<String> {
+        let keeps = |line: &str| {
+            let Some(p) = pattern else {
+                return true;
+            };
+            if counting {
+                haystack.set(haystack.get().saturating_add(line.len() + 1));
+                return false;
+            }
+            p.matches(line)
+        };
+        match format {
+            "yaml" | "markdown" => {
+                let text = if format == "yaml" {
+                    block_to_yaml(b)
+                } else {
+                    markdown()
+                };
+                (pattern.is_none() || text.lines().any(keeps)).then_some(text)
+            }
+            _ => {
+                let head = format!("{} {}: {}", b.id, b.block_type, compact_summary(b));
+                let body = code_lines(b);
+                let matching: Vec<&String> = body.iter().filter(|l| keeps(l)).collect();
+                let hit = pattern.is_none()
+                    || keeps(&head)
+                    || !matching.is_empty()
+                    || markdown_hit(&markdown(), b, &keeps);
+                hit.then(|| {
+                    let shown: Vec<&String> = if pattern.is_some() {
+                        matching
+                    } else {
+                        body.iter().collect()
+                    };
+                    let mut lines = vec![head.clone()];
+                    for l in shown {
+                        lines.push(if l.is_empty() {
+                            "  |".to_string()
+                        } else {
+                            format!("  | {l}")
+                        });
+                    }
+                    lines.join("\n")
+                })
+            }
+        }
+    };
+    if is_regex {
+        entry(true);
+        if haystack.get() > READ_REGEX_HAYSTACK_MAX {
+            return Err(RdyError::new(
+                E_LIMIT,
+                format!(
+                    "the read is too large to match a regex against ({} bytes; the limit is 4 MiB)",
+                    haystack.get()
+                ),
+                "narrow the read with #section, or use a plain-text pattern",
+            ));
+        }
+    }
+    let entries: Vec<String> = entry(false).into_iter().collect();
+    let ids = vec![b.id.clone(); entries.len()];
+    let sep = match format {
+        "yaml" => "---\n",
+        "markdown" => "\n\n",
+        _ => "\n",
+    };
+    Ok(ReadEntries {
+        root: b.id.clone(),
+        format: format.to_string(),
+        matched: pattern.map(|_| entries.len()),
+        as_built: vec![None; entries.len()],
+        as_built_warnings: vec![None; entries.len()],
+        entries,
+        ids,
+        sep,
+        conflict: None,
+        warnings: vec![],
+    })
+}
+
+/// `rdy show` of a stored content block: its stored id, type, version, fields, body and parent,
+/// its whole `content_hash` and `pinned: true`. The graph and history it cannot know of old
+/// content are empty or null, never filled from canon. A stub names its redaction.
+pub fn stored_content_show(sc: &StoredContent) -> Value {
+    let b = &sc.block;
+    let fields: serde_json::Map<String, Value> = b
+        .fields
+        .iter()
+        .map(|(k, v)| (k.clone(), crate::query::field_json(v)))
+        .collect();
+    let mut v = json!({
+        "id": b.id.to_string(),
+        "block_type": b.block_type,
+        "version": sc.object_hash.to_string(),
+        "fields": fields,
+        "body": b.body,
+        "doc": null,
+        "parent": b.parent.as_ref().map(|p| p.to_string()),
+        "children": [],
+        "outgoing": [],
+        "incoming": [],
+        "status": null,
+        "status_words": null,
+        "governing": [],
+        "suspects": [],
+        "justification": null,
+        "history": [],
+        "history_more": false,
+        "content_hash": sc.content_hash.to_string(),
+        "pinned": true,
+    });
+    if let Some(h) = b.redaction() {
+        v["redaction"] = json!({"id": h.to_string()});
+    }
+    v
 }

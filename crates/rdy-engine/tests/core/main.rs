@@ -10,6 +10,7 @@ mod common;
 
 mod check_code;
 mod code_index;
+mod dogfood061_content_pin;
 mod engine;
 mod entry_points;
 mod errors;

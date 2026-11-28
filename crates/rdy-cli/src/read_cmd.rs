@@ -464,6 +464,10 @@ fn show_text(v: &Value) -> String {
     if let Some(h) = v["redaction"]["id"].as_str() {
         out.push_str(&format!("\n\nRedaction: {h}."));
     }
+    // D-FP6Y1: a content-hash pin reads stored content alone: its whole content hash, last
+    if v["pinned"] == true {
+        out.push_str(&format!("\npinned content: {}", text(&v["content_hash"])));
+    }
     if v["conflict"].is_object() {
         out.push('\n');
         out.push_str(&view_cmd::conflict_text(v));
