@@ -316,18 +316,19 @@ fn blocks_of(computed: &ComputedPlan) -> BTreeSet<BlockId> {
 
 /// The valid deferred non-code items of `computed` with `answers` (sorted by item), in full item
 /// hash order: no computed close, an answer of act defer that names the item's current subject
-/// and cause content.
+/// and cause content. A neighbor confirm's cells defer only with their whole item's answer
+/// (`plan::cell_answers`, D-TQ304); each deferred cell keeps its own fact and binding.
 fn deferrals(computed: &ComputedPlan, answers: &[PlanAnswer]) -> Vec<DeferralBinding> {
+    let valid = crate::plan::cell_answers(computed, answers);
     let mut out = vec![];
     for c in &computed.items {
         if c.close.is_some() || c.kind == PlanKind::UpdateImplementation {
             continue;
         }
-        let Ok(i) = answers.binary_search_by(|a| a.item.cmp(&c.id)) else {
+        let Some(a) = valid.get(&c.id).copied() else {
             continue;
         };
-        let a = &answers[i];
-        if a.act != PlanAct::Defer || a.subject != c.subject_hash || a.cause != c.cause_hash {
+        if a.act != PlanAct::Defer {
             continue;
         }
         out.push(DeferralBinding {

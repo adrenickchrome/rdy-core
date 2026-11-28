@@ -320,11 +320,12 @@ fn r5906_released_fixtures_and_reduction_chain() {
     assert_eq!(json!(synced), want["fetch"]["plans_taken"]);
     dst.close().unwrap();
 
-    // an unknown PLAN encoding is refused, and nothing is written
+    // an unknown PLAN encoding is refused, and nothing is written (encoding 2 is the neighbor
+    // plan encoding since 0.61.0, so 3 is the first unknown one)
     let end = r.store().log_end();
     drop(r);
     let mut r = Rdy::open(&root).unwrap();
-    let mut payload = vec![2u8, 0];
+    let mut payload = vec![3u8, 0];
     payload.extend(full_body(&plan(vec![], None)));
     let e = r
         .store_mut()

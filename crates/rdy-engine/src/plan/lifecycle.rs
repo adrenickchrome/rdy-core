@@ -49,9 +49,7 @@ use crate::alt::AltPick;
 use crate::error::E_PLAN_OPEN;
 use crate::tensions::Tension;
 use crate::{RdyError, ReadState};
-use rdy_model::plan::{
-    Plan, PlanAct, PlanAnswer, PlanHead, PlanKind, PlanOutcome, PlanSeal, SealedItem,
-};
+use rdy_model::plan::{Plan, PlanAnswer, PlanHead, PlanKind, PlanOutcome, PlanSeal, SealedItem};
 use rdy_model::{BlockId, Change, Hash, Proposal, Provenance};
 use rdy_schema::{Issue, Severity};
 use serde::Serialize;
@@ -449,26 +447,13 @@ pub(crate) struct LandingPlan {
     by: Provenance,
 }
 
-/// The sealed outcome of a computed item with `answers` (sorted by item): its computed close,
-/// else its valid answer's, else open. An answer is valid when it names the item with its
-/// current subject and cause content.
-fn outcome_of(c: &compute::PlanCandidate, answers: &[PlanAnswer]) -> PlanOutcome {
-    if let Some(close) = c.close {
-        return close;
-    }
-    let Ok(i) = answers.binary_search_by(|a| a.item.cmp(&c.id)) else {
-        return PlanOutcome::Open;
-    };
-    let a = &answers[i];
-    if a.subject != c.subject_hash || a.cause != c.cause_hash {
-        return PlanOutcome::Open;
-    }
-    match a.act {
-        PlanAct::Confirm => PlanOutcome::Confirmed,
-        PlanAct::Done => PlanOutcome::Done,
-        PlanAct::Defer => PlanOutcome::Deferred,
-        PlanAct::Dismiss => PlanOutcome::Dismissed,
-    }
+/// The sealed outcome of a computed cell with the valid cell answers `valid`
+/// (`group::cell_answers`): its computed close, else its valid answer's, else open. An answer
+/// is valid when it names the cell with its current subject and cause content; a neighbor
+/// confirm's cell answer holds only with its whole item's (D-TQ304), and a confirmed neighbor
+/// update seals as `confirmed` (D-XDWH6).
+fn outcome_of(c: &compute::PlanCandidate, valid: &BTreeMap<Hash, &PlanAnswer>) -> PlanOutcome {
+    super::group::cell_outcome(c, valid)
 }
 
 /// Prepares what the landing of proposal version `version` (`p`) seals, written by `by`
@@ -531,10 +516,11 @@ pub(crate) fn prepare_landing_plan(
     // a tension item seals only as updated, confirmed or dismissed (D-ME2HD, D-45RG6): an open
     // one is an unanswered tension, so the version is not ready. Readiness refuses it first; this
     // stays as the guard (rulings/task-5.md F1(a))
+    let valid = super::group::cell_answers(&computed, &answers);
     let unanswered = computed
         .items
         .iter()
-        .filter(|c| c.kind == PlanKind::Tension && outcome_of(c, &answers) == PlanOutcome::Open)
+        .filter(|c| c.kind == PlanKind::Tension && outcome_of(c, &valid) == PlanOutcome::Open)
         .count();
     if unanswered > 0 {
         let pref = crate::gate::resolve_in(st, &version.to_string())?;
@@ -546,7 +532,7 @@ pub(crate) fn prepare_landing_plan(
     let items: Vec<SealedItem> = computed
         .items
         .iter()
-        .map(|c| (c, outcome_of(c, &answers)))
+        .map(|c| (c, outcome_of(c, &valid)))
         .map(|(c, outcome)| {
             let deferred =
                 outcome == PlanOutcome::Deferred && c.kind != PlanKind::UpdateImplementation;
@@ -637,6 +623,7 @@ mod tests {
     use crate::gate::changes_of;
     use crate::{Rdy, Session, WriteRequest, WriteResult, parse_ops};
     use rdy_model::Role;
+    use rdy_model::plan::PlanAct;
     use serde_json::{Value, json};
 
     fn writer() -> Session {

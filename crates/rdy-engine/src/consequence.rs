@@ -4,7 +4,7 @@
 use crate::brief::{BRIEF_DEFAULT_TOKENS, FollowUp, expand_error, follow_up};
 use crate::consequence_literals::{
     LiteralMatch, LiteralSet, changed as changed_literals, changed_from, changed_many, evidence,
-    text_changed,
+    section_text_changed, text_changed,
 };
 use crate::coverage::{coverage_change, coverage_error_text};
 use crate::engine::{Engine, write_typed};
@@ -1075,7 +1075,8 @@ type NeighborPairs = BTreeMap<(BlockId, BlockId), (NeighborCause, bool)>;
 /// comparison base is `cmp`'s last baseline and the final state `cmp.m` with graph `g`.
 ///
 /// An edited cause's neighbors are read in the final state ([`neighbors_in`]); an entity
-/// neighbor must share its doc there. A created cause gives the section neighbors at its final
+/// neighbor must share its doc there, and a section neighbor needs a prose change outside the
+/// cause's references ([`section_text_changed`]). A created cause gives the section neighbors at its final
 /// parent that exist in the comparison base; a deleted cause the section neighbors at its
 /// parent in the comparison base that survive in the final state. Neither gives an entity pair.
 /// No subject is in `touched` (the change leaves it unchanged). Past `limit` pairs the whole
@@ -1093,6 +1094,8 @@ fn neighbor_pairs(
     // the causes: edited ones by id; created ones by final parent and deleted ones by parent in
     // the comparison base, since every cause under one parent has the same section neighbors
     let mut edited: BTreeSet<BlockId> = BTreeSet::new();
+    // the edited causes whose prose outside references changed: only they give section pairs
+    let mut prose: BTreeSet<BlockId> = BTreeSet::new();
     let mut created: BTreeMap<BlockId, Vec<BlockId>> = BTreeMap::new();
     let mut deleted: BTreeMap<BlockId, Vec<BlockId>> = BTreeMap::new();
     for x in changed {
@@ -1109,6 +1112,9 @@ fn neighbor_pairs(
             (Some(before), Some(after))
                 if takes_part(pack, &before) && text_changed(pack, t, &before, after) =>
             {
+                if section_text_changed(pack, t, &before, after) {
+                    prose.insert(x.clone());
+                }
                 edited.insert(x.clone());
             }
             (Some(before), None) if takes_part(pack, &before) => {
@@ -1154,7 +1160,14 @@ fn neighbor_pairs(
                 if edited.contains(source) {
                     let same_doc =
                         || m.doc_of(subject).map(|d| &d.id) == m.doc_of(source).map(|d| &d.id);
-                    if section || same_doc() {
+                    // a reference-only edit gives no section pair; an entity pair keeps the
+                    // full text comparison
+                    let kept = if section {
+                        prose.contains(source)
+                    } else {
+                        same_doc()
+                    };
+                    if kept {
                         keep(subject, source, NeighborCause::Edited, section)?;
                     }
                 }

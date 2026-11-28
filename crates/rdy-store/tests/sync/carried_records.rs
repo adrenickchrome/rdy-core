@@ -1758,6 +1758,7 @@ fn ok4_features_activate_in_their_first_use_batch() {
             "figure_dark",
             "foreign_copy",
             "hub_canon",
+            "neighbor_plan",
             "object_encoding",
             "partial_history",
             "plan_delta",
@@ -1781,6 +1782,7 @@ fn ok4_features_activate_in_their_first_use_batch() {
             "dedup_spans" => format::DEDUP_SPANS_REQUIRED_RDY,
             "plan_delta" => format::PLAN_DELTA_REQUIRED_RDY,
             "partial_history" => format::PARTIAL_HISTORY_REQUIRED_RDY,
+            "neighbor_plan" => format::NEIGHBOR_PLAN_REQUIRED_RDY,
             _ => FEATURE_REQUIRED_RDY,
         };
         assert_eq!(f.required_rdy, want, "{}", f.name);

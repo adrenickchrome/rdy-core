@@ -8,7 +8,7 @@ use rdy_engine::brief::FollowUp;
 use rdy_engine::consequence::*;
 use rdy_engine::plan::{ItemState, PlanAnswerInput, PlanQuery, PlanReply, PlanRow};
 use rdy_engine::*;
-use rdy_model::plan::{PlanAct, PlanKind, item_display, item_hash};
+use rdy_model::plan::{PlanAct, PlanKind, item_display};
 use rdy_model::{BlockId, Hash};
 use rdy_qa::edit_loop::{brief_of, write_cited};
 use rdy_qa::fixtures::*;
@@ -46,14 +46,20 @@ fn entry<'a>(c: &'a Consequences, block: &str) -> &'a Consequence {
         .unwrap_or_else(|| panic!("no entry for {block}: {c:#?}"))
 }
 
-/// Every live item of `reply`: (cause, subject, kind, edge), sorted.
+/// Every live item of `reply`, one entry for each of its causes: (cause, subject, kind, edge),
+/// sorted. A subject's neighbor confirm is one row with every changed cause (D-TQ304).
 fn items_of(reply: &PlanReply) -> Vec<(String, String, PlanKind, String)> {
     let mut v: Vec<_> = reply
         .items
         .iter()
         .filter_map(|row| match row {
-            PlanRow::Live(i) => Some((i.cause.clone(), i.subject.clone(), i.kind, i.edge.clone())),
+            PlanRow::Live(i) => Some(i),
             _ => None,
+        })
+        .flat_map(|i| {
+            i.causes
+                .iter()
+                .map(|c| (c.clone(), i.subject.clone(), i.kind, i.edge.clone()))
         })
         .collect();
     v.sort();
@@ -78,8 +84,9 @@ fn ni(cause: &str, subject: &str, kind: PlanKind) -> (String, String, PlanKind) 
     (cause.to_string(), subject.to_string(), kind)
 }
 
-fn pi(cause: &str, subject: &str, kind: PlanKind) -> String {
-    item_display(&item_hash(&id(cause), subject, kind))
+/// The id of `subject`'s neighbor confirm with the one cause `cause` (D-TQ304).
+fn npi(cause: &str, subject: &str) -> String {
+    item_display(&rdy_engine::plan::neighbor_item_id(subject, &[&id(cause)]))
 }
 
 fn sorted<T: Ord>(mut v: Vec<T>) -> Vec<T> {
@@ -229,7 +236,7 @@ fn nb8_section_confirm_keeps_literal_evidence() {
     let answers: Vec<PlanAnswerInput> = [&n1, &n2, &n3]
         .iter()
         .map(|b| PlanAnswerInput {
-            item: pi(&a, b, PlanKind::Confirm),
+            item: npi(&a, b),
             act: PlanAct::Confirm,
             reason: Some("it still holds".into()),
         })
@@ -441,7 +448,8 @@ fn nb8_neighbor_trigger_is_net_text_change() {
         assert_eq!(nitems(&r, view), want, "{view}");
     }
 
-    // a display label change: a section confirm and an entity-only update that states it
+    // a display label change is confined to a reference (D-TQ304): no section confirm, but the
+    // entity-literal check keeps the entity-only update that states the old label
     let res = update(
         &mut r,
         "label",
@@ -451,27 +459,15 @@ fn nb8_neighbor_trigger_is_net_text_change() {
     let c = report(&r, "label", &res.change);
     assert_eq!(
         nrows(&c),
-        by_block(vec![
-            (n2.clone(), FollowUp::Confirm, a2.clone()),
-            (p.clone(), FollowUp::Update, a2.clone()),
-        ]),
-        "{c:#?}"
+        vec![(p.clone(), FollowUp::Update, a2.clone())],
+        "no confirm for {n2}: {c:#?}"
     );
     let e = entry(&c, &p);
     assert_eq!(e.fix.as_deref(), Some(NEIGHBOR_ENTITY_FIX));
     assert_eq!(e.matched[0].value, "30 days");
-    assert_eq!(
-        entry(&c, &n2).because.values,
-        Some(vec!["30 days".to_string()])
-    );
-    assert_eq!(
-        nitems(&r, "label"),
-        sorted(vec![
-            ni(&a2, &n2, PlanKind::Confirm),
-            ni(&a2, &p, PlanKind::Update),
-        ])
-    );
-    // a reference that points elsewhere with the same label: a section confirm, no entity entry
+    assert_eq!(nitems(&r, "label"), vec![ni(&a2, &p, PlanKind::Update)]);
+    // a reference that points elsewhere with the same label: a reference-only difference, so no
+    // section confirm and no entity entry
     let res = update(
         &mut r,
         "target",
@@ -479,13 +475,8 @@ fn nb8_neighbor_trigger_is_net_text_change() {
         "A3 is {{T2|x}}.".replace("T2", &t2).as_str(),
     );
     let c = report(&r, "target", &res.change);
-    assert_eq!(
-        nrows(&c),
-        vec![(n3.clone(), FollowUp::Confirm, a3.clone())],
-        "{c:#?}"
-    );
-    assert_eq!(entry(&c, &n3).because.values, Some(vec![]));
-    assert_eq!(nitems(&r, "target"), vec![ni(&a3, &n3, PlanKind::Confirm)]);
+    assert_eq!(nrows(&c), vec![], "{c:#?}");
+    assert_eq!(nitems(&r, "target"), vec![], "no confirm for {n3}");
 
     // a subject the write rewrites is no neighbor; nor in the net plan
     let res = write(

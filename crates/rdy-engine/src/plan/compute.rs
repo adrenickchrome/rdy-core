@@ -167,6 +167,16 @@ pub fn allowed_acts(kind: PlanKind) -> &'static [PlanAct] {
     }
 }
 
+/// The acts that may answer an open item of `kind` on `edge` (D-XDWH6): a neighbor update also
+/// takes a reasoned confirm, before defer, which closes it as confirmed with no edit; every
+/// other item takes [`allowed_acts`] of its kind.
+pub fn allowed_acts_on(kind: PlanKind, edge: &str) -> &'static [PlanAct] {
+    match kind {
+        PlanKind::Update if edge == NEIGHBOR_EDGE => &[PlanAct::Confirm, PlanAct::Defer],
+        _ => allowed_acts(kind),
+    }
+}
+
 /// The identity of a deleted block (O4): BLAKE3 over [`DELETED_DOMAIN`] and its id. An identity,
 /// never a stored object.
 pub fn deleted_identity(id: &BlockId) -> Hash {
@@ -2468,11 +2478,13 @@ mod tests {
         assert_eq!(find(&p, D1, G, PlanKind::Confirm).edge, "refines");
     }
 
-    /// Final review F5: every outcome an answer gives an item of a kind is one the store's
-    /// shared matrix lets that kind seal.
+    /// Final review F5: every outcome an answer gives an item of a kind and edge is one the
+    /// store's shared matrix lets that kind and edge seal in the encoding a new seal takes
+    /// (PLAN encoding 2). A neighbor update's confirm is that encoding's only addition.
     #[test]
     fn cp6_fix1_answer_outcomes_are_in_the_stores_matrix() {
-        use rdy_model::plan::outcome_allowed;
+        use rdy_model::encoding::PLAN_NEIGHBOR_ENCODING;
+        use rdy_model::plan::{outcome_allowed, outcome_allowed_in};
         for kind in [
             PlanKind::Update,
             PlanKind::Rejustify,
@@ -2480,6 +2492,25 @@ mod tests {
             PlanKind::Confirm,
             PlanKind::UpdateImplementation,
         ] {
+            for edge in [NEIGHBOR_EDGE, "references", "depends_on"] {
+                for act in allowed_acts_on(kind, edge) {
+                    let outcome = match act {
+                        PlanAct::Confirm => PlanOutcome::Confirmed,
+                        PlanAct::Done => PlanOutcome::Done,
+                        PlanAct::Defer => PlanOutcome::Deferred,
+                        PlanAct::Dismiss => PlanOutcome::Dismissed,
+                    };
+                    assert!(
+                        outcome_allowed_in(PLAN_NEIGHBOR_ENCODING, kind, edge, outcome),
+                        "{kind:?}/{edge}/{outcome:?}"
+                    );
+                    let added = kind == PlanKind::Update && edge == NEIGHBOR_EDGE;
+                    assert_eq!(
+                        outcome_allowed(kind, outcome),
+                        !added || *act != PlanAct::Confirm
+                    );
+                }
+            }
             for act in allowed_acts(kind) {
                 let outcome = match act {
                     PlanAct::Confirm => PlanOutcome::Confirmed,
@@ -2491,6 +2522,14 @@ mod tests {
             }
             assert!(outcome_allowed(kind, PlanOutcome::Open), "{kind:?}");
         }
+        assert_eq!(
+            allowed_acts_on(PlanKind::Update, NEIGHBOR_EDGE),
+            [PlanAct::Confirm, PlanAct::Defer]
+        );
+        assert_eq!(
+            allowed_acts_on(PlanKind::Update, "references"),
+            [PlanAct::Defer]
+        );
     }
 
     /// A repeated re-affirmation (the same reason and `against`, only the pin moves) is a

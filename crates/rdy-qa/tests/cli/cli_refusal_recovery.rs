@@ -56,22 +56,24 @@ fn r5909_mcp_and_cli_follow_refusal_fixes() {
     let (ok, plan) = s.json(&["--json", "plan", "--view", "w"]);
     assert!(ok, "{plan}");
     let open = plan["counts"]["open"].as_u64().unwrap();
-    let confirm = plan["items"]
+    let row = plan["items"]
         .as_array()
         .unwrap()
         .iter()
         .find(|i| i["kind"] == "confirm")
-        .expect("a confirm item")["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+        .expect("a confirm item");
+    let confirm = row["id"].as_str().unwrap().to_string();
+    let not_done = format!(
+        "plan item {confirm} for {} (confirm, open) does not allow done",
+        row["subject"].as_str().unwrap()
+    );
     let (ok, e) = s.json(&["--json", "plan", "done", &confirm, "--view", "w"]);
     assert!(!ok, "{e}");
     assert_eq!(
         refusal(&e),
         (
             "E_BAD_INPUT",
-            "done does not answer a confirm item",
+            not_done.as_str(),
             "confirm items take: confirm or defer"
         )
     );

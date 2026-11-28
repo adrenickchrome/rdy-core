@@ -2,7 +2,7 @@
   "advised_digest": "88e4a4a3d4b4",
   "assessment": null,
   "blocking": [],
-  "canon_at": "82d8be923b52e9479b1ef2da38d74ba107d3af918504af88c3d27f5494a49bc4",
+  "canon_at": "b63677c1a38d4b607bd4c448b94313b670b31ef01432a0062d44a63bba7bffeb",
   "changes": 1,
   "conflicts": [],
   "consequences": [
@@ -17,7 +17,7 @@
       },
       "block": "c-WKHEZ",
       "follow_up": "confirm",
-      "id": "cq-a7e41236b0372607",
+      "id": "cq-4c37d159f73efd6e",
       "kind": "suspect"
     }
   ],
@@ -33,13 +33,13 @@
       }
     ]
   },
-  "id": "0df5dfe60387431769fb9d9d0249170ea7fc3c2136916afda0c558e8e2ebbe76",
+  "id": "e3a8bd9b919c9b2d18c785d52b0c679c7305d9ec5cfcada94b9bfe6f98c4009d",
   "issues": [
     {
       "block": null,
       "code": "E_BLOCKING_TENSION",
       "fix": "resolve each with a change, repin the citation, or dismiss it (rdy resolve <tn-…> --dismiss <reason>; a reviewer of another actor or a human); rdy tensions --involving <change> lists them, a form only this landing gives with its proposal",
-      "message": "landing P-b724b17cbaf0@2 would put 2 blocking tension(s) into canon",
+      "message": "landing P-b24417847d73@2 would put 2 blocking tension(s) into canon",
       "severity": "error"
     },
     {
@@ -92,14 +92,20 @@
     "items": [
       {
         "cause": "c-ZCQ17",
+        "causes": [
+          "c-ZCQ17"
+        ],
         "edge": "neighbor",
-        "id": "pi-0531965229c2d49d",
+        "id": "pi-1688bcf3448a0437",
         "kind": "confirm",
         "state": "open",
         "subject": "c-WKHEZ"
       },
       {
         "cause": "c-CFPE0",
+        "causes": [
+          "c-CFPE0"
+        ],
         "edge": "references",
         "id": "pi-b1ac05f4f210a8a5",
         "kind": "confirm",
@@ -108,6 +114,9 @@
       },
       {
         "cause": "D-REKH0",
+        "causes": [
+          "D-REKH0"
+        ],
         "edge": "tension",
         "id": "tn-72bb378813b7",
         "kind": "tension",
@@ -119,8 +128,8 @@
   },
   "policy": null,
   "ready": false,
-  "ref": "P-b724b17cbaf0@2",
-  "stable": "b724b17cbaf00b2efde75b82e52b349757dc9970db8e539479c3f6983efd3c33",
+  "ref": "P-b24417847d73@2",
+  "stable": "b24417847d7396574e8826bb47e6296a53848027d3b5bb11a47c34e212425472",
   "summary": "Rewords A and C.",
   "tensions": [
     {

@@ -139,11 +139,13 @@ fn r5909_plan_acts_and_stale_items_give_recovery() {
         json!([{"op": "update", "id": s.a, "body": "A holds 60 days."}]),
     );
     let rows = r.read().view_plan("w").unwrap();
-    let confirm = rows
+    let (confirm, subject) = rows
         .items
         .iter()
         .find_map(|row| match row {
-            rdy_engine::plan::PlanRow::Live(i) if i.kind == PlanKind::Confirm => Some(i.id.clone()),
+            rdy_engine::plan::PlanRow::Live(i) if i.kind == PlanKind::Confirm => {
+                Some((i.id.clone(), i.subject.clone()))
+            }
             _ => None,
         })
         .expect("a confirm item");
@@ -160,7 +162,8 @@ fn r5909_plan_acts_and_stale_items_give_recovery() {
         triple(&e),
         (
             E_BAD_INPUT,
-            "done does not answer a confirm item",
+            format!("plan item {confirm} for {subject} (confirm, open) does not allow done")
+                .as_str(),
             "confirm items take: confirm or defer"
         )
     );

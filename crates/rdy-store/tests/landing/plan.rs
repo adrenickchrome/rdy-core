@@ -2243,3 +2243,154 @@ fn rg2_a_sealed_tension_item_with_a_short_subject_is_refused() {
         }
     }
 }
+
+/// A store whose landing seals `items`, its seal written raw as a whole version of encoding
+/// `encoding` (as no writer chooses): the store and the seal's id.
+fn sealed_in(items: Vec<SealedItem>, encoding: u16) -> (tempfile::TempDir, Store, Hash) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s");
+    let mut s = Store::create(&path).unwrap();
+    s.commit_to_view(
+        "work",
+        change(
+            "work",
+            vec![Op::Create {
+                block: block("b-00001", "the subject claim"),
+            }],
+        ),
+    )
+    .unwrap();
+    s.set_held(true).unwrap();
+    let proposal = s.propose("work", "first", writer()).unwrap();
+    let v1 = Plan {
+        proposal: Some(proposal),
+        ..fresh("work")
+    };
+    s.write_guarded_for_tests(plan_frames(&v1)).unwrap();
+    s.seal(vec![]).unwrap();
+    s.set_held(false).unwrap();
+    let bound = v1.id();
+    s.set_held(true).unwrap();
+    let landing = s.land(&proposal, human()).unwrap();
+    let version = s.landing(&landing).unwrap().proposal;
+    let seal = Plan {
+        stable: Some(bound),
+        prev: Some(bound),
+        proposal: Some(version),
+        seal: Some(PlanSeal {
+            landing,
+            version,
+            decisions: vec![],
+            items,
+        }),
+        ..v1.clone()
+    };
+    let body = rdy_model::plan_encoding::full_body(&seal);
+    let h = rdy_model::encoding::encoded_hash(encoding, &body);
+    s.write_guarded_for_tests(vec![
+        (
+            codec::raw_kind(kinds::PLAN, encoding),
+            [&encoding.to_le_bytes()[..], &body].concat(),
+        ),
+        ref_frame(&plan_ref("work"), h.0.to_vec()),
+    ])
+    .unwrap();
+    s.seal(vec![]).unwrap();
+    s.set_held(false).unwrap();
+    (dir, s, h)
+}
+
+/// A sealed item of `kind` on edge `edge` with `outcome`, subject b-00001 after the cause.
+fn sealed_item(kind: PlanKind, edge: &str, outcome: PlanOutcome) -> SealedItem {
+    SealedItem {
+        id: item_hash(&cause(), "b-00001", kind),
+        kind,
+        subject: "b-00001".into(),
+        cause: cause(),
+        edge: edge.into(),
+        outcome,
+        answer: None,
+    }
+}
+
+/// D-XDWH6, D-WWAK7: a confirmed neighbor update is a sealed outcome of PLAN encoding 2 only,
+/// and of the neighbor edge only. Encodings 0 and 1 keep their matrix, so the same seal in
+/// encoding 1 is damage, and a confirmed update on a declared edge is damage in every encoding.
+/// An unknown encoding allows nothing.
+#[test]
+fn r614_neighbor_outcomes_are_encoding_and_edge_scoped() {
+    use rdy_model::encoding::{PLAN_DELTA_ENCODING, PLAN_NEIGHBOR_ENCODING};
+    use rdy_model::plan::{allowed_outcomes, outcome_allowed, outcome_allowed_in};
+    assert_eq!((PLAN_DELTA_ENCODING, PLAN_NEIGHBOR_ENCODING), (1, 2));
+    let kinds = [
+        PlanKind::Update,
+        PlanKind::Rejustify,
+        PlanKind::Reaffirm,
+        PlanKind::Confirm,
+        PlanKind::UpdateImplementation,
+        PlanKind::Tension,
+    ];
+    let outcomes = [
+        PlanOutcome::Updated,
+        PlanOutcome::Relinked,
+        PlanOutcome::Repinned,
+        PlanOutcome::Reaffirmed,
+        PlanOutcome::Retired,
+        PlanOutcome::Committed,
+        PlanOutcome::Confirmed,
+        PlanOutcome::Done,
+        PlanOutcome::Deferred,
+        PlanOutcome::Open,
+        PlanOutcome::Dismissed,
+    ];
+    for k in kinds {
+        for o in outcomes {
+            for edge in ["neighbor", "references", "depends_on", "tension"] {
+                let old = outcome_allowed(k, o);
+                assert_eq!(old, allowed_outcomes(k).contains(&o));
+                assert_eq!(outcome_allowed_in(0, k, edge, o), old, "{k:?}/{edge}/{o:?}");
+                assert_eq!(outcome_allowed_in(1, k, edge, o), old, "{k:?}/{edge}/{o:?}");
+                let added =
+                    k == PlanKind::Update && edge == "neighbor" && o == PlanOutcome::Confirmed;
+                assert_eq!(
+                    outcome_allowed_in(2, k, edge, o),
+                    old || added,
+                    "{k:?}/{edge}/{o:?}"
+                );
+                assert!(!outcome_allowed_in(3, k, edge, o), "an unknown encoding");
+                assert!(
+                    !outcome_allowed_in(u16::MAX, k, edge, o),
+                    "an unknown encoding"
+                );
+            }
+        }
+    }
+    assert!(!outcome_allowed(PlanKind::Update, PlanOutcome::Confirmed));
+
+    // the store holds a stored seal to its own encoding
+    let neighbor = sealed_item(PlanKind::Update, "neighbor", PlanOutcome::Confirmed);
+    let (_d, s, h) = sealed_in(vec![neighbor.clone()], PLAN_NEIGHBOR_ENCODING);
+    s.check_objects().unwrap();
+    let read = s.plan(&h).unwrap();
+    assert_eq!(read.read_identity.unwrap().version, PLAN_NEIGHBOR_ENCODING);
+    assert_eq!(read.seal.unwrap().items, vec![neighbor.clone()]);
+    let (_d, s, h) = sealed_in(vec![neighbor], PLAN_DELTA_ENCODING);
+    assert_damage(&s, &h, "invalid seal");
+    for edge in ["references", "depends_on", "reflects"] {
+        let declared = sealed_item(PlanKind::Update, edge, PlanOutcome::Confirmed);
+        for encoding in [PLAN_DELTA_ENCODING, PLAN_NEIGHBOR_ENCODING] {
+            let (_d, s, h) = sealed_in(vec![declared.clone()], encoding);
+            assert_damage(&s, &h, "invalid seal");
+        }
+    }
+    // the outcomes both encodings allow seal in either
+    for encoding in [PLAN_DELTA_ENCODING, PLAN_NEIGHBOR_ENCODING] {
+        let items = vec![sealed_item(
+            PlanKind::Update,
+            "neighbor",
+            PlanOutcome::Updated,
+        )];
+        let (_d, s, _) = sealed_in(items, encoding);
+        s.check_objects().unwrap();
+    }
+}

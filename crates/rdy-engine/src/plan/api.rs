@@ -13,8 +13,8 @@
 //! chain's answers are the view's answers, and its first version's HEADs are the baseline of its
 //! code items. With no live chain, the HEADs captured for the read are both ends; a read alone
 //! never fixes a baseline.
-use super::compute::{self, ComputedPlan, PlanCandidate, allowed_acts};
-use super::group::{self, PlanGroup};
+use super::compute::{self, ComputedPlan, PlanCandidate, allowed_acts, allowed_acts_on};
+use super::group::{self, LogicalItem, PlanGroup, Recorded};
 use super::page;
 use crate::brief::is_lower_hex;
 use crate::code_index::{check_top, code_repos, head_of};
@@ -25,7 +25,7 @@ use crate::{Delta, OpInput, Rdy, RdyError, ReadState, Scope, Session, WriteReque
 use rdy_model::engine_fields::MAX_REASON_CHARS;
 use rdy_model::plan::{
     ITEM_DISPLAY_PREFIX, MAX_PLAN_ANSWERS, Plan, PlanAct, PlanAnswer, PlanHead, PlanKind,
-    PlanOutcome, SealedItem, item_display,
+    PlanOutcome, item_display,
 };
 use rdy_model::{BlockId, Hash, Proposal, Provenance};
 use rdy_store::StoreReader;
@@ -220,7 +220,11 @@ pub struct LiveItem {
     pub id: String,
     pub kind: PlanKind,
     pub subject: String,
+    /// The first of `causes`.
     pub cause: String,
+    /// Every cause, by full block id: a neighbor confirm's whole cause set (D-TQ304), one
+    /// cause for every other item.
+    pub causes: Vec<String>,
     pub edge: String,
     pub state: ItemState,
     /// The computed close, only for an item the version closes itself.
@@ -240,7 +244,11 @@ pub struct SealedRow {
     pub id: String,
     pub kind: PlanKind,
     pub subject: String,
+    /// The first of `causes`.
     pub cause: String,
+    /// Every cause: an encoding-2 seal's neighbor confirm lists its stored cause set, every
+    /// other item its one cause.
+    pub causes: Vec<String>,
     pub edge: String,
     pub outcome: PlanOutcome,
     /// The ANSWER that accepted the deferral (full hash).
@@ -651,73 +659,94 @@ fn author(p: &Provenance) -> Author {
 }
 
 /// The live rows of `computed` with `answers` (sorted by item), their counts and the lapse
-/// warnings, keyed by item for their order. A computed close wins before any answer is
-/// consulted; a valid answer sets the state; a lapsed one is left out and warned of, naming the
-/// subject when it changed, else the cause.
+/// warnings, keyed by logical item for their order: one row per logical item
+/// ([`group::logical_items`]), a neighbor confirm's cells in one row. A computed close of every
+/// cell wins before any answer is consulted; a valid answer sets the state; a lapsed one is
+/// left out and warned of, naming the subject when it changed, else the cause.
 pub(crate) fn live_rows(
     computed: &ComputedPlan,
     answers: &[PlanAnswer],
 ) -> (Vec<PlanRow>, PlanCounts, Vec<(Hash, PlanNote)>) {
     let mut counts = PlanCounts::default();
     let mut notes = vec![];
-    let mut rows = Vec::with_capacity(computed.items.len());
-    for c in &computed.items {
-        let (state, how, answer) = match c.close {
-            Some(close) => (ItemState::Closed, Some(close), None),
-            None => match answers.binary_search_by(|a| a.item.cmp(&c.id)) {
-                Err(_) => (ItemState::Open, None, None),
-                Ok(i) => {
-                    let a = &answers[i];
-                    let subject_moved = a.subject != c.subject_hash;
-                    if subject_moved || a.cause != c.cause_hash {
-                        let block = if subject_moved {
-                            c.subject.clone()
-                        } else {
-                            c.cause.to_string()
-                        };
-                        notes.push((
-                            c.id,
-                            PlanNote {
-                                code: W_PLAN_ANSWER_LAPSED.into(),
-                                message: format!(
-                                    "the answer to {} lapsed: {block} changed",
-                                    item_label(c.kind, &c.id, &c.subject)
-                                ),
-                                fix: PLAN_ANSWER_LAPSED_FIX.into(),
-                            },
-                        ));
-                        (ItemState::Open, None, None)
-                    } else {
-                        let state = match a.act {
-                            PlanAct::Defer => ItemState::Deferred,
-                            PlanAct::Confirm | PlanAct::Done | PlanAct::Dismiss => {
-                                ItemState::Closed
-                            }
-                        };
-                        let row = AnswerRow {
-                            act: a.act,
-                            reason: (a.act != PlanAct::Done).then(|| a.reason.clone()).flatten(),
-                            by: author(&a.by),
-                        };
-                        (state, None, Some(row))
-                    }
-                }
-            },
-        };
+    let logical = group::logical_items(computed);
+    let mut rows = Vec::with_capacity(logical.len());
+    for l in &logical {
+        let (state, how, answer) = live_state(l, answers, &mut notes);
+        let c = l.first();
         counts.add(c.kind, state);
         rows.push(PlanRow::Live(LiveItem {
-            id: item_label(c.kind, &c.id, &c.subject),
+            id: item_label(c.kind, &l.id, &c.subject),
             kind: c.kind,
             subject: c.subject.clone(),
             cause: c.cause.to_string(),
+            causes: l.causes().map(ToString::to_string).collect(),
             edge: c.edge.clone(),
             state,
             how,
             answer,
-            stable: c.stable,
+            stable: l.stable(),
         }));
     }
     (rows, counts, notes)
+}
+
+/// The state, computed close and shown answer of logical item `l` with `answers`, a lapse
+/// warning added to `notes`. A neighbor confirm is open while one cell is open; else its
+/// outcome is [`group::reduce`] of its cells'.
+fn live_state(
+    l: &LogicalItem<'_>,
+    answers: &[PlanAnswer],
+    notes: &mut Vec<(Hash, PlanNote)>,
+) -> (ItemState, Option<PlanOutcome>, Option<AnswerRow>) {
+    if let Some(close) = l.close() {
+        return (ItemState::Closed, Some(close), None);
+    }
+    let c = l.first();
+    match group::recorded(l, answers) {
+        Recorded::None => (ItemState::Open, None, None),
+        Recorded::Lapsed { subject, cause } => {
+            let block = if subject {
+                c.subject.clone()
+            } else {
+                cause.to_string()
+            };
+            notes.push((
+                l.id,
+                PlanNote {
+                    code: W_PLAN_ANSWER_LAPSED.into(),
+                    message: format!(
+                        "the answer to {} lapsed: {block} changed",
+                        item_label(c.kind, &l.id, &c.subject)
+                    ),
+                    fix: PLAN_ANSWER_LAPSED_FIX.into(),
+                },
+            ));
+            (ItemState::Open, None, None)
+        }
+        Recorded::Valid(a) => {
+            let state = match a.act {
+                PlanAct::Defer => ItemState::Deferred,
+                PlanAct::Confirm | PlanAct::Done | PlanAct::Dismiss => ItemState::Closed,
+            };
+            let row = AnswerRow {
+                act: a.act,
+                reason: (a.act != PlanAct::Done).then(|| a.reason.clone()).flatten(),
+                by: author(&a.by),
+            };
+            (state, None, Some(row))
+        }
+    }
+}
+
+/// The state name of logical item `l` with `answers`, as a refusal names it: open, closed or
+/// deferred.
+fn state_name(l: &LogicalItem<'_>, answers: &[PlanAnswer]) -> &'static str {
+    match live_state(l, answers, &mut vec![]).0 {
+        ItemState::Open => "open",
+        ItemState::Closed => "closed",
+        ItemState::Deferred => "deferred",
+    }
 }
 
 /// The items of proposal version `version`'s plan, from its recorded canon and changes: with its
@@ -797,16 +826,25 @@ fn sealed_state(o: PlanOutcome) -> ItemState {
     }
 }
 
-fn sealed_row(i: &SealedItem) -> PlanRow {
+fn sealed_row(g: &group::SealedGroup<'_>) -> PlanRow {
+    let i = g.cells[0];
     PlanRow::Sealed(SealedRow {
-        id: item_label(i.kind, &i.id, &i.subject),
+        id: item_label(i.kind, &g.id, &i.subject),
         kind: i.kind,
         subject: i.subject.clone(),
         cause: i.cause.to_string(),
+        causes: g.cells.iter().map(|c| c.cause.to_string()).collect(),
         edge: i.edge.clone(),
-        outcome: i.outcome,
-        answer: i.answer.map(|h| h.to_string()),
+        outcome: g.outcome(),
+        answer: g.cells.iter().find_map(|c| c.answer).map(|h| h.to_string()),
     })
+}
+
+/// Whether the stored plan `p` groups its sealed neighbor confirms: a seal of PLAN encoding 2
+/// (D-TQ304). A seal of encoding 0 or 1 keeps its original rows.
+fn groups_seal(p: &Plan) -> bool {
+    p.read_identity
+        .is_some_and(|i| i.version >= rdy_model::encoding::PLAN_NEIGHBOR_ENCODING)
 }
 
 /// The reply with every item (no page cut): scope, plan, items, counts, code and notes.
@@ -940,8 +978,11 @@ impl ReadState {
         })?;
         let mut counts = PlanCounts::default();
         let mut files = std::collections::BTreeSet::new();
+        let groups = group::sealed_groups(&seal.items, groups_seal(&plan));
+        for g in &groups {
+            counts.add(g.cells[0].kind, sealed_state(g.outcome()));
+        }
         for i in &seal.items {
-            counts.add(i.kind, sealed_state(i.outcome));
             if i.kind == PlanKind::UpdateImplementation {
                 files.insert(i.subject.as_str());
             }
@@ -950,7 +991,7 @@ impl ReadState {
             files: files.len(),
             unavailable: plan.heads.is_empty(),
         };
-        let rows = seal.items.iter().map(sealed_row).collect();
+        let rows = groups.iter().map(sealed_row).collect();
         Ok(reply(scope, Some(h), (rows, counts, vec![]), code))
     }
 
@@ -964,6 +1005,7 @@ impl ReadState {
         let mut rows = Vec::with_capacity(seals.len());
         for h in seals {
             let plan = reader.plan(&h)?;
+            let grouped = groups_seal(&plan);
             let Some(seal) = plan.seal else {
                 return Err(rdy_store::StoreError::Decode(format!(
                     "plan {h} is indexed as a seal but has none"
@@ -972,14 +1014,17 @@ impl ReadState {
             };
             let mut outcomes: BTreeMap<&'static str, usize> =
                 OUTCOMES.iter().map(|o| (o.as_str(), 0)).collect();
-            for i in &seal.items {
-                counts.add(i.kind, sealed_state(i.outcome));
-                *outcomes.entry(i.outcome.as_str()).or_default() += 1;
+            // the seal's logical items, each with its complete stored cause set
+            let groups = group::sealed_groups(&seal.items, grouped);
+            for g in &groups {
+                let outcome = g.outcome();
+                counts.add(g.cells[0].kind, sealed_state(outcome));
+                *outcomes.entry(outcome.as_str()).or_default() += 1;
             }
             rows.push(PlanRow::Seal(SealRow {
                 landing: seal.landing.to_string(),
                 version: seal.version.to_string(),
-                items: seal.items.len(),
+                items: groups.len(),
                 outcomes,
             }));
         }
@@ -1013,7 +1058,9 @@ pub(crate) fn open_items_fix(open: usize) -> String {
 /// The candidate `text` names in `computed`: a `pi-` prefix of exactly one item, a `tn-` id
 /// (12 to 64 hex) that starts the subject of exactly one tension item (O5), or a `cq-` id that
 /// `find` finds in a consequence report of the view whose subject, cause and kind match exactly
-/// one item. Anything else is `E_PLAN_ITEM`.
+/// one item. Anything else is `E_PLAN_ITEM`. The first cell of the logical item it names
+/// ([`resolve_logical`]).
+#[cfg(test)]
 fn resolve_item<'c>(
     computed: &'c ComputedPlan,
     prior: &[PlanAnswer],
@@ -1021,19 +1068,35 @@ fn resolve_item<'c>(
     scope: &str,
     find: &dyn Fn(&str) -> Result<Option<Consequence>, RdyError>,
 ) -> Result<&'c PlanCandidate, RdyError> {
+    let logical = group::logical_items(computed);
+    resolve_logical(&logical, computed, prior, text, scope, find).map(|l| l.first())
+}
+
+/// The logical item `text` names among `logical` ([`group::logical_items`] of `computed`): a
+/// `pi-` prefix of exactly one logical id (a neighbor confirm's cell ids are no alias of it), a
+/// `tn-` id (12 to 64 hex) that starts the subject of exactly one tension item (O5), or a `cq-`
+/// id that `find` finds in a consequence report of the view whose subject, cause and kind match
+/// exactly one cell: that cell's logical item. Anything else is `E_PLAN_ITEM`.
+fn resolve_logical<'l, 'c>(
+    logical: &'l [LogicalItem<'c>],
+    computed: &ComputedPlan,
+    prior: &[PlanAnswer],
+    text: &str,
+    scope: &str,
+    find: &dyn Fn(&str) -> Result<Option<Consequence>, RdyError>,
+) -> Result<&'l LogicalItem<'c>, RdyError> {
     let miss = || not_an_item(text, scope, live_rows(computed, prior).1.open);
     if let Some(hex) = text.strip_prefix(ITEM_DISPLAY_PREFIX) {
         if hex.is_empty() || hex.len() > 64 || !hex.bytes().all(is_lower_hex) {
             return Err(miss());
         }
-        // the items are sorted by full hash, so the ones with the prefix are contiguous
-        let items = &computed.items;
-        let start = items.partition_point(|c| c.id.to_string().as_str() < hex);
-        let mut found = items[start..]
+        // the items are sorted by full logical id, so the ones with the prefix are contiguous
+        let start = logical.partition_point(|l| l.id.to_string().as_str() < hex);
+        let mut found = logical[start..]
             .iter()
-            .take_while(|c| c.id.to_string().starts_with(hex));
+            .take_while(|l| l.id.to_string().starts_with(hex));
         return match (found.next(), found.next()) {
-            (Some(c), None) => Ok(c),
+            (Some(l), None) => Ok(l),
             _ => Err(miss()),
         };
     }
@@ -1041,12 +1104,12 @@ fn resolve_item<'c>(
         if !(12..=64).contains(&hex.len()) || !hex.bytes().all(is_lower_hex) {
             return Err(miss());
         }
-        let mut found = computed
-            .items
-            .iter()
-            .filter(|c| c.kind == PlanKind::Tension && c.subject.starts_with(hex));
+        let mut found = logical.iter().filter(|l| {
+            let c = l.first();
+            c.kind == PlanKind::Tension && c.subject.starts_with(hex)
+        });
         return match (found.next(), found.next()) {
-            (Some(c), None) => Ok(c),
+            (Some(l), None) => Ok(l),
             _ => Err(miss()),
         };
     }
@@ -1062,22 +1125,68 @@ fn resolve_item<'c>(
         crate::brief::FollowUp::Confirm => &[PlanKind::Confirm, PlanKind::Rejustify],
         crate::brief::FollowUp::Resolve => &[],
     };
-    let mut found = computed.items.iter().filter(|c| {
-        c.subject == cq.block && c.cause.as_str() == cq.because.changed && kinds.contains(&c.kind)
+    // the cell the consequence names, then the logical item that holds it
+    let mut found = logical.iter().filter(|l| {
+        l.cells.iter().any(|c| {
+            c.subject == cq.block
+                && c.cause.as_str() == cq.because.changed
+                && kinds.contains(&c.kind)
+        })
     });
     match (found.next(), found.next()) {
-        (Some(c), None) => Ok(c),
+        (Some(l), None) => Ok(l),
         _ => Err(miss()),
     }
 }
 
-/// The id of `c` in full, as [`resolve_item`] takes it: `pi-` and 64 hex, or a tension item's
-/// `tn-` and its tension's 64 hex.
-fn full_item_id(c: &PlanCandidate) -> String {
+/// The id of logical item `l` in full, as [`resolve_logical`] takes it: `pi-` and its 64-hex
+/// logical id, or a tension item's `tn-` and its tension's 64 hex.
+fn full_item_id(l: &LogicalItem<'_>) -> String {
+    let c = l.first();
     match c.kind {
         PlanKind::Tension => format!("{TENSION_DISPLAY_PREFIX}{}", c.subject),
-        _ => format!("{ITEM_DISPLAY_PREFIX}{}", c.id),
+        _ => format!("{ITEM_DISPLAY_PREFIX}{}", l.id),
     }
+}
+
+/// The acts logical item `l` takes: the acts every open cell takes ([`allowed_acts_on`]), in
+/// their order.
+fn logical_acts(l: &LogicalItem<'_>) -> Vec<PlanAct> {
+    let c = l.first();
+    allowed_acts_on(c.kind, &c.edge)
+        .iter()
+        .copied()
+        .filter(|act| {
+            l.open_cells()
+                .all(|cell| allowed_acts_on(cell.kind, &cell.edge).contains(act))
+        })
+        .collect()
+}
+
+/// How a refusal names a resolved item: `plan item <id> for <subject>`.
+fn item_named(l: &LogicalItem<'_>) -> String {
+    let c = l.first();
+    format!(
+        "plan item {} for {}",
+        item_label(c.kind, &l.id, &c.subject),
+        crate::views::clip(&c.subject)
+    )
+}
+
+/// The fix of an answer whose act an item of `kind` on `edge` does not take: [`act_fix`], with
+/// a neighbor update's confirm.
+pub fn act_fix_on(kind: PlanKind, edge: &str) -> String {
+    if kind == PlanKind::Update && edge == crate::consequence::NEIGHBOR_EDGE {
+        let acts: Vec<&str> = allowed_acts_on(kind, edge)
+            .iter()
+            .map(|a| a.as_str())
+            .collect();
+        return format!(
+            "neighbor update items take: {}. A confirm needs a reason; an update item also closes when you edit its block's content",
+            acts.join(" or ")
+        );
+    }
+    act_fix(kind)
 }
 
 /// The refusal for a reason that is missing, empty or over `MAX_REASON_CHARS`.
@@ -1121,10 +1230,12 @@ fn input_reason(act: PlanAct, reason: Option<&str>) -> Option<String> {
 
 /// Validates the whole of `inputs` against `computed` (the plan of `view`'s scope) and returns
 /// the cumulative answers: `prior` with each new answer added or replacing its item's, sorted by
-/// item. Nothing is written. Each item resolves to one full item; an item answered twice, an
-/// act its kind does not take, or a confirm or defer without a reason of 1 to 2000 characters
-/// is refused before any answer is kept. Done keeps no reason. Each answer keeps the item's
-/// subject and cause content hashes and `by` as its author (the writer reads its clock once).
+/// item. Nothing is written. Each input resolves to one logical item ([`resolve_logical`]); an
+/// item answered twice, an item the version already closes, an act it does not take, or a
+/// confirm or defer without a reason of 1 to 2000 characters is refused before any answer is
+/// kept. Done keeps no reason. An answer to a logical item is one stored answer per cell
+/// ([`group`]): each keeps the item's subject content hash and cause evidence, and `by` as its
+/// author (the writer reads its clock once).
 pub(crate) fn prepare_plan_answers(
     st: &ReadState,
     by: &Provenance,
@@ -1132,6 +1243,21 @@ pub(crate) fn prepare_plan_answers(
     computed: &ComputedPlan,
     prior: &[PlanAnswer],
     inputs: &[PlanAnswerInput],
+) -> Result<Vec<PlanAnswer>, RdyError> {
+    prepare_answers(st, by, view, computed, prior, inputs, false)
+}
+
+/// [`prepare_plan_answers`], with `closed_ok` for the answers of a repin group: they were
+/// checked against the open plan before the repin change, which may close their items itself,
+/// so an item the version now closes keeps its answer instead of being refused.
+fn prepare_answers(
+    st: &ReadState,
+    by: &Provenance,
+    view: &str,
+    computed: &ComputedPlan,
+    prior: &[PlanAnswer],
+    inputs: &[PlanAnswerInput],
+    closed_ok: bool,
 ) -> Result<Vec<PlanAnswer>, RdyError> {
     if inputs.len() > MAX_PLAN_ANSWERS {
         return Err(answers_limit());
@@ -1159,58 +1285,96 @@ pub(crate) fn prepare_plan_answers(
         }
         Ok(None)
     };
+    let logical = group::logical_items(computed);
+    let mut answered: BTreeSet<Hash> = BTreeSet::new();
     let mut fresh: BTreeMap<Hash, PlanAnswer> = BTreeMap::new();
     for input in inputs {
-        let c = resolve_item(computed, prior, &input.item, &scope, &find)?;
-        if fresh.contains_key(&c.id) {
+        let l = resolve_logical(&logical, computed, prior, &input.item, &scope, &find)?;
+        let c = l.first();
+        if !answered.insert(l.id) {
             return Err(bad(
                 &format!(
                     "duplicate plan answer for {}",
-                    item_label(c.kind, &c.id, &c.subject)
+                    item_label(c.kind, &l.id, &c.subject)
                 ),
                 "answer each item once per call",
             ));
         }
+        // O7: an item the version closes itself takes no answer
+        if let Some(close) = l.close().filter(|_| !closed_ok) {
+            return Err(RdyError::new(
+                E_PLAN_ITEM,
+                format!(
+                    "{} ({}) is already closed: {}",
+                    item_named(l),
+                    c.kind.as_str(),
+                    close.as_str()
+                ),
+                open_items_fix(live_rows(computed, prior).1.open),
+            ));
+        }
+        let refused_act = || {
+            format!(
+                "{} ({}, {}) does not allow {}",
+                item_named(l),
+                c.kind.as_str(),
+                state_name(l, prior),
+                input.act.as_str()
+            )
+        };
         // D-ME2HD: dismiss answers a tension item only, and defer does not answer one
         if input.act == PlanAct::Dismiss && c.kind != PlanKind::Tension {
             return Err(RdyError::new(
                 E_PLAN_ITEM,
-                "dismiss answers a tension item only",
-                act_fix(c.kind),
+                refused_act(),
+                act_fix_on(c.kind, &c.edge),
             ));
         }
         if input.act == PlanAct::Defer && c.kind == PlanKind::Tension {
             return Err(RdyError::new(
                 E_PLAN_ITEM,
-                "defer does not answer a tension item",
+                refused_act(),
                 format!("{}, with a reason", act_fix(c.kind)),
             ));
         }
-        if !allowed_acts(c.kind).contains(&input.act) {
-            return Err(bad(
-                &format!(
-                    "{} does not answer a {} item",
-                    input.act.as_str(),
-                    c.kind.as_str()
-                ),
-                &act_fix(c.kind),
-            ));
+        if !logical_acts(l).contains(&input.act) {
+            return Err(bad(&refused_act(), &act_fix_on(c.kind, &c.edge)));
         }
+        // O7: a confirm with no reason names the item; a reason over the limit, and a defer
+        // or dismiss with none, keep the act's text
+        let missing = input.reason.as_deref().is_none_or(|r| r.trim().is_empty());
         let reason = match input.act {
             PlanAct::Done => None,
-            act => Some(reason_of(act, input.reason.as_deref())?),
+            act => Some(reason_of(act, input.reason.as_deref()).map_err(|e| {
+                if act != PlanAct::Confirm || !missing {
+                    return e;
+                }
+                RdyError::new(
+                    e.code,
+                    format!(
+                        "{} ({}, {}) needs a reason of 1 to 2000 characters",
+                        item_named(l),
+                        c.kind.as_str(),
+                        state_name(l, prior)
+                    ),
+                    e.fix,
+                )
+            })?),
         };
-        fresh.insert(
-            c.id,
-            PlanAnswer {
-                item: c.id,
-                act: input.act,
-                reason,
-                subject: c.subject_hash,
-                cause: c.cause_hash,
-                by: by.clone(),
-            },
-        );
+        // one answer per cell, each binding the item's subject content and cause evidence
+        for cell in &l.cells {
+            fresh.insert(
+                cell.id,
+                PlanAnswer {
+                    item: cell.id,
+                    act: input.act,
+                    reason: reason.clone(),
+                    subject: c.subject_hash,
+                    cause: l.evidence,
+                    by: by.clone(),
+                },
+            );
+        }
     }
     let mut all: BTreeMap<Hash, PlanAnswer> = prior.iter().map(|a| (a.item, a.clone())).collect();
     all.extend(fresh);
@@ -1234,6 +1398,17 @@ impl Rdy {
         view: &str,
         answers: &[PlanAnswerInput],
     ) -> Result<Hash, RdyError> {
+        self.record_answers(session, view, answers, false)
+    }
+
+    /// [`Rdy::answer_plan`]; `closed_ok` as [`prepare_answers`] takes it.
+    fn record_answers(
+        &mut self,
+        session: &Session,
+        view: &str,
+        answers: &[PlanAnswerInput],
+        closed_ok: bool,
+    ) -> Result<Hash, RdyError> {
         if !session.role.can_write() {
             return Err(RdyError::new(
                 E_PERMISSION,
@@ -1247,13 +1422,14 @@ impl Rdy {
             return Err(answers_limit());
         }
         let vp = ViewPlan::read(&st, view)?;
-        let cumulative = prepare_plan_answers(
+        let cumulative = prepare_answers(
             &st,
             &session.provenance(),
             view,
             &vp.computed,
             vp.prior(),
             answers,
+            closed_ok,
         )?;
         let (stable, prev) = vp.chain.as_ref().map_or((None, None), Chain::next_links);
         let plan = Plan {
@@ -1342,13 +1518,12 @@ impl Rdy {
         }
         let vp = ViewPlan::read(&st, view)?;
         let (rows, _, _) = live_rows(&vp.computed, vp.prior());
-        let open: BTreeSet<Hash> = vp
-            .computed
-            .items
+        // the open logical items: the rows follow the logical items one for one
+        let open: BTreeSet<Hash> = group::logical_items(&vp.computed)
             .iter()
             .zip(&rows)
             .filter(|(_, row)| matches!(row, PlanRow::Live(l) if l.state == ItemState::Open))
-            .map(|(c, _)| c.id)
+            .map(|(l, _)| l.id)
             .collect();
         let m = st.materialized(&Scope::View(view.to_string()))?;
         let scope = format!("view:{view}");
@@ -1372,8 +1547,8 @@ impl Rdy {
                     check_expansion(inputs.len(), matched.len())?;
                     let refused: Vec<String> = matched
                         .iter()
-                        .filter(|c| !allowed_acts(c.kind).contains(&s.act))
-                        .map(|c| item_label(c.kind, &c.id, &c.subject))
+                        .filter(|l| !logical_acts(l).contains(&s.act))
+                        .map(|l| item_label(l.first().kind, &l.id, &l.first().subject))
                         .collect();
                     if !refused.is_empty() {
                         return Err(RdyError::new(
@@ -1395,11 +1570,18 @@ impl Rdy {
                         ));
                     }
                     if s.repin {
-                        to_repin.push((n, matched.clone()));
+                        // every cell of a matched item; repin_ops repins confirm cells only
+                        to_repin.push((
+                            n,
+                            matched
+                                .iter()
+                                .flat_map(|l| l.cells.iter().copied())
+                                .collect(),
+                        ));
                     }
-                    for c in matched {
+                    for l in &matched {
                         inputs.push(PlanAnswerInput {
-                            item: full_item_id(c),
+                            item: full_item_id(l),
                             act: s.act,
                             reason: input_reason(s.act, s.reason.as_deref()),
                         });
@@ -1449,6 +1631,8 @@ impl Rdy {
             writes.push((ops, j));
         }
         drop((st, m));
+        // the answers were checked against the open plan: a repin may close their items
+        let closed_ok = !writes.is_empty();
         for (ops, j) in writes {
             let ids: BTreeSet<BlockId> = ops.iter().filter_map(op_block).collect();
             let briefing = self.read().brief_ids(&view_scope, &ids, None)?;
@@ -1471,7 +1655,7 @@ impl Rdy {
                 None => self.write_briefed(session, req, Some(token))?,
             };
         }
-        self.answer_plan(session, view, &inputs)
+        self.record_answers(session, view, &inputs, closed_ok)
     }
 }
 

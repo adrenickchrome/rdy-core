@@ -46,7 +46,7 @@ impl From<PlanActParam> for PlanAct {
 pub struct PlanAnswerParams {
     /// One item: a pi- id (a unique prefix of one is enough), a tn- id of a tension item or a cq- consequence id from the last write or proposal.
     pub item: String,
-    /// confirm, defer, done or dismiss. Which acts an item takes depends on its kind.
+    /// confirm, defer, done or dismiss. The item's kind and edge determine its acts. A neighbor update also takes confirm with a reason.
     pub act: PlanActParam,
     /// Why (1 to 2000 characters). Required for confirm, defer and dismiss; done keeps none.
     pub reason: Option<String>,
@@ -120,11 +120,11 @@ pub struct PlanAnswerSpecParams {
     pub item: Option<String>,
     /// Every open item that matches each field the group gives: {kind?, follow_up?, doc?, edge?}. The act answers all of them. Give item or group, not both.
     pub group: Option<PlanGroupParams>,
-    /// confirm, defer, done or dismiss. Which acts an item takes depends on its kind.
+    /// confirm, defer, done or dismiss. The item's kind and edge determine its acts. A neighbor update also takes confirm with a reason.
     pub act: PlanActParam,
     /// Why (1 to 2000 characters). Required for confirm, defer and dismiss; done keeps none.
     pub reason: Option<String>,
-    /// true with a confirm group: also repin each matched item's subject to its cause, in one change before the answers.
+    /// true with a confirm group: repin matched confirm subjects to their causes in one change before the answers. Neighbor update items receive the confirm without a repin.
     pub repin: Option<bool>,
     /// With repin: the decisions the repin change carries out, as rdy_write takes them: an id, key or path, or a list of them.
     pub implements: Option<OneOrMany>,

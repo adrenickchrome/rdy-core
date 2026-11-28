@@ -12,7 +12,7 @@ use rdy_engine::signing_crypto::{AgentIdentity, SigningAgent};
 use rdy_engine::{DecisionInput, E_STALE_BASE, LandOptions, ProposalInfo, Rdy, RdyError};
 use rdy_model::plan::{Plan, PlanAct, PlanHead, PlanKind, PlanOutcome, item_display, item_hash};
 use rdy_model::{BlockId, Hash};
-use rdy_qa::fixtures::{approver, project, write, writer};
+use rdy_qa::fixtures::{approver, project, sealed_display_ids, write, writer};
 use rdy_qa::intake::{PERSON, TEST_SUMMARY, confirm_exceptions};
 use rdy_qa::signing::{QaAgent, TestKey};
 use rdy_store::kinds;
@@ -808,7 +808,7 @@ fn cp10_landing_seals_all_outcomes_and_named_decisions() {
         .iter()
         .map(|i| i["id"].as_str().unwrap().to_string())
         .collect();
-    let sealed_ids: BTreeSet<String> = x.items.iter().map(|i| item_display(&i.id)).collect();
+    let sealed_ids: BTreeSet<String> = sealed_display_ids(&x.items).into_iter().collect();
     assert_eq!(sealed_ids, listed);
     // the five decision roles, and no other governing decision
     let mut roles: Vec<BlockId> = [&dnew, &dsup, &drev, &dref, &d1, &sret, &d3, &d4, &sdep]
@@ -887,7 +887,7 @@ fn cp10_acceptance_version_has_its_own_plan_binding() {
         .iter()
         .map(|i| i["id"].as_str().unwrap().to_string())
         .collect();
-    let sealed_ids: Vec<String> = x.items.iter().map(|i| item_display(&i.id)).collect();
+    let sealed_ids: Vec<String> = sealed_display_ids(&x.items);
     assert_eq!(sealed_ids, listed, "the approved candidate's items");
 
     // no acceptance: the approved version lands as is and binds once
@@ -1239,12 +1239,11 @@ fn cp10_sealed_reads_ignore_later_canon_and_code() {
         .clone();
     assert_eq!(row["outcome"], "open");
     // nb8: the sealed neighbor item reads as recorded, edge and outcome, whatever canon did
-    let neighbor = pi(&s.a, &s.c, PlanKind::Confirm);
     let row = read["items"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|i| i["id"] == neighbor)
+        .find(|i| i["subject"] == s.c && i["edge"] == "neighbor")
         .unwrap_or_else(|| panic!("{read:#}"))
         .clone();
     assert_eq!(

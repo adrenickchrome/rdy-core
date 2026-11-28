@@ -23,7 +23,7 @@ use rdy_engine::{
     Coverage, E_BAD_INPUT, E_PLAN_ITEM, E_PLAN_OPEN, E_PROPOSAL_NOT_READY, ProposalInfo, Rdy,
     RdyError, Scope, Session, WriteRequest, WriteResult, parse_ops,
 };
-use rdy_model::plan::{PlanAct, PlanKind, PlanOutcome, item_display, item_hash};
+use rdy_model::plan::{PlanAct, PlanKind, PlanOutcome, item_display};
 use rdy_model::{BlockId, EditorialClass, Justification, Role};
 use rdy_schema::{Issue, Severity};
 use serde_json::{Value, json};
@@ -192,13 +192,13 @@ fn advised(n: usize) -> Issue {
     }
 }
 
-/// The `neighbor` confirm item of `cause` on `subject` (nb8, D-YXBXH).
-fn neighbor(cause: &str, subject: &str) -> String {
-    item_display(&item_hash(
-        &BlockId::parse(cause).unwrap(),
-        subject,
-        PlanKind::Confirm,
-    ))
+/// The `neighbor` confirm item of `subject` (nb8, D-YXBXH): one logical item for its whole
+/// cause set (D-TQ304), the causes in id order.
+fn neighbor(causes: &[&str], subject: &str) -> String {
+    let mut ids: Vec<BlockId> = causes.iter().map(|c| BlockId::parse(c).unwrap()).collect();
+    ids.sort();
+    let refs: Vec<&BlockId> = ids.iter().collect();
+    item_display(&rdy_engine::plan::neighbor_item_id(subject, &refs))
 }
 
 /// The ids of the open items of `summary` that are not tension items, sorted.
@@ -213,10 +213,11 @@ fn open_non_tension(summary: &PlanSummary) -> Vec<String> {
     ids
 }
 
-/// The section confirms a new claim `y` in the draft section `n` owes (nb8, TASK-978 X2): one
-/// each for its unchanged baseline siblings `da` and `dp`, sorted.
-fn draft_section_confirms(fx: &Fx, y: &str) -> Vec<String> {
-    let mut ids = vec![neighbor(y, &fx.da), neighbor(y, &fx.dp)];
+/// The section confirms the new claims `ys` in the draft section `n` owe (nb8, TASK-978 X2):
+/// one each for the unchanged baseline siblings `da` and `dp`, with every new claim as a cause,
+/// sorted.
+fn draft_section_confirms(fx: &Fx, ys: &[&str]) -> Vec<String> {
+    let mut ids = vec![neighbor(ys, &fx.da), neighbor(ys, &fx.dp)];
     ids.sort();
     ids
 }
@@ -303,7 +304,7 @@ fn rg5_an_advisory_tension_of_the_version_is_a_tension_item_shown_by_its_tn_id()
         rows,
         [
             &json!({"id": tn, "kind": "tension", "subject": t.id.to_string(), "cause": cause,
-                 "edge": "tension", "state": "open"})
+                 "causes": [cause], "edge": "tension", "state": "open"})
         ],
         "{plan:#}"
     );
@@ -330,12 +331,15 @@ fn rg5_an_advisory_tension_of_the_version_is_a_tension_item_shown_by_its_tn_id()
 fn rg5_a_tension_item_takes_confirm_or_dismiss_with_a_reason() {
     let mut fx = project();
     let y = cite_deprecated(&mut fx, "a", "Y follows");
+    let tension = one_tension(&fx.r, "a").id.to_string();
     let tn = tension_label(&one_tension(&fx.r, "a").id);
 
     // defer does not answer it
+    // O7: each refusal names the resolved item, its kind and its state
+    let named = |rest: &str| format!("plan item {tn} for {tension} (tension, open) {rest}");
     let e = answer(&mut fx.r, "a", &tn, PlanAct::Defer, Some("later")).unwrap_err();
     assert_eq!(e.code, E_PLAN_ITEM, "{e}");
-    assert_eq!(e.message, "defer does not answer a tension item");
+    assert_eq!(e.message, named("does not allow defer"));
     assert_eq!(
         e.fix,
         "tension items take: confirm or dismiss, with a reason"
@@ -343,15 +347,21 @@ fn rg5_a_tension_item_takes_confirm_or_dismiss_with_a_reason() {
     // done does not answer it either
     let e = answer(&mut fx.r, "a", &tn, PlanAct::Done, None).unwrap_err();
     assert_eq!(e.code, E_BAD_INPUT, "{e}");
-    assert_eq!(e.message, "done does not answer a tension item");
-    // confirm and dismiss each need a reason
-    for act in [PlanAct::Confirm, PlanAct::Dismiss] {
+    assert_eq!(e.message, named("does not allow done"));
+    // confirm and dismiss each need a reason; a missing confirm reason names the item
+    for (act, message) in [
+        (
+            PlanAct::Confirm,
+            named("needs a reason of 1 to 2000 characters"),
+        ),
+        (
+            PlanAct::Dismiss,
+            "dismiss needs a reason of 1 to 2000 characters".to_string(),
+        ),
+    ] {
         let e = answer(&mut fx.r, "a", &tn, act, None).unwrap_err();
         assert_eq!(e.code, E_BAD_INPUT, "{e}");
-        assert_eq!(
-            e.message,
-            format!("{} needs a reason of 1 to 2000 characters", act.as_str())
-        );
+        assert_eq!(e.message, message);
     }
 
     // confirm with a reason closes it
@@ -393,7 +403,7 @@ fn rg5_a_tension_item_takes_confirm_or_dismiss_with_a_reason() {
     assert!(tension_items(&info.plan).is_empty(), "{:#?}", info.plan);
     assert_eq!(
         open_non_tension(&info.plan),
-        draft_section_confirms(&fx, &y)
+        draft_section_confirms(&fx, &[&y])
     );
     assert_eq!(plan_issues(&info.plan), vec![advised(2)]);
 }
@@ -413,7 +423,13 @@ fn rg5_dismiss_answers_only_a_tension_item() {
     let item = update[0]["id"].as_str().unwrap().to_string();
     let e = answer(&mut fx.r, "a", &item, PlanAct::Dismiss, Some("no")).unwrap_err();
     assert_eq!(e.code, E_PLAN_ITEM, "{e}");
-    assert_eq!(e.message, "dismiss answers a tension item only");
+    assert_eq!(
+        e.message,
+        format!(
+            "plan item {item} for {} (update, open) does not allow dismiss",
+            update[0]["subject"].as_str().unwrap()
+        )
+    );
     assert_eq!(
         e.fix,
         "update items take: defer. An update item also closes when you edit its block's content; a repin does not close it"
@@ -478,7 +494,7 @@ fn rg5_an_open_item_on_a_draft_stays_w_plan_open() {
         info.plan
             .items
             .iter()
-            .any(|i| i.id == neighbor(&fx.da, &fx.dp)),
+            .any(|i| i.id == neighbor(&[&fx.da], &fx.dp)),
         "{:#?}",
         info.plan
     );
@@ -495,7 +511,7 @@ fn rg5_an_unanswered_tension_item_blocks_a_draft_too() {
     assert_eq!(tension_items(&info.plan).len(), 1, "{:#?}", info.plan);
     assert_eq!(
         open_non_tension(&info.plan),
-        draft_section_confirms(&fx, &y),
+        draft_section_confirms(&fx, &[&y]),
         "the draft claim owes nothing else but its section confirms (nb8): {:#?}",
         info.plan
     );
@@ -845,7 +861,7 @@ fn rg5_an_in_flight_tension_needs_the_authors_answer() {
     // the tension item blocks; y's draft section confirms (nb8) only advise
     assert_eq!(
         open_non_tension(&info.plan),
-        draft_section_confirms(&fx, &y)
+        draft_section_confirms(&fx, &[&y])
     );
     let issues = plan_issues(&info.plan);
     assert_eq!(codes(&issues), [E_PLAN_OPEN, W_PLAN_OPEN], "{issues:?}");
@@ -969,7 +985,7 @@ fn rg5_a_reviewer_dismissal_removes_the_item() {
     // only y's draft section confirms (nb8) stay open, as advice
     assert_eq!(
         open_non_tension(&info.plan),
-        draft_section_confirms(&fx, &y)
+        draft_section_confirms(&fx, &[&y])
     );
     assert_eq!(plan_issues(&info.plan), vec![advised(2)]);
 }
@@ -1008,11 +1024,15 @@ fn rg8_a_later_in_flight_write_leaves_a_ready_version_ready() {
     assert_eq!(answered.len(), 1, "{answered:#?}");
     let info = propose(&mut fx.r, "a");
     // the draft section confirms the two new claims owe (nb8) stay open, as advice
-    let mut confirms = draft_section_confirms(&fx, &z);
-    confirms.extend(draft_section_confirms(&fx, &y));
-    confirms.sort();
+    // (D-TQ304) one grouped item each for da and dp, with both new claims as causes
+    let confirms = draft_section_confirms(&fx, &[&z, &y]);
     assert_eq!(open_non_tension(&info.plan), confirms);
-    assert_eq!(plan_issues(&info.plan), vec![advised(4)]);
+    let mut both = vec![z.clone(), y.clone()];
+    both.sort();
+    for item in info.plan.items.iter().filter(|i| confirms.contains(&i.id)) {
+        assert_eq!(item.causes, both, "{item:#?}");
+    }
+    assert_eq!(plan_issues(&info.plan), vec![advised(2)]);
     assert_eq!(queue_state(&fx.r, &info.r#ref), (None, true));
     let pref = fx.r.resolve_proposal(&info.r#ref).unwrap();
     // the propose stored the version's assessment, with its one tension row

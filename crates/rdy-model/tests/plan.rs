@@ -123,8 +123,9 @@ fn cp1_plan_wire_order_and_item_domain_are_fixed() {
     assert_eq!(hex(&rdy_model::plan_encoding::v0_body(&p)), hex(&expected));
     let back: Plan = postcard::from_bytes(&expected).unwrap();
     assert_eq!(back, p);
-    // a new draft's id is the hash of its whole version-1 frame, apart from the old wire vector
-    let draft = [&[0x01, 0x00, 0x00][..], &expected].concat();
+    // a new draft's id is the hash of its whole version-2 frame (rdy 0.61.0), apart from the old
+    // wire vector
+    let draft = [&[0x02, 0x00, 0x00][..], &expected].concat();
     assert_eq!(p.id(), Hash::of(&draft));
 
     let kinds = [
@@ -564,7 +565,9 @@ fn cp1_metadata_text_is_not_a_reference() {
 /// disjoint. A stored read keeps its frame's identity and equals the same version built anew.
 #[test]
 fn r5906_plan_record_wire_is_fixed() {
-    use rdy_model::encoding::{EncodedIdentity, PLAN_DELTA_ENCODING, encoded_hash};
+    use rdy_model::encoding::{
+        EncodedIdentity, PLAN_DELTA_ENCODING, PLAN_NEIGHBOR_ENCODING, encoded_hash,
+    };
     use rdy_model::plan_encoding::{
         MAX_PLAN_DELTA_DEPTH, PlanDeltaV1, PlanRecordV1, PlanV0, delta_body, full_body, v0_body,
     };
@@ -579,7 +582,9 @@ fn r5906_plan_record_wire_is_fixed() {
         PlanRecordV1::Full(b) => assert_eq!(b, PlanV0::of(&p)),
         other => panic!("{other:?}"),
     }
-    assert_eq!(p.id(), encoded_hash(PLAN_DELTA_ENCODING, &full));
+    // a new draft takes the neighbor encoding (rdy 0.61.0); the body layout is the same
+    assert_eq!(PLAN_NEIGHBOR_ENCODING, 2);
+    assert_eq!(p.id(), encoded_hash(PLAN_NEIGHBOR_ENCODING, &full));
 
     // a successor that keeps one answer, replaces one and adds one, and drops one
     let by = p.answers[0].by.clone();

@@ -2,7 +2,10 @@
 //! frozen [`PlanV0`] body: every version written before plan deltas keeps its bytes and its id.
 //! A PLAN of encoding [`crate::encoding::PLAN_DELTA_ENCODING`] is a [`PlanRecordV1`]: either a
 //! whole version ([`PlanRecordV1::Full`], the frozen eight fields) or the difference from the
-//! version immediately before it ([`PlanRecordV1::Delta`]).
+//! version immediately before it ([`PlanRecordV1::Delta`]). A PLAN of encoding
+//! [`crate::encoding::PLAN_NEIGHBOR_ENCODING`] keeps that body layout unchanged; its encoding marks
+//! the grouped neighbor evidence and the edge-aware outcome rules
+//! (`crate::plan::outcome_allowed_in`).
 //!
 //! A delta keeps every metadata field of its version whole (stable, prev, view, proposal, heads,
 //! provenance and seal) and records only how its answers differ: `answers_set` holds each new or

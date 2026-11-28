@@ -1579,7 +1579,7 @@ pub fn feature_frame_kinds() -> &'static [(&'static str, u8)] {
 /// dump of the latest store whose manifest names `foreign_copy` (`foreign`), the kinds and the
 /// optional encodings that feature adds may stand too; likewise SNAPSHOT_DELTA in one whose
 /// manifest names `snapshot_delta` (`delta`) ([`FEATURE_FRAME_KINDS`]), and the marked PLAN of
-/// the plan delta encoding (`crate::codec::PLAN_DELTA_ENCODINGS`) in one whose manifest names
+/// a plan delta encoding (`crate::codec::PLAN_DELTA_ENCODINGS`, PLAN 1 or 2) in one whose manifest names
 /// `plan_delta` (`plans`).
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum FrameKinds {

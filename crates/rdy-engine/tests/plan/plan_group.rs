@@ -259,6 +259,16 @@ fn world_neighbors(w: &World) -> [&String; 3] {
     [&w.c, &w.p, &w.q]
 }
 
+/// The row id of `subject`'s confirm in [`world`]'s view: a neighbor confirm is one logical
+/// item per subject (D-TQ304), here with the one cause a; a declared confirm keeps its cell id.
+fn confirm_row(w: &World, subject: &str) -> String {
+    if world_neighbors(w).iter().any(|n| n.as_str() == subject) {
+        item_display(&rdy_engine::plan::neighbor_item_id(subject, &[&id(&w.a)]))
+    } else {
+        pi(&w.a, subject, PlanKind::Confirm)
+    }
+}
+
 fn group(kind: Option<PlanKind>, follow_up: Option<&str>) -> PlanGroup {
     PlanGroup {
         kind,
@@ -388,7 +398,7 @@ fn rg9_one_group_answer_covers_every_matched_item() {
     want.sort_by_key(|x| x.0);
     assert_eq!(got, want);
     for s in confirms {
-        let row = state_of(&r, "w", &pi(&w.a, s, PlanKind::Confirm));
+        let row = state_of(&r, "w", &confirm_row(&w, s));
         assert_eq!(row["state"], "deferred", "{row}");
         assert_eq!(row["answer"]["reason"], "later");
     }
@@ -786,7 +796,7 @@ fn rg9_a_repin_group_writes_one_change() {
     want.sort_by_key(|x| x.0);
     assert_eq!(got, want);
     for s in confirms {
-        let row = state_of(&r, "w", &pi(&w.a, s, PlanKind::Confirm));
+        let row = state_of(&r, "w", &confirm_row(&w, s));
         assert_eq!(row["state"], "closed", "{row}");
     }
 }

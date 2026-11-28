@@ -57,7 +57,7 @@ use crate::transition::{SuspectMoveV1, SuspectTarget, TransitionsV1};
 use rdy_model::engine_fields::MAX_REASON_CHARS;
 use rdy_model::plan::{
     MAX_PLAN_ANSWERS, MAX_PLAN_BYTES, MAX_SEALED_ITEMS, Plan, PlanAct, PlanKind, PlanOutcome,
-    item_hash, outcome_allowed, valid_git_hash,
+    item_hash, outcome_allowed_in, valid_git_hash,
 };
 use rdy_model::{Answer, AnswerAct, BlockId, Hash, LandingRecord, Proposal};
 use serde::{Deserialize, Serialize};
@@ -89,7 +89,8 @@ pub const INVALID_CHAIN: &str = "invalid chain";
 /// The bound proposal is not a proposal of this view in this batch, or another version binds it.
 pub const INVALID_PROPOSAL: &str = "invalid proposal";
 /// The seal does not name its landing, its landed version or its accepting answers, or an item
-/// has an outcome its kind cannot have (`rdy_model::plan::allowed_outcomes`).
+/// has an outcome its kind and edge cannot have in the record's encoding
+/// (`rdy_model::plan::outcome_allowed_in`).
 pub const INVALID_SEAL: &str = "invalid seal";
 pub const UNSORTED_ANSWERS: &str = "unsorted answers";
 pub const UNSORTED_HEADS: &str = "unsorted heads";
@@ -172,8 +173,18 @@ fn valid_name(s: &str) -> bool {
 
 /// The rule of the record `p` breaks by itself, if any: its fields, its lists' order and the
 /// shape of its chain and seal. The one list that the writers, fsck and the sync batch check
-/// apply.
+/// apply. A stored read is held to its own encoding's outcome rules
+/// (`rdy_model::plan::outcome_allowed_in`); a value with no stored identity to the encoding of a
+/// new version, [`rdy_model::encoding::PLAN_NEIGHBOR_ENCODING`].
 pub(crate) fn invalid_record(p: &Plan) -> Option<&'static str> {
+    let encoding = p
+        .read_identity
+        .map_or(rdy_model::encoding::PLAN_NEIGHBOR_ENCODING, |i| i.version);
+    invalid_record_in(p, encoding)
+}
+
+/// [`invalid_record`] of `p` as a PLAN of encoding `encoding`.
+pub(crate) fn invalid_record_in(p: &Plan, encoding: u16) -> Option<&'static str> {
     if !valid_name(&p.view)
         || p.answers.len() > MAX_PLAN_ANSWERS
         || p.heads.len() > MAX_PLAN_HEADS
@@ -218,7 +229,7 @@ pub(crate) fn invalid_record(p: &Plan) -> Option<&'static str> {
         let item_ok = |i: &rdy_model::plan::SealedItem| {
             i.id == item_hash(&i.cause, &i.subject, i.kind)
                 && (code(i.kind) || BlockId::is_valid(&i.subject) || tension_id(i))
-                && outcome_allowed(i.kind, i.outcome)
+                && outcome_allowed_in(encoding, i.kind, &i.edge, i.outcome)
                 && (i.answer.is_none() || (i.outcome == PlanOutcome::Deferred && !code(i.kind)))
         };
         if p.proposal != Some(seal.version) || !seal.items.iter().all(item_ok) {
@@ -1084,7 +1095,7 @@ impl PlanLookup for WriteLookup<'_> {
 }
 
 /// The draft id of a plan version that names it in a writer's early refusals: the hash of its
-/// whole version-1 frame (`Plan::id`). A stored version and every reference to it use its
+/// whole version-2 frame (`Plan::id`). A stored version and every reference to it use its
 /// prepared frame's hash instead ([`Store::prepare_plan`]).
 pub(crate) fn plan_hash(plan: &Plan) -> Hash {
     plan.id()
@@ -1099,7 +1110,7 @@ pub struct PreparedPlan {
 }
 
 /// The frame of `plan` as the plan writer stores it after what `look` reads (D-3PNRK): a whole
-/// version-1 frame for a chain's first version, after [`MAX_PLAN_DELTA_DEPTH`] consecutive
+/// version-2 frame for a chain's first version, after [`MAX_PLAN_DELTA_DEPTH`] consecutive
 /// deltas, or when the delta frame would be at least as large; else the delta from its
 /// predecessor. A predecessor that cannot be read or hydrated gives a whole frame, which the
 /// plan check then refuses.
@@ -1107,12 +1118,14 @@ fn select_frame(
     plan: &Plan,
     look: &dyn PlanLookup,
 ) -> Result<crate::codec::EncodedObject, StoreError> {
-    use rdy_model::encoding::PLAN_DELTA_ENCODING;
+    // every new version takes encoding 2, whole or delta; its predecessor may be of any
+    // readable encoding, and keeps its own identity
+    use rdy_model::encoding::PLAN_NEIGHBOR_ENCODING;
     use rdy_model::plan_encoding::{PlanDeltaV1, delta_body, full_body};
     let framed = |body: Vec<u8>| crate::codec::EncodedObject {
         kind: kinds::PLAN,
-        version: PLAN_DELTA_ENCODING,
-        payload: [&PLAN_DELTA_ENCODING.to_le_bytes()[..], &body].concat(),
+        version: PLAN_NEIGHBOR_ENCODING,
+        payload: [&PLAN_NEIGHBOR_ENCODING.to_le_bytes()[..], &body].concat(),
     };
     let full = framed(full_body(plan));
     let (Some(stable), Some(prev)) = (plan.stable, plan.prev) else {
@@ -1221,7 +1234,7 @@ impl Store {
         {
             return Err(refused(&id, INVALID_FIELDS));
         }
-        if let Some(reason) = invalid_record(plan) {
+        if let Some(reason) = invalid_record_in(plan, frame.version) {
             return Err(refused(&id, reason));
         }
         if let Some(reason) = invalid_context(&id, plan, &look)? {

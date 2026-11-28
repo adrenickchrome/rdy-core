@@ -158,7 +158,11 @@ fn ab3_chat_can_confirm_or_defer_and_cli_has_parity() {
         (e.code, e.message.as_str()),
         (
             "E_BAD_INPUT",
-            "confirm needs a reason of 1 to 2000 characters"
+            format!(
+                "plan item {} for {a} (confirm, open) needs a reason of 1 to 2000 characters",
+                rdy_model::plan::item_display(&item_hash(&id(d1), a, PlanKind::Confirm))
+            )
+            .as_str()
         )
     );
     // a reasoned defer through rdy_plan
@@ -245,7 +249,13 @@ fn ab3_chat_can_confirm_or_defer_and_cli_has_parity() {
         (e["code"].as_str(), e["message"].as_str()),
         (
             Some("E_BAD_INPUT"),
-            Some("confirm needs a reason of 1 to 2000 characters")
+            Some(
+                format!(
+                    "plan item {} for {cc} (confirm, open) needs a reason of 1 to 2000 characters",
+                    rdy_model::plan::item_display(&item_hash(&id(&d3), &cc, PlanKind::Confirm))
+                )
+                .as_str()
+            )
         )
     );
     let (ok, v) = s.json(&[

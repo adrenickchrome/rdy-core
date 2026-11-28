@@ -525,6 +525,31 @@ pub fn libtest_name(module_path: &str, test_fn: &str) -> String {
     }
 }
 
+/// The display ids a plan read lists for the sealed `items`, in full-hash order. A seal keeps one
+/// cell for each cause; a subject's neighbor confirm cells read as one item over every cause
+/// (D-TQ304), and each other item reads as itself.
+pub fn sealed_display_ids(items: &[rdy_model::plan::SealedItem]) -> Vec<String> {
+    let mut groups: std::collections::BTreeMap<&str, Vec<&rdy_model::BlockId>> =
+        std::collections::BTreeMap::new();
+    let mut ids: Vec<rdy_model::Hash> = vec![];
+    for i in items {
+        if i.kind == rdy_model::plan::PlanKind::Confirm
+            && i.edge == rdy_engine::consequence::NEIGHBOR_EDGE
+        {
+            groups.entry(i.subject.as_str()).or_default().push(&i.cause);
+        } else {
+            ids.push(i.id);
+        }
+    }
+    for (subject, mut causes) in groups {
+        causes.sort();
+        causes.dedup();
+        ids.push(rdy_engine::plan::neighbor_item_id(subject, &causes));
+    }
+    ids.sort();
+    ids.iter().map(rdy_model::plan::item_display).collect()
+}
+
 #[cfg(test)]
 mod tname_tests {
     use super::libtest_name;

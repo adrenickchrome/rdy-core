@@ -92,10 +92,18 @@ pub const ASSESSMENT_FOREIGN_ENCODING: u16 = 2;
 /// target list may then hold one.
 pub const REDACTION_FOREIGN_ENCODING: u16 = 1;
 
-/// The encoding of a PLAN written by this rdy: a `crate::plan_encoding::PlanRecordV1`, either a
-/// whole version or the difference from the version before it. Chosen by the plan writer, never
-/// by the kind's latest encoding, which stays 0 (store feature `plan_delta`).
+/// The encoding of a PLAN written by rdy 0.59.0 and 0.60.0: a
+/// `crate::plan_encoding::PlanRecordV1`, either a whole version or the difference from the
+/// version before it. Chosen by the plan writer, never by the kind's latest encoding, which
+/// stays 0 (store feature `plan_delta`). New versions take [`PLAN_NEIGHBOR_ENCODING`].
 pub const PLAN_DELTA_ENCODING: u16 = 1;
+
+/// The encoding of a PLAN written by this rdy since grouped neighbor evidence (store feature
+/// `neighbor_plan`): the body layout of [`PLAN_DELTA_ENCODING`] (a whole version or a delta),
+/// whose answers to a neighbor confirm bind the digest of the item's whole cause set and whose
+/// seal may hold a confirmed neighbor update (`crate::plan::outcome_allowed_in`). Chosen by the
+/// plan writer for every new version; PLAN's latest encoding stays 0.
+pub const PLAN_NEIGHBOR_ENCODING: u16 = 2;
 
 /// The identity of a stored object: the hash of its stored payload and its encoding version.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

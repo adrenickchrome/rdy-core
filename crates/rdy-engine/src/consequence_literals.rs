@@ -201,6 +201,56 @@ pub(crate) fn text_changed(pack: &Pack, t: &Tracking, old: &Block, new: &Block) 
     text_leaves(pack, t, old) != text_leaves(pack, t, new)
 }
 
+/// Whether `new` changes `old`'s prose for a section neighbor. It reads the same sources as
+/// [`text_changed`], each with its own reference mode, but compares each recognized reference,
+/// whole, as one typed marker: its token, its display label and its key mark take no part
+/// (D-TQ304: an edit confined to reference tokens or labels owes its section nothing). Text
+/// before, between and after the references stays literal, and so does a malformed `{{…}}`. So
+/// an edit that only retargets, relabels or re-marks references leaves the prose equal; any
+/// other text change does not.
+///
+/// Each side is read once into a framed digest of its spans: a source and a literal span each
+/// carry their own tag and length prefix, and a reference marker is its own tag, so no text can
+/// stand for a marker. The comparator copies no leaf or body.
+pub(crate) fn section_text_changed(pack: &Pack, t: &Tracking, old: &Block, new: &Block) -> bool {
+    prose_digest(pack, t, old) != prose_digest(pack, t, new)
+}
+
+/// The framed digest [`section_text_changed`] compares.
+fn prose_digest(pack: &Pack, t: &Tracking, b: &Block) -> [u8; 32] {
+    const SOURCE: u8 = 0;
+    const LITERAL: u8 = 1;
+    const REFERENCE: u8 = 2;
+    fn framed(h: &mut blake3::Hasher, tag: u8, text: &str) {
+        h.update(&[tag]);
+        h.update(&(text.len() as u64).to_le_bytes());
+        h.update(text.as_bytes());
+    }
+    fn spans(h: &mut blake3::Hasher, name: &str, text: &str, mode: RefMode) {
+        framed(h, SOURCE, name);
+        let mut at = 0;
+        for span in ref_spans(text, mode) {
+            framed(h, LITERAL, &text[at..span.range.start]);
+            h.update(&[REFERENCE]);
+            at = span.range.end;
+        }
+        framed(h, LITERAL, &text[at..]);
+    }
+    let mut h = blake3::Hasher::new();
+    visit_text_sources(b, &mut |name, text, mode| {
+        let field = source_field(name);
+        if !is_enum_field(pack, &b.block_type, field) && !t.is_tracking(&b.block_type, field) {
+            spans(&mut h, name, text, mode);
+        }
+        ControlFlow::Continue(())
+    });
+    let mode = RefMode::for_body(&b.block_type);
+    if mode != RefMode::Strict {
+        spans(&mut h, "body", &b.body, mode);
+    }
+    *h.finalize().as_bytes()
+}
+
 /// The ordered (source name, stored leaf) pairs [`text_changed`] compares.
 fn text_leaves(pack: &Pack, t: &Tracking, b: &Block) -> Vec<(String, String)> {
     let mut out = vec![];

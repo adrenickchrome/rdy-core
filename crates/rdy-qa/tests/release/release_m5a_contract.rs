@@ -550,17 +550,19 @@ const EARLIER: [(&str, &str); 13] = [
 /// file count and digest ([`tree_digest`]) that the integrated predecessor holds. M5a leaves them
 /// as they were; its own goldens are `tests/golden/mcp-m5a` and `fixtures/vectors`.
 const KEPT_TREES: [(&str, usize, &str); 12] = [
+    // the landing and redaction hashes only: the neighbor plan records (0.61.0) changed the
+    // sealed PLAN ids that each landing names
     (
         "tests/golden/disclosure_review",
         4,
-        "a5003340beb5262e3fe2a7267c0164a9c24a554afd1e1a5268b979b8ce60ca79",
+        "08bcfabaebf6426a75eb0492e370bf1fc708d533e22762f2030a3e63d2c607ee",
     ),
-    // each page's cursor only: the span maps' manifest entries and the plan answer deltas
-    // (0.59.0) moved the log end; every entry is unchanged
+    // each page's cursor only: the span maps' manifest entries, the plan answer deltas
+    // (0.59.0) and the neighbor plan records (0.61.0) moved the log end; every entry is unchanged
     (
         "tests/golden/inbox",
         2,
-        "c2a0a6417df7aa76f544c94fba2452834be8f7792139fc1c30df10be5585b830",
+        "25697585b38a024167f3f6ab2c0e80adcb910512a64cb3861ef63d82d3767226",
     ),
     // less the four goldens that span maps (0.59.0) moved, [`LATER_OWNED`]
     (
@@ -620,13 +622,16 @@ const KEPT_TREES: [(&str, usize, &str); 12] = [
 /// MCP goldens whose hashes, byte counts and cursors plan deltas moved, the
 /// four MCP goldens whose bytes span maps moved (the compact
 /// report's `ref_update` and `log_bytes`, and the inbox cursor), canon states' (0.59.0)
-/// state fixtures and wire fixture, and the redacted disclosure review, whose removal
-/// manifest binds frame places that span maps moved.
-const LATER_OWNED: [&str; 25] = [
+/// state fixtures and wire fixture, the redacted disclosure review, whose removal
+/// manifest binds frame places that span maps moved, and neighbor plans' (0.61.0) first-use
+/// fixtures of `neighbor_plan`.
+const LATER_OWNED: [&str; 27] = [
     "v4-f1-dedup-spans",
     "dedup-spans-1",
     "v4-f1-reduction",
     "reduction-1",
+    "v4-f1-neighbor-plan",
+    "neighbor-plan-1",
     "sync4-reduction",
     "sync5-canon-state",
     "sync-client-wire-v6",
@@ -772,17 +777,22 @@ fn vxs9_released_fixtures_and_stored_identities_keep_their_bytes() {
     let (was, now) = (read(PREDECESSOR), read(CURRENT));
     assert_eq!(now["derived_identities"], was["derived_identities"]);
     // the registry less span maps' `dedup_spans`, plan deltas' `plan_delta` and canon states'
-    // `partial_history` (0.59.0), which came later, is what this fixture lists, and they are the
-    // only additions
+    // `partial_history` (0.59.0) and neighbor plans' `neighbor_plan` (0.61.0), which came
+    // later, is what this fixture lists, and they are the only additions
     let live: Vec<&str> = rdy_store::format::REGISTERED_FEATURES
         .iter()
         .copied()
-        .filter(|n| *n != "dedup_spans" && *n != "plan_delta" && *n != "partial_history")
+        .filter(|n| {
+            *n != "dedup_spans"
+                && *n != "plan_delta"
+                && *n != "partial_history"
+                && *n != "neighbor_plan"
+        })
         .collect();
     assert_eq!(
         now["store"]["registered_names"],
         serde_json::json!(live),
-        "the store registers what the contract lists, dedup_spans, plan_delta and partial_history"
+        "the store registers what the contract lists, dedup_spans, plan_delta, partial_history and neighbor_plan"
     );
     assert_eq!(
         now["dump_load"]["dump_format"],
@@ -800,8 +810,8 @@ fn vxs9_released_fixtures_and_stored_identities_keep_their_bytes() {
     assert_eq!(live.len(), 13);
     assert_eq!(
         rdy_store::format::REGISTERED_FEATURES.len(),
-        live.len() + 3,
-        "dedup_spans, plan_delta and partial_history are the only additions"
+        live.len() + 4,
+        "dedup_spans, plan_delta, partial_history and neighbor_plan are the only additions"
     );
 }
 

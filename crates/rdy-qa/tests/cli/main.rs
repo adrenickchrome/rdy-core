@@ -94,3 +94,4 @@ mod cli_vector_search;
 mod cli_views;
 mod cli_wasm_checks;
 mod cli_writer_import;
+mod dogfood061_plan;
