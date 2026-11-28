@@ -34,6 +34,14 @@ fn pi(cause: &BlockId, subject: &BlockId, kind: PlanKind) -> String {
     item_display(&item_hash(cause, subject.as_str(), kind))
 }
 
+/// The id of `subject`'s neighbor confirm with the one cause `cause` (D-TQ304).
+fn npi(cause: &BlockId, subject: &BlockId) -> String {
+    item_display(&rdy_engine::plan::neighbor_item_id(
+        subject.as_str(),
+        &[cause],
+    ))
+}
+
 fn confirm(item: &str, reason: &str) -> PlanAnswerInput {
     PlanAnswerInput {
         item: item.into(),
@@ -173,7 +181,7 @@ fn nb8_stable_neighbors_need_answers_and_drafts_advise() {
     // stable: b's declared item answered, c's neighbor item open
     put_j(&mut w.r, "st", upd(&a, "A holds 31 days."), j_typo());
     let ab = pi(&a, &b, PlanKind::Confirm);
-    let ac = pi(&a, &c, PlanKind::Confirm);
+    let ac = npi(&a, &c);
     w.r.answer_plan(&writer(), "st", &[confirm(&ab, "B still holds")])
         .unwrap();
     let reply = w.r.read().view_plan("st").unwrap();
@@ -219,7 +227,7 @@ fn nb8_stable_neighbors_need_answers_and_drafts_advise() {
     assert_eq!(open[0].fix, PLAN_OPEN_FIX);
     let mut ids: Vec<String> = p.plan.items.iter().map(|i| i.id.clone()).collect();
     ids.sort();
-    let mut want = vec![pi(&x, &y, PlanKind::Confirm), pi(&x, &z, PlanKind::Confirm)];
+    let mut want = vec![pi(&x, &y, PlanKind::Confirm), npi(&x, &z)];
     want.sort();
     assert_eq!(ids, want);
 }
@@ -228,7 +236,7 @@ fn nb8_stable_neighbors_need_answers_and_drafts_advise() {
 fn nb8_neighbor_answers_lapse_with_their_existing_content_hashes() {
     let mut w = world();
     let (x, y, z) = (w.x.clone(), w.y.clone(), w.z.clone());
-    let xz = pi(&x, &z, PlanKind::Confirm);
+    let xz = npi(&x, &z);
     let xy = pi(&x, &y, PlanKind::Confirm);
     write(&mut w.r, "w", upd(&x, "X holds firm.")).unwrap();
     w.r.answer_plan(&writer(), "w", &[confirm(&xz, "Z still stands")])
@@ -392,11 +400,19 @@ fn nb8_neighbor_bounds_refuse_before_plan_or_answer_append() {
         )
         .unwrap();
     assert_eq!(c.items.len(), 400, "one entry per neighbor");
+    // the plan lists each subject's neighbor confirm once, with all 250 causes (D-TQ304): 400
+    // rows over the 100000 neighbor pairs
     let reply = r.read().view_plan("w").unwrap();
-    assert_eq!(reply.items.len(), 100_000);
+    assert_eq!(reply.items.len(), 400);
+    for row in &reply.items {
+        let PlanRow::Live(i) = row else {
+            panic!("a live row")
+        };
+        assert_eq!(i.causes.len(), 250, "{}", i.id);
+    }
     let p = propose(&mut r, "w", Some(TEST_SUMMARY));
     assert!(p.ready, "{:#?}", p.issues);
-    assert_eq!(p.plan.open, 100_000);
+    assert_eq!(p.plan.open, 400);
     drop((r, _d));
 
     // one past it: 250 times 401. The write stands and its reply reports the refusal; every
@@ -516,10 +532,7 @@ fn nb8_answer_paths_preserve_m3d_rule_and_verdict_holds() {
         &neighbor_group("confirm", "N still stands"),
     )
     .unwrap();
-    assert_eq!(
-        state_of(&r, "rule", &pi(&c, &n, PlanKind::Confirm)),
-        ItemState::Closed
-    );
+    assert_eq!(state_of(&r, "rule", &npi(&c, &n)), ItemState::Closed);
     let p = propose(&mut r, "rule", Some(TEST_SUMMARY));
     let codes: Vec<&str> = p.issues.iter().map(|i| i.code).collect();
     assert_eq!(codes, vec![E_RULE_CHECK], "{:#?}", p.issues);
@@ -541,10 +554,7 @@ fn nb8_answer_paths_preserve_m3d_rule_and_verdict_holds() {
         &neighbor_group("confirm", "C still stands"),
     )
     .unwrap();
-    assert_eq!(
-        state_of(&w.r, "sum", &pi(&a, &cc, PlanKind::Confirm)),
-        ItemState::Closed
-    );
+    assert_eq!(state_of(&w.r, "sum", &npi(&a, &cc)), ItemState::Closed);
     let p = propose(&mut w.r, "sum", None);
     assert!(!p.ready);
     assert_eq!(p.issues.len(), 1, "{:#?}", p.issues);

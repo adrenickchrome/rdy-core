@@ -68,6 +68,16 @@ fn pi(cause: &str, subject: &str, kind: PlanKind) -> String {
     item_display(&item_hash(&id(cause), subject, kind))
 }
 
+/// The full id of `subject`'s neighbor confirm with the one cause `cause` (D-TQ304).
+fn nph(cause: &str, subject: &str) -> Hash {
+    rdy_engine::plan::neighbor_item_id(subject, &[&id(cause)])
+}
+
+/// [`nph`] as a plan read shows it.
+fn npi(cause: &str, subject: &str) -> String {
+    item_display(&nph(cause, subject))
+}
+
 fn ans(item: &str, act: PlanAct, reason: Option<&str>) -> PlanAnswerInput {
     PlanAnswerInput {
         item: item.into(),
@@ -264,8 +274,8 @@ fn cp10_next_propose_binds_first_plan_version() {
         item_hash(&id(&a), &b, PlanKind::Confirm),
         item_hash(&id(&a), &p, PlanKind::Update),
         item_hash(&id(&a), "app:f.rs", PlanKind::UpdateImplementation),
-        item_hash(&id(&a), &c, PlanKind::Confirm),
-        item_hash(&id(&a), &p, PlanKind::Confirm),
+        nph(&a, &c),
+        nph(&a, &p),
     ];
     full.sort();
     let want: Vec<String> = full.iter().map(item_display).collect();
@@ -355,10 +365,7 @@ fn cp10_every_proposal_version_binds_one_plan() {
     let (_, planz) = bound(&r, &pz.id).unwrap();
     assert_eq!((planz.stable, planz.prev), (None, None));
     assert_eq!((pz.plan.open, pz.plan.closed, pz.plan.deferred), (4, 0, 0));
-    let mut want: Vec<Hash> = [&a, &b, &c, &p]
-        .iter()
-        .map(|x| item_hash(&id(&z), x, PlanKind::Confirm))
-        .collect();
+    let mut want: Vec<Hash> = [&a, &b, &c, &p].iter().map(|x| nph(&z, x)).collect();
     want.sort();
     let listed: Vec<&str> = pz.plan.items.iter().map(|i| i.id.as_str()).collect();
     assert_eq!(listed, want.iter().map(item_display).collect::<Vec<_>>());
@@ -568,7 +575,7 @@ fn cp10_subset_answers_use_the_subset_candidate() {
     );
     assert_eq!(row(&whole, &only_whole)["state"], "open");
     // nb8: p's text changed in the whole view, so b, its unchanged section neighbor, confirms
-    let neighbor_pb = pi(&p, &b, PlanKind::Confirm);
+    let neighbor_pb = npi(&p, &b);
     assert_eq!(row(&whole, &neighbor_pb)["state"], "open");
     assert_eq!(row(&whole, &neighbor_pb)["edge"], "neighbor");
     let subset = [edit_a.clone()];
@@ -610,7 +617,7 @@ fn cp10_subset_answers_use_the_subset_candidate() {
         (2, 1, 1),
         "the excluded update closes nothing"
     );
-    let mut neighbors = vec![pi(&a, &c, PlanKind::Confirm), pi(&a, &p, PlanKind::Confirm)];
+    let mut neighbors = vec![npi(&a, &c), npi(&a, &p)];
     neighbors.sort();
     let open: Vec<String> = info.plan.items.iter().map(|i| i.id.clone()).collect();
     assert_eq!(open, neighbors);
@@ -657,7 +664,7 @@ fn cp10_open_noncode_items_warn_and_code_items_never_block() {
     edit(&mut r, "k", &c, "C stands firm.");
     let confirm_cb = pi(&c, &b, PlanKind::Confirm);
     // nb8: a and p are c's unchanged section neighbors
-    let (confirm_ca, confirm_cp) = (pi(&c, &a, PlanKind::Confirm), pi(&c, &p, PlanKind::Confirm));
+    let (confirm_ca, confirm_cp) = (npi(&c, &a), npi(&c, &p));
     let pk = propose(
         &mut r,
         "k",
@@ -699,8 +706,8 @@ fn cp10_open_noncode_items_warn_and_code_items_never_block() {
     let mut want = vec![
         pi(&a, &b, PlanKind::Confirm),
         pi(&a, &p, PlanKind::Update),
-        pi(&a, &c, PlanKind::Confirm),
-        pi(&a, &p, PlanKind::Confirm),
+        npi(&a, &c),
+        npi(&a, &p),
     ];
     want.sort();
     let mut listed: Vec<String> = pw.plan.items.iter().map(|i| i.id.clone()).collect();

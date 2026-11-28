@@ -512,10 +512,10 @@ fn cp12_deferral_card_lists_only_valid_noncode_deferrals() {
     let batch = item_of(&r, &p.r#ref).unwrap();
     let plan_fact = fact(&batch, "Change plan");
     assert!(plan_fact.ends_with(", 3 deferred"), "{plan_fact}");
-    // nb8: open are b's lapsed item on c and the six neighbor confirms the three edited claims
-    // give their unchanged siblings (z after a; q and z after c; b, q and z after p); p's update
-    // is closed
-    assert_eq!(plan_fact, "7 open, 1 closed, 3 deferred");
+    // nb8: open are b's lapsed item on c and the neighbor confirms the three edited claims give
+    // their unchanged siblings, one for each subject with all its causes (D-TQ304): z after a, c
+    // and p; q after c and p; b after p. p's update is closed
+    assert_eq!(plan_fact, "4 open, 1 closed, 3 deferred");
 }
 
 /// D-AAQ9Z: every approval path refuses the version with `E_DEFERRAL_OPEN` until its card has an

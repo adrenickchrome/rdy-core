@@ -40,11 +40,11 @@ fn answer_neighbors(r: &mut Rdy, owner: &str, view: &str) {
 /// The confirm answers of the neighbor items an edit of `c` owes `a` and `b` (nb8), for a
 /// subset propose, whose candidate the view's earlier answers do not match.
 fn neighbor_answers(s: &rdy_qa::edit_loop::Spec) -> Vec<rdy_engine::plan::PlanAnswerInput> {
-    use rdy_model::plan::{PlanAct, PlanKind, item_display, item_hash};
+    use rdy_model::plan::{PlanAct, item_display};
     [&s.a, &s.b]
         .into_iter()
         .map(|sub| rdy_engine::plan::PlanAnswerInput {
-            item: item_display(&item_hash(&s.c, sub.as_str(), PlanKind::Confirm)),
+            item: item_display(&rdy_engine::plan::neighbor_item_id(sub.as_str(), &[&s.c])),
             act: PlanAct::Confirm,
             reason: Some("it still holds".into()),
         })
