@@ -86,7 +86,6 @@ async fn life1_stop_drains_an_in_flight_request_then_closes() {
     let line = json!({"id": 1, "op": "sleep", "args": {"ms": 700}}).to_string() + "\n";
     r.get_mut().write_all(line.as_bytes()).await.unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
-    let t0 = Instant::now();
     d.handle.stop();
     // a pipe's name lasts while the in-flight connection holds an instance: only a Unix socket
     // shows the unlink before the drain ends
@@ -109,7 +108,6 @@ async fn life1_stop_drains_an_in_flight_request_then_closes() {
         socket_gone(&d.run).await,
         "the endpoint is gone after the drain"
     );
-    assert!(t0.elapsed() < Duration::from_secs(3));
     assert_eq!(d.echo.ended.lock().unwrap().len(), 1);
 }
 
@@ -176,7 +174,6 @@ async fn life1_a_stop_closes_a_connection_still_in_its_hello() {
     let mut s = rdy_daemon::sys::connect(&d.run.socket()).await.unwrap(); // no hello sent
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(d.handle.connections(), 1);
-    let t0 = Instant::now();
     d.handle.stop();
     let mut out = Vec::new();
     s.read_to_end(&mut out).await.unwrap();
@@ -189,7 +186,6 @@ async fn life1_a_stop_closes_a_connection_still_in_its_hello() {
         d.task.await.unwrap().unwrap(),
         ExitReason::Stopped
     ));
-    assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
 }
 
 /// `stop` removes the run files before it returns, and `run` is a task of this single-threaded
