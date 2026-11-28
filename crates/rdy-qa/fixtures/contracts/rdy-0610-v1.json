@@ -22830,6 +22830,18 @@
           },
           "related_decisions": [],
           "suggestions": [],
+          "vector_neighbors": [
+            {
+              "block": "string",
+              "doc": "string",
+              "for": "string",
+              "links": [],
+              "score": "number",
+              "words": [
+                "string"
+              ]
+            }
+          ],
           "warnings": [],
           "warnings_repeated": "number"
         }
@@ -26664,6 +26676,18 @@
             }
           ],
           "suggestions": [],
+          "vector_neighbors": [
+            {
+              "block": "string",
+              "doc": "string",
+              "for": "string",
+              "links": [],
+              "score": "number",
+              "words": [
+                "string"
+              ]
+            }
+          ],
           "warnings": [],
           "warnings_repeated": "number"
         }
@@ -28059,6 +28083,7 @@
               ]
             },
             "reversibility": {
+              "description": "two_way or one_way. one_way means the decision cannot be taken back; it raises its own confirm card beside the approve card.",
               "type": [
                 "string",
                 "null"
@@ -28071,6 +28096,7 @@
               ]
             },
             "statement": {
+              "description": "Write the content that applies the decision in the same proposal, or it raises its own confirm card.",
               "type": "string"
             },
             "title": {
@@ -30996,6 +31022,7 @@
                   ]
                 },
                 "reversibility": {
+                  "description": "two_way or one_way. one_way means the decision cannot be taken back; it raises its own confirm card beside the approve card.",
                   "type": [
                     "string",
                     "null"
@@ -31008,6 +31035,7 @@
                   ]
                 },
                 "statement": {
+                  "description": "Write the content that applies the decision in the same proposal, or it raises its own confirm card.",
                   "type": "string"
                 },
                 "title": {
