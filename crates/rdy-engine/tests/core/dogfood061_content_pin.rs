@@ -10,7 +10,6 @@ use rdy_model::*;
 use rdy_store::kinds;
 use serde_json::{Value, json};
 
-#[allow(dead_code)]
 #[path = "../../../rdy-store/tests/support/redaction.rs"]
 mod redaction_fixture;
 
@@ -579,7 +578,7 @@ fn r619_scan_bounds_precede_decode() {
         "read a tagged version instead",
     );
     assert_eq!(c.decoded, c.visited - 1);
-    assert!(c.bytes <= total - 1);
+    assert!(c.bytes < total);
     assert_eq!(frames, c.decoded as u64);
     // no byte at all: nothing is decoded
     let (out, c, frames) = scan(n, 0);
