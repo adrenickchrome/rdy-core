@@ -486,7 +486,7 @@ fn fixture() -> Fx {
             ("Project rule two.", &["area:billing", "act:write"]),
         ],
     );
-    let cited = vec![
+    let cited = [
         blk("d-KBXDC", "doc", None, "", vec![("title", s("Lib rules"))]),
         blk(
             "D-KBXWH",
