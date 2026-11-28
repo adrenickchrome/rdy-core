@@ -338,11 +338,7 @@ impl<'m> Reader<'m> {
 
 /// [`crate::vectors::reasons`] of a source and `block`, with the source's vectors `source`
 /// read once for all its rows.
-fn row_reasons<'w>(
-    w: &'w VectorWeights,
-    source: &Operand<'_>,
-    block: &BlockId,
-) -> Result<Reasons, Guard> {
+fn row_reasons(w: &VectorWeights, source: &Operand<'_>, block: &BlockId) -> Result<Reasons, Guard> {
     Ok(reasons_of_operands(
         source,
         &Operand::of(w, Doc::Block(block))?,
