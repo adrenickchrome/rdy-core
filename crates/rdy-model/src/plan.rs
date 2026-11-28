@@ -2,7 +2,7 @@
 //! person gave to its items, and the seal a landing puts on it. The store keeps it as an object
 //! of kind `PLAN`. Each declaration's field and variant order is its wire format (postcard):
 //! never add, remove or reorder a field or a variant between two others (D-F0904).
-use crate::encoding::{EncodedIdentity, PLAN_DELTA_ENCODING, encoded_hash};
+use crate::encoding::{EncodedIdentity, PLAN_DELTA_ENCODING, PLAN_NEIGHBOR_ENCODING, encoded_hash};
 use crate::{BlockId, Hash, Provenance};
 use serde::{Deserialize, Serialize};
 
@@ -135,6 +135,26 @@ pub fn outcome_allowed(kind: PlanKind, outcome: PlanOutcome) -> bool {
     allowed_outcomes(kind).contains(&outcome)
 }
 
+/// The edge of a section-neighbor item, as a plan item names it.
+pub const NEIGHBOR_EDGE: &str = "neighbor";
+
+/// Whether a sealed item of `kind` and `edge` may have `outcome` in a PLAN of encoding
+/// `encoding`: encodings 0 and [`PLAN_DELTA_ENCODING`] keep [`outcome_allowed`]'s matrix;
+/// [`PLAN_NEIGHBOR_ENCODING`] adds only a confirmed neighbor update (D-XDWH6). An unknown
+/// encoding allows nothing.
+pub fn outcome_allowed_in(encoding: u16, kind: PlanKind, edge: &str, outcome: PlanOutcome) -> bool {
+    match encoding {
+        0 | PLAN_DELTA_ENCODING => outcome_allowed(kind, outcome),
+        PLAN_NEIGHBOR_ENCODING => {
+            outcome_allowed(kind, outcome)
+                || (kind == PlanKind::Update
+                    && edge == NEIGHBOR_EDGE
+                    && outcome == PlanOutcome::Confirmed)
+        }
+        _ => false,
+    }
+}
+
 /// A code repository's HEAD when the plan was computed. `head` is 40 or 64 lowercase hex digits
 /// (see [`valid_git_hash`]), or `None` for a repository with no commit yet (O1).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -200,13 +220,17 @@ pub struct Plan {
 
 impl Plan {
     /// The plan's id: a stored read's recorded hash, else the hash of the version's canonical
-    /// whole frame in encoding [`PLAN_DELTA_ENCODING`] (the version prefix and the `Full` body).
-    /// A store may write a new version as a delta instead: the id a writer stores and every
-    /// reference to it is that prepared frame's hash, never this draft id.
+    /// whole frame in encoding [`PLAN_NEIGHBOR_ENCODING`], the encoding of every new version
+    /// (the version prefix and the `Full` body of [`PLAN_DELTA_ENCODING`]'s layout). A store
+    /// may write a new version as a delta instead: the id a writer stores and every reference
+    /// to it is that prepared frame's hash, never this draft id.
     pub fn id(&self) -> Hash {
         match self.read_identity {
             Some(i) => i.hash,
-            None => encoded_hash(PLAN_DELTA_ENCODING, &crate::plan_encoding::full_body(self)),
+            None => encoded_hash(
+                PLAN_NEIGHBOR_ENCODING,
+                &crate::plan_encoding::full_body(self),
+            ),
         }
     }
 }

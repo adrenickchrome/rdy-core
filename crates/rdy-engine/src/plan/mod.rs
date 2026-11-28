@@ -13,7 +13,9 @@ pub use api::{
     PLAN_MAX_TOKENS, PlanAnswerInput, PlanCode, PlanCounts, PlanNote, PlanQuery, PlanReply,
     PlanRow, SealRow, SealedRow, StateCounts, W_PLAN_ANSWER_LAPSED, check_plan_request,
 };
-pub use compute::{ComputedPlan, PlanCandidate, allowed_acts};
+pub use compute::{ComputedPlan, PlanCandidate, allowed_acts, allowed_acts_on};
+pub(crate) use group::cell_answers;
+pub use group::{neighbor_evidence, neighbor_item_id};
 pub use lifecycle::{
     PLAN_OPEN_FIX, PLAN_SUMMARY_ITEMS, PlanSummary, ProposePlanRequest, W_PLAN_OPEN,
 };

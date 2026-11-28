@@ -195,6 +195,14 @@ fn pi(cause: &str, subject: &str, kind: PlanKind) -> String {
     item_display(&item_hash(&id(cause), subject, kind))
 }
 
+/// The logical id of `subject`'s neighbor confirm with `causes` (D-TQ304).
+fn npi(subject: &str, causes: &[&str]) -> String {
+    let mut ids: Vec<BlockId> = causes.iter().map(|c| id(c)).collect();
+    ids.sort_by(|x, y| x.as_str().as_bytes().cmp(y.as_str().as_bytes()));
+    let refs: Vec<&BlockId> = ids.iter().collect();
+    item_display(&rdy_engine::plan::neighbor_item_id(subject, &refs))
+}
+
 fn row<'v>(v: &'v Value, item: &str) -> &'v Value {
     v["items"]
         .as_array()
@@ -359,18 +367,23 @@ fn cp8_all_four_selectors_have_closed_shapes() {
     // the declared items, and (nb8, D-YXBXH) a section confirm for each unchanged sibling: c
     // has no declared edge, p's neighbor confirm is a different kind from its declared update,
     // and b's neighbor confirm shares its declared item's id, so the declared edge wins
+    // (D-TQ304) each neighbor confirm is one logical item per subject, here with one cause
+    let item_id = |sub: &str, k: PlanKind, edge: &str| match edge {
+        "neighbor" => npi(sub, &[&s.a]),
+        _ => pi(&s.a, sub, k),
+    };
     let mut rows = [
         (&s.b, PlanKind::Confirm, "references"),
         (&s.p, PlanKind::Update, "references"),
         (&s.c, PlanKind::Confirm, "neighbor"),
         (&s.p, PlanKind::Confirm, "neighbor"),
     ];
-    rows.sort_by_key(|(sub, k, _)| item_hash(&id(&s.a), sub, *k));
+    rows.sort_by_key(|(sub, k, edge)| item_id(sub, *k, edge));
     let want: Vec<Value> = rows
         .iter()
         .map(|(sub, k, edge)| {
-            json!({"id": pi(&s.a, sub, *k), "kind": k.as_str(), "subject": sub, "cause": s.a,
-                   "edge": edge, "state": "open"})
+            json!({"id": item_id(sub, *k, edge), "kind": k.as_str(), "subject": sub,
+                   "cause": s.a, "causes": [s.a], "edge": edge, "state": "open"})
         })
         .collect();
     assert_eq!(
@@ -469,7 +482,8 @@ fn cp8_all_four_selectors_have_closed_shapes() {
         .iter()
         .map(|i| {
             let mut row = json!({"id": item_display(&i.id), "kind": i.kind.as_str(),
-                "subject": i.subject, "cause": s.a, "edge": i.edge, "outcome": i.outcome.as_str()});
+                "subject": i.subject, "cause": s.a, "causes": [s.a], "edge": i.edge,
+                "outcome": i.outcome.as_str()});
             if let Some(a) = i.answer {
                 row["answer"] = json!(a.to_string());
             }
@@ -601,7 +615,11 @@ fn cp8_answers_are_atomic_and_do_not_write_blocks() {
     expect_err(
         e,
         E_BAD_INPUT,
-        "done does not answer a confirm item",
+        &format!(
+            "plan item {} for {} (confirm, open) does not allow done",
+            ids[299],
+            v["items"][299]["subject"].as_str().unwrap()
+        ),
         "confirm items take: confirm or defer",
     );
     let st = r.read();
@@ -871,13 +889,10 @@ fn cp8_computed_close_wins_over_defer() {
         (&u["state"], &u["how"], u.get("answer")),
         (&json!("closed"), &json!("updated"), None)
     );
-    // nb8: the section confirms the version still owes stay open: c for both edited causes,
-    // and b for p (a repin keeps b's content); a's confirm on p left when p's text changed
-    let neighbors = [
-        pi(&s.a, &s.c, PlanKind::Confirm),
-        pi(&s.p, &s.c, PlanKind::Confirm),
-        pi(&s.p, &s.b, PlanKind::Confirm),
-    ];
+    // nb8: the section confirms the version still owes stay open: c for both edited causes
+    // (one logical item, D-TQ304), and b for p (a repin keeps b's content); a's confirm on p
+    // left when p's text changed
+    let neighbors = [npi(&s.c, &[&s.a, &s.p]), npi(&s.b, &[&s.p])];
     for item in &neighbors {
         let n = row(&v, item);
         assert_eq!(
@@ -886,10 +901,13 @@ fn cp8_computed_close_wins_over_defer() {
             "{item}"
         );
     }
-    assert_eq!(v["items"].as_array().unwrap().len(), 5, "{v:#}");
+    let mut both = [s.a.clone(), s.p.clone()];
+    both.sort();
+    assert_eq!(row(&v, &neighbors[0])["causes"], json!(both));
+    assert_eq!(v["items"].as_array().unwrap().len(), 4, "{v:#}");
     assert_eq!(
         v["counts"],
-        counts(3, 2, 0, &[("confirm", [3, 1, 0]), ("update", [0, 1, 0])])
+        counts(2, 2, 0, &[("confirm", [2, 1, 0]), ("update", [0, 1, 0])])
     );
 }
 
@@ -985,6 +1003,16 @@ fn cp8_plan_act_matrix_and_duplicate_aliases_are_exact() {
         let i = item(kind);
         for (act, ok) in acts.iter().zip(ok) {
             pairs += 1;
+            // O7: the refusal names the resolved item, its kind and its state now
+            let now = whole(&r, "w");
+            let at = row(&now, &i);
+            let named = format!(
+                "plan item {i} for {} ({}, {}) does not allow {}",
+                at["subject"].as_str().unwrap(),
+                kind.as_str(),
+                at["state"].as_str().unwrap(),
+                act.as_str()
+            );
             let got = r.answer_plan(&writer(), "w", &[ans(&i, *act, Some("because"))]);
             if ok {
                 got.unwrap_or_else(|e| panic!("{} on {}: {e}", act.as_str(), kind.as_str()));
@@ -992,7 +1020,7 @@ fn cp8_plan_act_matrix_and_duplicate_aliases_are_exact() {
                 expect_err(
                     got.unwrap_err(),
                     E_BAD_INPUT,
-                    &format!("{} does not answer a {} item", act.as_str(), kind.as_str()),
+                    &named,
                     &rdy_engine::plan::api::act_fix(kind),
                 );
             }
@@ -1813,16 +1841,26 @@ fn cp8_input_limits_have_exact_text() {
         &format!("duplicate plan answer for {confirm}"),
         "answer each item once per call",
     );
-    for (act, reason) in [
-        (PlanAct::Confirm, None),
-        (PlanAct::Confirm, Some("   ".to_string())),
-        (PlanAct::Defer, Some("x".repeat(2001))),
+    // O7: a missing confirm reason names the resolved item; a reason over the limit keeps the
+    // act's text
+    let named = format!(
+        "plan item {confirm} for {} (confirm, open) needs a reason of 1 to 2000 characters",
+        s.b
+    );
+    for (act, reason, message) in [
+        (PlanAct::Confirm, None, named.clone()),
+        (PlanAct::Confirm, Some("   ".to_string()), named.clone()),
+        (
+            PlanAct::Defer,
+            Some("x".repeat(2001)),
+            "defer needs a reason of 1 to 2000 characters".to_string(),
+        ),
     ] {
         expect_err(
             r.answer_plan(&writer(), "w", &[ans(&confirm, act, reason.as_deref())])
                 .unwrap_err(),
             E_BAD_INPUT,
-            &format!("{} needs a reason of 1 to 2000 characters", act.as_str()),
+            &message,
             "give a reason of 1 to 2000 characters",
         );
     }
@@ -1830,7 +1868,10 @@ fn cp8_input_limits_have_exact_text() {
         r.answer_plan(&writer(), "w", &[ans(&update, PlanAct::Confirm, Some("x"))])
             .unwrap_err(),
         E_BAD_INPUT,
-        "confirm does not answer a update item",
+        &format!(
+            "plan item {update} for {} (update, open) does not allow confirm",
+            s.p
+        ),
         "update items take: defer. An update item also closes when you edit its block's content; a repin does not close it",
     );
     assert_eq!(plan_ref(&r, "w"), bound, "nothing refused was written");

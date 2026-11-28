@@ -479,7 +479,10 @@ fn ab3_confirm_answers_bind_build_fact_and_override() {
     assert_eq!(err.code, E_BAD_INPUT);
     assert_eq!(
         err.message,
-        "confirm needs a reason of 1 to 2000 characters"
+        format!(
+            "plan item {} for {c} (confirm, open) needs a reason of 1 to 2000 characters",
+            rdy_model::plan::item_display(&item_hash(&id(&d), &c, PlanKind::Confirm))
+        )
     );
     // done does not answer a confirm item
     let err = r
@@ -493,7 +496,13 @@ fn ab3_confirm_answers_bind_build_fact_and_override() {
             }],
         )
         .unwrap_err();
-    assert_eq!(err.message, "done does not answer a confirm item");
+    assert_eq!(
+        err.message,
+        format!(
+            "plan item {} for {c} (confirm, open) does not allow done",
+            rdy_model::plan::item_display(&item_hash(&id(&d), &c, PlanKind::Confirm))
+        )
+    );
     answer(
         &mut r,
         "v",

@@ -487,6 +487,23 @@ fn supplement() -> Vec<(&'static str, StreamRecord)> {
             "foreign assessment",
             record(codec::item_new(kinds::ASSESSMENT, &foreign_assessment())),
         ),
+        (
+            "neighbor plan",
+            record(codec::item_new(
+                kinds::PLAN,
+                &Plan {
+                    stable: None,
+                    prev: None,
+                    view: "work".into(),
+                    proposal: None,
+                    answers: vec![],
+                    heads: vec![],
+                    provenance: prov("agent:w", Role::Writer),
+                    seal: None,
+                    read_identity: None,
+                },
+            )),
+        ),
     ]
 }
 

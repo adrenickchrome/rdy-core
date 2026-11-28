@@ -2,7 +2,7 @@
 //! predecessor stores only how its answers differ, folds back to the same logical plan, keeps
 //! its prepared frame's hash as its id, and reads within fixed bounds. Also the one
 //! proposal-to-landing map of a checked batch.
-use rdy_model::encoding::{PLAN_DELTA_ENCODING, encoded_hash};
+use rdy_model::encoding::{PLAN_DELTA_ENCODING, PLAN_NEIGHBOR_ENCODING, encoded_hash};
 use rdy_model::plan::{
     MAX_PLAN_ANSWERS, MAX_PLAN_BYTES, Plan, PlanAct, PlanAnswer, PlanHead, PlanKind, PlanOutcome,
     PlanSeal, SealedItem, item_hash,
@@ -282,7 +282,7 @@ fn r5906_delta_folds_to_the_same_plan() {
         assert_eq!(read, *draft, "version {n} folds to its logical plan");
         assert_eq!(read.answers, draft.answers, "the same answer order");
         assert_eq!(read.id(), *id, "a read keeps its stored id");
-        assert_eq!(read.read_identity.unwrap().version, PLAN_DELTA_ENCODING);
+        assert_eq!(read.read_identity.unwrap().version, PLAN_NEIGHBOR_ENCODING);
     }
     // the later versions are deltas that hold only what changed
     for (n, want_set) in [(1, vec![2u8]), (2, vec![1, 3]), (3, vec![4])] {
@@ -313,7 +313,7 @@ fn r5906_delta_folds_to_the_same_plan() {
     assert_ne!(written[3].1.id(), written[3].0);
     assert_eq!(
         written[3].1.id(),
-        encoded_hash(PLAN_DELTA_ENCODING, &full_body(&written[3].1))
+        encoded_hash(PLAN_NEIGHBOR_ENCODING, &full_body(&written[3].1))
     );
     s.check_objects().unwrap();
 
@@ -451,7 +451,7 @@ fn r5906_full_checkpoint_and_size_choice() {
     assert!(dl < fl);
     assert_eq!(
         s.select_plan_frame(&smaller, &[]).unwrap().version,
-        PLAN_DELTA_ENCODING
+        PLAN_NEIGHBOR_ENCODING
     );
     assert!(!is_full(
         &s.select_plan_frame(&smaller, &[]).unwrap().payload
@@ -499,9 +499,9 @@ fn r5906_full_checkpoint_and_size_choice() {
     );
 }
 
-/// Whether the encoding-1 PLAN payload is a whole version.
+/// Whether the encoding-2 PLAN payload (a new version's) is a whole version.
 fn is_full(payload: &[u8]) -> bool {
-    assert_eq!(&payload[..2], &PLAN_DELTA_ENCODING.to_le_bytes());
+    assert_eq!(&payload[..2], &PLAN_NEIGHBOR_ENCODING.to_le_bytes());
     payload[2] == 0
 }
 
@@ -830,7 +830,7 @@ fn r5906_hostile_delta_is_bounded() {
     hostile.extend([0xFF, 0xFF, 0xFF, 0xFF, 0x0F]); // answers_set: 2^32 - 1 entries
     assert!(plan_record::decode_body(PLAN_DELTA_ENCODING, &hostile).is_err());
     // an unknown encoding refuses
-    assert!(plan_record::decode_body(2, &full_body(&base)).is_err());
+    assert!(plan_record::decode_body(3, &full_body(&base)).is_err());
 
     // through a store: a raw delta after a missing or non-plan predecessor is damage, and a
     // read refuses it without a panic
@@ -884,7 +884,7 @@ fn r5906_wire_refs_do_not_hydrate() {
         ],
     );
     let (encoding, body) = s.get_versioned_body(kinds::PLAN, &w[1].0).unwrap();
-    assert_eq!(encoding, PLAN_DELTA_ENCODING);
+    assert_eq!(encoding, PLAN_NEIGHBOR_ENCODING);
     let payload = [&encoding.to_le_bytes()[..], &body].concat();
     // a delta's edges: stable and prev (one key, sorted and without repeats), and a seal's
     plan_record::reset_counts_for_tests();
@@ -1355,4 +1355,370 @@ fn r5906_v0_records_read_and_name_their_old_ids() {
     s.check_objects().unwrap();
     let _ = PlanRecordV1::Full(PlanV0::of(&old));
     let _ = MAX_PLAN_BYTES;
+}
+
+/// The released encoding-1 store fixture, copied into a fresh directory: its path.
+fn reduction_store(d: &tempfile::TempDir) -> std::path::PathBuf {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../rdy-qa/fixtures/store/reduction-1");
+    let to = d.path().join("reduction");
+    copy_dir(&src, &to);
+    to
+}
+
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let path = e.path();
+        if path.is_dir() {
+            copy_dir(&path, &to.join(e.file_name()));
+        } else if e.file_name() != "expect.json" {
+            std::fs::copy(&path, to.join(e.file_name())).unwrap();
+        }
+    }
+}
+
+/// Every stored PLAN of `s` that a `plan/` ref chain reaches back through `prev`: (id, encoding,
+/// stored payload), sorted by id.
+fn stored_plans(s: &Store) -> Vec<(Hash, u16, Vec<u8>)> {
+    let r = s.reader();
+    let mut seen = BTreeMap::new();
+    for (_, v) in r.refs_with_prefix("plan/").unwrap() {
+        let mut at = Some(Hash(v.as_slice().try_into().unwrap()));
+        while let Some(h) = at {
+            if seen.contains_key(&h) {
+                break;
+            }
+            let (version, body) = s.get_versioned_body(kinds::PLAN, &h).unwrap();
+            assert_eq!(rdy_model::encoding::encoded_hash(version, &body), h);
+            at = record(s, &h).prev();
+            seen.insert(h, (version, body));
+        }
+    }
+    seen.into_iter().map(|(h, (v, b))| (h, v, b)).collect()
+}
+
+/// D-WWAK7, D-3PNRK: a new plan version takes PLAN encoding 2, and every stored version of
+/// encodings 0 and 1 keeps its bytes, its id and its encoding. A delta of encoding 2 follows an
+/// encoding-1 or encoding-0 predecessor, and hashes its own frame. Reopen, an index rebuilt
+/// from the log, a reindex and fsck read the same identities.
+#[test]
+fn r614_encoding_two_preserves_old_identities() {
+    use rdy_model::encoding::PLAN_NEIGHBOR_ENCODING;
+    use rdy_store::format::{FEATURE_NEIGHBOR_PLAN, FEATURE_PLAN_DELTA, REF_STORE_FEATURES};
+    assert_eq!(PLAN_DELTA_ENCODING, 1);
+    assert_eq!(PLAN_NEIGHBOR_ENCODING, 2);
+    // the released encoding-1 fixture
+    let d = tempfile::tempdir().unwrap();
+    let path = reduction_store(&d);
+    let mut s = Store::open(&path).unwrap();
+    let before = stored_plans(&s);
+    assert!(before.len() >= 4, "{}", before.len());
+    // its history holds encoding-0 versions from before plan deltas, and encoding-1 ones
+    assert!(before.iter().all(|(_, v, _)| *v <= PLAN_DELTA_ENCODING));
+    assert!(before.iter().any(|(_, v, _)| *v == PLAN_DELTA_ENCODING));
+    let features = |s: &Store| {
+        let v = s.reader().get_ref(REF_STORE_FEATURES).unwrap().unwrap();
+        let m = rdy_store::format::StoreFeatures::parse(&v).unwrap();
+        (m.has(FEATURE_PLAN_DELTA), m.has(FEATURE_NEIGHBOR_PLAN))
+    };
+    assert_eq!(features(&s), (true, false), "no encoding-2 frame yet");
+    // the live chain after the fixture's seal ends in an encoding-1 delta
+    let (view, head) = s
+        .reader()
+        .refs_with_prefix("plan/")
+        .unwrap()
+        .into_iter()
+        .map(|(n, v)| (n["plan/".len()..].to_string(), Hash(v.try_into().unwrap())))
+        .find(|(_, h)| s.plan(h).unwrap().seal.is_none())
+        .expect("a live chain");
+    let old = s.plan(&head).unwrap();
+    assert_eq!(old.read_identity.unwrap().version, PLAN_DELTA_ENCODING);
+    assert!(!record(&s, &head).is_full(), "an encoding-1 delta");
+    // an answer-only version after it: an encoding-2 delta across the encoding boundary
+    let mut answers = old.answers.clone();
+    answers.push(ans(0xee, PlanAct::Defer, "after the boundary"));
+    answers.sort_by_key(|a| a.item);
+    let next = Plan {
+        stable: Some(old.stable.unwrap_or(head)),
+        prev: Some(head),
+        view: view.clone(),
+        proposal: None,
+        answers,
+        heads: old.heads.clone(),
+        provenance: writer(),
+        seal: None,
+        read_identity: None,
+    };
+    let id = s.put_plan(&next).unwrap();
+    let (encoding, body) = s.get_versioned_body(kinds::PLAN, &id).unwrap();
+    assert_eq!(encoding, PLAN_NEIGHBOR_ENCODING);
+    assert_eq!(id, rdy_model::encoding::encoded_hash(encoding, &body));
+    assert!(
+        !record(&s, &id).is_full(),
+        "a delta of its encoding-1 predecessor"
+    );
+    assert_ne!(
+        id,
+        next.id(),
+        "the stored id is the delta frame's, not the draft's"
+    );
+    assert_eq!(
+        next.id(),
+        rdy_model::encoding::encoded_hash(PLAN_NEIGHBOR_ENCODING, &full_body(&next)),
+        "a draft's id is its whole encoding-2 frame's"
+    );
+    assert_eq!(
+        features(&s),
+        (true, true),
+        "the first encoding-2 frame turns it on"
+    );
+    let check = |s: &Store, what: &str| {
+        let now = stored_plans(s);
+        for old in &before {
+            assert!(now.contains(old), "{what}: {} keeps its bytes", old.0);
+        }
+        let read = s.plan(&id).unwrap();
+        assert_eq!(logical(&read), next, "{what}");
+        assert_eq!(
+            read.read_identity.unwrap(),
+            rdy_model::encoding::EncodedIdentity {
+                hash: id,
+                version: PLAN_NEIGHBOR_ENCODING
+            },
+            "{what}"
+        );
+        let prev = s.plan(&head).unwrap();
+        assert_eq!(
+            prev.read_identity.unwrap().version,
+            PLAN_DELTA_ENCODING,
+            "{what}"
+        );
+        assert_eq!(logical(&prev), logical(&old), "{what}");
+        assert_eq!(plan_ref_of(s, &view), Some(id), "{what}");
+        s.check_objects().unwrap();
+    };
+    check(&s, "written");
+    s.reindex().unwrap();
+    check(&s, "reindexed");
+    drop(s);
+    let s = Store::open(&path).unwrap();
+    check(&s, "reopened");
+    drop(s);
+    std::fs::remove_file(path.join("index.redb")).unwrap();
+    let s = Store::open(&path).unwrap();
+    check(&s, "index rebuilt from the log");
+
+    // an encoding-0 predecessor keeps its id, and an encoding-2 version follows it
+    let (_d, mut s) = store();
+    let v0 = version("work", None, None, &[ans(1, PlanAct::Defer, "one")]);
+    let v0_id = Hash::of(&v0_body(&v0));
+    let r = RefUpdate {
+        name: plan_ref("work"),
+        value: v0_id.0.to_vec(),
+        at: Location {
+            segment: 0,
+            offset: 0,
+        },
+    };
+    s.write_guarded_for_tests(vec![
+        (kinds::PLAN, v0_body(&v0)),
+        (kinds::REF_UPDATE, postcard::to_allocvec(&r).unwrap()),
+    ])
+    .unwrap();
+    let after = version(
+        "work",
+        Some(v0_id),
+        Some(v0_id),
+        &[ans(1, PlanAct::Defer, "one"), ans(2, PlanAct::Done, "")],
+    );
+    let h = s.put_plan(&after).unwrap();
+    assert_eq!(
+        s.get_versioned_body(kinds::PLAN, &h).unwrap().0,
+        PLAN_NEIGHBOR_ENCODING
+    );
+    let read = s.plan(&v0_id).unwrap();
+    assert_eq!((read.id(), read.read_identity.unwrap().version), (v0_id, 0));
+    s.check_objects().unwrap();
+}
+
+/// The full dump of the store at `src`, loaded into the new store `to`, its batches read back
+/// unchanged.
+fn dump_and_load(src: &std::path::Path, to: &std::path::Path) {
+    use rdy_store::dump::{DumpItem, DumpReader, DumpWriter, RemovalTally};
+    use rdy_store::dump_chain::{BatchMarker, DumpChainHeader, batch_end};
+    use rdy_store::format::{DumpStore, REF_STORE_FEATURES, StoreFeatures};
+    let s = Store::open(src).unwrap();
+    let repo = s.repo_id().unwrap().unwrap();
+    let v = s.reader().get_ref(REF_STORE_FEATURES).unwrap().unwrap();
+    let manifest = StoreFeatures::parse(&v).unwrap();
+    let mut batches = vec![];
+    s.reader()
+        .for_each_batch(s.log_end(), |b| {
+            batches.push(b);
+            Ok(())
+        })
+        .unwrap();
+    drop(s);
+    let last = batches.last().unwrap();
+    let header = rdy_store::dump::DumpHeader {
+        store: DumpStore::Features(manifest.clone()),
+        log_end: batch_end(last).unwrap(),
+        rdy: "test".into(),
+        chain: Some(DumpChainHeader::full(repo, BatchMarker::of(last))),
+    };
+    let mut tally = RemovalTally::default();
+    let mut w = DumpWriter::new(Vec::new(), &header).unwrap();
+    for b in &batches {
+        tally.observe(b).unwrap();
+        w.batch(b).unwrap();
+    }
+    let bytes = w.finish(tally.facts().unwrap()).unwrap().0;
+    let (mut reader, _, _) = DumpReader::open(&bytes[..]).unwrap();
+    let mut read = vec![];
+    while let Some(item) = reader.next().unwrap() {
+        if let DumpItem::Batch(b) = item {
+            read.push(b);
+        }
+    }
+    assert_eq!(read, batches);
+    let mut i = rdy_store::ingest::Ingest::create(to).unwrap();
+    for (n, b) in read.iter().enumerate() {
+        i.batch(n as u64 + 1, b).unwrap();
+    }
+    i.upgrade(&DumpStore::Features(manifest)).unwrap();
+    i.finish().unwrap();
+}
+
+/// D-WWAK7, D-3PNRK: PLAN encoding 2 stores a whole version and a delta in encoding 1's body
+/// layout; both fold to the plan written, and a seal with a confirmed neighbor update stores in
+/// it. The first such frame activates `neighbor_plan` beside `plan_delta`, and no baseline lists
+/// it. Reopen, fsck and a dump loaded into a new store keep every frame and identity. An rdy that
+/// does not know `neighbor_plan` refuses to open the store, with its required version.
+#[test]
+fn r614_encoding_two_round_trips_full_delta_and_dump() {
+    use rdy_model::encoding::PLAN_NEIGHBOR_ENCODING;
+    use rdy_store::format::{
+        FEATURE_NEIGHBOR_PLAN, FEATURE_PLAN_DELTA, NEIGHBOR_PLAN_REQUIRED_RDY, REF_STORE_FEATURES,
+        StoreFeatures, baseline_features, required_features,
+    };
+    assert_eq!(NEIGHBOR_PLAN_REQUIRED_RDY, "0.61.0");
+    assert!(!baseline_features().has(FEATURE_NEIGHBOR_PLAN));
+    assert!(codec::PLAN_DELTA_ENCODINGS.contains(&(kinds::PLAN, 1)));
+    assert!(codec::PLAN_DELTA_ENCODINGS.contains(&(kinds::PLAN, 2)));
+    assert_eq!(
+        codec::latest(kinds::PLAN),
+        0,
+        "PLAN's latest encoding stays 0"
+    );
+    let names = |raw: u8, payload: &[u8]| -> Vec<String> {
+        let mut n: Vec<String> = required_features(raw, payload)
+            .into_iter()
+            .map(|f| f.name)
+            .collect();
+        n.sort();
+        n
+    };
+    let p = version("work", None, None, &[ans(1, PlanAct::Defer, "one")]);
+    let body = full_body(&p);
+    for (encoding, want) in [
+        (1u16, vec!["object_encoding", "plan_delta"]),
+        (2, vec!["neighbor_plan", "object_encoding", "plan_delta"]),
+    ] {
+        let payload = [&encoding.to_le_bytes()[..], &body].concat();
+        assert_eq!(
+            names(codec::raw_kind(kinds::PLAN, encoding), &payload),
+            want
+        );
+    }
+    assert!(names(kinds::PLAN, &v0_body(&p)).is_empty());
+
+    let (d, mut s) = store();
+    let path = d.path().join("s");
+    let manifest = |s: &Store| {
+        let v = s.reader().get_ref(REF_STORE_FEATURES).unwrap().unwrap();
+        StoreFeatures::parse(&v).unwrap()
+    };
+    assert!(!manifest(&s).has(FEATURE_NEIGHBOR_PLAN), "first use only");
+    let mut steps = vec![vec![ans(1, PlanAct::Defer, "one")]];
+    for n in 2..6u8 {
+        let mut next = steps.last().unwrap().clone();
+        next.push(ans(n, PlanAct::Confirm, "more"));
+        steps.push(next);
+    }
+    let written = chain(&mut s, "work", &steps);
+    let forms: Vec<(u16, bool)> = written
+        .iter()
+        .map(|(h, _)| {
+            (
+                s.get_versioned_body(kinds::PLAN, h).unwrap().0,
+                record(&s, h).is_full(),
+            )
+        })
+        .collect();
+    assert_eq!(forms[0], (PLAN_NEIGHBOR_ENCODING, true), "a whole version");
+    assert!(
+        forms[1..]
+            .iter()
+            .all(|f| *f == (PLAN_NEIGHBOR_ENCODING, false)),
+        "deltas: {forms:?}"
+    );
+    let m = manifest(&s);
+    assert!(m.has(FEATURE_PLAN_DELTA) && m.has(FEATURE_NEIGHBOR_PLAN));
+    let feature = m
+        .features
+        .iter()
+        .find(|f| f.name == FEATURE_NEIGHBOR_PLAN)
+        .unwrap();
+    assert_eq!(
+        (feature.class, feature.required_rdy.as_str()),
+        (rdy_store::format::FeatureClass::Incompatible, "0.61.0")
+    );
+    let check = |s: &Store, what: &str| {
+        for (h, p) in &written {
+            let read = s.plan(h).unwrap();
+            assert_eq!(logical(&read), logical(p), "{what}: {h}");
+            assert_eq!(
+                read.read_identity.unwrap().version,
+                PLAN_NEIGHBOR_ENCODING,
+                "{what}"
+            );
+        }
+        assert_eq!(plan_ref_of(s, "work"), Some(written.last().unwrap().0));
+        s.check_objects().unwrap();
+    };
+    check(&s, "written");
+    drop(s);
+    let s = Store::open(&path).unwrap();
+    check(&s, "reopened");
+    let frames: Vec<(u16, Vec<u8>)> = written
+        .iter()
+        .map(|(h, _)| s.get_versioned_body(kinds::PLAN, h).unwrap())
+        .collect();
+    let m = manifest(&s);
+    drop(s);
+    let to = d.path().join("loaded");
+    dump_and_load(&path, &to);
+    let loaded = Store::open(&to).unwrap();
+    check(&loaded, "loaded");
+    assert_eq!(manifest(&loaded), m, "the same features");
+    let again: Vec<(u16, Vec<u8>)> = written
+        .iter()
+        .map(|(h, _)| loaded.get_versioned_body(kinds::PLAN, h).unwrap())
+        .collect();
+    assert_eq!(again, frames, "the same frames");
+    drop(loaded);
+
+    // an rdy that does not know neighbor_plan refuses the store, as written and as loaded
+    let _older = rdy_store::format::older_reader_for_tests(&[FEATURE_NEIGHBOR_PLAN]);
+    for dir in [&path, &to] {
+        match Store::open(dir) {
+            Err(StoreError::Format { message, fix }) => {
+                assert_eq!(message, "store feature neighbor_plan needs rdy 0.61.0");
+                assert_eq!(fix, "open the project with rdy 0.61.0 or later");
+            }
+            other => panic!("not the format refusal: {:?}", other.map(|_| ())),
+        }
+    }
 }

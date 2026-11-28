@@ -694,6 +694,16 @@ const FIRST_USE: &[FirstUse] = &[
         native: Some("fixtures/store/partial-history-1/expect.json"),
         baseline: false,
     },
+    FirstUse {
+        name: "neighbor_plan",
+        dump: &[
+            ("v4-f1-neighbor-plan.rdydump", "<unset>"),
+            ("v4-f1-neighbor-plan.expect.json", "<unset>"),
+        ],
+        sync: &[],
+        native: Some("fixtures/store/neighbor-plan-1/expect.json"),
+        baseline: false,
+    },
 ];
 
 /// The written formats `now` as the baseline first-use fixture at position `at` of

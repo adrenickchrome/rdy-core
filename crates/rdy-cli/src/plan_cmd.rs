@@ -313,20 +313,32 @@ fn reaffirmed_text(v: &Value) -> String {
 }
 
 /// A live or sealed item as one line: `<id> <kind> <subject>: <state> (<cause>)`, with
-/// `<outcome>` for a sealed item. A live item whose answer has a reason is followed by it on a
-/// line of its own, indented by two spaces.
+/// `<outcome>` for a sealed item. An item with more than one cause (a grouped neighbor confirm)
+/// names them all in id order: `(causes: <id>, <id>)`. A live item whose answer has a reason is
+/// followed by it on a line of its own, indented by two spaces.
 pub(crate) fn item_text(item: &Value) -> String {
     let state = item["state"]
         .as_str()
         .or_else(|| item["outcome"].as_str())
         .unwrap_or("open");
+    let causes: Vec<&str> = item["causes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(text)
+        .collect();
+    let cause = if causes.len() > 1 {
+        format!("causes: {}", causes.join(", "))
+    } else {
+        text(&item["cause"]).to_string()
+    };
     let mut line = format!(
         "{} {} {}: {} ({})",
         text(&item["id"]),
         text(&item["kind"]),
         text(&item["subject"]),
         state,
-        text(&item["cause"])
+        cause
     );
     if let Some(reason) = item["answer"]["reason"].as_str() {
         line.push_str(&format!("\n  {reason}"));
@@ -427,6 +439,27 @@ next: plan1:2:00:view:w"
         v["code"] = json!({"files": 0, "unavailable": true});
         v["next"] = Value::Null;
         assert!(plan_text(&v).ends_with("code: unavailable"));
+    }
+
+    /// A grouped neighbor confirm names every cause; one cause keeps the single-cause text.
+    #[test]
+    fn r614_grouped_items_name_every_cause() {
+        let live = json!({"id": "pi-1", "kind": "confirm", "subject": "c-S", "cause": "c-A",
+            "causes": ["c-A", "c-B"], "edge": "neighbor", "state": "deferred",
+            "answer": {"act": "defer", "reason": "later", "by": {}}});
+        assert_eq!(
+            item_text(&live),
+            "pi-1 confirm c-S: deferred (causes: c-A, c-B)\n  later"
+        );
+        let sealed = json!({"id": "pi-2", "kind": "update", "subject": "c-S", "cause": "c-A",
+            "causes": ["c-A", "c-B"], "edge": "neighbor", "outcome": "confirmed"});
+        assert_eq!(
+            item_text(&sealed),
+            "pi-2 update c-S: confirmed (causes: c-A, c-B)"
+        );
+        let one = json!({"id": "pi-3", "kind": "confirm", "subject": "c-S", "cause": "c-A",
+            "causes": ["c-A"], "edge": "neighbor", "state": "open"});
+        assert_eq!(item_text(&one), "pi-3 confirm c-S: open (c-A)");
     }
 
     /// p-0SH30: one line per decision, its sorted causes joined by a comma and a space.

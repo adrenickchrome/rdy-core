@@ -49,10 +49,12 @@
 //! frame to its value's own encoding (`Change::encoding`, `RedactionResidue::encoding`). These
 //! are not optional encodings: the repo-links rule ([`OPTIONAL`]) stays the foreign copy's.
 //!
-//! Plan deltas (store feature `plan_delta`) register one more value-chosen encoding
+//! Plan deltas (store feature `plan_delta`) register value-chosen encodings
 //! ([`PLAN_DELTA_ENCODINGS`]): PLAN 1, a `rdy_model::plan_encoding::PlanRecordV1`, either a whole
-//! version or the difference from the version before it. PLAN's latest encoding stays 0: only
-//! the plan writer (`crate::Store::prepare_plan`) frames PLAN 1, and it chooses the form. A
+//! version or the difference from the version before it, and PLAN 2 (store feature
+//! `neighbor_plan` too), the same body layout with grouped neighbor evidence. PLAN's latest
+//! encoding stays 0: only the plan writer (`crate::Store::prepare_plan`) frames PLAN 1 or 2, and
+//! it chooses the form; a new version takes PLAN 2. A
 //! version-0 PLAN decodes through the frozen `PlanV0`. A typed read of a whole PLAN keeps its
 //! frame's identity; a delta hydrates only through the store's plan fold
 //! (`crate::plan_record`), never through this module.
@@ -70,9 +72,9 @@ use rdy_model::encoding::{
     ANSWER_FOREIGN_ENCODING, ASSESSMENT_FOREIGN_ENCODING, BLOCK_FOREIGN_ENCODING, CHANGE_ENCODING,
     CHANGE_FOREIGN_ENCODING, CHANGE_PORT_ENCODING, CHANGE_PORT_FOREIGN_ENCODING, EncodedIdentity,
     ForeignBlockV1, ForeignChangeV2, LegacyChangeV0, LegacyLandingV0, LegacyRedactionResidueV0,
-    PAIR_FOREIGN_ENCODING, PLAN_DELTA_ENCODING, PortChangeV3, PortForeignChangeV4, PortResidueV2,
-    REDACTION_FOREIGN_ENCODING, RESIDUE_ENCODING, RESIDUE_PORT_ENCODING,
-    TRANSITION_FOREIGN_ENCODING, encoded_hash,
+    PAIR_FOREIGN_ENCODING, PLAN_DELTA_ENCODING, PLAN_NEIGHBOR_ENCODING, PortChangeV3,
+    PortForeignChangeV4, PortResidueV2, REDACTION_FOREIGN_ENCODING, RESIDUE_ENCODING,
+    RESIDUE_PORT_ENCODING, TRANSITION_FOREIGN_ENCODING, encoded_hash,
 };
 use rdy_model::plan_encoding::{PlanRecordV1, PlanV0};
 use rdy_model::redaction::{Redaction, RedactionResidue};
@@ -218,10 +220,14 @@ pub const PORT_ENCODINGS: &[(u8, u16)] = &[
     (kinds::REDACTION_RESIDUE, RESIDUE_PORT_ENCODING),
 ];
 
-/// The plan delta encodings (store feature `plan_delta`): (logical kind, version). PLAN 1 is
-/// written only by the plan writer, which chooses a whole version or a delta by value; a frame of
-/// one needs `plan_delta` (`crate::format::required_features`). PLAN's latest encoding stays 0.
-pub const PLAN_DELTA_ENCODINGS: &[(u8, u16)] = &[(kinds::PLAN, PLAN_DELTA_ENCODING)];
+/// The plan delta encodings (store feature `plan_delta`): (logical kind, version). PLAN 1 and 2
+/// are written only by the plan writer, which chooses a whole version or a delta by value; a
+/// frame of one needs `plan_delta`, and PLAN 2 needs `neighbor_plan` too
+/// (`crate::format::required_features`). PLAN's latest encoding stays 0.
+pub const PLAN_DELTA_ENCODINGS: &[(u8, u16)] = &[
+    (kinds::PLAN, PLAN_DELTA_ENCODING),
+    (kinds::PLAN, PLAN_NEIGHBOR_ENCODING),
+];
 
 /// Whether `version` of logical kind `kind` is a plan delta encoding ([`PLAN_DELTA_ENCODINGS`]).
 pub fn is_plan_delta_encoding(kind: u8, version: u16) -> bool {
@@ -379,12 +385,12 @@ fn as_plan(any: &dyn Any) -> Option<&Plan> {
 }
 
 /// The body of plan `p` in encoding `version`: the frozen encoding-0 body, or the whole
-/// version-1 body. A delta is never rebuilt from a hydrated value: a stored delta has no form
-/// here, and its identity check refuses it.
+/// version-1 or version-2 body. A delta is never rebuilt from a hydrated value: a stored delta
+/// has no form here, and its identity check refuses it.
 fn plan_body(p: &Plan, version: u16) -> Result<Vec<u8>, StoreError> {
     match version {
         0 => Ok(rdy_model::plan_encoding::v0_body(p)),
-        PLAN_DELTA_ENCODING => Ok(rdy_model::plan_encoding::full_body(p)),
+        PLAN_DELTA_ENCODING | PLAN_NEIGHBOR_ENCODING => Ok(rdy_model::plan_encoding::full_body(p)),
         _ => Err(mismatch()),
     }
 }
@@ -416,10 +422,13 @@ fn change_body(c: &Change, version: u16) -> Result<Vec<u8>, StoreError> {
 fn shaped_body<T: Serialize + 'static>(kind: u8, value: &T) -> Option<(u16, Vec<u8>)> {
     let any: &dyn Any = value;
     let local = latest(kind);
-    // a new plan's own frame is its whole version-1 form; only the plan writer may choose a
+    // a new plan's own frame is its whole version-2 form; only the plan writer may choose a
     // delta instead (`crate::Store::prepare_plan`)
     if let Some(p) = as_plan(any) {
-        return Some((PLAN_DELTA_ENCODING, rdy_model::plan_encoding::full_body(p)));
+        return Some((
+            PLAN_NEIGHBOR_ENCODING,
+            rdy_model::plan_encoding::full_body(p),
+        ));
     }
     if let Some(b) = any.downcast_ref::<Block>() {
         return (!b.foreign.is_empty())
@@ -910,7 +919,7 @@ fn body_of<T: DeserializeOwned + 'static>(
             };
             cast(l).ok_or(wrong)
         }
-        // a PLAN: encoding 0 is the frozen body, encoding 1 a whole version or a delta. The wire
+        // a PLAN: encoding 0 is the frozen body, encoding 1 or 2 a whole version or a delta. The wire
         // type reads both; a runtime plan reads a whole version only (a delta hydrates through
         // the store's plan fold)
         (kinds::PLAN, version) => {

@@ -1,7 +1,7 @@
 //! The stored forms of a plan version and the one bounded fold that hydrates them (D-3PNRK,
-//! D-4JMPH, p-CST21). A PLAN frame is encoding 0 (the frozen whole body) or encoding 1
+//! D-4JMPH, p-CST21). A PLAN frame is encoding 0 (the frozen whole body) or encoding 1 or 2
 //! (`rdy_model::plan_encoding::PlanRecordV1`: a whole version or a delta of the version before
-//! it). [`decode`] reads one frame within the record bounds and fetches nothing; [`fold`] hydrates
+//! it; encoding 2 marks grouped neighbor evidence, with the same body layout). [`decode`] reads one frame within the record bounds and fetches nothing; [`fold`] hydrates
 //! a version from its frame back to the nearest whole version.
 //!
 //! # The fold
@@ -24,7 +24,9 @@ use crate::bounded::{self, RecordError};
 use crate::error::StoreError;
 use crate::kinds;
 use crate::plan::{INVALID_CHAIN, INVALID_FIELDS, damage};
-use rdy_model::encoding::{EncodedIdentity, PLAN_DELTA_ENCODING, encoded_hash};
+use rdy_model::encoding::{
+    EncodedIdentity, PLAN_DELTA_ENCODING, PLAN_NEIGHBOR_ENCODING, encoded_hash,
+};
 use rdy_model::plan::{MAX_PLAN_ANSWERS, MAX_PLAN_BYTES, Plan, PlanAnswer, PlanHead, PlanSeal};
 use rdy_model::plan_encoding::{MAX_PLAN_DELTA_DEPTH, PlanDeltaV1, PlanRecordV1, PlanV0};
 use rdy_model::{Hash, Provenance};
@@ -150,7 +152,8 @@ pub fn reset_counts_for_tests() {
 }
 
 /// The PLAN frame of raw kind `raw` and stored payload `payload`, decoded within its bounds: a
-/// version-0 or version-1 whole version (with its frame's identity), or a version-1 delta. It
+/// version-0, version-1 or version-2 whole version (with its frame's identity), or a version-1
+/// or version-2 delta. It
 /// fetches no predecessor. A frame of another kind is `Kind`; bytes that are not the record's
 /// own canonical encoding are `Decode`.
 pub fn decode(raw: u8, payload: &[u8]) -> Result<(PlanRecord, EncodedIdentity), RecordError> {
@@ -191,7 +194,7 @@ pub fn decode_body(
             }
             PlanRecord::Full(p.into_current(Some(identity)))
         }
-        PLAN_DELTA_ENCODING => {
+        PLAN_DELTA_ENCODING | PLAN_NEIGHBOR_ENCODING => {
             let r: PlanRecordV1 = bounded::decode(body)?;
             if !bounded::encodes_as(&r, body) {
                 return Err(RecordError::Decode);
@@ -239,11 +242,19 @@ fn broken(plan: Hash, reason: &'static str) -> FoldError {
 
 /// The record `h` as `read` gives it, decoded: None when it is missing.
 fn record_of(read: &ReadFrame<'_>, h: &Hash) -> Result<Option<PlanRecord>, FoldError> {
+    Ok(identified_record(read, h)?.map(|(r, _)| r))
+}
+
+/// [`record_of`], with the frame's encoding.
+fn identified_record(
+    read: &ReadFrame<'_>,
+    h: &Hash,
+) -> Result<Option<(PlanRecord, u16)>, FoldError> {
     let Some((version, body)) = read(h)? else {
         return Ok(None);
     };
     match decode_body(version, &body) {
-        Ok((r, id)) if id.hash == *h => Ok(Some(r)),
+        Ok((r, id)) if id.hash == *h => Ok(Some((r, version))),
         // a frame that does not decode, or holds other bytes than its hash names
         _ => Err(broken(*h, INVALID_FIELDS)),
     }
@@ -264,13 +275,18 @@ pub fn fold(target: &Hash, read: &ReadFrame<'_>) -> Result<Plan, FoldError> {
     let mut chain: Vec<Hash> = Vec::new();
     let mut seen: HashSet<Hash> = HashSet::new();
     let mut at = *target;
+    // the asked version's own encoding: its stored identity
+    let mut target_version = PLAN_DELTA_ENCODING;
     let full = loop {
-        let Some(r) = record_of(read, &at)? else {
+        let Some((r, version)) = identified_record(read, &at)? else {
             return Err(match chain.last() {
                 Some(child) => broken(*child, INVALID_CHAIN),
                 None => FoldError::Store(StoreError::NotFound(at)),
             });
         };
+        if chain.is_empty() {
+            target_version = version;
+        }
         chain.push(at);
         seen.insert(at);
         match r {
@@ -329,7 +345,7 @@ pub fn fold(target: &Hash, read: &ReadFrame<'_>) -> Result<Plan, FoldError> {
         seal: d.seal,
         read_identity: Some(EncodedIdentity {
             hash: *target,
-            version: PLAN_DELTA_ENCODING,
+            version: target_version,
         }),
     };
     if size_of(&plan) > MAX_PLAN_BYTES {

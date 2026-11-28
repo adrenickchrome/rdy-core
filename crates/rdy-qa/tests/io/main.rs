@@ -33,6 +33,7 @@ mod io_load_limit;
 mod io_m3_gate_records;
 mod io_markdown_capture;
 mod io_migration;
+mod io_neighbor_plan_fixture;
 mod io_onboarding;
 mod io_partial_history_fixture;
 mod io_plan_metadata;

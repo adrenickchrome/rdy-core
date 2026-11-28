@@ -88,6 +88,9 @@ pub const DEDUP_SPANS_REQUIRED_RDY: &str = "0.59.0";
 pub const PLAN_DELTA_REQUIRED_RDY: &str = "0.59.0";
 /// The first rdy that knows [`FEATURE_PARTIAL_HISTORY`].
 pub const PARTIAL_HISTORY_REQUIRED_RDY: &str = "0.59.0";
+/// The first rdy that knows [`FEATURE_NEIGHBOR_PLAN`] (D-TQ304, D-XDWH6): the release that
+/// first writes PLAN encoding 2. It never moves.
+pub const NEIGHBOR_PLAN_REQUIRED_RDY: &str = "0.61.0";
 /// A version's stored readiness assessment (ASSESSMENT, a landing's `assessment`).
 pub const FEATURE_ASSESSMENT: &str = "assessment";
 /// A check request (CHECK_REQUEST, a Check review or verdict, an AcceptVerdict answer).
@@ -132,10 +135,17 @@ pub const FEATURE_SYNC_STATE: &str = "sync_state";
 /// in an older store, the optional upgrade step `dedup-spans-1` activates it
 /// (`crate::upgrade::dedup_spans_step`). No object turns it on.
 pub const FEATURE_DEDUP_SPANS: &str = "dedup_spans";
-/// Plan deltas (D-3PNRK): any PLAN frame of encoding 1 (`crate::codec::PLAN_DELTA_ENCODINGS`), a
+/// Plan deltas (D-3PNRK): any PLAN frame of encoding 1 or 2 (`crate::codec::PLAN_DELTA_ENCODINGS`), a
 /// whole version or the difference from the version before it. The first committed batch that
 /// stores one activates it, a whole version-1 record too. A PLAN of encoding 0 never uses it.
 pub const FEATURE_PLAN_DELTA: &str = "plan_delta";
+/// Grouped neighbor evidence (D-TQ304, D-XDWH6): any PLAN frame of encoding 2
+/// (`rdy_model::encoding::PLAN_NEIGHBOR_ENCODING`), a whole version or a delta, whose answers to
+/// a neighbor confirm bind the digest of the item's whole cause set and whose seal may hold a
+/// confirmed neighbor update. The body layout is encoding 1's, so such a frame also uses
+/// `plan_delta`. The first committed batch that stores one activates it; no new store lists it
+/// from its first batch.
+pub const FEATURE_NEIGHBOR_PLAN: &str = "neighbor_plan";
 /// A partial history (D-GGTYA, D-4PV25): a canon state (sync stream format 5) holds a tip's
 /// state and attachments, and names as prerequisites the frontier edges that a later history
 /// fetch brings. A canon state's header lists it, so its receiver reads those prerequisites by
@@ -144,9 +154,9 @@ pub const FEATURE_PLAN_DELTA: &str = "plan_delta";
 pub const FEATURE_PARTIAL_HISTORY: &str = "partial_history";
 
 /// The features this rdy registers (O11, D-1HDVA; repo links; D-MKSFF; D-RP6SM; D-DZDB7;
-/// D-3RSCW; hub ports, D-RHYNQ; D-GGTYA), sorted by name. Each is `incompatible` and needs its
-/// own minimum ([`required_rdy`]).
-pub const REGISTERED_FEATURES: [&str; 16] = [
+/// D-3RSCW; hub ports, D-RHYNQ; D-GGTYA; D-TQ304), sorted by name. Each is `incompatible` and
+/// needs its own minimum ([`required_rdy`]).
+pub const REGISTERED_FEATURES: [&str; 17] = [
     FEATURE_ASSESSMENT,
     FEATURE_CHECK_REQUEST,
     FEATURE_CONTENT_HASH_V2,
@@ -155,6 +165,7 @@ pub const REGISTERED_FEATURES: [&str; 16] = [
     FEATURE_FIGURE_DARK,
     FEATURE_FOREIGN_COPY,
     FEATURE_HUB_CANON,
+    FEATURE_NEIGHBOR_PLAN,
     FEATURE_OBJECT_ENCODING,
     FEATURE_PARTIAL_HISTORY,
     FEATURE_PLAN_DELTA,
@@ -171,7 +182,8 @@ pub const REGISTERED_FEATURES: [&str; 16] = [
 /// `hub_canon`, [`SYNC_STATE_REQUIRED_RDY`] for `sync_state`, [`PORTED_CHANGE_REQUIRED_RDY`] for
 /// `ported_change`, [`DEDUP_SPANS_REQUIRED_RDY`] for `dedup_spans`, [`PLAN_DELTA_REQUIRED_RDY`]
 /// for `plan_delta`, [`PARTIAL_HISTORY_REQUIRED_RDY`] for `partial_history`,
-/// [`FEATURE_REQUIRED_RDY`] for the seven of O11.
+/// [`NEIGHBOR_PLAN_REQUIRED_RDY`] for `neighbor_plan`, [`FEATURE_REQUIRED_RDY`] for the seven of
+/// O11.
 pub fn required_rdy(name: &str) -> &'static str {
     match name {
         FEATURE_FOREIGN_COPY => FOREIGN_COPY_REQUIRED_RDY,
@@ -183,6 +195,7 @@ pub fn required_rdy(name: &str) -> &'static str {
         FEATURE_DEDUP_SPANS => DEDUP_SPANS_REQUIRED_RDY,
         FEATURE_PLAN_DELTA => PLAN_DELTA_REQUIRED_RDY,
         FEATURE_PARTIAL_HISTORY => PARTIAL_HISTORY_REQUIRED_RDY,
+        FEATURE_NEIGHBOR_PLAN => NEIGHBOR_PLAN_REQUIRED_RDY,
         _ => FEATURE_REQUIRED_RDY,
     }
 }
@@ -1115,7 +1128,10 @@ pub fn registered_features() -> Vec<StoreFeature> {
 /// - `plan_tension`: a PLAN with a sealed item of kind Tension or outcome Dismissed, or an answer
 ///   with act Dismiss, in the frame itself (a whole version's answers, a delta's set answers; no
 ///   predecessor is folded to find one);
-/// - `plan_delta`: any PLAN of encoding 1 (`crate::codec::PLAN_DELTA_ENCODINGS`), whole or delta;
+/// - `plan_delta`: any PLAN of encoding 1 or 2 (`crate::codec::PLAN_DELTA_ENCODINGS`), whole or
+///   delta;
+/// - `neighbor_plan`: any PLAN of encoding 2 (`rdy_model::encoding::PLAN_NEIGHBOR_ENCODING`),
+///   whole or delta;
 /// - `dispute`: a DISPUTE, a DISPUTE_RESOLUTION, or an ANSWER with act Dispute or
 ///   ResolveDispute;
 /// - `check_request`: a CHECK_REQUEST, a REVIEW with subject Check or verdict Pass, Concern or
@@ -1177,6 +1193,10 @@ pub(crate) fn features_of(
     // a plan delta encoding is the plan delta's, by its version, a whole version-1 plan too
     if crate::codec::is_plan_delta_encoding(o.kind, o.version) {
         add(FEATURE_PLAN_DELTA);
+        // grouped neighbor evidence is encoding 2's, with encoding 1's body layout
+        if o.version == rdy_model::encoding::PLAN_NEIGHBOR_ENCODING {
+            add(FEATURE_NEIGHBOR_PLAN);
+        }
     }
     // a port encoding is the port's, by its version; a port with a foreign part needs both
     if crate::codec::is_port_encoding(o.kind, o.version) {
