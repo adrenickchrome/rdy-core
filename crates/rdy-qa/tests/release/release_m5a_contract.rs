@@ -554,11 +554,12 @@ const EARLIER: [(&str, &str); 13] = [
 /// as they were; its own goldens are `tests/golden/mcp-m5a` and `fixtures/vectors`.
 const KEPT_TREES: [(&str, usize, &str); 12] = [
     // the landing and redaction hashes only: the neighbor plan records (0.61.0) changed the
-    // sealed PLAN ids that each landing names
+    // sealed PLAN ids that each landing names; the shorter stored assessment and the briefed pin
+    // refresh (0.61.0) moved the landing, removal request, selection and doc ids once more
     (
         "tests/golden/disclosure_review",
         4,
-        "08bcfabaebf6426a75eb0492e370bf1fc708d533e22762f2030a3e63d2c607ee",
+        "68aeb333e432bdcd6430c2cb5811e1a68298df282142c3aaaf17361a88a41d31",
     ),
     // each page's cursor and ids only: the span maps' manifest entries, the plan answer deltas
     // (0.59.0), the neighbor plan records (0.61.0) and the shorter stored assessment (0.61.0)
