@@ -610,20 +610,23 @@ fn di8_dismissing_advice_whose_tensions_share_a_vkey_writes_one_review_a_vkey() 
 
 // ---- the relayed dismissal ----
 
-/// `batch_project` with a decision that depends on claim A and another view that edits A: two
-/// open blocking tensions (a premise shift each way) that involve the batch, whose sides agents
-/// wrote. Their labels, in id order.
+/// `batch_project` with a decision that depends on claims A and B, which another view's landing
+/// then edits: two open blocking tensions (a premise shift on A and one on B) that refuse the
+/// batch's landing, so each is a person's card (D-067FH); agents wrote their sides. Their
+/// labels, in id order.
 fn blocking_on_the_batch() -> (tempfile::TempDir, Rdy, Vec<String>) {
     let (dir, mut r, b) = batch_project();
     decide_in(
         &mut r,
         BATCH_VIEW,
         DecisionInput {
-            depends_on: vec![b.spec.a.to_string()],
+            depends_on: vec![b.spec.a.to_string(), b.spec.b.to_string()],
             ..decision(&b.spec, "Guests rely on A", "Guests rely on A")
         },
     );
     put(&mut r, "other", upd(&b.spec.a, "A as other has it."));
+    put(&mut r, "other", upd(&b.spec.b, "B as other has it."));
+    land(&mut r, "other").unwrap();
     let (r, _report) =
         propose_reported(dir.path(), r, BATCH_VIEW, BATCH_TITLE, Some(BATCH_SUMMARY));
     let mut labels: Vec<String> = open(&r)
@@ -632,7 +635,7 @@ fn blocking_on_the_batch() -> (tempfile::TempDir, Rdy, Vec<String>) {
         .map(|t| tension_label(&t.id))
         .collect();
     labels.sort();
-    assert_eq!(labels.len(), 2, "one premise shift each way");
+    assert_eq!(labels.len(), 2, "one premise shift on A and one on B");
     (dir, r, labels)
 }
 

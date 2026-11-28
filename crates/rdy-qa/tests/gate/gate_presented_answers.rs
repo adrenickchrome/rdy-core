@@ -588,8 +588,9 @@ fn exceptions_of(e: &dyn Engine, batch: &str) -> Vec<Item> {
         .collect()
 }
 
-/// `batch_project` with a decision that depends on claim A and another view that edits A: open
-/// blocking tensions on the batch. Their labels, sorted.
+/// `batch_project` with a decision that depends on claim A, which another view's landing then
+/// edits: open blocking tensions that refuse the batch's landing, so each is a person's card
+/// (D-067FH). Their labels, sorted.
 fn blocking_world() -> (tempfile::TempDir, Local, Vec<String>) {
     let (dir, mut r, b) = batch_project();
     decide_in(
@@ -601,6 +602,7 @@ fn blocking_world() -> (tempfile::TempDir, Local, Vec<String>) {
         },
     );
     put(&mut r, "other", upd(&b.spec.a, "A as other has it."));
+    land(&mut r, "other").unwrap();
     let (r, _) = propose_reported(dir.path(), r, BATCH_VIEW, BATCH_TITLE, Some(BATCH_SUMMARY));
     let mut labels: Vec<String> = open(&r)
         .iter()
