@@ -423,6 +423,9 @@ fn plb1_schema_explains_the_decision_parent() {
     // gained the optional `deviates_from`; rdy_supersede gained the optional `adopted_as`, `brief` and
     // `view` of the adopted branch, and its `decision` is optional (`anyOf` with null) and no longer
     // required, with the two branches named in its text. Nothing else moved; rdy_write and rdy_revoke stay.
+    // rdy_decide's and rdy_supersede's are re-taken once more when rdy_decide's `statement` and
+    // `reversibility` gained descriptions (the commit "docs(mcp): explain decision and review
+    // choices"); rdy_supersede's `decision` is a DecideParams, so its digest moves with them.
     let base: Vec<(String, String)> = [
         (
             "rdy_write",
@@ -430,11 +433,11 @@ fn plb1_schema_explains_the_decision_parent() {
         ),
         (
             "rdy_decide",
-            "c98d92a34d4c59cf78eba13b0a6640ad69b033bede73b820511d1956ec9f5a15",
+            "dedd334d94fae07c5decab23b720148a6f03160ec40e862ece779206a05e341a",
         ),
         (
             "rdy_supersede",
-            "b1e13fa284040c7e15a0a74949ff7a336e8bdb8c79aa16a4d18327883a937c51",
+            "d9f1f4d08dfaac3a1777a37dba85445507c90843d8f011fe2f907acd7fb729cd",
         ),
         (
             "rdy_revoke",
