@@ -208,8 +208,10 @@ fn delta(was: &str, now: &str) -> BTreeMap<String, (String, Value)> {
 /// - Task 8, decisions in vector advice: the `vector_neighbors` member of the `rdy_decide` and
 ///   `rdy_supersede` results, the content blocks near each created decision;
 /// - Task 11, decision and review texts: the `reversibility` and `statement` descriptions of
-///   `rdy_decide` and of the decision parameters of `rdy_supersede`.
-const RELEASE_DELTA: [&str; 39] = [
+///   `rdy_decide` and of the decision parameters of `rdy_supersede`;
+/// - Task 13, the pin refresh: the `PIN_REFRESH_MESSAGE` text of the change that refreshes the
+///   pins a proposal wrote.
+const RELEASE_DELTA: [&str; 40] = [
     "added /cli/runtime/probes/export single/stdout/supporting_omitted",
     "added /cli/runtime/probes/export/stdout/supporting_omitted",
     "added /cli/runtime/probes/plan/stdout/items/id=string/causes",
@@ -221,6 +223,7 @@ const RELEASE_DELTA: [&str; 39] = [
     "added /derived_identities/scenario/tensions/tn-faacbc876888",
     "added /dump_load/fixture_digests/v4-f1-neighbor-plan.expect.json",
     "added /dump_load/fixture_digests/v4-f1-neighbor-plan.rdydump",
+    "added /errors_warnings/templates/PIN_REFRESH_MESSAGE",
     "added /errors_warnings/templates/READ_GONE_FIX",
     "added /markdown_exports/layouts/single/result/supporting_omitted",
     "added /mcp/result_fields/rdy_decide/ok/vector_neighbors",
