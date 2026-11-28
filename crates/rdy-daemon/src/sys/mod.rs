@@ -76,7 +76,7 @@ pub use windows::*;
 pub const MALLOC_MMAP_THRESHOLD: usize = 1024 * 1024;
 
 #[cfg(not(any(unix, windows)))]
-compile_error!("rdy_daemon::sys has no implementation for this platform (FW-XP1 D-1RXEA)");
+compile_error!("rdy_daemon::sys has no implementation for this platform");
 
 /// The bytes of the canonical path `p` that a port hash takes (the site's ports, D-YMWEM and
 /// D-DK03K). On Unix they are the path's own bytes, so the ports are as they were. On Windows

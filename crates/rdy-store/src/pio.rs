@@ -57,7 +57,7 @@ mod windows;
 pub use windows::*;
 
 #[cfg(not(any(unix, windows)))]
-compile_error!("rdy_store::pio has no implementation for this platform (FW-XP1 D-1RXEA)");
+compile_error!("rdy_store::pio has no implementation for this platform");
 
 /// Who may use an open file or directory, as [`privacy`] reads it from the handle in one query.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -465,7 +465,7 @@ mod tests {
         let (found, _) = placeholders(&code_lines(pio.split("#[cfg(test)]").next().unwrap()));
         assert_eq!(
             found,
-            ["rdy_store::pio has no implementation for this platform (FW-XP1 D-1RXEA)"]
+            ["rdy_store::pio has no implementation for this platform"]
         );
         // The file identity seam is built on Windows (Task 2): fileid/windows.rs makes each
         // platform call, and neither file holds a stub body before its tests or a Windows
@@ -486,7 +486,7 @@ mod tests {
         }
         assert_eq!(
             placeholders(&product).0,
-            ["rdy_store::fileid has no implementation for this platform (FW-XP1 D-1RXEA)"]
+            ["rdy_store::fileid has no implementation for this platform"]
         );
         assert!(placeholders(&provider).0.is_empty());
         for call in [

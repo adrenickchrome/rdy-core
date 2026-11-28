@@ -1,3 +1,4 @@
+//! Reads, writes, briefings, tensions, working copies and config for one rdy project.
 pub mod accept;
 pub mod allowed_signers;
 pub mod alt;

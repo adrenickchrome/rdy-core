@@ -1,3 +1,4 @@
+//! The `rdy` command-line binary: every command a person or script runs against a project.
 use clap::{ArgGroup, Parser, Subcommand};
 use conn::{Conn, Env, bound_view, call, find_project, human_session, io_error, path_arg};
 use output::{hash_short, print_error};

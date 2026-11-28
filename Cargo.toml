@@ -7,6 +7,10 @@ edition = "2024"
 rust-version = "1.99"
 version = "0.60.0"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/adrenickchrome/rdy-core"
+homepage = "https://getrdy.dev"
+description = "A system for keeping decisions and documentation consistent while agents change them."
+readme = "README.md"
 
 [workspace.dependencies]
 rdy-diagram = { path = "crates/rdy-diagram" }

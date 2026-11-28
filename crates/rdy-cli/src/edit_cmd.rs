@@ -80,7 +80,7 @@ pub(crate) enum NewCmd {
         #[arg(skip)]
         at: EvidenceAt,
     },
-    /// An instruction for agents (D-8X04F): one rule under a doc or section, the selectors
+    /// An instruction for agents: one rule under a doc or section, the selectors
     /// that say where it applies, and the decision that is its reason. It gets no key. It goes
     /// to the session's view (`work` for the human, or the view your working copy is bound to).
     /// The chat path is rdy_write.

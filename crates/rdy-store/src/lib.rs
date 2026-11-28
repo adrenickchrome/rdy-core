@@ -1,3 +1,4 @@
+//! The append-only segment log and the derived index.
 pub mod answer;
 pub mod bounded;
 pub mod canon_state;

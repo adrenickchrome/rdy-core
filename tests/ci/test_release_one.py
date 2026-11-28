@@ -236,8 +236,8 @@ class relc1_Windows(Release):
         filler = b'\0' * (CANDIDATE.SCAN_CHUNK - 3)
         leaks = [b'panic at C:\\Users\\runneradmin\\.cargo\\registry\\x.rs',
                  b'C:/Users/runner/work/rdy/src/main.rs',
-                 'C:\\Users\\nick\\Repo'.encode('utf-16-le'),
-                 'C:/Users/nick/Repo'.encode('utf-16-le'),
+                 'C:\\Users\\dev\\Repo'.encode('utf-16-le'),
+                 'C:/Users/dev/Repo'.encode('utf-16-le'),
                  b'built in D:\\a\\_temp\\w\\src\\crates',
                  'D:\\a\\_temp\\w\\target'.encode('utf-16-le'),
                  filler + b'C:\\Users\\split']

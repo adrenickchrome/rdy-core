@@ -1,3 +1,4 @@
+//! The block graph and the coordination graph of a project.
 pub mod coord;
 pub mod foreign;
 #[cfg(test)]

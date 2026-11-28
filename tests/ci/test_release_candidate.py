@@ -541,7 +541,7 @@ class rsig4_Candidate(Fixture):
         self.assertEqual(CANDIDATE.inspect_archive(path, V, LINUX, extra=['/tmp/w']), 0)
         filler = b'\0' * (CANDIDATE.SCAN_CHUNK - 3)
         for binary in [b'panic at /home/runner/work/rdy-core/src/main.rs', b'/Users/runner/.cargo/registry/x',
-                       b'/Users/nick/Repo/rdy', b'/home/ubuntu/.rustup/toolchains', filler + b'/home/runner/split',
+                       b'/Users/dev/Repo/rdy', b'/home/ubuntu/.rustup/toolchains', filler + b'/home/runner/split',
                        b'built in /tmp/w/src/crates']:
             path.write_bytes(release_archive(LINUX, binary, preview=False))
             with self.assertRaises(ControllerError) as caught:
@@ -707,7 +707,7 @@ class agi6_Candidate(Fixture):
             self.assertEqual(CANDIDATE.inspect_archive(path, V, WINDOWS, extra=extra), 0, binary[-60:])
         # Every other user path still refuses, next to the example too, and so does the example
         # user's home with anything but a documented token.
-        for binary in (guide + b'C:\\Users\\nick\\Repo', b'C:\\Users\\anabel\\x', b'C:\\Users\\Ana\\x',
+        for binary in (guide + b'C:\\Users\\dev\\Repo', b'C:\\Users\\anabel\\x', b'C:\\Users\\Ana\\x',
                        b'\\Users\\ana\\x', guide + 'C:\\Users\\runneradmin\\.cargo'.encode('utf-16-le'),
                        b'C:\\Users\\ana\\..\\runneradmin\\x', b'C:\\Users\\ana\\.cargo\\registry\\src',
                        'C:\\Users\\ana\\.rustup\\toolchains'.encode('utf-16-le'), b'C:/Users/ana/src/main.rs',

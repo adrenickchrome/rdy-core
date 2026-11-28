@@ -266,7 +266,7 @@ fn ok14_cli_contract_from_clap_is_complete() {
     );
     assert_eq!(
         &actual, want,
-        "the command tree changed: a public change needs an upgrade or deprecation path (D-TXFHR)"
+        "the command tree changed: a public change needs an upgrade or deprecation path"
     );
 }
 

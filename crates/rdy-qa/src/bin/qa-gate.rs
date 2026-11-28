@@ -858,6 +858,9 @@ fn main() {
         // Unix-only code lives only in the seam modules (FW-XP1 D-1RXEA).
         let problems = rdy_qa::seams::seam_problems(&root());
         gate("unix seams", problems.is_empty(), problems.join("\n"));
+        // rdy's own ids stay in comments, never in text for people or agents.
+        let problems = rdy_qa::user_ids::user_id_problems(&root());
+        gate("user-facing ids", problems.is_empty(), problems.join("\n"));
     }
 
     // Cargo's artifact record of the build names every test executable. A binary it does not

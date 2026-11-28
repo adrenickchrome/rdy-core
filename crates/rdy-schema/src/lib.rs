@@ -1,3 +1,4 @@
+//! Schema packs, path globs and block validation.
 pub mod as_built;
 pub mod filter;
 mod glob;

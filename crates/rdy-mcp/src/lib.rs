@@ -1,3 +1,4 @@
+//! The MCP server and its tools.
 pub mod alt_tools;
 pub mod bootstrap;
 pub mod claims;

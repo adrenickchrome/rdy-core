@@ -34,7 +34,7 @@ A crate depends only on crates listed before it.
 - `rdy-render` depends on `rdy-diagram`, `rdy-model`, `rdy-engine`, `rdy-graph` and `rdy-schema`.
 - `rdy-adapter` depends on `rdy-model`, `rdy-store`, `rdy-schema`, `rdy-engine` and `rdy-render`.
 - `rdy-mcp` depends on `rdy-model`, `rdy-engine`, `rdy-schema` and `rdy-graph`.
-- `rdy-daemon` depends on `rdy-engine`, `rdy-mcp`, `rdy-render` and `rdy-model`.
+- `rdy-daemon` depends on `rdy-engine`, `rdy-mcp`, `rdy-render`, `rdy-model` and `rdy-store`.
 - `rdy-cli` depends on `rdy-model`, `rdy-engine`, `rdy-schema`, `rdy-render`, `rdy-mcp` and `rdy-daemon`.
 - `rdy-qa` depends on `rdy-model`, `rdy-schema`, `rdy-store`, `rdy-engine`, `rdy-render`, `rdy-mcp` and `rdy-daemon`.
 
@@ -53,7 +53,7 @@ Do not add a dependency that points the other way.
 - A failed write rolls back what it appended.
 - The store's features and their registry are in `crates/rdy-store/src/format.rs`. Register a feature or a new object encoding only in a plan that says so.
 - The store refuses a store it may not write with `E_STORE_FORMAT`.
-- Until rdy is published there is no migration. Fix forward.
+- Release 1 compatibility holds: keep published formats, fields and error codes readable. Add; never re-encode or rename.
 
 ## Inputs
 
@@ -96,7 +96,7 @@ Do not add a dependency that points the other way.
 - The gate also takes `--only <area>`, `--skip-perf` and `--rebaseline`.
 - Timing belongs in perf ops. Never assert time in a correctness test.
 - Change a perf baseline only on the bench, with `--rebaseline`, after two runs that agree within 10%.
-- CI (`.github/workflows/ci.yml`) runs the fast gate on each pull request to `main` and on each push to `main`. It is a cheap check and not the merge authority.
+- `ci.yml` runs the CI control tests in `tests/ci`. The release gate is `gate.yml` at the release commit.
 
 ## Shared engine modules
 

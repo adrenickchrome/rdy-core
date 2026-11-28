@@ -1,3 +1,4 @@
+//! Renders a project as a static site.
 pub mod approver;
 mod assets;
 mod changes;

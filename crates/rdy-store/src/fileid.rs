@@ -250,7 +250,7 @@ mod os {
 }
 
 #[cfg(not(any(unix, windows)))]
-compile_error!("rdy_store::fileid has no implementation for this platform (FW-XP1 D-1RXEA)");
+compile_error!("rdy_store::fileid has no implementation for this platform");
 
 /// Unix only: the tests read `st_dev`, `st_ino` and `st_ctime` and make symbolic links.
 #[cfg(all(test, unix))]

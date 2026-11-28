@@ -47,6 +47,7 @@ pub mod sync_hub;
 pub mod sync_perf;
 pub mod tensions;
 pub mod test_hygiene;
+pub mod user_ids;
 pub mod wc;
 pub mod wc_check;
 

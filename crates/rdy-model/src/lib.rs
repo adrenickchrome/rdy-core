@@ -1,3 +1,4 @@
+//! The core types: blocks, changes, proposals, decisions and the project tree.
 pub mod actor;
 pub mod answer;
 pub mod assessment;
