@@ -14,6 +14,7 @@ mod briefing_record;
 mod check_cases;
 mod coverage_gate_config;
 mod decision_fields;
+mod dogfood061_authoring;
 mod gate;
 mod governing_routes;
 mod landing_order;
