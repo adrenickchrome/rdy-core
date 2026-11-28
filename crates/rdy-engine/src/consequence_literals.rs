@@ -202,14 +202,16 @@ pub(crate) fn text_changed(pack: &Pack, t: &Tracking, old: &Block, new: &Block) 
 }
 
 /// Whether `new` changes `old`'s prose for a section neighbor. It reads the same sources as
-/// [`text_changed`], each with its own reference mode, but compares each recognized reference as
-/// a typed marker with its display label and without its token. Text before, between and after
-/// the references stays literal, and so does a malformed `{{…}}`. So an edit that only retargets
-/// references leaves the prose equal; any other text change does not.
+/// [`text_changed`], each with its own reference mode, but compares each recognized reference,
+/// whole, as one typed marker: its token, its display label and its key mark take no part
+/// (D-TQ304: an edit confined to reference tokens or labels owes its section nothing). Text
+/// before, between and after the references stays literal, and so does a malformed `{{…}}`. So
+/// an edit that only retargets, relabels or re-marks references leaves the prose equal; any
+/// other text change does not.
 ///
-/// Each side is read once into a framed digest of its spans: a source, a literal span or a
-/// reference marker each carry their own tag and length prefix, so no text can stand for a
-/// marker. The comparator copies no leaf or body.
+/// Each side is read once into a framed digest of its spans: a source and a literal span each
+/// carry their own tag and length prefix, and a reference marker is its own tag, so no text can
+/// stand for a marker. The comparator copies no leaf or body.
 pub(crate) fn section_text_changed(pack: &Pack, t: &Tracking, old: &Block, new: &Block) -> bool {
     prose_digest(pack, t, old) != prose_digest(pack, t, new)
 }
@@ -229,13 +231,7 @@ fn prose_digest(pack: &Pack, t: &Tracking, b: &Block) -> [u8; 32] {
         let mut at = 0;
         for span in ref_spans(text, mode) {
             framed(h, LITERAL, &text[at..span.range.start]);
-            h.update(&[REFERENCE, u8::from(span.key_typed)]);
-            match &span.display {
-                Some(label) => framed(h, LITERAL, label),
-                None => {
-                    h.update(&[0]);
-                }
-            }
+            h.update(&[REFERENCE]);
             at = span.range.end;
         }
         framed(h, LITERAL, &text[at..]);

@@ -451,9 +451,9 @@ fn r614_group_counts_and_pages_are_logical() {
     );
 }
 
-/// A cause whose edit only retargets its references owes its section no neighbor confirm; a
-/// change of a reference's label or of the prose around it does. Declared dependents of the
-/// cause keep their items either way.
+/// D-TQ304: a cause whose edit only changes its references (a target, a label or the key mark)
+/// owes its section no neighbor confirm; a change of the prose around them does. Declared
+/// dependents of the cause keep their items either way.
 #[test]
 fn r614_reference_tokens_alone_make_no_section_neighbor() {
     let (_d, mut r) = project();
@@ -466,11 +466,13 @@ fn r614_reference_tokens_alone_make_no_section_neighbor() {
             {"op": "create", "type": "claim", "id": "$c", "parent": "$s0", "body": "C stands."},
             {"op": "create", "type": "claim", "id": "$x", "parent": "$s0", "body": "X follows {{$a}} closely."},
             {"op": "create", "type": "claim", "id": "$s", "parent": "$s0", "body": "S waits."},
+            {"op": "create", "type": "claim", "id": "$z", "parent": "$s0", "body": "Z keeps {{$c|the C rule}} near."},
             {"op": "create", "type": "section", "id": "$s1", "parent": "$d", "fields": {"title": "Uses"}},
             {"op": "create", "type": "claim", "id": "$y", "parent": "$s1", "body": "Y cites {{$x}}."}
         ]),
     );
     let (a, c, x, s, y) = (&ids["$a"], &ids["$c"], &ids["$x"], &ids["$s"], &ids["$y"]);
+    let z = &ids["$z"];
     let neighbors = |v: &Value| -> Vec<String> {
         let mut out: Vec<String> = items(v)
             .iter()
@@ -492,7 +494,7 @@ fn r614_reference_tokens_alone_make_no_section_neighbor() {
             })
             .collect()
     };
-    let mut siblings = vec![a.clone(), c.clone(), s.clone()];
+    let mut siblings = vec![a.clone(), c.clone(), s.clone(), z.clone()];
     siblings.sort();
 
     // the reference moves from a to c, with no label and the same prose: no section confirm,
@@ -509,18 +511,55 @@ fn r614_reference_tokens_alone_make_no_section_neighbor() {
     assert_eq!(neighbors(&v), siblings, "{v:#}");
     assert_eq!(declared(&v), [(y.clone(), "confirm".to_string())], "{v:#}");
 
-    // a new label is text too
+    // a new label is part of the reference: no section confirm
     edit(
         &mut r,
         "w3",
         x,
         &format!("X follows {{{{{a}|the A rule}}}} closely."),
     );
-    assert_eq!(neighbors(&whole(&r, "w3")), siblings);
+    let v = whole(&r, "w3");
+    assert_eq!(neighbors(&v), Vec::<String>::new(), "{v:#}");
+    assert_eq!(declared(&v), [(y.clone(), "confirm".to_string())], "{v:#}");
 
     // the marker is typed: text that spells a reference's label is not one
     edit(&mut r, "w4", x, "X follows the A rule closely.");
     assert_eq!(neighbors(&whole(&r, "w4")), siblings);
+
+    // the key mark is part of the reference too
+    edit(
+        &mut r,
+        "w5",
+        x,
+        &format!("X follows {{{{{a}|@key}}}} closely."),
+    );
+    let v = whole(&r, "w5");
+    assert_eq!(neighbors(&v), Vec::<String>::new(), "{v:#}");
+    assert_eq!(declared(&v), [(y.clone(), "confirm".to_string())], "{v:#}");
+
+    // a label replaced, a label dropped, a label replaced by the key mark, a retarget with a new
+    // label: none is prose
+    let mut z_siblings = vec![a.clone(), c.clone(), s.clone(), x.clone()];
+    z_siblings.sort();
+    for (view, body) in [
+        ("w6", format!("Z keeps {{{{{c}|another C rule}}}} near.")),
+        ("w7", format!("Z keeps {{{{{c}}}}} near.")),
+        ("w8", format!("Z keeps {{{{{c}|@key}}}} near.")),
+        ("w9", format!("Z keeps {{{{{a}|the A rule}}}} near.")),
+    ] {
+        edit(&mut r, view, z, &body);
+        let v = whole(&r, view);
+        assert_eq!(neighbors(&v), Vec::<String>::new(), "{view}: {v:#}");
+    }
+
+    // prose beside a labelled reference still counts
+    edit(
+        &mut r,
+        "w10",
+        z,
+        &format!("Z keeps {{{{{c}|the C rule}}}} far."),
+    );
+    assert_eq!(neighbors(&whole(&r, "w10")), z_siblings);
 }
 
 /// D-XDWH6: an open neighbor update takes confirm with a reason, or defer; the confirm closes

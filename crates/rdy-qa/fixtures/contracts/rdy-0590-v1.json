@@ -1469,9 +1469,6 @@
                   "reason": "string"
                 },
                 "cause": "string",
-                "causes": [
-                  "string"
-                ],
                 "edge": "string",
                 "id": "string",
                 "kind": "string",
@@ -19970,8 +19967,6 @@
       "v4-f1-e1-snapshot-delta.rdydump": "13655 f92ef939bd0054285f7ac442390afc64b2ea753a0944301c8785d8d615fe3ceb",
       "v4-f1-e1.expect.json": "457228 26dd1b3eac47340d062b8293d29012f433de440c40d646b535c03b4f20795082",
       "v4-f1-e1.rdydump": "232974 35b141c49c82442ea87a3b2919796f277e91779ffd1f1fc1471bd40547d7fea0",
-      "v4-f1-neighbor-plan.expect.json": "41739 2b020310cc89fc6c47830741dcaa50687a12e64f51bd8418bae748e3be2fb52b",
-      "v4-f1-neighbor-plan.rdydump": "106035 afc959fb5638dce10a18dc2075db30095c329fe23ec82f7d4ce917d7ae188a04",
       "v4-f1-reduction-chain-1.rdydump": "13265 c6af8dfeeaf50d172551a22812d372bb7c0cc044642253918fa70ceb87cc78af",
       "v4-f1-reduction-chain-2.rdydump": "61412 6738a89812341f7a45c8c3b1fe825ef4ef0ce3bca7ae3b91628c1182af897cfd",
       "v4-f1-reduction-chain-full.rdydump": "21265 df6e09b996a596d872c0182a3473774ce982536a05153e8228ccecfd4f5d899c",
@@ -21555,7 +21550,6 @@
       "REACH_CONFIRM_FIX": "\"a block it relies on changed: check that it still holds, and supersede it if not; no repin is needed\"",
       "REACH_FIX": "\"split the work into smaller proposals\"",
       "READER_CANNOT_SIGN_FIX": "\"start a writer session for this act\"",
-      "READ_GONE_FIX": "\"nothing was written; run the command again\"",
       "REAFFIRM_FIX": "\"if it still holds, re-affirm it with a reaffirm op; otherwise supersede it\"",
       "REASON_FIX": "\"link the instruction to its reason with decided_by: rdy_write / rdy new instruction --reason <decision>\"",
       "REDACTED_FIX": "\"Read the redaction details in the source history.\"",
@@ -23750,9 +23744,6 @@
                 "reason": "string"
               },
               "cause": "string",
-              "causes": [
-                "string"
-              ],
               "edge": "string",
               "id": "string",
               "kind": "string",
@@ -23845,9 +23836,6 @@
             "items": [
               {
                 "cause": "string",
-                "causes": [
-                  "string"
-                ],
                 "edge": "string",
                 "id": "string",
                 "kind": "string",
@@ -28955,7 +28943,7 @@
               "properties": {
                 "act": {
                   "$ref": "#/$defs/PlanActParam",
-                  "description": "confirm, defer, done or dismiss. The item's kind and edge determine its acts. A neighbor update also takes confirm with a reason."
+                  "description": "confirm, defer, done or dismiss. Which acts an item takes depends on its kind."
                 },
                 "editorial": {
                   "anyOf": [
@@ -29016,7 +29004,7 @@
                   "description": "With repin: the sources the repin change follows, as rdy_write takes them. On stable content the repin needs one of implements, editorial or reflects."
                 },
                 "repin": {
-                  "description": "true with a confirm group: repin matched confirm subjects to their causes in one change before the answers. Neighbor update items receive the confirm without a repin.",
+                  "description": "true with a confirm group: also repin each matched item's subject to its cause, in one change before the answers.",
                   "type": [
                     "boolean",
                     "null"
@@ -29248,7 +29236,7 @@
               "properties": {
                 "act": {
                   "$ref": "#/$defs/PlanActParam",
-                  "description": "confirm, defer, done or dismiss. The item's kind and edge determine its acts. A neighbor update also takes confirm with a reason."
+                  "description": "confirm, defer, done or dismiss. Which acts an item takes depends on its kind."
                 },
                 "item": {
                   "description": "One item: a pi- id (a unique prefix of one is enough), a tn- id of a tension item or a cq- consequence id from the last write or proposal.",
@@ -33844,11 +33832,6 @@
       },
       {
         "class": "incompatible",
-        "name": "neighbor_plan",
-        "required_rdy": "0.61.0"
-      },
-      {
-        "class": "incompatible",
         "name": "object_encoding",
         "required_rdy": "0.26.0"
       },
@@ -34254,7 +34237,6 @@
       "figure_dark",
       "foreign_copy",
       "hub_canon",
-      "neighbor_plan",
       "object_encoding",
       "partial_history",
       "plan_delta",

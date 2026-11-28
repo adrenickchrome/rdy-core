@@ -448,7 +448,8 @@ fn nb8_neighbor_trigger_is_net_text_change() {
         assert_eq!(nitems(&r, view), want, "{view}");
     }
 
-    // a display label change: a section confirm and an entity-only update that states it
+    // a display label change is confined to a reference (D-TQ304): no section confirm, but the
+    // entity-literal check keeps the entity-only update that states the old label
     let res = update(
         &mut r,
         "label",
@@ -458,29 +459,15 @@ fn nb8_neighbor_trigger_is_net_text_change() {
     let c = report(&r, "label", &res.change);
     assert_eq!(
         nrows(&c),
-        by_block(vec![
-            (n2.clone(), FollowUp::Confirm, a2.clone()),
-            (p.clone(), FollowUp::Update, a2.clone()),
-        ]),
-        "{c:#?}"
+        vec![(p.clone(), FollowUp::Update, a2.clone())],
+        "no confirm for {n2}: {c:#?}"
     );
     let e = entry(&c, &p);
     assert_eq!(e.fix.as_deref(), Some(NEIGHBOR_ENTITY_FIX));
     assert_eq!(e.matched[0].value, "30 days");
-    assert_eq!(
-        entry(&c, &n2).because.values,
-        Some(vec!["30 days".to_string()])
-    );
-    assert_eq!(
-        nitems(&r, "label"),
-        sorted(vec![
-            ni(&a2, &n2, PlanKind::Confirm),
-            ni(&a2, &p, PlanKind::Update),
-        ])
-    );
+    assert_eq!(nitems(&r, "label"), vec![ni(&a2, &p, PlanKind::Update)]);
     // a reference that points elsewhere with the same label: a reference-only difference, so no
-    // section confirm (the comparison keeps each reference's label, not its target) and no
-    // entity entry
+    // section confirm and no entity entry
     let res = update(
         &mut r,
         "target",
