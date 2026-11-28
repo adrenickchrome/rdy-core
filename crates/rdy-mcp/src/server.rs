@@ -1098,7 +1098,10 @@ pub async fn serve_stdio_with_person(
         .enable_all()
         .build()?;
     tokio::task::spawn_blocking(move || {
-        rt.block_on(serve_stdio_inner(project, agent, Some(person), |_| {}))
+        let result = rt.block_on(serve_stdio_inner(project, agent, Some(person), |_| {}));
+        // a stdin read may still be pending; the runtime is not waited on
+        rt.shutdown_background();
+        result
     })
     .await?
 }
@@ -1115,7 +1118,10 @@ pub async fn serve_stdio_with(
         .enable_all()
         .build()?;
     tokio::task::spawn_blocking(move || {
-        rt.block_on(serve_stdio_inner(project, agent, None, inspect))
+        let result = rt.block_on(serve_stdio_inner(project, agent, None, inspect));
+        // a stdin read may still be pending; the runtime is not waited on
+        rt.shutdown_background();
+        result
     })
     .await?
 }

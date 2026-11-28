@@ -294,8 +294,8 @@ fn rm(env: &Env, dir: &Path, force: bool) -> Result<(Value, String), ErrorReply>
         Err(e) if e.kind() != ErrorKind::NotFound => return Err(io_err(&ptr, "remove", e)),
         _ => {}
     }
-    fs::remove_dir_all(&place.state).map_err(|e| io_err(&place.state, "remove", e))?;
     drop(lock);
+    fs::remove_dir_all(&place.state).map_err(|e| io_err(&place.state, "remove", e))?;
     let _ = fs::remove_dir(&place.root); // only when empty
     Ok((
         json!({"name": name, "dir": place.root, "removed": removed}),

@@ -119,9 +119,37 @@ pub enum Sink {
     Stream(Arc<StreamQueue>),
     /// No way to reach the session (yet).
     None,
+    /// A sink whose sends never finish; the probe counts them.
+    #[cfg(test)]
+    Stall(Arc<StallProbe>),
     /// A sink the hub's unit tests tell apart; it sends nothing.
     #[cfg(test)]
     Test(u32),
+}
+
+/// Counts the sends of a stalled test sink.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub struct StallProbe {
+    pub started: std::sync::atomic::AtomicUsize,
+    pub cancelled: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(test)]
+impl StallProbe {
+    async fn send(&self) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        struct Guard<'a>(&'a StallProbe);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.0.cancelled.fetch_add(1, SeqCst);
+            }
+        }
+        self.started.fetch_add(1, SeqCst);
+        let _g = Guard(self);
+        std::future::pending::<()>().await;
+        true
+    }
 }
 
 /// One session as the hub knows it.
@@ -138,8 +166,10 @@ pub struct Target {
 
 struct Conn {
     sink: Sink,
-    /// The runtime current at `connect`; a send is spawned on it.
+    /// The runtime current at `connect`; the sink's one pump runs on it.
     runtime: Option<tokio::runtime::Handle>,
+    /// The bounded queue of a Legacy or Listen sink, drained by its one pump.
+    pump: Option<Arc<StreamQueue>>,
     actor: Option<String>,
     run: Option<String>,
     uris: BTreeSet<String>,
@@ -147,10 +177,25 @@ struct Conn {
 }
 
 impl Conn {
+    /// Makes `sink` the sink: the old pump stops first, then a Legacy or Listen sink gets one
+    /// bounded queue and one pump on the connection's runtime. Returns the replaced sink.
+    fn install(&mut self, sink: Sink) -> Sink {
+        if let Some(old) = self.pump.take() {
+            old.close();
+        }
+        if let (Some(rt), true) = (&self.runtime, has_pump(&sink)) {
+            let queue = Arc::new(StreamQueue::default());
+            rt.spawn(run_pump(Arc::clone(&queue), sink.clone()));
+            self.pump = Some(queue);
+        }
+        std::mem::replace(&mut self.sink, sink)
+    }
+
     fn new() -> Conn {
         Conn {
             sink: Sink::None,
             runtime: None,
+            pump: None,
             actor: None,
             run: None,
             uris: BTreeSet::new(),
@@ -221,8 +266,8 @@ impl NotifyHub {
         let runtime = tokio::runtime::Handle::try_current().ok();
         let mut conns = self.conns();
         let c = conns.entry(sid).or_insert_with(Conn::new);
-        c.sink = sink;
         c.runtime = runtime;
+        c.install(sink);
     }
 
     /// Sets where the known session `sid` is reached, and returns the sink it replaces (`None`
@@ -230,7 +275,7 @@ impl NotifyHub {
     pub fn set_sink(&self, sid: u64, sink: Sink) -> Option<Sink> {
         let mut conns = self.conns();
         let c = conns.get_mut(&sid)?;
-        Some(std::mem::replace(&mut c.sink, sink))
+        Some(c.install(sink))
     }
 
     /// Records who the known session `sid` is (`rdy_session`).
@@ -317,24 +362,27 @@ impl NotifyHub {
             c.uris.insert(uri);
         }
         if let Some(old) = self.conns().insert(sid, c) {
-            close(&old.sink);
+            old.close();
         }
         queue
     }
 
     /// The invalidations HTTP listen `sid` holds queued, while its stream is open.
     pub fn queued(&self, sid: u64) -> Option<usize> {
-        match self.conns().get(&sid).map(|c| &c.sink) {
-            Some(Sink::Stream(q)) if !q.is_closed() => Some(q.len()),
-            _ => None,
-        }
+        let conns = self.conns();
+        let c = conns.get(&sid)?;
+        let q = match &c.sink {
+            Sink::Stream(q) => q,
+            _ => c.pump.as_ref()?,
+        };
+        (!q.is_closed()).then(|| q.len())
     }
 
     /// Forgets session `sid`: its identity, subscriptions and sink. An HTTP listen's queue
     /// closes with it.
     pub fn disconnect(&self, sid: u64) {
         if let Some(c) = self.conns().remove(&sid) {
-            close(&c.sink);
+            c.close();
         }
     }
 
@@ -366,47 +414,72 @@ impl NotifyHub {
             .collect()
     }
 
-    /// Tells session `sid` that `uri` changed. An HTTP listen queues it (mht4); any other sink
-    /// gets nothing with no runtime, else a spawned send whose result is ignored.
+    /// Tells session `sid` that `uri` changed. It only queues the URI on the session's bounded
+    /// queue (an HTTP listen's, or the pump queue of a Legacy or Listen sink) and never waits
+    /// on a client. A session with no queue gets nothing.
     pub fn notify(&self, sid: u64, uri: &str) {
-        let (sink, runtime) = {
-            let conns = self.conns();
-            let Some(c) = conns.get(&sid) else { return };
-            if let Sink::Stream(q) = &c.sink {
-                q.push(uri);
-                return;
-            }
-            let Some(rt) = c.runtime.clone() else { return };
-            (c.sink.clone(), rt)
-        };
-        let uri = uri.to_string();
-        runtime.spawn(async move {
-            match sink {
-                Sink::Legacy(peer) => {
-                    let _ = peer
-                        .notify_resource_updated(ResourceUpdatedNotificationParam::new(uri))
-                        .await;
+        let conns = self.conns();
+        let Some(c) = conns.get(&sid) else { return };
+        match &c.sink {
+            Sink::Stream(q) => q.push(uri),
+            _ => {
+                if let Some(q) = &c.pump {
+                    q.push(uri);
                 }
-                Sink::Listen(sink) => {
-                    let _ = sink.notify_resource_updated(uri).await;
-                }
-                // queued above, never spawned
-                Sink::Stream(_) => {}
-                Sink::None => {}
-                #[cfg(test)]
-                Sink::Test(_) => {}
             }
-        });
+        }
     }
 }
 
-/// Closes `sink` when it is an HTTP listen's queue: its stream ends.
-fn close(sink: &Sink) {
+impl Conn {
+    /// Ends the sink's stream or pump; a send in flight is cancelled.
+    fn close(&self) {
+        if let Sink::Stream(q) = &self.sink {
+            q.close();
+        }
+        if let Some(q) = &self.pump {
+            q.close();
+        }
+    }
+}
+
+/// True when `sink` is sent to by a pump.
+fn has_pump(sink: &Sink) -> bool {
     match sink {
-        Sink::Stream(q) => q.close(),
-        Sink::Legacy(_) | Sink::Listen(_) | Sink::None => {}
+        Sink::Legacy(_) | Sink::Listen(_) => true,
+        Sink::Stream(_) | Sink::None => false,
         #[cfg(test)]
-        Sink::Test(_) => {}
+        Sink::Stall(_) => true,
+        #[cfg(test)]
+        Sink::Test(_) => false,
+    }
+}
+
+/// The one sender of a connection: sends the queued URIs one at a time. A failed send closes
+/// the queue, and so does a full queue or `disconnect`, which also cancels a send in flight.
+async fn run_pump(queue: Arc<StreamQueue>, sink: Sink) {
+    while let Some(uri) = queue.next().await {
+        let send = async {
+            match &sink {
+                Sink::Legacy(peer) => peer
+                    .notify_resource_updated(ResourceUpdatedNotificationParam::new(uri))
+                    .await
+                    .is_ok(),
+                Sink::Listen(sink) => sink.notify_resource_updated(uri).await.is_ok(),
+                #[cfg(test)]
+                Sink::Stall(probe) => probe.send().await,
+                _ => true,
+            }
+        };
+        tokio::select! {
+            ok = send => {
+                if !ok {
+                    queue.close();
+                    return;
+                }
+            }
+            () = queue.closed() => return,
+        }
     }
 }
 
@@ -559,5 +632,109 @@ mod tests {
         hub.unsubscribe(4, "rdy://doc/ops");
         let t = hub.targets();
         assert!(t[0].uris.is_empty() && t[0].docs.is_empty());
+    }
+
+    fn stall() -> (Arc<StallProbe>, Sink) {
+        let p = Arc::new(StallProbe::default());
+        (Arc::clone(&p), Sink::Stall(p))
+    }
+
+    async fn settle() {
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    fn count(a: &std::sync::atomic::AtomicUsize) -> usize {
+        a.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn r62010_stalled_sink_has_one_pump_and_sixty_four_rows() {
+        let hub = NotifyHub::new();
+        let (probe, sink) = stall();
+        hub.connect(1, Sink::None);
+        hub.set_sink(1, sink);
+        hub.notify(1, "rdy://first");
+        settle().await;
+        assert_eq!(count(&probe.started), 1);
+        for n in 0..MAX_QUEUED {
+            hub.notify(1, &format!("rdy://view/v{n}"));
+        }
+        settle().await;
+        assert_eq!(
+            count(&probe.started),
+            1,
+            "one send in flight, no task per notify"
+        );
+        assert_eq!(hub.queued(1), Some(MAX_QUEUED));
+        hub.notify(1, "rdy://view/over");
+        assert_eq!(
+            hub.queued(1),
+            None,
+            "the 65th distinct URI closes the stream"
+        );
+        settle().await;
+        assert_eq!(count(&probe.cancelled), 1, "the pump and its send end");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn r62010_repeated_uri_coalesces_without_losing_next_update() {
+        let hub = NotifyHub::new();
+        let (probe, sink) = stall();
+        hub.connect(1, Sink::None);
+        hub.set_sink(1, sink);
+        hub.notify(1, "rdy://a");
+        settle().await;
+        for _ in 0..5 {
+            hub.notify(1, "rdy://b");
+        }
+        assert_eq!(hub.queued(1), Some(1), "repeats of a pending URI coalesce");
+        assert_eq!(count(&probe.started), 1);
+        // the pending row is taken once the send of `a` ends; a later update queues again
+        let q = Arc::new(StreamQueue::default());
+        q.push("rdy://b");
+        q.push("rdy://b");
+        assert_eq!(q.next().await.as_deref(), Some("rdy://b"));
+        q.push("rdy://b");
+        assert_eq!(q.len(), 1, "after its send began, the URI queues again");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn r62010_disconnect_cancels_a_pending_send() {
+        let hub = NotifyHub::new();
+        let (probe, sink) = stall();
+        hub.connect(1, Sink::None);
+        hub.set_sink(1, sink);
+        hub.notify(1, "rdy://a");
+        hub.notify(1, "rdy://b");
+        settle().await;
+        assert_eq!(count(&probe.started), 1);
+        hub.disconnect(1);
+        settle().await;
+        assert_eq!(count(&probe.cancelled), 1);
+        assert_eq!(
+            count(&probe.started),
+            1,
+            "the queue was cleared, nothing else sent"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn r62010_replacing_sink_stops_old_pump() {
+        let hub = NotifyHub::new();
+        let (old, sink) = stall();
+        hub.connect(1, Sink::None);
+        hub.set_sink(1, sink);
+        hub.notify(1, "rdy://a");
+        settle().await;
+        let (new, sink) = stall();
+        hub.set_sink(1, sink);
+        settle().await;
+        assert_eq!(count(&old.cancelled), 1, "the old pump stopped");
+        hub.notify(1, "rdy://b");
+        settle().await;
+        assert_eq!(count(&old.started), 1);
+        assert_eq!(count(&new.started), 1, "the new pump sends");
     }
 }
