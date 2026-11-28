@@ -96,6 +96,7 @@ pub const RELEASED: &[(&str, u32, u32)] = &[
     ("0.55.0", 4, 19),
     ("0.56.0", 4, 19),
     ("0.57.0", 4, 19),
+    ("0.60.0", 4, 19),
 ];
 /// The groups of the changes part, in order; each is left out when empty (D-7PQEF).
 pub const CHANGES_GROUPS: [&str; 5] = [
@@ -1052,6 +1053,10 @@ const FEATURE_FIRST_USE: &[(&str, &str)] = &[
     ),
     (
         rdy_store::format::FEATURE_PLAN_DELTA,
+        "first writes a plan with this rdy (every plan version it writes uses it)",
+    ),
+    (
+        rdy_store::format::FEATURE_NEIGHBOR_PLAN,
         "first writes a plan with this rdy (every plan version it writes uses it)",
     ),
     (
