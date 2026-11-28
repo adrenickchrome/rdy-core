@@ -664,7 +664,9 @@ fn cf1_a_resolved_view_lands_after_its_landed_side_is_redacted() {
     assert_removed_side_lands(dir.path(), &d, v, request);
 }
 
-/// review round 4: the same, with the redaction between the proposal and its landing.
+/// review round 4: the same, with the redaction between the proposal and its landing. The removal
+/// names a block of the proposal's reach, so the first approval is E_PROPOSAL_MOVED with a fresh
+/// assessment (the card the person saw showed the removed side); the approval after it lands.
 #[test]
 fn cf1_a_resolved_views_proposal_lands_after_its_landed_side_is_redacted() {
     let (dir, mut r, d, _s) = frozen_conflict();
@@ -674,6 +676,8 @@ fn cf1_a_resolved_views_proposal_lands_after_its_landed_side_is_redacted() {
         .propose(&writer(), "b", "b", Some("Takes the landed side."))
         .unwrap();
     let (request, v) = redact_canon_side(&mut r, &d);
+    let moved = r.land(&approver(), &p.id).unwrap_err();
+    assert_eq!(moved.code, "E_PROPOSAL_MOVED", "{moved}");
     r.land(&approver(), &p.id).unwrap();
     r.close().unwrap();
     assert_removed_side_lands(dir.path(), &d, v, request);
