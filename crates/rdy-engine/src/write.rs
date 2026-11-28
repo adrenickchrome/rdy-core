@@ -3195,7 +3195,7 @@ fn implements_links(
             Op::Create { block } | Op::Update { block, .. } => block,
             Op::Delete { .. } => continue,
         };
-        if !rewritten.contains(&block.id) || !link_recipient(pack, block) {
+        if !rewritten.contains(&block.id) || !implements_recipient(pack, block) {
             continue;
         }
         let mut added = false;
@@ -3232,6 +3232,13 @@ fn link_recipient(pack: &Pack, block: &Block) -> bool {
             .block_types
             .get(&block.block_type)
             .is_some_and(|t| t.traits.contains(&rdy_schema::Trait::Structural))
+}
+
+/// Whether a write-level `implements` links `block` (D-TQ304): a [`link_recipient`], or one of
+/// the two configuration types, `publication_profile` and `authority_policy`, the one exception
+/// to the supporting and structural exclusion. `reflects` keeps [`link_recipient`] alone.
+fn implements_recipient(pack: &Pack, block: &Block) -> bool {
+    crate::coverage::is_configuration_type(&block.block_type) || link_recipient(pack, block)
 }
 
 /// The blocks of a write that a `reflects` input reads (`build_ops` gathers them in its op walk).
@@ -3847,6 +3854,7 @@ impl Rdy {
                     &b.id,
                     &b.block_type,
                     &b.fields,
+                    &b.body,
                 ));
             }
         }

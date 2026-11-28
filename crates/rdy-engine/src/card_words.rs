@@ -41,7 +41,12 @@ fn text<'a>(fields: &'a Fields, name: &str) -> Option<&'a str> {
 
 /// The card-words issues of block `id`, a `block_type` with `fields`; empty for any type but a
 /// decision or a question. The list is closed: no other case is an issue.
-pub fn card_words_issues(id: &BlockId, block_type: &str, fields: &Fields) -> Vec<Issue> {
+pub fn card_words_issues(
+    id: &BlockId,
+    block_type: &str,
+    fields: &Fields,
+    body: &str,
+) -> Vec<Issue> {
     let question = block_type == decision::QUESTION;
     if !question && block_type != decision::DECISION {
         return vec![];
@@ -104,7 +109,55 @@ pub fn card_words_issues(id: &BlockId, block_type: &str, fields: &Fields) -> Vec
         None => {}
         Some(t) => too_long(id, "recommend_reason", t, REASON_MAX, &mut out),
     }
+    // D-JXBMC: a decision's body starts after its statement, not with it
+    if !question
+        && fields
+            .get("statement")
+            .and_then(FieldValue::as_str)
+            .is_some_and(|statement| repeats_statement(statement, body))
+    {
+        out.push(warn(
+            id,
+            format!("{id}'s body starts with its statement"),
+            "start the body after the statement, for example at Reason:".to_string(),
+        ));
+    }
     out
+}
+
+/// The first nonblank paragraph of `body`: from its first nonblank line up to the first blank
+/// line after it. A line break is `\n`, with or without a `\r` before it. Borrowed; empty when
+/// the body has no nonblank line.
+fn first_paragraph(body: &str) -> &str {
+    let mut start = None;
+    let mut at = 0;
+    for line in body.split('\n') {
+        let blank = line.trim().is_empty();
+        match (start, blank) {
+            (None, false) => start = Some(at),
+            (Some(s), true) => return &body[s..at],
+            _ => {}
+        }
+        at += line.len() + 1;
+    }
+    start.map_or("", |s| &body[s..])
+}
+
+/// Whether the first paragraph of `body` equals `statement`, or starts with all of it followed
+/// by a character that is neither alphanumeric nor `_`; both trimmed, compared in Rust Unicode
+/// lowercase. No text is allocated. An empty statement or paragraph never repeats.
+fn repeats_statement(statement: &str, body: &str) -> bool {
+    let (statement, para) = (statement.trim(), first_paragraph(body).trim());
+    if statement.is_empty() || para.is_empty() {
+        return false;
+    }
+    let mut p = para.chars().flat_map(char::to_lowercase);
+    for c in statement.chars().flat_map(char::to_lowercase) {
+        if p.next() != Some(c) {
+            return false;
+        }
+    }
+    p.next().is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
 }
 
 fn too_long(id: &BlockId, field: &str, value: &str, max: usize, out: &mut Vec<Issue>) {
@@ -114,5 +167,23 @@ fn too_long(id: &BlockId, field: &str, value: &str, max: usize, out: &mut Vec<Is
             format!("{id}: {field} is longer than {max} characters"),
             format!("shorten {field} to {max} characters or fewer"),
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{first_paragraph, repeats_statement};
+
+    #[test]
+    fn r617_an_empty_statement_or_paragraph_never_repeats() {
+        assert!(!repeats_statement("", "Anything"));
+        assert!(!repeats_statement("  ", ""));
+        assert!(!repeats_statement("A statement", " \n \n"));
+        assert!(repeats_statement("A statement", "a STATEMENT, then more"));
+        assert!(!repeats_statement("A statement", "A statement_more"));
+        assert_eq!(
+            first_paragraph("\n\nfirst\r\nstill\r\n\r\nsecond"),
+            "first\r\nstill\r\n"
+        );
     }
 }

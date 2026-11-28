@@ -11,6 +11,8 @@ use crate::tensions::index::{is_deprecated, is_normative};
 use crate::{Materialized, RdyError, ReadState, Scope};
 use rdy_graph::{DerivedStatus, EdgeKind, GoverningCache, GoverningStatuses, Graph};
 use rdy_model::{Block, BlockId, FieldValue, decision, tree};
+use rdy_schema::policy::POLICY_TYPE;
+use rdy_schema::publication::PROFILE_TYPE;
 use rdy_schema::supporting::{REFLECTS_LINK, SOURCE};
 use rdy_schema::{Glob, Pack, REFLECTS_FIELD, TypeClass};
 use std::cell::{Cell, RefCell};
@@ -305,18 +307,29 @@ fn reflects_globs(b: &Block) -> bool {
     }
 }
 
+/// Whether `block_type` is one of the two configuration types, `publication_profile` and
+/// `authority_policy`, that carry a decision out through `implements` (D-TQ304). The two exact
+/// names are the whole exception: no other supporting type gains it.
+pub(crate) fn is_configuration_type(block_type: &str) -> bool {
+    block_type == PROFILE_TYPE || block_type == POLICY_TYPE
+}
+
 /// Whether decision `d` is applied (D-ET9RX): a block that is neither a decision nor of the
 /// supporting class links to it by `decided_by`, `implements` or a reference, or `d` affects a
-/// block that is neither a decision nor of the supporting class (rf6, D-Z8P09).
+/// block that is neither a decision nor of the supporting class (rf6, D-Z8P09). A configuration
+/// block (D-TQ304) applies it through `implements` alone.
 fn is_applied(m: &Materialized, g: &Graph, pack: &Pack, d: &BlockId) -> bool {
     let carries = g.incoming(d).iter().any(|e| {
-        (e.kind == EdgeKind::References
-            || is_link(e, decision::DECIDED_BY)
-            || is_link(e, decision::IMPLEMENTS))
-            && m.get(&e.from).is_some_and(|f| {
-                f.block_type != decision::DECISION
-                    && pack.class_of(&f.block_type) != TypeClass::Supporting
-            })
+        m.get(&e.from).is_some_and(|f| {
+            if is_configuration_type(&f.block_type) {
+                return is_link(e, decision::IMPLEMENTS);
+            }
+            (e.kind == EdgeKind::References
+                || is_link(e, decision::DECIDED_BY)
+                || is_link(e, decision::IMPLEMENTS))
+                && f.block_type != decision::DECISION
+                && pack.class_of(&f.block_type) != TypeClass::Supporting
+        })
     });
     carries
         || g.outgoing(d).iter().any(|e| {
