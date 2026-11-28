@@ -9,6 +9,7 @@ mod common;
 mod redaction_fixture;
 
 mod as_built;
+mod dogfood061_selection;
 mod outside_doc;
 mod publication;
 mod publication_asbuilt;

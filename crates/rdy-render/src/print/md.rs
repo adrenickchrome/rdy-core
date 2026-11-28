@@ -1228,6 +1228,7 @@ pub fn write_markdown(p: &Print, out: &Path, layout: Layout) -> Result<PrintSumm
         pages: None,
         bytes,
         warnings: p.warnings.clone(),
+        supporting_omitted: None,
     })
 }
 

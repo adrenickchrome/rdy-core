@@ -185,7 +185,8 @@ fn rfr3_mcp_single_matches_cli_on_both_transports() {
     assert_eq!(
         v,
         json!({"format": "md", "layout": "single", "docs": 1, "folders": 0, "assets": 1,
-            "pages": null, "bytes": file.len(), "warnings": [warning("$hid"), warning("$fold")]})
+            "pages": null, "bytes": file.len(),
+            "supporting_omitted": {"decisions": 0, "other": 0}, "warnings": [warning("$hid"), warning("$fold")]})
     );
 
     // the refusals, with the CLI's words

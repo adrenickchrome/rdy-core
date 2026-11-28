@@ -38,6 +38,7 @@ pub fn write_single_html(p: &Print, out: &Path) -> Result<PrintSummary, RdyError
         pages: None,
         bytes: n,
         warnings: p.warnings.clone(),
+        supporting_omitted: None,
     })
 }
 

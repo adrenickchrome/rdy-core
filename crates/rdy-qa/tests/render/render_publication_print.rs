@@ -1072,10 +1072,10 @@ fn pub8_blocked_export_preserves_target_and_path_guards() {
             assert_eq!(tree(base), before, "{short}: nothing changed");
         }
     }
-    // a scope that is not canon, a tag or a landing refuses before anything is read
+    // the in-flight scope refuses before anything is read, with the export's own words
     let e = print::export_profile(
         &st,
-        "view:w1",
+        "inflight",
         "orgp",
         &base.join("v.pdf"),
         Format::Pdf,
@@ -1086,7 +1086,7 @@ fn pub8_blocked_export_preserves_target_and_path_guards() {
         (e.code, e.message.as_str()),
         (
             E_BAD_INPUT,
-            "A publication profile requires canon, a tag, or a landing."
+            "inflight is an analysis scope: export (render) canon, a view or a version"
         )
     );
     assert_eq!(entries(base), entries_before);

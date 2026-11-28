@@ -480,7 +480,16 @@ fn rfr3_single_has_exact_gfm_bytes() {
     assert_eq!(
         keys,
         [
-            "assets", "bytes", "docs", "folders", "format", "layout", "out", "pages", "warnings"
+            "assets",
+            "bytes",
+            "docs",
+            "folders",
+            "format",
+            "layout",
+            "out",
+            "pages",
+            "supporting_omitted",
+            "warnings"
         ]
     );
     assert_eq!(
@@ -945,13 +954,21 @@ fn rfr3_old_layouts_keep_their_contract() {
         )
         .unwrap();
         assert_eq!(tree(&old), tree(&new), "{name}");
-        // the result keys are the old ones: no layout
+        // the result keys are the old ones and the omission counts: no layout
         let v = serde_json::to_value(&a).unwrap();
         let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
         assert_eq!(
             keys,
             [
-                "assets", "bytes", "docs", "folders", "format", "out", "pages", "warnings"
+                "assets",
+                "bytes",
+                "docs",
+                "folders",
+                "format",
+                "out",
+                "pages",
+                "supporting_omitted",
+                "warnings"
             ],
             "{name}"
         );

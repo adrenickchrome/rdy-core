@@ -45,7 +45,7 @@ pub struct ExportParams {
     pub format: ExportFormat,
     /// mkdocs: a docs/ folder and mkdocs.yml whose nav follows the folders. techdocs: the same for Backstage TechDocs, with the techdocs-core plugin and a generated-by header in each Markdown and YAML file. single: the one doc the selection holds as one Markdown file. Only with md.
     pub layout: Option<ExportLayout>,
-    /// canon (the default), a view, tag:<version>, landing:<id> or proposal:P-<id>@<n>. With a profile: canon, tag:<version> or landing:<id>.
+    /// canon (the default), a view, tag:<version>, landing:<id> or proposal:P-<id>@<n>. A profile uses the selected scope too.
     pub scope: Option<String>,
     /// A publication profile id or key in the selected scope, or implicit:org for every doc. Selects whole docs and folders for local output.
     pub profile: Option<String>,

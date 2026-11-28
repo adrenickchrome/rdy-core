@@ -626,6 +626,7 @@ pub(crate) fn write(p: &Print, facts: &Facts, paths: &Paths) -> Result<PrintSumm
         pages: None,
         bytes,
         warnings,
+        supporting_omitted: None,
     })
 }
 

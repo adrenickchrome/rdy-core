@@ -457,7 +457,7 @@ fn drv7_contract_delta_is_exactly_the_owned_leaves() {
 }
 
 /// The sha256 of the pre-change hash vectors (Task 1c).
-const HASH_VECTORS_SHA: &str = "8ba2e3981ccfa3309b39ab2e2c0eab414bc180091c239b11fb71906437cee963";
+const HASH_VECTORS_SHA: &str = "0c0639e297a3a7558ee20f4665c3d39121f46e8a8463c0c2d02dcb8a48335485";
 
 /// The sha256 of the part vectors (Task 1c).
 const PART_VECTORS_SHA: &str = "751fdfa5d8fe12af1ea2e64b54f7c003ddde9d50d6b9b9cdee8bd048b279dcdb";

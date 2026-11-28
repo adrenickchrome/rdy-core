@@ -1404,41 +1404,45 @@ fn spv10_cli_check_reviews_without_widening_output() {
         );
     }
 
-    // static output keeps its stable scopes
+    // a static site keeps its stable scopes
     let out_dir = short_tempdir();
     let site_out = out_dir.path().join("site");
     let html_out = out_dir.path().join("doc.html");
-    for args in [
-        vec![
-            "render",
-            "--out",
-            site_out.to_str().unwrap(),
-            "--scope",
-            "view:draft",
-            "--profile",
-            "guide",
-        ],
-        vec![
-            "export",
-            "--out",
-            html_out.to_str().unwrap(),
-            "--format",
-            "html",
-            "--scope",
-            &proposal,
-            "--profile",
-            "preview",
-        ],
-    ] {
-        let out = s.rdy(&args);
-        assert_eq!(out.status.code(), Some(1), "{args:?}");
-        assert!(
-            stderr(&out).starts_with(
-                "error E_BAD_INPUT: A publication profile requires canon, a tag, or a landing.\n"
-            ),
-            "{args:?}: {}",
-            stderr(&out)
-        );
-    }
+    let out = s.rdy(&[
+        "render",
+        "--out",
+        site_out.to_str().unwrap(),
+        "--scope",
+        "view:draft",
+        "--profile",
+        "guide",
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).starts_with(
+            "error E_BAD_INPUT: A publication profile requires canon, a tag, or a landing.\n"
+        ),
+        "{}",
+        stderr(&out)
+    );
+    // a printed profile reads the proposal version as the live site does, and its check still
+    // runs first: this profile's page refers outside its selection
+    let out = s.rdy(&[
+        "export",
+        "--out",
+        html_out.to_str().unwrap(),
+        "--format",
+        "html",
+        "--scope",
+        &proposal,
+        "--profile",
+        "preview",
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).starts_with("error E_PUBLICATION_REFERENCE: "),
+        "{}",
+        stderr(&out)
+    );
     assert!(!site_out.exists() && !html_out.exists(), "nothing written");
 }

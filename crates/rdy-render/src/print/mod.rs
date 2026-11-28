@@ -25,8 +25,8 @@ use crate::page::{self, Kind};
 use crate::prepare::{self, Prepared, Purpose};
 use crate::site::Site;
 use crate::{Mode, env, tpl, version};
-use rdy_engine::{E_BAD_INPUT, E_IO, RdyError, ReadState, Scope};
-use rdy_model::{BlockId, Hash, tree};
+use rdy_engine::{E_BAD_INPUT, E_IO, E_LIMIT, RdyError, ReadState, Scope};
+use rdy_model::{BlockId, Hash, decision, tree};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -112,12 +112,18 @@ pub fn export_with(
         Some(ExportLayout::Single) => {
             let paths = single_md::check_paths(&rdy_dir, out, opts.assets)?;
             rdy_engine::refuse_inflight_export(scope)?;
-            let (p, facts) = build_single(prepare::source(rdy, scope, Purpose::Print)?)?;
-            single_md::write(&p, &facts, &paths)
+            let prepared = prepare::source(rdy, scope, Purpose::Print)?;
+            let omitted = supporting_omitted(&prepared)?;
+            let (p, facts) = build_single(prepared)?;
+            single_md::write(&p, &facts, &paths).map(|s| with_receipt(s, Some(omitted)))
         }
         layout => {
-            let p = build(rdy, scope)?;
+            rdy_engine::refuse_inflight_export(scope)?;
+            let prepared = prepare::source(rdy, scope, Purpose::Print)?;
+            let omitted = supporting_omitted(&prepared)?;
+            let p = build_from(prepared)?;
             write(&p, out, format, tree_layout(layout))
+                .map(|s| with_receipt(s, matches!(format, Format::Md).then_some(omitted)))
         }
     }
 }
@@ -164,19 +170,53 @@ pub fn export_profile_with(
     match opts.layout {
         Some(ExportLayout::Single) => {
             let paths = single_md::check_paths(&rdy_dir, out, opts.assets)?;
-            let (p, facts) = build_single(crate::publication::prepare(
-                read,
-                scope_text,
-                profile,
-                Purpose::Print,
-            )?)?;
-            single_md::write(&p, &facts, &paths)
+            let prepared = crate::publication::prepare(read, scope_text, profile, Purpose::Print)?;
+            let omitted = supporting_omitted(&prepared)?;
+            let (p, facts) = build_single(prepared)?;
+            single_md::write(&p, &facts, &paths).map(|s| with_receipt(s, Some(omitted)))
         }
         layout => {
-            let p = build_profile(read, scope_text, profile)?;
+            let prepared = crate::publication::prepare(read, scope_text, profile, Purpose::Print)?;
+            let omitted = supporting_omitted(&prepared)?;
+            let p = build_from(prepared)?;
             write(&p, out, format, tree_layout(layout))
+                .map(|s| with_receipt(s, matches!(format, Format::Md).then_some(omitted)))
         }
     }
+}
+
+/// The supporting blocks of the selected state `prepared` holds, which no Markdown output
+/// writes (D-ZP4D2): the decisions, and every other block of the supporting class, each counted
+/// once. The state is the one the export was built from, so a profile counts its own selection
+/// and a source its scope; an excluded block is never read. Two integers and nothing of the
+/// blocks. The selection bound already holds the state, and the sums are checked.
+fn supporting_omitted(prepared: &Prepared) -> Result<SupportingOmitted, RdyError> {
+    let mut out = SupportingOmitted::default();
+    let overflow = || {
+        RdyError::new(
+            E_LIMIT,
+            "the selection holds more supporting blocks than a count can hold",
+            "export a smaller selection",
+        )
+    };
+    for b in prepared.m.iter() {
+        if prepared.pack.class_of(&b.block_type) != rdy_schema::TypeClass::Supporting {
+            continue;
+        }
+        let n = if b.block_type == decision::DECISION {
+            &mut out.decisions
+        } else {
+            &mut out.other
+        };
+        *n = n.checked_add(1).ok_or_else(overflow)?;
+    }
+    Ok(out)
+}
+
+/// `summary` with the omission counts of a Markdown export; the other formats keep none.
+fn with_receipt(mut summary: PrintSummary, omitted: Option<SupportingOmitted>) -> PrintSummary {
+    summary.supporting_omitted = omitted;
+    summary
 }
 
 /// The tree layout of a layout that is not the single file.
@@ -479,6 +519,19 @@ pub struct PrintSummary {
     pub pages: Option<usize>,
     pub bytes: u64,
     pub warnings: Vec<String>,
+    /// The supporting blocks a Markdown export leaves out (D-ZP4D2); no other format has the
+    /// field.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supporting_omitted: Option<SupportingOmitted>,
+}
+
+/// The supporting blocks of the selected state that no Markdown output holds: the decisions,
+/// and every other block of the supporting class. Two counts and nothing else: no id, text or
+/// metadata of an omitted block reaches the reply (D-ZP4D2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct SupportingOmitted {
+    pub decisions: usize,
+    pub other: usize,
 }
 
 /// How deep a page sits: a folder's page is `<folder>/index.html`, one level below the folder.
