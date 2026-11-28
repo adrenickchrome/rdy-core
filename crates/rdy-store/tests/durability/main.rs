@@ -16,6 +16,7 @@ mod crash;
 mod dedup_spans;
 mod follower_guard;
 mod follower_ingest;
+mod frame_recovery;
 mod import_seal;
 mod punch;
 mod read_only;

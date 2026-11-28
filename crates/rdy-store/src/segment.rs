@@ -977,7 +977,9 @@ enum Step {
 }
 
 /// Reads the frame at `offset` for the tail check. Its header is read first, and its payload is
-/// read and hashed only if the frame ends at or before `bound`, at most once per `memo`.
+/// read and hashed only if the frame ends at or before `bound`, at most once per `memo`. It reads
+/// as every other read does: an authorized hole is known by its logical kind (`crate::codec`),
+/// and the mapped ranges of `ov` are filled from their sources before the hash check.
 fn tail_frame(
     f: &File,
     seg: u32,
@@ -985,15 +987,18 @@ fn tail_frame(
     bound: u64,
     memo: &mut TailMemo,
     holes: &Holes,
+    ov: Option<Ov<'_>>,
 ) -> io::Result<Step> {
-    if let Some(h) = holes.get(&Location {
+    let loc = Location {
         segment: seg,
         offset,
-    }) && let Some((len, kind, hash)) = header_at(f, offset, bound)?
-        && (len, kind, hash) == (h.len, h.kind, h.hash)
+    };
+    if let Some(h) = holes.get(&loc)
+        && let Some((len, raw, hash)) = header_at(f, offset, bound)?
+        && (len, crate::codec::logical_kind(raw), hash) == (h.len, h.kind, h.hash)
     {
         // an authorized hole: its header is the frame; its payload is never hashed
-        return Ok(Step::Frame(kind, hash, offset + HEADER + u64::from(len)));
+        return Ok(Step::Frame(raw, hash, offset + HEADER + u64::from(len)));
     }
     if let Some(known) = memo.frames.get(&offset) {
         return Ok(match *known {
@@ -1014,6 +1019,10 @@ fn tail_frame(
     let hash = Hash(header[5..37].try_into().unwrap());
     let mut payload = vec![0u8; len as usize];
     pio::read_exact_at(f, &mut payload, payload_start)?;
+    if let Some(ov) = ov {
+        ov.map
+            .overlay(ov.files, loc, header[4], hash, &mut payload)?;
+    }
     count_hashed(payload.len());
     let found = (Hash::of(&payload) == hash).then_some((header[4], hash, end));
     memo.frames.insert(offset, found);
@@ -1036,6 +1045,7 @@ fn closes_a_real_batch(
     payload: &[u8],
     memo: &mut TailMemo,
     holes: &Holes,
+    ov: Option<Ov<'_>>,
 ) -> io::Result<bool> {
     let Ok(m) = postcard::from_bytes::<BatchCommit>(payload) else {
         return Ok(false);
@@ -1053,7 +1063,7 @@ fn closes_a_real_batch(
         if since.len() >= m.frames as usize {
             return Ok(false);
         }
-        match tail_frame(f, seg, offset, marker_at, memo, holes)? {
+        match tail_frame(f, seg, offset, marker_at, memo, holes, ov)? {
             Step::Frame(kind, hash, end) if kind != kinds::BATCH_COMMIT => {
                 since.push((offset, hash));
                 offset = end;
@@ -1073,6 +1083,7 @@ fn closes_a_real_batch(
 /// whose kind byte is `BATCH_COMMIT` and whose length field fits a marker are hashed, and a
 /// candidate counts only if its batch chains from its `start` to the marker
 /// (`closes_a_real_batch`). Candidates share one memo, so each frame is hashed at most once.
+/// The chain reads its frames as the scan does: `holes` and the overlay `ov`.
 fn acknowledged_batch_follows(
     f: &File,
     seg: u32,
@@ -1080,6 +1091,7 @@ fn acknowledged_batch_follows(
     stop: u64,
     file_len: u64,
     holes: &Holes,
+    ov: Option<Ov<'_>>,
 ) -> io::Result<bool> {
     let mut buf = vec![0u8; (file_len - stop) as usize];
     pio::read_exact_at(f, &mut buf, stop)?;
@@ -1102,7 +1114,7 @@ fn acknowledged_batch_follows(
         }
         if let Ok(m) = postcard::from_bytes::<BatchCommit>(payload)
             && m.start.offset > boundary
-            && closes_a_real_batch(f, seg, stop + pos as u64, payload, &mut memo, holes)?
+            && closes_a_real_batch(f, seg, stop + pos as u64, payload, &mut memo, holes, ov)?
         {
             return Ok(true);
         }
@@ -1124,7 +1136,9 @@ fn damaged_error(stop: u64, seg: &Path) -> io::Error {
 /// found `boundary` `b` and stopped at `stop`. With no tail (`b` is the end of the file) it does
 /// nothing. Otherwise it refuses, leaving the file untouched, if an acknowledged batch follows
 /// the damage or the index's `floor` is past `(seg, b)`; else it quarantines `[b, file_len)` and
-/// returns the path. It never truncates: the caller does.
+/// returns the path. It never truncates: the caller does. The batches after the damage are read
+/// as the scan read the log: `holes` and the overlay `ov`.
+#[allow(clippy::too_many_arguments)]
 fn check_tail(
     f: &File,
     dir: &Path,
@@ -1133,6 +1147,7 @@ fn check_tail(
     file_len: u64,
     floor: Option<Location>,
     holes: &Holes,
+    ov: Option<Ov<'_>>,
 ) -> io::Result<Option<PathBuf>> {
     let b = scan.boundary.unwrap_or(0);
     if b >= file_len {
@@ -1144,7 +1159,7 @@ fn check_tail(
         offset: b,
     };
     if floor.is_some_and(|fl| fl > end_of_good)
-        || acknowledged_batch_follows(f, seg, b, scan.stop, file_len, holes)?
+        || acknowledged_batch_follows(f, seg, b, scan.stop, file_len, holes, ov)?
     {
         return Err(damaged_error(scan.stop, &path));
     }
@@ -1155,6 +1170,7 @@ fn check_tail(
 /// acknowledged batch follows, or that starts before the index's `floor`, is refused with the
 /// writable open's refusal; anything else is an unacknowledged tail, left as it is. Nothing is
 /// written.
+#[allow(clippy::too_many_arguments)]
 fn refuse_acknowledged_damage(
     f: &File,
     dir: &Path,
@@ -1163,6 +1179,7 @@ fn refuse_acknowledged_damage(
     file_len: u64,
     floor: Option<Location>,
     holes: &Holes,
+    ov: Option<Ov<'_>>,
 ) -> Result<(), StoreError> {
     let b = scan.boundary.unwrap_or(0);
     if b >= file_len {
@@ -1173,7 +1190,7 @@ fn refuse_acknowledged_damage(
         offset: b,
     };
     let follows = floor.is_some_and(|fl| fl > end_of_good)
-        || acknowledged_batch_follows(f, seg, b, scan.stop, file_len, holes)?;
+        || acknowledged_batch_follows(f, seg, b, scan.stop, file_len, holes, ov)?;
     if follows {
         let e = damaged_error(scan.stop, &seg_path(dir, seg));
         return Err(damage_refusal(e, f, seg, scan.stop, file_len));
@@ -1358,7 +1375,8 @@ pub fn log_has_marker(dir: &Path) -> io::Result<bool> {
             }
             offset += HEADER + payload.len() as u64;
         }
-        if offset < file_len && acknowledged_batch_follows(&f, seg, 0, offset, file_len, &NO_HOLES)?
+        if offset < file_len
+            && acknowledged_batch_follows(&f, seg, 0, offset, file_len, &NO_HOLES, None)?
         {
             return Ok(true);
         }
@@ -1494,27 +1512,33 @@ impl SegmentLog {
         } else {
             None
         };
+        let whole = scan.boundary.is_none() && last > 0;
+        if let Some((prev_len, prev_boundary)) = prev_scan
+            && prev_boundary != Some(prev_len)
+        {
+            // the last segment is one unacknowledged batch only if the one before it is sealed
+            // at a marker
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "{} does not end at a batch marker, but a later segment was started: the log is damaged; restore it from backup, then reopen",
+                    seg_path(dir, last - 1).display()
+                ),
+            )
+            .into());
+        }
+        // the tail check reads the batches after the damage as the scan read the log: through
+        // the authorized holes and the span map
+        let tail = check_tail(&writer, dir, last, &scan, file_len, floor, holes, ov)
+            .map_err(|e| damage_refusal(e, &writer, last, scan.stop, file_len))?;
         drop(map);
         let mut quarantined = vec![];
         let len;
-        if scan.boundary.is_none() && last > 0 {
-            // the last segment is one unacknowledged batch, if the one before it is sealed at a marker
+        if whole {
+            // the last segment is one unacknowledged batch
             let prev_path = seg_path(dir, last - 1);
-            let (prev_len, prev_boundary) = prev_scan.expect("the scan of the segment before");
-            if prev_boundary != Some(prev_len) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "{} does not end at a batch marker, but a later segment was started: the log is damaged; restore it from backup, then reopen",
-                        prev_path.display()
-                    ),
-                )
-                .into());
-            }
-            quarantined.extend(
-                check_tail(&writer, dir, last, &scan, file_len, floor, holes)
-                    .map_err(|e| damage_refusal(e, &writer, last, scan.stop, file_len))?,
-            );
+            let (prev_len, _) = prev_scan.expect("the scan of the segment before");
+            quarantined.extend(tail);
             drop(writer);
             std::fs::remove_file(seg_path(dir, last))?;
             sync_dir(dir)?;
@@ -1524,9 +1548,7 @@ impl SegmentLog {
             len = prev_len;
         } else {
             let b = scan.boundary.unwrap_or(0);
-            if let Some(q) = check_tail(&writer, dir, last, &scan, file_len, floor, holes)
-                .map_err(|e| damage_refusal(e, &writer, last, scan.stop, file_len))?
-            {
+            if let Some(q) = tail {
                 quarantined.push(q);
                 writer.set_len(b)?;
             }
@@ -1607,12 +1629,11 @@ impl SegmentLog {
             } else {
                 None
             };
-            (scan, prev)
-        };
-        let (boundary, ignored) = if let Some((prev_len, prev_b)) = prev_boundary {
-            // the last segment is one unacknowledged batch, if the one before it is sealed at a
-            // marker; the writable open removes it, this one reads the log without it
-            if prev_b != Some(prev_len) {
+            if let Some((prev_len, prev_b)) = prev
+                && prev_b != Some(prev_len)
+            {
+                // the last segment is one unacknowledged batch only if the one before it is
+                // sealed at a marker
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(
@@ -1622,16 +1643,17 @@ impl SegmentLog {
                 )
                 .into());
             }
-            let f = &readers[last as usize];
-            refuse_acknowledged_damage(f, dir, last, &scan, file_len, floor, holes)?;
+            // the tail check reads the batches after the damage as the scan read the log
+            refuse_acknowledged_damage(f, dir, last, &scan, file_len, floor, holes, ov)?;
+            (scan, prev)
+        };
+        let (boundary, ignored) = if let Some((prev_len, _)) = prev_boundary {
+            // the last segment is one unacknowledged batch: the writable open removes it, this
+            // one reads the log without it
             readers.pop();
             (prev_len, file_len > 0)
         } else {
-            let f = &readers[last as usize];
             let b = scan.boundary.unwrap_or(0);
-            if b < file_len {
-                refuse_acknowledged_damage(f, dir, last, &scan, file_len, floor, holes)?;
-            }
             (b, b < file_len)
         };
         let log = SegmentLog {
@@ -2117,12 +2139,18 @@ impl SegmentLog {
         mut f: impl FnMut(Location, FrameView<'_>, Location) -> Result<(), E>,
     ) -> Result<(), E> {
         let holes = &self.auth.holes;
-        let map = self.spans.read().unwrap_or_else(|e| e.into_inner());
         let files = LogFiles(&self.readers);
-        let ov = Some(Ov {
-            map: &map,
-            files: &files,
-        });
+        // the span map's read lock is held for one frame's read only, never across `f`: a
+        // callback that reads again would take it a second time, and a writer queued between
+        // the two (compact, a threshold pass) would deadlock both
+        let read = |file: &File, loc: Location, file_len: u64| {
+            let map = self.spans.read().unwrap_or_else(|e| e.into_inner());
+            let ov = Some(Ov {
+                map: &map,
+                files: &files,
+            });
+            read_frame_or_hole(file, loc, file_len, holes, ov)
+        };
         for seg in from.segment..=self.current() {
             let file = &self.readers[seg as usize];
             let file_len = self.walk_len(seg, file)?;
@@ -2139,15 +2167,13 @@ impl SegmentLog {
             if sealed && offset == 0 && file_len == 0 {
                 return Err(unsealed(seg).into());
             }
-            while let Some(frame) = read_frame_or_hole(
+            while let Some(frame) = read(
                 file,
                 Location {
                     segment: seg,
                     offset,
                 },
                 file_len,
-                holes,
-                ov,
             )? {
                 let loc = Location {
                     segment: seg,
@@ -2387,8 +2413,12 @@ impl SegmentLog {
             map: &map,
             files: &files,
         });
+        // a hole is known by its logical kind; its raw kind keeps its encoding (`crate::codec`),
+        // which its payload hash covers
         let intact = read_frame_ov(f, loc, f.metadata()?.len(), ov)?.is_some_and(|(k, h, p)| {
-            k == hole.kind && h == hole.hash && p.len() == hole.len as usize
+            crate::codec::logical_kind(k) == hole.kind
+                && h == hole.hash
+                && p.len() == hole.len as usize
         });
         Ok(intact.then_some(false))
     }
@@ -2550,5 +2580,149 @@ mod punch_tests {
             ]
         );
         assert!(punch_diagnostics(&PunchSummary::default()).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod walk_tests {
+    use super::*;
+
+    /// The log's walk holds the span map's read lock for one frame's read only, never across
+    /// its callback: a callback that reads again finds the lock free, so a writer queued
+    /// between its two reads (compact, a threshold pass) can take it.
+    #[test]
+    fn r6208_callback_reentry_releases_span_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut log, _) = SegmentLog::open_marked(dir.path(), 1 << 20, None).unwrap();
+        log.append_batch(&[
+            (kinds::BLOB_CHUNK, b"first payload".to_vec()),
+            (kinds::BLOB_CHUNK, b"second payload".to_vec()),
+        ])
+        .unwrap();
+        log.sync().unwrap();
+        let mut seen = vec![];
+        log.for_each_view::<io::Error>(
+            Location {
+                segment: 0,
+                offset: 0,
+            },
+            |loc, v, _| {
+                // the callback reads again, as the replays do
+                let (kind, hash, _) = log.read_hashed(loc)?;
+                assert_eq!((kind, hash), (v.kind, v.hash));
+                assert!(
+                    log.spans.try_write().is_ok(),
+                    "the walk holds the span lock across its callback at {loc:?}"
+                );
+                seen.push(v.kind);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            seen,
+            [kinds::BLOB_CHUNK, kinds::BLOB_CHUNK, kinds::BATCH_COMMIT]
+        );
+    }
+}
+
+#[cfg(test)]
+mod tail_tests {
+    use super::*;
+    use rdy_model::{Change, ChangeLinks, Provenance, Role};
+
+    fn change() -> Change {
+        Change {
+            view: "work".into(),
+            ops: vec![],
+            deps: vec![],
+            provenance: Provenance {
+                actor: "agent:w".into(),
+                run: Some("w1".into()),
+                role: Role::Writer,
+                at_ms: 10,
+            },
+            justification: None,
+            message: "the removed change".into(),
+            links: ChangeLinks::default(),
+            read_identity: None,
+        }
+    }
+
+    /// Damage in a batch that a batch holding an authorized hole of an encoding-1 CHANGE
+    /// follows: the tail check knows the hole by its logical kind, as the scan does, finds the
+    /// acknowledged batch behind the damage and refuses. Nothing is quarantined or cut.
+    #[test]
+    fn r6208_tail_scan_sees_authorized_versioned_hole() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let encoded = crate::codec::encode_new(kinds::CHANGE, &change());
+        assert_eq!(encoded.version, 1, "CHANGE's latest encoding");
+        let (raw, payload) = encoded.clone().into_item();
+        assert_ne!(raw, kinds::CHANGE);
+        let (damaged, removed, len) = {
+            let (mut log, _) = SegmentLog::open_marked(dir, 1 << 20, None).unwrap();
+            log.append_batch(&[(kinds::BLOB_CHUNK, b"acknowledged first".to_vec())])
+                .unwrap();
+            let damaged = log
+                .append_batch(&[(kinds::BLOB_CHUNK, b"damaged later".to_vec())])
+                .unwrap()[0]
+                .0;
+            let removed = log
+                .append_batch(&[
+                    (raw, payload.clone()),
+                    (kinds::BLOB_CHUNK, b"after the removed change".to_vec()),
+                ])
+                .unwrap()[0]
+                .0;
+            log.sync().unwrap();
+            (damaged, removed, payload.len() as u32)
+        };
+        // the removal's erasure: the payload's bytes are zeros, its header stays
+        let path = seg_path(dir, 0);
+        let rw = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        pio::write_all_at(&rw, &vec![0u8; len as usize], removed.offset + HEADER).unwrap();
+        // one flipped byte in the second batch's payload
+        let mut byte = [0u8; 1];
+        pio::read_exact_at(&rw, &mut byte, damaged.offset + HEADER).unwrap();
+        pio::write_all_at(&rw, &[byte[0] ^ 0x01], damaged.offset + HEADER).unwrap();
+        rw.sync_all().unwrap();
+        drop(rw);
+        let before = std::fs::read(&path).unwrap();
+
+        let mut holes = Holes::new();
+        holes.insert(
+            removed,
+            Hole {
+                kind: kinds::CHANGE,
+                hash: encoded.hash(),
+                len,
+            },
+        );
+        let f = File::open(&path).unwrap();
+        let file_len = f.metadata().unwrap().len();
+        let scan = scan_marked(&f, 0, file_len, &holes, None).unwrap();
+        assert_eq!(scan.stop, damaged.offset, "the scan stops at the damage");
+        let b = scan.boundary.unwrap();
+        assert!(
+            acknowledged_batch_follows(&f, 0, b, scan.stop, file_len, &holes, None).unwrap(),
+            "the batch with the hole is acknowledged"
+        );
+        // unauthorized zeros prove nothing
+        assert!(
+            !acknowledged_batch_follows(&f, 0, b, scan.stop, file_len, &NO_HOLES, None).unwrap()
+        );
+        let e = check_tail(&f, dir, 0, &scan, file_len, None, &holes, None).unwrap_err();
+        assert_eq!(e.to_string(), damaged_error(scan.stop, &path).to_string());
+        let names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["seg-000000.log"], "no quarantine file");
+        assert_eq!(std::fs::read(&path).unwrap(), before, "no byte changes");
     }
 }

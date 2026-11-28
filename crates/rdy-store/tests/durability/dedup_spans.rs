@@ -2504,22 +2504,25 @@ fn r5902_received_rows_load_in_order_and_fail_closed() {
 
 /// A reader's walk reads again from inside its callback (as the inbox and events replays do)
 /// while compact on the writer takes the span map's write lock. The walk holds the read lock for
-/// one frame's read only, so neither waits on the other: both finish.
+/// one frame's read only, so neither waits on the other: compact takes the write lock while the
+/// callback runs, the callback's read then waits for it, and both finish. Each step is a signal:
+/// the callback entered, the writer holding the lock, the callback released, and completion.
 #[test]
 fn r5902_a_walk_that_reads_inside_its_callback_never_blocks_compact() {
     use rdy_store::segment::Location;
     use std::sync::mpsc;
-    use std::time::Duration;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("s");
     let mut s = Store::create(&path).unwrap();
     let blob = s.put_blob(&b"walk blob ".repeat(1000)).unwrap();
     let reader = s.reader();
     let end = s.log_end();
-    let (inside, walking) = mpsc::channel();
+    let (entered_tx, entered) = mpsc::channel();
+    let (locked_tx, locked) = mpsc::channel();
+    let (released_tx, released) = mpsc::channel();
     let (done, finished) = mpsc::channel();
     let walk_done = done.clone();
-    std::thread::spawn(move || {
+    let walk = std::thread::spawn(move || {
         let mut first = true;
         let walk = reader.for_each_record_from(
             Location {
@@ -2530,30 +2533,34 @@ fn r5902_a_walk_that_reads_inside_its_callback_never_blocks_compact() {
             |_, _, _| {
                 if first {
                     first = false;
-                    inside.send(()).unwrap();
-                    // compact asks for the write lock while this callback runs
-                    std::thread::sleep(Duration::from_millis(300));
+                    entered_tx.send(()).unwrap();
+                    // compact takes the write lock while this callback runs
+                    locked.recv().unwrap();
                     reader.get_blob(&blob)?;
+                    released_tx.send(()).unwrap();
                 }
                 Ok(())
             },
         );
         walk_done.send(("walk", walk.is_ok())).unwrap();
     });
-    walking.recv().unwrap();
-    std::thread::sleep(Duration::from_millis(50));
-    std::thread::spawn(move || {
+    entered.recv().unwrap();
+    let compact = std::thread::spawn(move || {
+        // a pass publishes its rows under the span map's write lock
+        dedup::on_map_event(Some(Box::new(move |e: &MapEvent| {
+            if *e == MapEvent::Publish {
+                let _ = locked_tx.send(());
+            }
+            Ok(())
+        })));
         let compacted = s.compact(false).is_ok();
+        dedup::on_map_event(None);
         done.send(("compact", compacted)).unwrap();
     });
-    let mut seen = Vec::new();
-    for _ in 0..2 {
-        seen.push(
-            finished
-                .recv_timeout(Duration::from_secs(30))
-                .expect("the walk and compact deadlocked"),
-        );
-    }
+    released.recv().unwrap();
+    let mut seen = vec![finished.recv().unwrap(), finished.recv().unwrap()];
     seen.sort();
     assert_eq!(seen, [("compact", true), ("walk", true)]);
+    walk.join().unwrap();
+    compact.join().unwrap();
 }

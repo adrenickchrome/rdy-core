@@ -201,6 +201,7 @@ pub fn on_map_event(probe: Option<MapProbe>) {
 thread_local! {
     static ROW_CAP: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     static FAIL_ALLOCATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_SET_LEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Test hook: on this thread, the map's row capacity is `rows` (at most [`MAX_ROWS`]) in
@@ -217,6 +218,13 @@ pub fn cap_rows_for_tests(rows: Option<u64>) {
 #[doc(hidden)]
 pub fn fail_allocation_for_tests(on: bool) {
     FAIL_ALLOCATION.with(|f| f.set(on));
+}
+
+/// Test hook: on this thread, while `on`, the cut of the span map file at the end of a pass's
+/// rows fails as a failed `set_len` does. No environment, CLI or MCP path reaches it.
+#[doc(hidden)]
+pub fn fail_set_len_for_tests(on: bool) {
+    FAIL_SET_LEN.with(|f| f.set(on));
 }
 
 /// The map's row capacity on this thread.
@@ -870,7 +878,9 @@ impl SpanMap {
     }
 
     /// The write of [`SpanMap::append`] and [`SpanMap::append_received`]: `records` after the
-    /// last durable row, `step` to the observer first, then one sync.
+    /// last durable row, `step` to the observer first, then the file cut at the rows' end and
+    /// one sync. A failed write, cut or sync publishes nothing: the in-memory map stays as it
+    /// was, and the next append writes at the same place.
     fn append_records(
         &self,
         store_dir: &Path,
@@ -920,13 +930,22 @@ impl SpanMap {
         let f = guard.as_ref().expect("an open span map file");
         let start = start.max(FILE_HEADER);
         pio::write_all_at(f, &bytes, start)?;
+        // the file ends at these rows: an earlier append that failed after its write left rows
+        // past a shorter retry's end, never acknowledged, and they must not chain on from it.
+        // The end is never before the committed rows
+        let end = start + bytes.len() as u64;
+        debug_assert!(end >= start && start >= self.len);
+        if FAIL_SET_LEN.with(|f| f.get()) {
+            return Err(io::Error::other("injected set_len failure").into());
+        }
+        f.set_len(end)?;
         event(MapEvent::Sync)?;
         f.sync_all()?;
         fsutil::record(&SpanMap::path_in(store_dir));
         Ok(Staged {
             records,
             digest,
-            len: start + bytes.len() as u64,
+            len: end,
         })
     }
 
