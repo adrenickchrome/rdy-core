@@ -570,11 +570,12 @@ const KEPT_TREES: [(&str, usize, &str); 12] = [
     ),
     // less the four goldens that span maps (0.59.0) moved, [`LATER_OWNED`]; the shorter stored
     // assessment (0.61.0) moved the P-ids, hashes and ids of the rdy_answer, rdy_review_next and
-    // rdy_review_submit goldens, and the Base fact lost its ", current"
+    // rdy_review_submit goldens, and the Base fact lost its ", current"; Task 8 (0.61.0) added
+    // the `vector_neighbors` rows of the decisions that rdy_import--writer creates
     (
         "tests/golden/mcp",
         28,
-        "8d8fa8bba263cb328175048eb0ec3931d686fefbcb53f8f065723955109162a5",
+        "c91190593b537af29f8281ca3bf38c3ea5c6953043e20ad10f403fc670065cec",
     ),
     // the shorter stored assessment (0.61.0) moved the ids and hashes of propose--module-warning
     (
@@ -582,10 +583,12 @@ const KEPT_TREES: [(&str, usize, &str); 12] = [
         2,
         "833019c5f3d3c7cc3c3c3221e86509288f7440c079b9c2c3d1a532ed99ace9ed",
     ),
+    // the decision side's canon@ hash and the case_hash only: Task 5 (0.61.0) moved the canon
+    // state of the two cases
     (
         "tests/golden/review",
         2,
-        "4e032beb5de595f855591fca0b0f9f12e4105742dc3bf11cd78c7a05e1529968",
+        "79d88c6c19f8b2c9ae978ebbcd084cde66a977458ba8c82adaab8f064bf372da",
     ),
     (
         "tests/golden/site",

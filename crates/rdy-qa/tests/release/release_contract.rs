@@ -8065,6 +8065,8 @@ fn empty_arrays(path: &str, v: &Value, out: &mut Vec<String>) {
 /// vxs4: the Markdown import creates content blocks, so its reply lists vector rows; its blocks
 /// link to nothing, so those rows share no link (the `rdy_write` rows show the links).
 /// vxs6: a search refusal has no issues. vxs7: nor has a like-mode refusal.
+/// Task 8 (0.61.0): `rdy_decide` and `rdy_supersede` list the content blocks near the decision
+/// they create; those blocks have no link to it, so the rows share no link.
 const EMPTY_IN_FIXTURE: &[&str] = &[
     "cli/approve/stdout/consequences[]/because/values",
     "cli/approve/stdout/signatures",
@@ -8230,6 +8232,7 @@ const EMPTY_IN_FIXTURE: &[&str] = &[
     "mcp/rdy_decide/ok/on_change/tensions",
     "mcp/rdy_decide/ok/related_decisions",
     "mcp/rdy_decide/ok/suggestions",
+    "mcp/rdy_decide/ok/vector_neighbors[]/links",
     "mcp/rdy_decide/ok/warnings",
     "mcp/rdy_diff/ok/entries[]/fields",
     "mcp/rdy_diff/ok/entries[]/links",
@@ -8335,6 +8338,7 @@ const EMPTY_IN_FIXTURE: &[&str] = &[
     "mcp/rdy_supersede/ok/on_change/resolved",
     "mcp/rdy_supersede/ok/on_change/tensions",
     "mcp/rdy_supersede/ok/suggestions",
+    "mcp/rdy_supersede/ok/vector_neighbors[]/links",
     "mcp/rdy_supersede/ok/warnings",
     "mcp/rdy_tag/ok/signatures",
     "mcp/rdy_trace/ok/decisions[]/accepted_in?/dispute/disputes",

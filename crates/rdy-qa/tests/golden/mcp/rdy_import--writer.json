@@ -109,6 +109,28 @@
   },
   "related_decisions": [],
   "suggestions": [],
+  "vector_neighbors": [
+    {
+      "block": "c-CFPE0",
+      "doc": "d-TNT6J",
+      "for": "D-QMAC1",
+      "links": [],
+      "score": 0.342,
+      "words": [
+        "holds"
+      ]
+    },
+    {
+      "block": "c-CFPE0",
+      "doc": "d-TNT6J",
+      "for": "D-QMPR1",
+      "links": [],
+      "score": 0.342,
+      "words": [
+        "holds"
+      ]
+    }
+  ],
   "warning_docs": {
     "d-QM001": "Imported (d-QM001): "
   },

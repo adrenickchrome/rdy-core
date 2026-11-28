@@ -204,8 +204,12 @@ fn delta(was: &str, now: &str) -> BTreeMap<String, (String, Value)> {
 /// - the omitted-support count `supporting_omitted` of an export, in its CLI probes, its MCP
 ///   results and the single-file layout;
 /// - the lost-reply text `READ_GONE_FIX`;
-/// - the identities that the card assessment re-derives ([`MOVED_IDENTITIES`]).
-const RELEASE_DELTA: [&str; 33] = [
+/// - the identities that the card assessment re-derives ([`MOVED_IDENTITIES`]);
+/// - Task 8, decisions in vector advice: the `vector_neighbors` member of the `rdy_decide` and
+///   `rdy_supersede` results, the content blocks near each created decision;
+/// - Task 11, decision and review texts: the `reversibility` and `statement` descriptions of
+///   `rdy_decide` and of the decision parameters of `rdy_supersede`.
+const RELEASE_DELTA: [&str; 39] = [
     "added /cli/runtime/probes/export single/stdout/supporting_omitted",
     "added /cli/runtime/probes/export/stdout/supporting_omitted",
     "added /cli/runtime/probes/plan/stdout/items/id=string/causes",
@@ -219,12 +223,18 @@ const RELEASE_DELTA: [&str; 33] = [
     "added /dump_load/fixture_digests/v4-f1-neighbor-plan.rdydump",
     "added /errors_warnings/templates/READ_GONE_FIX",
     "added /markdown_exports/layouts/single/result/supporting_omitted",
+    "added /mcp/result_fields/rdy_decide/ok/vector_neighbors",
     "added /mcp/result_fields/rdy_export single/ok/supporting_omitted",
     "added /mcp/result_fields/rdy_export/ok/supporting_omitted",
     "added /mcp/result_fields/rdy_plan/ok/items/id=string/causes",
     "added /mcp/result_fields/rdy_propose/ok/plan/items/id=string/causes",
     "added /mcp/result_fields/rdy_rule card/ok/card/base_status",
     "added /mcp/result_fields/rdy_rule card/ok/card/exceptions",
+    "added /mcp/result_fields/rdy_supersede/ok/vector_neighbors",
+    "added /mcp/tools/rdy_decide/input_schema/properties/reversibility/description",
+    "added /mcp/tools/rdy_decide/input_schema/properties/statement/description",
+    "added /mcp/tools/rdy_supersede/input_schema/$defs/DecideParams/properties/reversibility/description",
+    "added /mcp/tools/rdy_supersede/input_schema/$defs/DecideParams/properties/statement/description",
     "added /store/features/name=neighbor_plan",
     "changed /cli/runtime/probes/pending/stdout/items",
     "changed /cli/runtime/probes/rule answer/stdout/remaining_cards?",
