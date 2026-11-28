@@ -16,6 +16,7 @@ mod coverage_gate_config;
 mod decision_fields;
 mod dogfood061_authoring;
 mod dogfood061_plan;
+mod dogfood061_propose;
 mod gate;
 mod governing_routes;
 mod landing_order;

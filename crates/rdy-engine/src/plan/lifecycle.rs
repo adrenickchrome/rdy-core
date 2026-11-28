@@ -4,16 +4,17 @@
 //! # Propose
 //!
 //! Every explicit propose writes one plan version bound to the version it writes, in the same
-//! batch: the candidate (the version's changes, with a key change rdy adds, on canon's head) is
-//! computed and the request's plan answers are validated against it before anything is
-//! appended. The version continues the view's live chain, keeping its first HEADs as the
+//! batch: the candidate (the version's changes, with the key change and the pin refresh rdy
+//! adds, on canon's head) is computed and the request's plan answers are validated against it
+//! before anything is appended. The version continues the view's live chain, keeping its first HEADs as the
 //! baseline of the code items, or starts a chain; its HEADs are the ones this propose captured.
 //! The version that follows one with no bound plan (O19) always starts a chain.
 //! Its answers are cumulative and keep their own authors and content identities. The reply's
 //! [`PlanSummary`] and warnings come from that same assessment.
 //!
-//! When rdy's key change (K1) is written before the plan is computed (O1), the plan's tension
-//! ids are the ones every later plan of the version reads. An answer the author gave to a
+//! When rdy's key change (K1) or its pin refresh (D-XF2HP) is written before the plan is
+//! computed (O1), the plan is computed again after them, so its tension ids are the ones every
+//! later plan of the version reads. An answer the author gave to a
 //! tension id from before that change is carried to the item of the same tension (the same kind
 //! on the same blocks), with its act and reason; an input that names no item after the carry is
 //! the unknown-item refusal, and one whose tension matches two items is not carried, so the item
@@ -281,15 +282,17 @@ pub(crate) fn prepare_proposal_plan(
     prepare_proposal_plan_keyed(st, None, by, view, follows, candidate, inputs)
 }
 
-/// The state and the changes of a version before rdy's key change was written: the tension ids
-/// its author saw and answered (see the module docs).
+/// The state and the changes of a version before rdy's key change and pin refresh were
+/// written: the tension ids its author saw and answered (see the module docs). `changes` is the
+/// candidate as it was prepared then, with those changes in their prepared form.
 pub(crate) struct BeforeKeyChange<'a> {
     pub(crate) st: &'a ReadState,
     pub(crate) changes: &'a [Change],
 }
 
-/// [`prepare_proposal_plan`] on `st`, where rdy's key change is written and in `candidate`,
-/// with the answers to the tension items of `before` carried (see the module docs).
+/// [`prepare_proposal_plan`] on `st`, where rdy's key change, its pin refresh or both are
+/// written and in `candidate`, with the answers to the tension items of `before` carried (see
+/// the module docs). It is the one recomputation after either change.
 pub(crate) fn prepare_proposal_plan_keyed(
     st: &ReadState,
     before: Option<BeforeKeyChange<'_>>,

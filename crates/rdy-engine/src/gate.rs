@@ -1975,6 +1975,153 @@ pub(crate) fn rekeyable_in(
         .collect()
 }
 
+/// D-XF2HP: the message of the one change propose adds to move the pins the version wrote.
+const PIN_REFRESH_MESSAGE: &str = "refresh pins written by this proposal";
+
+/// The most blocks, and the most pins, that one pin refresh moves (O11); its encoded change is
+/// at most one record (16777216 bytes).
+const PIN_REFRESH_BLOCKS: usize = 5000;
+const PIN_REFRESH_PINS: usize = 100_000;
+
+/// The refusal of a pin refresh past its bounds: propose writes nothing, and never splits it.
+fn pin_refresh_limit() -> RdyError {
+    RdyError::new(
+        E_LIMIT,
+        "proposal pin refresh exceeds 5000 blocks, 100000 pins or 16777216 bytes",
+        "repin the written blocks in smaller changes, then propose again",
+    )
+}
+
+/// The bounds of [`written_pin_moves`].
+#[derive(Clone, Copy)]
+struct PinRefreshBounds {
+    blocks: usize,
+    pins: usize,
+}
+
+const PIN_REFRESH_BOUNDS: PinRefreshBounds = PinRefreshBounds {
+    blocks: PIN_REFRESH_BLOCKS,
+    pins: PIN_REFRESH_PINS,
+};
+
+/// D-XF2HP, O11: the pins the version's changes `candidate` (the ones at `applied`, in applied
+/// order) wrote and must move, by source decision in id order: for each, its final block in
+/// `next` (canon with the candidate) and each moved target, in id order, with the target's final
+/// content hash. Only a decision's pins move (D-XF2HP: the decisions the version creates and
+/// the re-affirmations it writes); a pin of any other block stays. A pin is written when the
+/// block is created with it, or when an op adds or changes it against that op's own base block
+/// (`base` reads it), or re-affirms its target ([`reaffirmed_causes`]). It moves only when its
+/// source and its target are both in `next` (neither a removed version), the candidate writes
+/// the target, and the pin is not already that content. A decision `canon` holds frozen moves
+/// only the pins of the causes this version re-affirms (D-W7KAK). `own(id)` is false for a
+/// source the view holds at another version than the candidate: a change the version leaves
+/// out wrote it later. Every other pin, and every foreign pin, stays. Past `bounds` it is
+/// [`pin_refresh_limit`], counted as the moves are found.
+///
+/// [`reaffirmed_causes`]: rdy_model::engine_fields::reaffirmed_causes
+#[allow(clippy::too_many_arguments)]
+fn written_pin_moves(
+    base: &dyn Fn(&Hash) -> Result<Block, RdyError>,
+    canon: &Materialized,
+    next: &Materialized,
+    candidate: &[Change],
+    applied: &[usize],
+    own: &dyn Fn(&BlockId) -> bool,
+    tracking: &rdy_model::Tracking,
+    bounds: PinRefreshBounds,
+) -> Result<Vec<(Block, BTreeMap<BlockId, Hash>)>, RdyError> {
+    use rdy_model::engine_fields::reaffirmed_causes;
+    let mut written: BTreeMap<BlockId, BTreeSet<BlockId>> = BTreeMap::new();
+    let mut writes: BTreeSet<&BlockId> = BTreeSet::new();
+    for op in applied.iter().flat_map(|&i| candidate[i].ops.iter()) {
+        match op {
+            Op::Create { block } => {
+                writes.insert(&block.id);
+                if block.block_type == decision::DECISION {
+                    written
+                        .entry(block.id.clone())
+                        .or_default()
+                        .extend(block.pins.keys().cloned());
+                }
+            }
+            Op::Update { base: b, block } => {
+                writes.insert(&block.id);
+                if block.block_type != decision::DECISION {
+                    continue;
+                }
+                let old = base(b)?;
+                let mine = written.entry(block.id.clone()).or_default();
+                for (t, h) in &block.pins {
+                    if old.pins.get(t) != Some(h) {
+                        mine.insert(t.clone());
+                    }
+                }
+                for (t, _) in reaffirmed_causes(Some(&old), block) {
+                    if block.pins.contains_key(&t) {
+                        mine.insert(t);
+                    }
+                }
+            }
+            Op::Delete { .. } => {}
+        }
+    }
+    let mut out = vec![];
+    let mut pins = 0usize;
+    for (source, targets) in written {
+        // D-XF2HP covers the pins of decisions: the ones the version creates, and the
+        // re-affirmations it writes
+        let Some(fb) = next
+            .get(&source)
+            .filter(|b| b.block_type == decision::DECISION && !b.is_redacted())
+        else {
+            continue;
+        };
+        if targets.is_empty() || !own(&source) {
+            continue;
+        }
+        // a frozen decision of canon: only the causes this version re-affirms
+        let reaffirmed: Option<BTreeSet<BlockId>> = canon
+            .get(&source)
+            .filter(|b| decision::is_frozen(b))
+            .map(|b| {
+                reaffirmed_causes(Some(b), fb)
+                    .into_iter()
+                    .map(|(t, _)| t)
+                    .collect()
+            });
+        let mut moved = BTreeMap::new();
+        for t in targets {
+            if t == source
+                || !writes.contains(&t)
+                || reaffirmed.as_ref().is_some_and(|r| !r.contains(&t))
+            {
+                continue;
+            }
+            let (Some(held), Some(tb)) = (fb.pins.get(&t), next.get(&t)) else {
+                continue;
+            };
+            if tb.is_redacted() {
+                continue;
+            }
+            let now = tb.content_hash_with(tracking);
+            if *held != now {
+                pins += 1;
+                if pins > bounds.pins {
+                    return Err(pin_refresh_limit());
+                }
+                moved.insert(t, now);
+            }
+        }
+        if !moved.is_empty() {
+            if out.len() == bounds.blocks {
+                return Err(pin_refresh_limit());
+            }
+            out.push((fb.clone(), moved));
+        }
+    }
+    Ok(out)
+}
+
 /// The acceptance change's message: the phrases for the ops it holds (`accepts` decisions,
 /// gives new `keys`, gives new `order_keys`), in that order, joined as a list, then ` in {title}`.
 fn acceptance_message(accepts: bool, keys: bool, order_keys: bool, title: &str) -> String {
@@ -2475,6 +2622,145 @@ impl Rdy {
         Ok(change)
     }
 
+    /// D-XF2HP: the one change that moves the pins the version wrote ([`written_pin_moves`]) to
+    /// their targets' final content, or `None` when every such pin is current. `selected` are
+    /// the version's changes as the view holds them, `key` rdy's key change when it is not
+    /// written yet: the refresh follows it, built on its blocks. One update per source, in id
+    /// order, that changes only those pins, as `s`, with the version's alternative. Its deps are
+    /// the changes that wrote each source: a written key change, or one of `ids`, the changes
+    /// proposed (as `rekey_change`), else `E_DEPS_MISSING`. Bounded to one record and
+    /// [`PIN_REFRESH_BOUNDS`] ([`pin_refresh_limit`]). Writes nothing.
+    fn pin_refresh(
+        &self,
+        st: &ReadState,
+        s: &Session,
+        view: &str,
+        selected: &[Change],
+        key: Option<&Change>,
+        ids: &[Hash],
+        alternative: Option<AltChoice>,
+    ) -> Result<Option<Change>, RdyError> {
+        let mut candidate = selected.to_vec();
+        candidate.extend(key.cloned());
+        let (next, applied) = prospective(st, &candidate, None)?;
+        // the version's own blocks: the view holds each source at the version the selected
+        // changes give it, so no change left out of the version wrote it after them
+        let ours = match key {
+            Some(_) => prospective(st, selected, None)?.0,
+            None => next.clone(),
+        };
+        let vm = st.materialized(&Scope::View(view.to_string()))?;
+        let own = |id: &BlockId| {
+            vm.version_of(id)
+                .is_some_and(|h| Some(h) == ours.version_of(id))
+        };
+        let reader = st.reader();
+        let moves = written_pin_moves(
+            &|h| Ok(reader.get_block(h)?),
+            &*st.materialized(&Scope::Canon)?,
+            &next,
+            &candidate,
+            &applied,
+            &own,
+            reader.tracking(),
+            PIN_REFRESH_BOUNDS,
+        )?;
+        if moves.is_empty() {
+            return Ok(None);
+        }
+        let mut ops = Vec::with_capacity(moves.len());
+        let mut sources = Vec::with_capacity(moves.len());
+        for (fb, moved) in moves {
+            let mut block = fb.clone();
+            block.pins.extend(moved);
+            sources.push(fb.id.clone());
+            ops.push(Op::Update {
+                base: fb.version_hash(),
+                block,
+            });
+        }
+        let mut change = Change {
+            view: view.to_string(),
+            ops,
+            deps: vec![],
+            provenance: s.provenance(),
+            justification: None,
+            message: PIN_REFRESH_MESSAGE.to_string(),
+            links: ChangeLinks {
+                alternative,
+                ..ChangeLinks::default()
+            },
+            read_identity: None,
+        };
+        change.deps = match key {
+            // the key change is not written yet: each source's last writer in the candidate
+            Some(_) => {
+                let mut deps = BTreeSet::new();
+                for id in &sources {
+                    if let Some(&i) = applied
+                        .iter()
+                        .rev()
+                        .find(|&&i| candidate[i].ops.iter().any(|op| op.block_id() == id))
+                    {
+                        deps.insert(candidate[i].id());
+                    }
+                }
+                deps.into_iter().collect()
+            }
+            None => {
+                let deps = self.store.change_deps(&change, Some(view))?;
+                if let Some(d) = deps.iter().find(|d| !ids.contains(d)) {
+                    return Err(RdyError::new(
+                        E_DEPS_MISSING,
+                        format!(
+                            "rdy must refresh the pins this proposal wrote, and that builds on change {}, which this proposal leaves out",
+                            d.short()
+                        ),
+                        format!(
+                            "add {} to the proposal, or propose the whole view",
+                            d.short()
+                        ),
+                    ));
+                }
+                deps
+            }
+        };
+        rdy_store::codec::fits_latest(rdy_store::kinds::CHANGE, &change).map_err(|e| match e {
+            rdy_store::bounded::RecordError::Limit { .. } => pin_refresh_limit(),
+            _ => RdyError::new(
+                E_INTERNAL,
+                format!("the pin refresh does not encode: {e}"),
+                "report this as a bug in rdy",
+            ),
+        })?;
+        Ok(Some(change))
+    }
+
+    /// Commits and publishes the pin refresh `change` ([`Rdy::pin_refresh`]) to `view`, in its
+    /// own batch, as rdy's key change is (D-ME2HD): the store's checks of every commit, the
+    /// freeze included, run on it. Returns its id.
+    fn write_pin_refresh(&mut self, view: &str, change: Change) -> Result<Hash, RdyError> {
+        let st = self.read();
+        let scope = Scope::View(view.to_string());
+        let m = st.materialized(&scope)?;
+        let conflicts = st.conflicts(&scope)?;
+        let ops = change.ops.clone();
+        let id = self.store.commit_to_view_resolving(
+            view,
+            change,
+            &|id| m.version_of(id),
+            &conflicts,
+            None,
+        )?;
+        drop(st);
+        self.publish(Delta::Commit {
+            view: view.to_string(),
+            change: id,
+            ops,
+        })?;
+        Ok(id)
+    }
+
     /// Writes the key change (message `message`, from `rekey_change`) that gives each block in
     /// `re` its re-derived key, as `Rdy::assign_keys` writes its keys: it briefs exactly those
     /// blocks, cites that briefing, and marks the keys `key_auto`. The change commits and
@@ -2674,7 +2960,8 @@ impl Rdy {
     /// The one propose writer (`propose_plan`), as `s`, with the person's relay when `s` is the
     /// person (`propose_plan_as`): every check, the version's candidate, its plan and its
     /// answers are checked first; then the key change rdy adds (if any) is written in its own
-    /// batch, and the plan computed again after it (O1); then readiness runs on the version,
+    /// batch, then the pin refresh (D-XF2HP, if any) in its own, and the plan computed again
+    /// after them (O1); then readiness runs on the version,
     /// and the version, the relay's answer, the bound plan and, for a ready version, its
     /// assessment are written in one batch, and published once (D-ME2HD).
     fn propose_relayed(
@@ -2868,6 +3155,7 @@ impl Rdy {
         let mut issues = vec![];
         let mut coverage_error: Option<String> = None;
         let mut rekey = None;
+        let mut refresh = None;
         if blocking.is_empty() {
             // K1 (FW-PR3): a key rdy derived for a block this version creates, held by another
             // block in the prospective canon, is re-derived by a change rdy adds to the view
@@ -2878,17 +3166,34 @@ impl Rdy {
                 &rekeyable_in(&changes, &applied, &*st.materialized(&Scope::Canon)?),
                 &vm,
             );
-            if re.is_empty() {
-                issues = prospective_issues_of(&st, &changes)?;
+            let key = if re.is_empty() {
+                None
             } else {
                 let mut change = self.rekey_change(&st, s, view, &re, &ids)?;
                 // alts1: a change in a member view of an open set records the set, as a write does
                 change.links.alternative = alternative.clone();
+                Some(change)
+            };
+            // D-XF2HP: the pins this version wrote move to their targets' final content, in
+            // one change after the key change, prepared now and checked with the candidate
+            refresh = self.pin_refresh(
+                &st,
+                s,
+                view,
+                &changes,
+                key.as_ref(),
+                &ids,
+                alternative.clone(),
+            )?;
+            if key.is_none() && refresh.is_none() {
+                issues = prospective_issues_of(&st, &changes)?;
+            } else {
                 let mut all = changes.clone();
-                all.push(change.clone());
+                all.extend(key.iter().cloned());
+                all.extend(refresh.iter().cloned());
                 issues = self.prospective_issues(&st, &all, None)?.0;
-                rekey = Some((change, re));
             }
+            rekey = key.map(|change| (change, re));
             if let Some(first) = issues.iter().find(|i| i.severity == Severity::Error) {
                 let mut e = RdyError::new(E_VALIDATION, first.message.clone(), first.fix.clone());
                 e.issues = issues;
@@ -2904,11 +3209,13 @@ impl Rdy {
                 Err(e) => coverage_error = Some(crate::coverage::coverage_error_text(&e)),
             }
         }
-        // the candidate: the version's changes with the key change rdy adds, which are what it
-        // lands (D-4JMPH). A blocking conflict leaves it without one until it is resolved.
+        // the candidate: the version's changes with the key change and the pin refresh rdy
+        // adds, which are what it lands (D-4JMPH, D-XF2HP). A blocking conflict leaves it
+        // without one until it is resolved.
         let candidate: Option<Vec<Change>> = blocking.is_empty().then(|| {
             let mut all = changes.clone();
             all.extend(rekey.as_ref().map(|(c, _)| c.clone()));
+            all.extend(refresh.iter().cloned());
             all
         });
         if candidate.is_none() && !plan_answers.is_empty() {
@@ -2934,7 +3241,7 @@ impl Rdy {
         // the version's provenance, its plan's and its new answers' (one clock read)
         let by = s.provenance();
         // ruling task-5 F3 (Amendment 1): the plan answers are checked first, against the plan
-        // before rdy's key change, writing nothing
+        // of the candidate before rdy's key change and pin refresh are written, writing nothing
         let mut plan = crate::plan::lifecycle::prepare_proposal_plan(
             &st,
             &by,
@@ -2950,7 +3257,12 @@ impl Rdy {
         // changes proposed. The plan the version binds is computed again after it, so its
         // tension ids are the ones every later read of the version computes, with each answer to
         // a tension the key change re-keyed carried to it (rulings task-5 F3, task-15 F2).
+        // D-XF2HP: the pin refresh is written after it, in its own batch, built on the blocks the
+        // written key change gives; the version lists it after the key change.
         let mut keys = BTreeMap::new();
+        let mut keyed = changes.clone();
+        let mut internal = false;
+        let mut keyed_now = None;
         if let Some((change, re)) = rekey.take() {
             keys = re
                 .iter()
@@ -2960,8 +3272,27 @@ impl Rdy {
             let key_change = parse_change(&written.change)?;
             ids.push(key_change);
             let after = self.read();
-            let mut keyed = changes.clone();
             keyed.push(after.reader().change(&key_change)?);
+            keyed_now = Some(after);
+            internal = true;
+        }
+        if let Some(prepared) = refresh.take() {
+            // with a key change written, the refresh is prepared again on the blocks it wrote
+            let change = match keyed_now {
+                Some(after) => {
+                    self.pin_refresh(&after, s, view, &keyed, None, &ids, alternative.clone())?
+                }
+                None => Some(prepared),
+            };
+            if let Some(change) = change {
+                let h = self.write_pin_refresh(view, change)?;
+                ids.push(h);
+                keyed.push(self.read().reader().change(&h)?);
+                internal = true;
+            }
+        }
+        if internal {
+            let after = self.read();
             let before = crate::plan::lifecycle::BeforeKeyChange {
                 st: &st,
                 changes: candidate.as_deref().unwrap_or_default(),
@@ -4622,5 +4953,106 @@ pub fn on_landing_at_for_tests(hook: impl Fn(LandingPoint) + Send + Sync + 'stat
 fn landing_at(point: LandingPoint) {
     if let Some(hook) = LANDING_HOOK.get() {
         hook(point);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn block(id: &str, block_type: &str, pins: &[(&str, Hash)]) -> Block {
+        Block {
+            id: BlockId::parse(id).unwrap(),
+            block_type: block_type.into(),
+            parent: None,
+            order: "V".into(),
+            fields: BTreeMap::new(),
+            body: format!("{id} holds."),
+            links: BTreeMap::new(),
+            pins: pins
+                .iter()
+                .map(|(t, h)| (BlockId::parse(t).unwrap(), *h))
+                .collect(),
+            foreign: Default::default(),
+            read_identity: None,
+        }
+    }
+
+    /// O11 bounds: the pins and the blocks of one refresh are counted as they are found, and
+    /// one past either bound refuses the whole refresh. Within both it is every created
+    /// decision, in id order; a claim's pin never moves.
+    #[test]
+    fn r6113_refresh_bounds_count_blocks_and_pins() {
+        let old = Hash::of(b"an old version");
+        let ops: Vec<Op> = [
+            block("c-TTTTT", "claim", &[]),
+            block("c-SSSSS", "claim", &[("c-TTTTT", old)]),
+            block("D-CCCCC", "decision", &[("c-TTTTT", old)]),
+            block("D-AAAAA", "decision", &[("c-TTTTT", old)]),
+            block("D-BBBBB", "decision", &[("c-TTTTT", old)]),
+        ]
+        .into_iter()
+        .map(|block| Op::Create { block })
+        .collect();
+        let change = Change {
+            view: "w".into(),
+            ops: ops.clone(),
+            deps: vec![],
+            provenance: rdy_model::Provenance {
+                actor: "human:qa".into(),
+                run: None,
+                role: rdy_model::Role::Writer,
+                at_ms: 1,
+            },
+            justification: None,
+            message: String::new(),
+            links: ChangeLinks::default(),
+            read_identity: None,
+        };
+        let canon = Materialized::default();
+        let next = canon.with(&ops);
+        let tracking = rdy_model::Tracking::default();
+        let run = |blocks, pins| {
+            written_pin_moves(
+                &|h| {
+                    Err(RdyError::new(
+                        E_INTERNAL,
+                        format!("no base {h}"),
+                        "creates have none",
+                    ))
+                },
+                &canon,
+                &next,
+                std::slice::from_ref(&change),
+                &[0],
+                &|_| true,
+                &tracking,
+                PinRefreshBounds { blocks, pins },
+            )
+        };
+        let limit = pin_refresh_limit();
+        for (blocks, pins) in [(2, 3), (3, 2)] {
+            let e = run(blocks, pins).unwrap_err();
+            assert_eq!(
+                (e.code, &e.message, &e.fix),
+                (limit.code, &limit.message, &limit.fix)
+            );
+        }
+        let t = next
+            .get(&BlockId::parse("c-TTTTT").unwrap())
+            .unwrap()
+            .content_hash_with(&tracking);
+        let moved = run(3, 3).unwrap();
+        let got: Vec<(String, Vec<(String, Hash)>)> = moved
+            .iter()
+            .map(|(b, m)| {
+                (
+                    b.id.to_string(),
+                    m.iter().map(|(t, h)| (t.to_string(), *h)).collect(),
+                )
+            })
+            .collect();
+        let row = |d: &str| (d.to_string(), vec![("c-TTTTT".to_string(), t)]);
+        assert_eq!(got, vec![row("D-AAAAA"), row("D-BBBBB"), row("D-CCCCC")]);
     }
 }
