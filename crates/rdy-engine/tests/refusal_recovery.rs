@@ -228,6 +228,9 @@ fn item(kind: ItemKind, options: &[(&str, &str)]) -> Item {
         removal_reports: BTreeMap::new(),
         plan_binding: None,
         check_verdicts: vec![],
+        exceptions: None,
+        base_status: None,
+        answered: None,
     }
 }
 

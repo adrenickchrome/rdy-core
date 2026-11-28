@@ -1,5 +1,5 @@
 {
-  "cursor": "0.40089.0",
+  "cursor": "0.40053.0",
   "entries": [
     {
       "event": "tension_opened",
@@ -23,15 +23,15 @@
         "7ed8fe6e701705af8f3651dbaa0b764217fa8ea13b8a4a41caea47779ddec569",
         "ae5f9f12ed1d6804905d62217ff7d89e42dff25c0b71cdf14b67ba761a315c4f"
       ],
-      "line": "tension 7ed8fe6e7017 opened on your change ae5f9f12ed1d (unjustified_change, blocking): a view changed (op 3c942463e7ad)"
+      "line": "tension 7ed8fe6e7017 opened on your change ae5f9f12ed1d (unjustified_change, blocking): a view changed (op 596484ab65fc)"
     },
     {
       "event": "tension_resolved",
       "ids": [
         "7ed8fe6e701705af8f3651dbaa0b764217fa8ea13b8a4a41caea47779ddec569",
-        "bd8ca70e39a818adcbc48a77b9c5a6010a8220d35a377943d05e2412f8378044"
+        "0ee78c1174a8ce3ebeb80a14276db86e0e2d2065fabc447e6e6ac53a69e53836"
       ],
-      "line": "tension 7ed8fe6e7017 no longer involves your in-flight changes: a view changed (op bd8ca70e39a8)"
+      "line": "tension 7ed8fe6e7017 no longer involves your in-flight changes: a view changed (op 0ee78c1174a8)"
     },
     {
       "event": "tension_opened",
@@ -39,7 +39,7 @@
         "7ed8fe6e701705af8f3651dbaa0b764217fa8ea13b8a4a41caea47779ddec569",
         "ae5f9f12ed1d6804905d62217ff7d89e42dff25c0b71cdf14b67ba761a315c4f"
       ],
-      "line": "tension 7ed8fe6e7017 opened on your change ae5f9f12ed1d (unjustified_change, blocking): a view changed (op 4494628fab21)"
+      "line": "tension 7ed8fe6e7017 opened on your change ae5f9f12ed1d (unjustified_change, blocking): a view changed (op 0836cce275b2)"
     },
     {
       "event": "tension_opened",
@@ -93,23 +93,23 @@
     {
       "event": "pending_added",
       "ids": [
-        "b24417847d7396574e8826bb47e6296a53848027d3b5bb11a47c34e212425472"
+        "17128b5cfd78ecea7d14a8c3c84f7785d88320400b375cfdfd6bc06501cdce2e"
       ],
-      "line": "P-b24417847d73@1 waits for an answer; read rdy_pending"
+      "line": "P-17128b5cfd78@1 waits for an answer; read rdy_pending"
     },
     {
       "event": "pending_added",
       "ids": [
-        "66e24ae9c536314abdcabbc81682cc2c6d7088eb2934bbd22690f1e2a8a02d44"
+        "4826b25461e149ceb6f0d482abae0d7eb0633083809c98dce41a6a71483aed19"
       ],
       "line": "new advice waits for an answer; read rdy_pending"
     },
     {
       "event": "pending_added",
       "ids": [
-        "e3a8bd9b919c9b2d18c785d52b0c679c7305d9ec5cfcada94b9bfe6f98c4009d"
+        "cd6e564fcf27b9cd2bce588ee4c54a9895773ee1ef41bfbc3e44f0ff04dbc9d0"
       ],
-      "line": "P-b24417847d73@2 waits for an answer; read rdy_pending"
+      "line": "P-17128b5cfd78@2 waits for an answer; read rdy_pending"
     }
   ],
   "more": false

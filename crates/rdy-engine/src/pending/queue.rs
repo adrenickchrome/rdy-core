@@ -12,9 +12,12 @@
 //! <closed> closed, <deferred> deferred`, code items included), Tensions (D-45RG6, C7),
 //! Coverage (D-C6HHV), Confidence (D-XZXCE), Base and Exceptions. Consequences, Coverage and
 //! Confidence are worked out on the canon the version's landing would give, never on its view,
-//! which may have moved on. No fact reads an answer. The approve option's reason reads one
-//! answer only: while the deferral card has no acceptance, it says the landing waits for each
-//! card beside it (p-T69HT); an acceptance gives the reason of the holds that remain.
+//! which may have moved on. No fact reads an answer. D-P4ZQ7: Base is `canon at <base>`, the
+//! canon the version was proposed on; whether canon moved since is the item's `base_status`,
+//! outside the card and its hash. Exceptions is `none`, or `<n>: <ref>, <ref>` with the sorted
+//! ref of each exception card, answered or not; the item's `exceptions` holds every ref. The
+//! approve option's reason reads no answer either: it follows which cards stand beside the
+//! batch, so accepting the deferral card leaves the card and its hash (p-T69HT).
 //!
 //! D-3N83P (refining D-D8FAB, D-91DEW): while a cause holds, the approve card recommends no
 //! option and shows a live `Recommendation` fact right after Policy, before the check verdict
@@ -72,7 +75,9 @@
 //! # Questions and snoozes
 //!
 //! Each open question in canon that carries authored options is an `answer` item of its own
-//! ([`super::questions`], F7). A snooze hides an item for the chat session it was made in
+//! ([`super::questions`], F7). D-F7FGR: when the person's latest answer to it waits in an open
+//! view ([`crate::answer::answered_in_view`]), the person's queue gives that view and decision as
+//! the item's `answered`, outside the card and its hash; the question stays answerable. A snooze hides an item for the chat session it was made in
 //! ([`super::snooze`], F4).
 //!
 //! # Routing (D-TF78H, O10, O11)
@@ -103,7 +108,9 @@
 //! # The approve card (D-ME2HD, D-45RG6, O16)
 //!
 //! A ready version's `approve` item takes its facts from the assessment propose stored, so a
-//! later change to a live fact (the base moving, say) leaves the card as the person was shown it.
+//! later change to a live fact leaves the card as the person was shown it. Base and Exceptions
+//! are read again from the version, so a card stored before D-P4ZQ7 shows their new text; an
+//! unrelated landing changes neither.
 //! Its options stay live. A ready version with no stored assessment is not ready: it is listed
 //! under `not_ready` with the one issue of O10. The Tensions fact lists each advisory tension
 //! with the answer of the bound plan (`(confirm: <reason>)`, `(dismiss: <reason>)` or `(no
@@ -151,7 +158,10 @@ use super::card::{
     CARD_DEFAULT_TOKENS, CARD_MAX_TOKENS, REMOVAL_IRREVERSIBLE, card_hash, removal_stale,
     render_checked,
 };
-use super::item::{ExceptionKind, Fact, Item, ItemKind, ItemOption, Recommended, RemovalCard, age};
+use super::item::{
+    AnsweredPending, BaseStatus, ExceptionKind, Fact, Item, ItemKind, ItemOption, Recommended,
+    RemovalCard, age,
+};
 use super::plan::{
     PlanCardBinding, VersionPlan, defer_ref, deferral_item, version_plan, version_plan_keeping,
 };
@@ -338,7 +348,16 @@ impl ReadState {
                 omitted += shown.len();
                 continue;
             }
-            for i in shown {
+            for mut i in shown {
+                // D-F7FGR: where this person's answer to a question waits, outside the card
+                if i.kind == ItemKind::Answer
+                    && let Some(a) = crate::answer::answered_in_view(self, &q.person, &i)?
+                {
+                    i.answered = Some(AnsweredPending {
+                        view: a.view,
+                        decision: a.decision,
+                    });
+                }
                 items.push(listed(i, max)?);
             }
         }
@@ -397,8 +416,8 @@ impl ReadState {
                 continue;
             };
             // D-ME2HD, O16: the approve card is drawn from the stored assessment, its facts as
-            // propose showed them, except Base, which stays live (I-d); a ready version with no
-            // stored assessment is not ready (O10, C2)
+            // propose showed them, except Base and Exceptions, read from the version (D-P4ZQ7);
+            // a ready version with no stored assessment is not ready (O10, C2)
             match stored_facts(self, &v)? {
                 Some(facts) => card.facts = facts,
                 None => {
@@ -744,21 +763,25 @@ pub(crate) fn approval_holds(
 
 /// The facts of the approve card version `v` stored in its assessment (O16): each line
 /// `<name>: <value>` split at its first `: `, in the card's order; none when the version has no
-/// stored assessment. The Base fact is the exception: it stays live (I-d), read now against the
-/// canon head, so a landing after propose shows `moved` and moves the card's hash.
+/// stored assessment. Base and Exceptions are read from the version (D-P4ZQ7): neither reads
+/// canon's head or an answer, so a landing after propose leaves them, and a card an earlier
+/// release stored (Base with `current` or `moved`, Exceptions a count) shows their new text: its
+/// hash changes once.
 fn stored_facts(st: &ReadState, v: &Version) -> Result<Option<Vec<Fact>>, RdyError> {
     let reader = st.reader();
     let Some(h) = reader.assessment_of_proposal(&v.pref.version, st.seq())? else {
         return Ok(None);
     };
-    let live_base = v.base_fact(st);
+    let base = v.base_fact();
+    let exceptions = v.exceptions_fact();
     let facts = reader
         .assessment(&h)?
         .card
         .facts
         .into_iter()
         .map(|line| match line.split_once(": ") {
-            Some((name, _)) if name == BASE_FACT => live_base.clone(),
+            Some((name, _)) if name == BASE_FACT => base.clone(),
+            Some((name, _)) if name == EXCEPTIONS_FACT => exceptions.clone(),
             Some((name, value)) => Fact {
                 name: name.to_string().into(),
                 value: value.to_string(),
@@ -2389,14 +2412,6 @@ impl Version {
         Some(it)
     }
 
-    /// Whether the version's deferral card stands with no valid acceptance (D-AAQ9Z, p-T69HT):
-    /// it has a card, and the latest answer to it is not an `accept_deferrals` bound to its
-    /// current card. An answer that cannot be read counts as none, so the card stays open.
-    fn deferral_open(&self, st: &ReadState, now: i64) -> bool {
-        self.deferral_item(now)
-            .is_some_and(|it| !matches!(accepted(st, &it), Ok(Some(_))))
-    }
-
     /// Who raised the version's items, when, and how long ago.
     fn raised(&self, it: &mut Item, now: i64) {
         raised_from(&self.p, it, now);
@@ -2448,11 +2463,13 @@ impl Version {
             .iter()
             .map(|d| format!("{}  {}", d.block.id, d.title()))
             .collect();
-        // D-3N83P: while a cause holds, no option is recommended
+        // D-3N83P: while a cause holds, no option is recommended; D-P4ZQ7: the reason follows the
+        // cards beside the batch, not their answers
+        let exceptions = self.exception_refs();
         let approve_why = self
             .recommendation(st)
             .is_none()
-            .then(|| approve_reason(self.exception_count(), self.deferral_open(st, now)));
+            .then(|| approve_reason(exceptions.len(), self.deferral_item(now).is_some()));
         let mut approve = option(
             "approve",
             &approve,
@@ -2464,6 +2481,9 @@ impl Version {
         }
         it.removal.clone_from(&self.removal);
         it.removal_reports.clone_from(&self.removal_reports);
+        // D-P4ZQ7: outside the card and its hash
+        it.exceptions = Some(exceptions);
+        it.base_status = Some(self.base_status(st));
         it.options = vec![
             approve,
             option(
@@ -2612,7 +2632,6 @@ impl Version {
             tensions.push_str(": ");
             tensions.push_str(&self.advisory_rows());
         }
-        let exceptions = self.exception_count();
         let fact = |name: &'static str, value: String| Fact {
             name: name.into(),
             value,
@@ -2659,14 +2678,8 @@ impl Version {
             fact("Tensions", tensions),
             fact("Coverage", worked_out(self.coverage(st, candidate))),
             bounded_fact("Confidence", worked_out(self.confidence(candidate))),
-            self.base_fact(st),
-            fact(
-                "Exceptions",
-                match exceptions {
-                    0 => "none".to_string(),
-                    n => n.to_string(),
-                },
-            ),
+            self.base_fact(),
+            self.exceptions_fact(),
         ]);
         // D-JQD5X: the rule warnings propose found, then the rows it left out, before Policy
         if let Some(c) = checks {
@@ -2774,22 +2787,40 @@ impl Version {
         Ok(related_text(linked.len(), text.len(), omitted, &listed))
     }
 
-    /// The Base fact: the canon the version was proposed on, and whether canon is still there.
-    /// It is always read live, on the approve card and in the stored facts (I-d).
-    fn base_fact(&self, st: &ReadState) -> Fact {
+    /// The Base fact (D-P4ZQ7): `canon at <base>`, the canon the version was proposed on (its
+    /// short hash, or `the start`). It reads no live state, so the card's hash does not move
+    /// with canon; [`Version::base_status`] says whether canon moved.
+    fn base_fact(&self) -> Fact {
         let base = match self.p.canon_at {
             Some(h) => h.short(),
             None => "the start".to_string(),
         };
-        let moved = if self.p.canon_at == st.canon_head() {
-            "current"
-        } else {
-            "moved"
-        };
         Fact {
             name: BASE_FACT.into(),
-            value: format!("canon at {base}, {moved}"),
+            value: format!("canon at {base}"),
         }
+    }
+
+    /// Whether canon is still where the version was proposed (D-P4ZQ7): the approve item's
+    /// `base_status`, outside its card and hash.
+    fn base_status(&self, st: &ReadState) -> BaseStatus {
+        if self.p.canon_at == st.canon_head() {
+            BaseStatus::Current
+        } else {
+            BaseStatus::Moved
+        }
+    }
+
+    /// The Exceptions fact (D-P4ZQ7): `none`, or `<n>: <ref>, <ref>` with the refs of
+    /// [`Version::exception_refs`]. Its line is cut as every stored fact is ([`bounded_fact`]),
+    /// so the fact shown is the one stored; the item's `exceptions` holds every ref.
+    fn exceptions_fact(&self) -> Fact {
+        let refs = self.exception_refs();
+        let value = match refs.len() {
+            0 => "none".to_string(),
+            n => format!("{n}: {}", refs.join(", ")),
+        };
+        bounded_fact(EXCEPTIONS_FACT, value)
     }
 
     /// D-45RG6: one row for each advisory tension of the version, in tension id order, joined
@@ -2905,14 +2936,27 @@ impl Version {
         }
     }
 
-    /// How many decisions of the version stand beside its batch as exceptions.
-    fn exception_count(&self) -> usize {
-        let decisions = self
-            .decisions
-            .iter()
-            .filter(|d| !d.kinds.is_empty())
-            .count();
-        decisions + self.reaffirms.iter().filter(|d| d.one_way).count()
+    /// The proposed decisions that stand beside the batch as exceptions, by id.
+    fn exception_decisions(&self) -> impl Iterator<Item = &Decision> {
+        self.decisions.iter().filter(|d| !d.kinds.is_empty())
+    }
+
+    /// The `one_way` decisions the version re-affirms (D-GV465): each stands beside the batch.
+    fn one_way_reaffirms(&self) -> impl Iterator<Item = &Reaffirmed> {
+        self.reaffirms.iter().filter(|d| d.one_way)
+    }
+
+    /// D-P4ZQ7: the ref of each exception card of the version ([`Version::exception_items`]
+    /// builds them from the same decisions), answered or not, sorted and each once.
+    fn exception_refs(&self) -> Vec<String> {
+        let mut refs: Vec<String> = self
+            .exception_decisions()
+            .map(|d| d.r#ref.clone())
+            .chain(self.one_way_reaffirms().map(|d| d.r#ref.clone()))
+            .collect();
+        refs.sort();
+        refs.dedup();
+        refs
     }
 
     /// The reversibility each decision declares: one value for all, or `mixed` with each.
@@ -3001,9 +3045,7 @@ impl Version {
     fn exception_items(&self, st: &ReadState, now: i64) -> Vec<Item> {
         let r = self.r#ref();
         let mut out: Vec<Item> = self
-            .decisions
-            .iter()
-            .filter(|d| !d.kinds.is_empty())
+            .exception_decisions()
             .map(|d| {
                 let mut it = item(ItemKind::Confirm, &d.r#ref, &d.title());
                 it.why = text(&d.block, "why").unwrap_or_default().to_string();
@@ -3051,7 +3093,7 @@ impl Version {
             })
             .collect();
         // D-GV465: a one_way decision the version re-affirms stands beside the batch too
-        for d in self.reaffirms.iter().filter(|d| d.one_way) {
+        for d in self.one_way_reaffirms() {
             let title = text(&d.block, "title")
                 .or_else(|| text(&d.block, "statement"))
                 .unwrap_or_default();
@@ -3221,6 +3263,9 @@ pub(super) fn item(kind: ItemKind, r#ref: &str, title: &str) -> Item {
         removal_reports: BTreeMap::new(),
         plan_binding: None,
         check_verdicts: vec![],
+        exceptions: None,
+        base_status: None,
+        answered: None,
     }
 }
 
@@ -3276,6 +3321,8 @@ use crate::check::options::{ALTERNATIVE_SET_FACT, CONSIDERED_OPTIONS_FACT, KEYS_
 /// The name of the batch fact that gives the canon the version was proposed on; it is the one
 /// fact the approve card reads live, not from the stored assessment (I-d).
 const BASE_FACT: &str = "Base";
+/// The name of the approve card's Exceptions fact (D-P4ZQ7).
+const EXCEPTIONS_FACT: &str = "Exceptions";
 /// nb11: the fact that lists the related decisions of a card's decisions.
 pub const RELATED_FACT: &str = "Related decisions";
 
@@ -3310,11 +3357,11 @@ pub const REAFFIRMS_FACT: &str = "Re-affirms";
 pub const REAFFIRMS_SEPARATOR: &str = "; ";
 
 /// The approve option's reason: computed from the batch card's own state, never the summary
-/// (D-D8FAB). The set is closed: [`APPROVE_REASON`], [`APPROVE_REASON_BESIDE`] or, while the
-/// version's deferral card has no acceptance (`deferral`), [`APPROVE_REASON_CARDS`]. Only the
-/// deferral acceptance moves it: an acceptance gives the batch card the reason of the holds
-/// that remain, so an approval bound to the card shown before it is `E_PROPOSAL_MOVED`, with
-/// the fresh card. A confirm of an exception never moves it.
+/// (D-D8FAB). The set is closed: [`APPROVE_REASON`], [`APPROVE_REASON_BESIDE`] or, when the
+/// version has a deferral card (`deferral`), [`APPROVE_REASON_CARDS`]. D-P4ZQ7: it follows which
+/// cards stand beside the batch (`exceptions` cards, a deferral card), never their answers, so
+/// neither a confirm nor the deferral acceptance moves the card. `E_DEFERRAL_OPEN` and
+/// `E_EXCEPTION_OPEN` still hold the approval until each card has its answer.
 fn approve_reason(exceptions: usize, deferral: bool) -> &'static str {
     match (exceptions, deferral) {
         (_, true) => APPROVE_REASON_CARDS,

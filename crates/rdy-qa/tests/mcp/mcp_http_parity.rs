@@ -987,7 +987,21 @@ async fn script(x: &mut Run<'_>, tools: &[String]) {
         json!({"tension": "none", "dismiss": {"reason": "checked"}}),
     )
     .await;
-    let queue = x.ok("rdy_pending", json!({"max_tokens": 100_000})).await;
+    // each world makes its own decision ids and the engine sorts the exception refs by them, so
+    // at this step the Exceptions fact and the `exceptions` list compare as sets
+    let v = x
+        .sut
+        .call("rdy_pending", json!({"max_tokens": 100_000}), None)
+        .await;
+    let v = {
+        let sut = &*x.sut;
+        exceptions_in_fixture_order(v, &|r: &str| {
+            // a ref's block id is the world's, seen before this step; its hash is not yet
+            let id = r.split('@').next().unwrap_or(r);
+            sut.norm(&json!(id)).to_string()
+        })
+    };
+    let queue = x.record("rdy_pending", Kind::Result, v);
     let (item, card_hash) = queue["items"]
         .as_array()
         .and_then(|all| all.first())
@@ -1129,6 +1143,58 @@ async fn script(x: &mut Run<'_>, tools: &[String]) {
     ] {
         x.step(tool, Kind::Effect, args).await;
     }
+}
+
+/// The refs of an Exceptions fact value, `<n>: <ref>, <ref>`, ordered by `key`; any other value
+/// as it is.
+fn exceptions_ordered(value: &str, key: &dyn Fn(&str) -> String) -> String {
+    match value.split_once(": ") {
+        Some((n, refs)) => {
+            let mut refs: Vec<&str> = refs.split(", ").collect();
+            refs.sort_by_cached_key(|r| key(r));
+            format!("{n}: {}", refs.join(", "))
+        }
+        None => value.to_string(),
+    }
+}
+
+/// `v`, a decoded `rdy_pending` reply, with each item's exception refs (its `exceptions` list,
+/// its Exceptions fact and that fact's card line) ordered by `key`, the masked name of each
+/// ref's block id, so the refs compare as sets. Each world makes its own decision ids and the
+/// engine sorts the refs by them; a hash's mask counts from where it first appears, so the order
+/// is set before the masks run.
+fn exceptions_in_fixture_order(mut v: Value, key: &dyn Fn(&str) -> String) -> Value {
+    let Some(Value::Array(items)) = v.pointer_mut("/result/content/0/text/items") else {
+        return v;
+    };
+    for item in items.iter_mut() {
+        if let Some(Value::Array(list)) = item.get_mut("exceptions") {
+            list.sort_by_cached_key(|r| key(r.as_str().unwrap_or_default()));
+        }
+        let facts = item.get_mut("facts").and_then(Value::as_array_mut);
+        for fact in facts.into_iter().flatten() {
+            if fact["name"] == "Exceptions"
+                && let Some(Value::String(value)) = fact.get_mut("value")
+            {
+                *value = exceptions_ordered(value, key);
+            }
+        }
+        if let Some(Value::String(card)) = item.get_mut("card") {
+            *card = card
+                .split('\n')
+                .map(|line| match line.trim_start().strip_prefix("Exceptions") {
+                    Some(rest) if rest.starts_with(' ') => {
+                        let value = rest.trim_start();
+                        let head = &line[..line.len() - value.len()];
+                        format!("{head}{}", exceptions_ordered(value, key))
+                    }
+                    _ => line.to_string(),
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+    }
+    v
 }
 
 /// Every row of `got` is the row of `want`, in order: same tool, scenario, error flag and reply.

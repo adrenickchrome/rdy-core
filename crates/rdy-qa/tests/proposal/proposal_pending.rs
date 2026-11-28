@@ -58,6 +58,34 @@ fn approve_refs(q: &Pending) -> Vec<&str> {
         .collect()
 }
 
+/// D-P4ZQ7: the Exceptions value of a batch whose exception cards are `refs`: `none`, or the
+/// count and the sorted refs.
+fn exceptions_value(refs: &[String]) -> String {
+    let mut refs = refs.to_vec();
+    refs.sort();
+    match refs.len() {
+        0 => "none".to_string(),
+        n => format!("{n}: {}", refs.join(", ")),
+    }
+}
+
+/// The refs of the confirm cards beside batch `pref`, sorted.
+fn exception_refs(q: &Pending, pref: &str) -> Vec<String> {
+    let mut refs: Vec<String> = beside(q, pref)
+        .into_iter()
+        .filter(|i| i.kind == ItemKind::Confirm)
+        .map(|i| i.r#ref.clone())
+        .collect();
+    refs.sort();
+    refs
+}
+
+/// D-P4ZQ7: the presentation fields of approve item `i`, as `rdy_pending` gives them.
+fn presented(i: &Item) -> (serde_json::Value, serde_json::Value) {
+    let v = serde_json::to_value(i).unwrap();
+    (v["exceptions"].clone(), v["base_status"].clone())
+}
+
 fn fact<'a>(i: &'a Item, name: &str) -> &'a str {
     i.facts
         .iter()
@@ -202,7 +230,10 @@ fn di5_a_ready_proposal_is_one_batch_card() {
         fact(i, "Reversibility"),
         format!("mixed: {}, declared by the proposer", each.join(", "))
     );
-    assert_eq!(fact(i, "Exceptions"), "4");
+    let ex = exception_refs(&q, &b.r#ref);
+    assert_eq!(ex.len(), 4, "{ex:?}");
+    assert_eq!(fact(i, "Exceptions"), exceptions_value(&ex));
+    assert_eq!(presented(i), (json!(ex), json!("current")));
 }
 
 #[test]
@@ -211,6 +242,7 @@ fn di5_a_version_that_is_not_ready_is_not_an_item() {
     let q = pending(&r);
     assert_eq!(approve_refs(&q), vec![m.ready.r#ref.as_str()]);
     assert_eq!(fact(item(&q, &m.ready.r#ref), "Exceptions"), "none");
+    assert_eq!(presented(item(&q, &m.ready.r#ref)).0, json!([]));
     let not_ready: BTreeMap<&str, &Vec<rdy_schema::Issue>> = q
         .not_ready
         .iter()
@@ -299,7 +331,10 @@ fn di5_each_exception_kind_stands_beside_the_batch() {
         batch.members,
         vec![format!("{}  Guest readers need no account", b.member)]
     );
-    assert_eq!(fact(batch, "Exceptions"), "6");
+    let ex = exception_refs(&q, &pref);
+    assert_eq!(ex.len(), 6, "{ex:?}");
+    assert_eq!(fact(batch, "Exceptions"), exceptions_value(&ex));
+    assert_eq!(presented(batch).0, json!(ex));
     let want = [
         (&b.against, ExceptionKind::Against),
         (&tense, ExceptionKind::Against),
@@ -386,6 +421,7 @@ fn di5_refines_is_not_against() {
         refs(&q)
     );
     assert_eq!(fact(item(&q, pref), "Exceptions"), "none");
+    assert_eq!(presented(item(&q, pref)).0, json!([]));
 }
 
 #[test]
@@ -480,12 +516,11 @@ fn di5_the_card_facts_come_from_the_store() {
         ),
     };
     assert_eq!(fact(i, "Confidence"), want);
-    // the base: canon's head when the version was proposed, and whether canon moved since
+    // the base: canon's head when the version was proposed (D-P4ZQ7); whether canon moved
+    // since is base_status, outside the card
     let head = st.canon_head().unwrap();
-    assert_eq!(
-        fact(i, "Base"),
-        format!("canon at {}, current", head.short())
-    );
+    assert_eq!(fact(i, "Base"), format!("canon at {}", head.short()));
+    assert_eq!(presented(i).1, json!("current"));
     // D-45RG6: the advisory tension shows its answer, the one `batch_project` recorded before the
     // propose (`OPEN_ITEM_REASON`, act confirm)
     let tensions = fact(i, "Tensions");
@@ -501,8 +536,9 @@ fn di5_the_card_facts_come_from_the_store() {
     let q = pending(&r);
     assert_eq!(
         fact(item(&q, &b.r#ref), "Base"),
-        format!("canon at {}, moved", head.short())
+        format!("canon at {}", head.short())
     );
+    assert_eq!(presented(item(&q, &b.r#ref)).1, json!("moved"));
 }
 
 /// The coverage score of view `view`, as its summary gives it.

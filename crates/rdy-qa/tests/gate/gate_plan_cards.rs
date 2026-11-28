@@ -153,6 +153,12 @@ fn card_json(i: &Item) -> Value {
     json!({"ref": i.r#ref, "card_hash": i.card_hash, "card": i.card})
 }
 
+/// D-P4ZQ7: approve item `i`'s `exceptions` and `base_status`, as `rdy_pending` gives them.
+fn presented(i: &Item) -> (Value, Value) {
+    let v = serde_json::to_value(i).unwrap();
+    (v["exceptions"].clone(), v["base_status"].clone())
+}
+
 fn log_end(r: &Rdy) -> Location {
     r.store().log_end()
 }
@@ -928,7 +934,8 @@ fn cp12_one_way_reaffirm_has_its_own_exception() {
         "{:#?}",
         batch.members
     );
-    assert_eq!(fact(&batch, "Exceptions"), "1");
+    assert_eq!(fact(&batch, "Exceptions"), format!("1: {}", ex.r#ref));
+    assert_eq!(presented(&batch).0, json!([ex.r#ref]));
     assert_eq!(
         fact(&batch, "Re-affirms"),
         "none",
@@ -1116,6 +1123,7 @@ fn cp12_batch_facts_and_recommendation_reasons_are_exact() {
         ]
     );
     assert_eq!(fact(&i, "Re-affirms"), "none");
+    assert_eq!(presented(&i), (json!([]), json!("current")));
     // nb8: z's text changed, so its five unchanged section neighbors confirm (drafts: advice)
     assert_eq!(fact(&i, "Change plan"), "5 open, 0 closed, 0 deferred");
     assert_eq!(
@@ -1211,7 +1219,15 @@ fn cp12_batch_facts_and_recommendation_reasons_are_exact() {
     let p2 = propose(&mut r, "w", &[]);
     let i = item_of(&r, &p2.r#ref).unwrap();
     assert_eq!(reasons(&i), deferral);
-    assert_eq!(fact(&i, "Exceptions"), "1");
+    let ex: Vec<String> = queue(&r)
+        .items
+        .iter()
+        .filter(|x| x.kind == ItemKind::Confirm && x.batch.as_deref() == Some(&*p2.r#ref))
+        .map(|x| x.r#ref.clone())
+        .collect();
+    assert_eq!(ex.len(), 1, "{ex:?}");
+    assert_eq!(fact(&i, "Exceptions"), format!("1: {}", ex[0]));
+    assert_eq!(presented(&i).0, json!(ex));
     let counts = fact(&i, "Change plan");
     assert!(counts.ends_with(", 2 deferred"), "{counts}");
 }
@@ -1470,7 +1486,8 @@ fn cp12_repeated_reaffirm_reason_still_needs_confirmation() {
         Some("A still fits.")
     );
     let batch = item_of(&r, &p2.r#ref).unwrap();
-    assert_eq!(fact(&batch, "Exceptions"), "1");
+    assert_eq!(fact(&batch, "Exceptions"), format!("1: {}", ex2[0].r#ref));
+    assert_eq!(presented(&batch).0, json!([ex2[0].r#ref]));
     let e = land_err(&mut r, &p2.r#ref);
     assert_eq!(e.code, E_EXCEPTION_OPEN, "{e}");
     assert_eq!(
@@ -1583,9 +1600,9 @@ fn cp12_refused_deferral_takes_a_later_acceptance() {
     assert_eq!(log_end(&r), before);
 }
 
-/// Fix round 1 (finding 3), p-T69HT: the deferral reason holds only while the deferral card has
-/// no valid acceptance. Once it is accepted, the approve reason is the one of the holds that
-/// remain: none, or the exceptions.
+/// D-P4ZQ7 (replacing fix round 1, finding 3): the approve reason follows which cards stand
+/// beside the batch, not their answers. Accepting the deferral card keeps the deferral reason and
+/// the approve card's hash, so an approval bound to the card shown before it is not moved.
 #[test]
 fn cp12_approve_reason_after_deferral_acceptance() {
     let (_d, mut r) = project();
@@ -1599,33 +1616,17 @@ fn cp12_approve_reason_after_deferral_acceptance() {
             .to_string()
     };
     let deferral = "its checks pass, and it lands after you answer each card beside it";
-    // no exception: nothing blocks it once the card is accepted
+    // no exception: the deferral card stands beside it, answered or not
     let p = deferred(&mut r, &s);
     assert_eq!(reason(&r, &p.r#ref), deferral);
     let shown = item_of(&r, &p.r#ref).unwrap();
     answer_local(&mut r, &defer_ref(&p.r#ref), "o1").unwrap();
-    assert_eq!(reason(&r, &p.r#ref), APPROVE_REASON);
-    // the acceptance moved the approve card: an approval bound to the card shown before it is
-    // E_PROPOSAL_MOVED, with the fresh card, and writes nothing
+    assert_eq!(reason(&r, &p.r#ref), deferral);
+    // the acceptance left the approve card as it was shown
     let fresh = item_of(&r, &p.r#ref).unwrap();
-    assert_ne!(fresh.card_hash, shown.card_hash);
-    let before = log_end(&r);
-    let e = r
-        .answer(
-            &approver(),
-            PERSON,
-            AnswerRequest {
-                r#ref: p.r#ref.clone(),
-                option: "approve".into(),
-                card_hash: Some(shown.card_hash.clone()),
-                ..AnswerRequest::default()
-            },
-        )
-        .unwrap_err();
-    assert_eq!(e.code, rdy_engine::E_PROPOSAL_MOVED, "{e}");
-    assert_eq!(e.corrected, Some(card_json(&fresh)));
-    assert_eq!(log_end(&r), before);
-    // with an exception: the exception reason once the card is accepted
+    assert_eq!(fresh.card_hash, shown.card_hash);
+    assert_eq!(fresh.card, shown.card);
+    // with an exception: still the deferral reason once the card is accepted
     r.decide(
         &writer(),
         "w",
@@ -1638,7 +1639,16 @@ fn cp12_approve_reason_after_deferral_acceptance() {
     .unwrap();
     let p2 = propose(&mut r, "w", &[]);
     assert_eq!(reason(&r, &p2.r#ref), deferral);
+    let before = item_of(&r, &p2.r#ref).unwrap();
     answer_local(&mut r, &defer_ref(&p2.r#ref), "o1").unwrap();
-    assert_eq!(reason(&r, &p2.r#ref), APPROVE_REASON_BESIDE);
-    assert_eq!(fact(&item_of(&r, &p2.r#ref).unwrap(), "Exceptions"), "1");
+    assert_eq!(reason(&r, &p2.r#ref), deferral);
+    let after = item_of(&r, &p2.r#ref).unwrap();
+    assert_eq!(after.card_hash, before.card_hash);
+    let ex = presented(&after).0;
+    assert_eq!(ex.as_array().map(Vec::len), Some(1), "{ex}");
+    assert_eq!(
+        fact(&after, "Exceptions"),
+        format!("1: {}", ex[0].as_str().unwrap())
+    );
+    assert_ne!(APPROVE_REASON_BESIDE, deferral);
 }

@@ -97,7 +97,7 @@
       "removed_bytes": 0
     },
     {
-      "bytes": 9741,
+      "bytes": 9687,
       "kind": 25,
       "name": "assessment",
       "removed_bytes": 0
@@ -116,7 +116,7 @@
     }
   ],
   "deduplicated_bytes": 0,
-  "log_bytes": 56833,
+  "log_bytes": 56779,
   "notes": [
     "hole punching is not supported for 2 removed spans; they keep their disk space, and their content stays removed"
   ],

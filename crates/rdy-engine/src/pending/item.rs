@@ -219,6 +219,49 @@ pub struct Item {
     /// field of each, in the facts' order. Empty for every other item; omitted from JSON then.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub check_verdicts: Vec<MatchingVerdict>,
+    /// D-P4ZQ7: the refs of every exception card of an approve item's batch, answered or not,
+    /// sorted and each once; `[]` for a batch with none. Presentation only: outside the card's
+    /// hash, which binds the refs through its Exceptions fact. None for every other item;
+    /// omitted from JSON then.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exceptions: Option<Vec<String>>,
+    /// D-P4ZQ7: whether canon is still where the version was proposed. Presentation only: outside
+    /// the card and its hash. None for every other item; omitted from JSON then.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_status: Option<BaseStatus>,
+    /// D-F7FGR: where the person's answer to this question waits to land. Presentation only:
+    /// outside the card and its hash; the question stays answerable. None for an unanswered
+    /// question and every other item; omitted from JSON then.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answered: Option<AnsweredPending>,
+}
+
+/// Whether canon moved since a version was proposed (D-P4ZQ7): `current` or `moved`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BaseStatus {
+    /// Canon's head is the one the version was proposed on.
+    Current,
+    /// Canon landed since the version was proposed.
+    Moved,
+}
+
+impl BaseStatus {
+    /// The word on the wire.
+    pub fn word(self) -> &'static str {
+        match self {
+            BaseStatus::Current => "current",
+            BaseStatus::Moved => "moved",
+        }
+    }
+}
+
+/// The open view that holds the person's answer to a question, and the decision it wrote
+/// (D-F7FGR): exactly these two fields.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AnsweredPending {
+    pub view: String,
+    pub decision: String,
 }
 
 /// The facts of one removal request a version carries, as its approval card shows and binds

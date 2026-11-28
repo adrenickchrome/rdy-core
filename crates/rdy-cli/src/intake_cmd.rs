@@ -65,13 +65,17 @@ pub(crate) fn pending(env: &Env, a: PendingArgs) -> Result<(Value, String), Erro
 }
 
 /// The queue as text: each card, one blank line between them; then a line for each issue of each
-/// version that is not ready; then what the queue left out, and `<n> snoozed`.
+/// version that is not ready; then what the queue left out, and `<n> snoozed`. Below a card,
+/// outside it, stands its presentation line, when it has one ([`presented_line`]).
 fn pending_text(v: &Value) -> String {
-    let cards: Vec<&str> = v["items"]
+    let cards: Vec<String> = v["items"]
         .as_array()
         .into_iter()
         .flatten()
-        .map(|i| text(&i["card"]))
+        .map(|i| match presented_line(i) {
+            Some(line) => format!("{}\n{line}", text(&i["card"])),
+            None => text(&i["card"]).to_string(),
+        })
         .collect();
     let mut lines: Vec<String> = vec![];
     for n in v["not_ready"].as_array().into_iter().flatten() {
@@ -97,6 +101,22 @@ fn pending_text(v: &Value) -> String {
     } else {
         format!("{}\n\n{tail}", cards.join("\n\n"))
     }
+}
+
+/// The line below item `i`'s card, outside the card and its hash: for an approve item, whether
+/// canon moved since its version was proposed (D-P4ZQ7, `base_status`); for a question the person
+/// answered, the view and decision the answer waits in (D-F7FGR, `answered`), in the approver
+/// page's words.
+fn presented_line(i: &Value) -> Option<String> {
+    if let Some(status) = i["base_status"].as_str() {
+        return Some(format!("canon is {status} since proposal"));
+    }
+    let a = i["answered"].as_object()?;
+    Some(format!(
+        "You answered this in view {}: {}. It lands with that view's next proposal. Another answer records a second decision.",
+        a.get("view").map(text).unwrap_or_default(),
+        a.get("decision").map(text).unwrap_or_default()
+    ))
 }
 
 fn bad(what: &str, fix: &str) -> ErrorReply {

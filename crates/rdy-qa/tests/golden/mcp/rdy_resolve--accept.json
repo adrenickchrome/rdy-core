@@ -1,22 +1,22 @@
 {
   "accepted": [
     {
-      "id": "tn-52b93a8cee2e",
-      "version": "d76f573bdb78379d64b902137c77db5b3d559f8b9440e2b502b88730708d4771",
-      "was": "tn-72bb378813b7"
+      "id": "tn-378b570cb1d2",
+      "version": "8bca209757e4e9909b5b7f1fae220a6fc652de54333d7a7e2b2616133ba4f6ec",
+      "was": "tn-81b728d2110f"
     }
   ],
   "now_blocking": [
     {
-      "tension": "tn-52b93a8cee2e",
+      "tension": "tn-378b570cb1d2",
       "view": "a"
     },
     {
-      "proposal": "P-b24417847d73@2",
-      "tension": "tn-52b93a8cee2e",
+      "proposal": "P-17128b5cfd78@2",
+      "tension": "tn-378b570cb1d2",
       "view": "b"
     }
   ],
-  "proposal": "P-b24417847d73@2",
+  "proposal": "P-17128b5cfd78@2",
   "severity": "blocking"
 }

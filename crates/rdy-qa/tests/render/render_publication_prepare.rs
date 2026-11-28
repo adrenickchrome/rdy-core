@@ -310,6 +310,9 @@ const SITE_DIGESTS: [(&str, &str, &str); 4] = [
 /// digest moves the proposal scope's five digests. The print model gained a run's `image` and a
 /// figure's `dark`, so each scope's model text (the first digest) moved too; the PDF, the HTML file
 /// and both Markdown trees of the other three scopes kept their bytes.
+/// Re-taken when the stored assessment's Base fact lost its current/moved word (D-P4ZQ7): the
+/// landings hash differently, so the version's hash in `proposal:<id>` moves the proposal scope's
+/// five digests. The other three scopes and every site digest kept their bytes.
 const PRINT_DIGESTS: [(&str, [&str; 5]); 4] = [
     (
         "canon",
@@ -344,11 +347,11 @@ const PRINT_DIGESTS: [(&str, [&str; 5]); 4] = [
     (
         "proposal",
         [
-            "5b82854324480f2a3d3d840aeea8d5a39fac7ba3376e0ed0d5cd611e39fac3a0",
-            "d9f0a218460cc0e2d5de5532e0191aefb5230c70775233e81c81b11b96209df2",
-            "636136e174f383d50fb45644f5ffc87d8dd9d75eaf8eb5e255b284712a56afc2",
-            "40cc9607bfa4eecf59ee4c1109c11c34a505aeb57cb7ee3347ccd26762efd5dc",
-            "3240e85850ea13a10715520e43ba5686e0f53a730fb9d63eebfb814271b9bb0f",
+            "b54e2131989e845e4bf08632da9eba3ab91375735ba3dda238caf5e44253f0d3",
+            "c3484cf5f2ba9ed332da2d3bf1f8bcd56523157290bf8765b35c820e1d58d96a",
+            "44314d220fef82f0b0b8a0d6b07367f5b612c68d808f6715b8a843abe4f2bc73",
+            "bb727757184836f0ed0ac13be46d5c0f5aa2ffce28e6e221c469c26261fda83e",
+            "e22b0a8abb108dcc998ec97c90b439bdf2a7bbccef57ce8c7144d9d35d7ae296",
         ],
     ),
 ];
