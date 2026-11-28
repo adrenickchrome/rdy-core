@@ -49,18 +49,29 @@ pub(crate) fn prepare(
     read: &ReadState,
     scope_text: &str,
     profile: &str,
-    _purpose: Purpose,
+    purpose: Purpose,
 ) -> Result<Prepared, RdyError> {
     // the explicit text stays here: `Scope::At` alone cannot tell a tag from a bare landing
-    let tag = if scope_text == "canon" || scope_text.starts_with("landing:") {
-        None
-    } else if let Some(name) = scope_text.strip_prefix("tag:") {
-        Some(name)
-    } else {
-        return Err(bad_scope());
+    let tag = scope_text.strip_prefix("tag:");
+    let (scope, resolved) = match purpose {
+        // a printed profile reads any scope the live site reads (D-CWC91): a view and a
+        // proposal version beside canon, a tag and a landing. The in-flight scope merges every
+        // open view and is refused with the export's own words, before anything is read.
+        Purpose::Print => {
+            let scope = read.resolve_read_scope(scope_text, None)?;
+            rdy_engine::refuse_inflight_export(&scope)?;
+            let resolved = publication::resolve_inspection(read, &scope, profile)?;
+            (scope, resolved)
+        }
+        Purpose::Site => {
+            if scope_text != "canon" && !scope_text.starts_with("landing:") && tag.is_none() {
+                return Err(bad_scope());
+            }
+            let scope = read.resolve_scope(scope_text)?;
+            let resolved = publication::resolve(read, &scope, profile)?;
+            (scope, resolved)
+        }
     };
-    let scope = read.resolve_scope(scope_text)?;
-    let resolved = publication::resolve(read, &scope, profile)?;
     resolved.require_output()?;
     let (tag_name, tag_redacted) = match tag {
         Some(name) => chosen_tag(read, name)?,

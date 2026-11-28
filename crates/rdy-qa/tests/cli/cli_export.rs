@@ -144,6 +144,22 @@ fn ec11_rdy_export_text_names_docs_format_and_bytes() {
             assert!(v["pages"].as_u64().unwrap() > 0, "{v}");
             want.push_str(&format!(", {} pages", v["pages"]));
         }
+        // a Markdown export names the supporting blocks it leaves out, before the warnings
+        if format == "md" {
+            let n = &v["supporting_omitted"];
+            assert!(n.is_object(), "{v}");
+            let (d, o) = (
+                n["decisions"].as_u64().unwrap(),
+                n["other"].as_u64().unwrap(),
+            );
+            if d + o > 0 {
+                want.push_str(&format!(
+                    "\nnot exported: {d} decisions, {o} other supporting blocks; rdy dump keeps them"
+                ));
+            }
+        } else {
+            assert!(v.get("supporting_omitted").is_none(), "{v}");
+        }
         for w in v["warnings"].as_array().unwrap() {
             want.push_str(&format!("\nwarning: {}", w.as_str().unwrap()));
         }

@@ -500,16 +500,18 @@ fn spv9_mcp_schema_and_error_rows_describe_the_same_contract() {
         props["against"]["description"],
         "A baseline to compare with: canon, tag:<name> or landing:<hash>. It must hold the same profile id and audience. Omit it for no comparison."
     );
-    // render and export keep their static scope rule
-    for tool in ["rdy_render", "rdy_export"] {
-        let scope = find(tool)["inputSchema"]["properties"]["scope"]["description"]
-            .as_str()
-            .unwrap();
-        assert!(
-            scope.contains("With a profile: canon, tag:<version> or landing:<id>."),
-            "{tool}: {scope}"
-        );
-    }
+    // render keeps its static scope rule; export reads the selected scope for a profile too
+    let scope = find("rdy_render")["inputSchema"]["properties"]["scope"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(
+        scope.contains("With a profile: canon, tag:<version> or landing:<id>."),
+        "rdy_render: {scope}"
+    );
+    assert_eq!(
+        find("rdy_export")["inputSchema"]["properties"]["scope"]["description"],
+        "canon (the default), a view, tag:<version>, landing:<id> or proposal:P-<id>@<n>. A profile uses the selected scope too."
+    );
 
     // the error rows: W_SITE_PROFILE follows W_SITE_LAN; the two publication rows stay last
     let codes: Vec<&str> = ERROR_ROWS.iter().map(|(c, _, _)| *c).collect();

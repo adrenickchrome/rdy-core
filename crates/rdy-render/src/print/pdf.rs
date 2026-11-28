@@ -73,6 +73,7 @@ pub fn write_pdf(p: &Print, out: &Path) -> Result<PrintSummary, RdyError> {
         pages: Some(r.pages),
         bytes: n,
         warnings: r.warnings,
+        supporting_omitted: None,
     })
 }
 

@@ -13,7 +13,7 @@ use rdy_graph::{EdgeKind, GoverningCache, GoverningStatuses, Graph};
 use rdy_model::{Block, BlockId, FieldValue, Hash, StateSnapshot, tree};
 use rdy_schema::as_built::PLANNED_FIELD;
 use rdy_schema::publication::{self as schema, Audience, PlannedSetting, SinceSetting};
-use rdy_schema::{Issue, Pack, Severity};
+use rdy_schema::{Issue, Pack, Severity, TypeClass};
 use rdy_store::kinds::BlobManifest;
 use serde::Serialize;
 use std::cell::Cell;
@@ -1196,7 +1196,7 @@ fn filter(
     }
     let mut hidden = BTreeSet::new();
     let mut shells = BTreeSet::new();
-    if profile.planned == PlannedSetting::Hide && !planned.is_empty() {
+    if profile.planned == PlannedSetting::Hide {
         // a hidden block that is no container takes everything under it
         for id in &planned {
             if m.get(id).is_some_and(|b| !is_container(b)) {
@@ -1208,7 +1208,69 @@ fn filter(
                 }
             }
         }
-        // the kept ancestors of every shown block hold a shown block
+        // the kept ancestors of every shown content block, and of every section whose own text
+        // shows, hold content (D-JXBMC); a supporting block is no content, a removal notice is
+        let mut content: BTreeSet<&BlockId> = BTreeSet::new();
+        for id in keep {
+            if hidden.contains(id) {
+                continue;
+            }
+            let Some(b) = m.get(id) else { continue };
+            let seed = if b.is_redacted() {
+                pack.class_of(&b.block_type) != TypeClass::Supporting
+            } else if b.block_type == SECTION {
+                !planned.contains(id) && !b.body.trim().is_empty()
+            } else {
+                !tree::is_tree_type(&b.block_type)
+                    && !planned.contains(id)
+                    && pack.class_of(&b.block_type) != TypeClass::Supporting
+            };
+            if !seed {
+                continue;
+            }
+            // a section's own text makes it hold content; any other seed holds only above it
+            let mut cur = if b.block_type == SECTION && !b.is_redacted() {
+                keep.get(id)
+            } else {
+                b.parent.as_ref().and_then(|p| keep.get(p))
+            };
+            while let Some(p) = cur {
+                if !content.insert(p) {
+                    break;
+                }
+                cur = m
+                    .get(p)
+                    .and_then(|b| b.parent.as_ref())
+                    .and_then(|p| keep.get(p));
+            }
+        }
+        // a section with children before the filter and no content after it is hidden with
+        // everything under it, whatever its own status; one that never had a child keeps its
+        // treatment (a planned one is hidden, as before)
+        let mut emptied: Vec<BlockId> = vec![];
+        for id in keep {
+            let Some(b) = m.get(id) else { continue };
+            if b.block_type != SECTION || b.is_redacted() || hidden.contains(id) {
+                continue;
+            }
+            if content.contains(id) {
+                continue;
+            }
+            let had_children = m.children(Some(id)).iter().any(|c| keep.contains(&c.id));
+            if planned.contains(id) || had_children {
+                emptied.push(id.clone());
+            }
+        }
+        for id in emptied {
+            let mut stack = vec![id];
+            while let Some(cur) = stack.pop() {
+                if keep.contains(&cur) && hidden.insert(cur.clone()) {
+                    stack.extend(m.children(Some(&cur)).iter().map(|c| c.id.clone()));
+                }
+            }
+        }
+        // the kept ancestors of every other shown block hold a shown block: a planned doc that
+        // holds one is a shell (a planned section does when it holds content)
         let mut holds: BTreeSet<&BlockId> = BTreeSet::new();
         for id in keep {
             if planned.contains(id) || hidden.contains(id) {
@@ -1227,7 +1289,8 @@ fn filter(
             if hidden.contains(id) {
                 continue;
             }
-            if holds.contains(id) {
+            let is_section = m.get(id).is_some_and(|b| b.block_type == SECTION);
+            if (is_section && content.contains(id)) || (!is_section && holds.contains(id)) {
                 shells.insert(id.clone());
             } else {
                 hidden.insert(id.clone());

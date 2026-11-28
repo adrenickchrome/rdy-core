@@ -112,7 +112,16 @@ fn rfr3_cli_single_has_exact_text_json_and_errors() {
     assert_eq!(
         keys,
         [
-            "assets", "bytes", "docs", "folders", "format", "layout", "out", "pages", "warnings"
+            "assets",
+            "bytes",
+            "docs",
+            "folders",
+            "format",
+            "layout",
+            "out",
+            "pages",
+            "supporting_omitted",
+            "warnings"
         ]
     );
     let file = std::fs::read(&a).unwrap();
@@ -120,6 +129,7 @@ fn rfr3_cli_single_has_exact_text_json_and_errors() {
         v,
         json!({"out": a, "format": "md", "layout": "single", "docs": 1, "folders": 0,
             "assets": 1, "pages": null, "bytes": file.len(),
+            "supporting_omitted": {"decisions": 0, "other": 0},
             "warnings": [warning(&ids, "$hid"), warning(&ids, "$fold")]})
     );
     // the file and its one image

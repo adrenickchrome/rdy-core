@@ -143,7 +143,8 @@ pub(crate) fn render(env: &Env, a: RenderArgs) -> Result<(Value, String), ErrorR
 /// docs, folders, format, path and bytes, then the pages of a PDF; then the warnings as `rdy
 /// render` prints them. The single Markdown file's line is `exported 1 doc as md to <path> (<n>
 /// bytes)`, and each warning already starts with `warning:` (D-6PR3Y rule 6), which is printed
-/// once.
+/// once. A Markdown export that leaves supporting blocks out adds one line after the success line
+/// and before the warnings.
 pub(crate) fn export(env: &Env, a: ExportArgs) -> Result<(Value, String), ErrorReply> {
     let ExportArgs {
         out,
@@ -166,6 +167,7 @@ pub(crate) fn export(env: &Env, a: ExportArgs) -> Result<(Value, String), ErrorR
             out.display(),
             num(&v["bytes"]),
         );
+        t.push_str(&omitted_line(&v));
         for w in v["warnings"].as_array().into_iter().flatten() {
             let w = text(w);
             if w.starts_with("warning: ") {
@@ -186,8 +188,25 @@ pub(crate) fn export(env: &Env, a: ExportArgs) -> Result<(Value, String), ErrorR
     if !v["pages"].is_null() {
         t.push_str(&format!(", {} pages", num(&v["pages"])));
     }
+    t.push_str(&omitted_line(&v));
     t.push_str(&warning_lines(&v["warnings"]));
     Ok((v, t))
+}
+
+/// The line a Markdown export adds when it leaves supporting blocks out (D-ZP4D2): after the
+/// success line and before the warnings, and nothing when the counts are zero or the reply has
+/// none. It is text for the person; no generated file holds it.
+fn omitted_line(v: &Value) -> String {
+    let n = &v["supporting_omitted"];
+    let (decisions, other) = (n["decisions"].as_u64(), n["other"].as_u64());
+    match (decisions, other) {
+        (Some(d), Some(o)) if d.saturating_add(o) > 0 => {
+            format!(
+                "\nnot exported: {d} decisions, {o} other supporting blocks; rdy dump keeps them"
+            )
+        }
+        _ => String::new(),
+    }
 }
 
 pub(crate) fn import(env: &Env, a: ImportArgs) -> Result<(Value, String), ErrorReply> {
