@@ -277,6 +277,12 @@ fn move_project_away(project: &Path, away: &Path) {
 #[test]
 fn df3_a_restored_project_replaces_its_old_daemon() {
     let base = short_tempdir();
+    if cfg!(windows) {
+        // Windows keeps a deleted file pending while the live daemon holds it, so the copy back
+        // waits for the old daemon to end (see `restore_after_join`).
+        restore_after_join(base.path());
+        return;
+    }
     let project = long_project(base.path());
     let _stop = StopOnDrop(&project);
     ok(&human_command(&project, &[], &["--json", "status"])
@@ -305,6 +311,68 @@ fn df3_a_restored_project_replaces_its_old_daemon() {
     ok(&human_command(&project, &[], &["serve", "--stop"])
         .output()
         .unwrap());
+}
+
+/// The Windows order of a restore: the old daemon runs in the foreground, the project is copied
+/// away with its stale endpoint record and removed, the old daemon is joined on its project-gone
+/// exit, and only then is the project copied back to its own path. The release CLI starts and
+/// queries its own daemon there. No wait polls: the join is the signal that the old handles closed.
+fn restore_after_join(base: &Path) {
+    let project = long_project(base);
+    ok(
+        &human_command(&project, &[], &["--no-daemon", "new", "folder", "/kept"])
+            .output()
+            .unwrap(),
+    );
+    let run = rdy_daemon::start(rdy_daemon::ServeOptions {
+        project: project.clone(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        detach: false,
+        idle_timeout: None,
+        human_actor: None,
+        site_lan_override: None,
+    })
+    .unwrap();
+    let endpoint = RunDir::of_project(&project);
+    assert!(endpoint_live(&endpoint), "the old daemon answers");
+    let away = base.join("away");
+    assert!(copy_project(&project, &away), "the copy away failed");
+    assert!(
+        away.join(".rdy/run/daemon.sock").exists(),
+        "the copy carries the stale endpoint record"
+    );
+    std::fs::remove_dir_all(&project).unwrap();
+    assert!(run.handle().check_project(), "the project is gone");
+    assert_eq!(run.wait().unwrap(), rdy_daemon::ExitReason::ProjectGone);
+    assert!(
+        !endpoint_live(&endpoint),
+        "the old endpoint answers after the join"
+    );
+    assert!(copy_project(&away, &project), "the copy back failed");
+    std::fs::remove_dir_all(&away).unwrap();
+    let _stop = StopOnDrop(&project);
+    ok(&human_command(&project, &[], &["--json", "status"])
+        .output()
+        .unwrap());
+    assert!(
+        endpoint_live(&RunDir::of_project(&project)),
+        "the restored project has no live endpoint"
+    );
+    assert!(
+        work_lists(&project, "/kept", false),
+        "the restored data is not read"
+    );
+    ok(&human_command(&project, &[], &["serve", "--stop"])
+        .output()
+        .unwrap());
+}
+
+/// The Windows restore order (join the removed fixture's daemon before the copy back) holds on
+/// every platform: no polling wait stands between the remove and the restore.
+#[test]
+fn r613_windows_restore_waits_for_project_gone() {
+    let base = short_tempdir();
+    restore_after_join(base.path());
 }
 
 /// A person deletes a project while its real daemon lives. The delete succeeds, whatever the daemon
