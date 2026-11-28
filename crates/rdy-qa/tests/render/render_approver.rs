@@ -87,6 +87,9 @@ fn item(kind: ItemKind, r#ref: &str, title: &str) -> Item {
         removal_reports: BTreeMap::new(),
         plan_binding: None,
         check_verdicts: vec![],
+        exceptions: None,
+        base_status: None,
+        answered: None,
     };
     seal(&mut i);
     i

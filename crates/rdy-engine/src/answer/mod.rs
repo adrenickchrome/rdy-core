@@ -342,6 +342,10 @@ impl Rdy {
     /// answered or landed, wherever the ref stands in the list. The refusal never depends on the
     /// card: `corrected` holds the queue's card of that proposal only when one renders within
     /// [`CARD_MAX_TOKENS`].
+    ///
+    /// D-F7FGR: then every ref is resolved against one read of the queue, and each whose card has
+    /// no recommended option is named in one `E_BAD_INPUT` refusal, before anything is answered
+    /// ([`Rdy::recommended_answerer`]). The answers after it keep their order and refusals.
     pub fn answer_all_recommended(
         &mut self,
         s: &Session,
@@ -373,10 +377,13 @@ impl Rdy {
 
     /// The checks `answer_all_recommended` makes before it answers anything: one card hash for
     /// each ref (or none), the relay table, the removal pre-scan (D-CC90E: a list that holds a
-    /// removal is `E_REDACTION_HUMAN` as a whole) and the deferral pre-scan (D-AAQ9Z: a deferral
-    /// card has no recommended option, so a list that names one is `E_BAD_INPUT` as a whole), and
-    /// the same pre-scan for an approve card under an open check verdict (D-91DEW). Returns the
-    /// answerer of every item.
+    /// removal is `E_REDACTION_HUMAN` as a whole), the bounds of the list (O8:
+    /// [`ALL_RECOMMENDED_MAX_REFS`] refs and [`ALL_RECOMMENDED_MAX_BYTES`] bytes of refs) and the
+    /// pre-scan of recommendations (D-F7FGR, [`unrecommended_refs`]): a list that names a card
+    /// with no recommended option (a question that recommends none, a deferral, re-affirmation or
+    /// adopt card, D-AAQ9Z, D-CQMA4; an approve card under an open check verdict or a
+    /// Recommendation cause, D-91DEW, D-3N83P) is `E_BAD_INPUT` as a whole, and names each such
+    /// ref. Returns the answerer of every item.
     pub(crate) fn recommended_answerer(
         &self,
         s: &Session,
@@ -405,31 +412,22 @@ impl Rdy {
                 None => e,
             });
         }
-        // D-AAQ9Z, D-CQMA4: a deferral card and a re-affirmation card have no recommended
-        // option, so a list that names one is refused as a whole, before anything is answered
-        if let Some(r) = refs.iter().find(|r| {
-            (r.starts_with("defer:")
-                || r.starts_with(REAFFIRM_REF_PREFIX)
-                || r.starts_with(ADOPT_REF_PREFIX))
-                && is_item_ref(r)
-        }) {
-            return Err(RdyError::new(
+        // O8: the list's bounds, before the pre-scan reads the queue for it
+        recommended_bounds(refs)?;
+        // D-F7FGR: every ref whose card has no recommended option, named at once
+        match unrecommended_refs(&st, person, refs, card_hashes)?.as_slice() {
+            [] => Ok(by),
+            [r] => Err(RdyError::new(
                 E_BAD_INPUT,
                 format!("{r} has no recommended option"),
                 "answer it on its own",
-            ));
-        }
-        // D-91DEW, D-3N83P: an approve card that shows a concern or fail verdict no person
-        // accepted, or a Recommendation cause, has no recommended option either, so a list that
-        // names it is refused as a whole too
-        if let Some(r) = open_hold_ref(&st, refs)? {
-            return Err(RdyError::new(
+            )),
+            many => Err(RdyError::new(
                 E_BAD_INPUT,
-                format!("{r} has no recommended option"),
-                "answer it on its own",
-            ));
+                format!("{} have no recommended option", many.join(", ")),
+                "answer each item on its own",
+            )),
         }
-        Ok(by)
     }
 
     /// One item of a list of recommended answers, up to its write: an approval is prepared,
@@ -533,39 +531,116 @@ fn removal_ref<'a>(st: &ReadState, refs: &'a [String]) -> Result<Option<&'a str>
     Ok(None)
 }
 
-/// The first of `refs` that names the latest version of a proposal whose approve card shows a
-/// concern or fail check verdict that no person accepted (D-91DEW,
-/// [`crate::check::verdicts::open_hold`]), or a `Recommendation` cause (D-3N83P). It reads only; a ref that does not resolve, or names
-/// a version that is not the latest, is left to its own answer, in its turn.
-fn open_hold_ref<'a>(st: &ReadState, refs: &'a [String]) -> Result<Option<&'a str>, RdyError> {
-    use crate::check::verdicts::{matching_verdicts, open_hold};
+/// The most refs one list of recommended answers takes (O8).
+pub const ALL_RECOMMENDED_MAX_REFS: usize = 1000;
+/// The most bytes the refs of one list of recommended answers hold in all, as UTF-8 (O8).
+pub const ALL_RECOMMENDED_MAX_BYTES: usize = 1_048_576;
+
+/// O8: `refs` holds at most [`ALL_RECOMMENDED_MAX_REFS`] refs and
+/// [`ALL_RECOMMENDED_MAX_BYTES`] bytes in all, or `E_BAD_INPUT`. It allocates nothing.
+fn recommended_bounds(refs: &[String]) -> Result<(), RdyError> {
+    const FIX: &str = "send fewer refs";
+    if refs.len() > ALL_RECOMMENDED_MAX_REFS {
+        return Err(RdyError::new(
+            E_BAD_INPUT,
+            format!("all_recommended takes at most {ALL_RECOMMENDED_MAX_REFS} refs"),
+            FIX,
+        ));
+    }
+    let mut bytes: usize = 0;
     for r in refs {
-        if !(r.contains('@') && is_proposal_ref(r)) {
+        bytes = bytes
+            .checked_add(r.len())
+            .filter(|b| *b <= ALL_RECOMMENDED_MAX_BYTES)
+            .ok_or_else(|| {
+                RdyError::new(
+                    E_BAD_INPUT,
+                    format!("all_recommended refs exceed {ALL_RECOMMENDED_MAX_BYTES} bytes"),
+                    FIX,
+                )
+            })?;
+    }
+    Ok(())
+}
+
+/// D-F7FGR: each of `refs` whose card has no recommended option, once, in the order the list
+/// first names it. The cards are read once, from `person`'s complete eligible queue before the
+/// cap, as an answer binds them ([`locate`]): a deferral ref also binds its card outside the
+/// queue. A ref names the card with the hash shown (`card_hashes`, one a ref), else its first
+/// card, the one the queue shows now: a card with no recommended option is refused before its
+/// hash is read. A ref outside the grammar, or one the queue does not hold, is left to its own
+/// answer, in its turn, with its own refusal; the one exception is the latest open version of a
+/// proposal whose approve card would show an open check verdict or a Recommendation cause
+/// ([`open_hold`]), which has no recommended option whether or not it is ready. It reads only.
+/// The caller bounds `refs` first ([`recommended_bounds`]).
+fn unrecommended_refs<'a>(
+    st: &ReadState,
+    person: &str,
+    refs: &'a [String],
+    card_hashes: &[String],
+) -> Result<Vec<&'a str>, RdyError> {
+    let q = st.eligible(&PendingQuery {
+        person: person.to_string(),
+        session_ref: None,
+        max_tokens: CARD_MAX_TOKENS,
+    })?;
+    let mut seen: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    let mut out = vec![];
+    for (n, r) in refs.iter().enumerate() {
+        if !is_item_ref(r) || !seen.insert(r.as_str()) {
             continue;
         }
-        let Ok(pref) = resolve_in(st, r) else {
-            continue;
+        let mut cards = q.items_of(r)?;
+        if cards.is_empty()
+            && let Some(card) = deferral_card(st, r)?
+        {
+            cards.push(card);
+        }
+        let shown = card_hashes
+            .get(n)
+            .and_then(|h| h.parse::<Hash>().ok())
+            .map(|h| h.to_string());
+        let card = shown
+            .and_then(|h| cards.iter().find(|c| c.card_hash == h))
+            .or(cards.first());
+        let none = match card {
+            Some(c) => c.options.iter().all(|o| o.recommended.is_none()),
+            None => open_hold(st, r)?,
         };
-        if latest_version(st, &pref.stable)? != pref.version {
-            continue;
-        }
-        let p = st.reader().proposal(&pref.version)?;
-        if landed_as(st, &p)?.is_some() {
-            continue;
-        }
-        let verdicts = matching_verdicts(st, &pref, &p)?;
-        if open_hold(st, &pref, &verdicts)? {
-            return Ok(Some(r));
-        }
-        // D-3N83P: an approve card with a Recommendation cause recommends no option either
-        if matches!(
-            crate::pending::queue::recommendation_fact(st, &pref, &p),
-            Ok(Some(_))
-        ) {
-            return Ok(Some(r));
+        if none {
+            out.push(r.as_str());
         }
     }
-    Ok(None)
+    Ok(out)
+}
+
+/// Whether `r` names the latest version of a proposal whose approve card shows a concern or fail
+/// check verdict that no person accepted (D-91DEW, [`crate::check::verdicts::open_hold`]), or a
+/// `Recommendation` cause (D-3N83P): its card recommends no option. A ref that does not resolve,
+/// or names a version that is not the latest or that landed, is no such ref. It reads only.
+fn open_hold(st: &ReadState, r: &str) -> Result<bool, RdyError> {
+    use crate::check::verdicts::{matching_verdicts, open_hold};
+    if !(r.contains('@') && is_proposal_ref(r)) {
+        return Ok(false);
+    }
+    let Ok(pref) = resolve_in(st, r) else {
+        return Ok(false);
+    };
+    if latest_version(st, &pref.stable)? != pref.version {
+        return Ok(false);
+    }
+    let p = st.reader().proposal(&pref.version)?;
+    if landed_as(st, &p)?.is_some() {
+        return Ok(false);
+    }
+    let verdicts = matching_verdicts(st, &pref, &p)?;
+    if open_hold(st, &pref, &verdicts)? {
+        return Ok(true);
+    }
+    Ok(matches!(
+        crate::pending::queue::recommendation_fact(st, &pref, &p),
+        Ok(Some(_))
+    ))
 }
 
 /// The queue's card of the proposal `r` names (its own version, else the version that stands
@@ -1035,6 +1110,9 @@ mod tests {
                 removal_reports: BTreeMap::new(),
                 plan_binding: None,
                 check_verdicts: vec![],
+                exceptions: None,
+                base_status: None,
+                answered: None,
             },
             option: card_option(option),
             card_hash: None,

@@ -152,11 +152,14 @@ fn rg13_the_approve_card_facts_are_the_stored_facts() {
     let a = stored(&w.r, &p);
     let before = approve_item(&w.r, &p.r#ref);
     assert_eq!(lines(&before), a.card.facts);
-    assert!(fact(&before, "Base").ends_with(", current"), "{before:#?}");
-    // canon moves on: the Base fact is live (I-d) and says `moved`; every other fact is as stored
+    // D-P4ZQ7: whether canon moved is base_status, outside the card
+    let status = |i: &Item| serde_json::to_value(i).unwrap()["base_status"].clone();
+    assert_eq!(status(&before), json!("current"), "{before:#?}");
+    // canon moves on: base_status says `moved`; the Base fact and every other fact are as stored
     land_elsewhere(&mut w);
     let after = approve_item(&w.r, &p.r#ref);
-    assert!(fact(&after, "Base").ends_with(", moved"), "{after:#?}");
+    assert_eq!(status(&after), json!("moved"), "{after:#?}");
+    assert_eq!(fact(&after, "Base"), fact(&before, "Base"));
     let others = |i: &Item| -> Vec<String> {
         i.facts
             .iter()
@@ -366,9 +369,9 @@ fn rg13_the_card_hash_binds_the_shown_card() {
     // the card's hash is the one the person was shown while nothing moves
     assert_eq!(approve_item(&w.r, &p.r#ref).card_hash, shown.card_hash);
     land_elsewhere(&mut w);
-    // the Base fact moved, so the card and its hash moved; the shown hash is refused
+    // D-P4ZQ7: an unrelated landing moves neither the card nor its hash, so the shown hash lands
     let now = approve_item(&w.r, &p.r#ref);
-    assert_ne!(now.card_hash, shown.card_hash);
+    assert_eq!(now.card_hash, shown.card_hash);
     let head = w.r.read().canon_head();
     let answer = |w: &mut World, hash: &str| {
         w.r.answer(
@@ -390,15 +393,7 @@ fn rg13_the_card_hash_binds_the_shown_card() {
             },
         )
     };
-    let err = answer(&mut w, &shown.card_hash).unwrap_err();
-    assert_eq!(err.code, rdy_engine::E_PROPOSAL_MOVED, "{err:?}");
-    assert_eq!(
-        w.r.read().canon_head(),
-        head,
-        "the refused approval landed nothing"
-    );
-    // the newly shown hash lands
-    let done = answer(&mut w, &now.card_hash).unwrap();
+    let done = answer(&mut w, &shown.card_hash).unwrap();
     assert_eq!(done.act, "approve");
     assert_ne!(w.r.read().canon_head(), head, "the approval landed");
     // ck7 (D-JQD5X, O13): a verdict that arrives after the card was shown moves its hash too;

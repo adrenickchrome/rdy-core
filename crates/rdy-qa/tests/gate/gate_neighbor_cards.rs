@@ -635,7 +635,11 @@ fn nb11_approve_facts_are_stored_and_old_cards_do_not_recompute() {
         others(&shown),
         "a later landing leaves the stored facts as they were"
     );
-    assert!(fact(&after, "Base").ends_with(", moved"));
+    // D-P4ZQ7: whether canon moved is base_status, outside the card
+    assert_eq!(
+        serde_json::to_value(&after).unwrap()["base_status"],
+        json!("moved")
+    );
     assert!(
         !fact(&after, "Related decisions").contains(&late.to_string()),
         "{}",
