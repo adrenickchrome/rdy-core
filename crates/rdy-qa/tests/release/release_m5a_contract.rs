@@ -557,23 +557,27 @@ const KEPT_TREES: [(&str, usize, &str); 12] = [
         4,
         "08bcfabaebf6426a75eb0492e370bf1fc708d533e22762f2030a3e63d2c607ee",
     ),
-    // each page's cursor only: the span maps' manifest entries, the plan answer deltas
-    // (0.59.0) and the neighbor plan records (0.61.0) moved the log end; every entry is unchanged
+    // each page's cursor and ids only: the span maps' manifest entries, the plan answer deltas
+    // (0.59.0), the neighbor plan records (0.61.0) and the shorter stored assessment (0.61.0)
+    // moved the log end and the ids; every entry is unchanged
     (
         "tests/golden/inbox",
         2,
-        "25697585b38a024167f3f6ab2c0e80adcb910512a64cb3861ef63d82d3767226",
+        "205673e8adf61c66187de03d1f379a1012131a13ae9525ffbb2fdd4e8d68ee31",
     ),
-    // less the four goldens that span maps (0.59.0) moved, [`LATER_OWNED`]
+    // less the four goldens that span maps (0.59.0) moved, [`LATER_OWNED`]; the shorter stored
+    // assessment (0.61.0) moved the P-ids, hashes and ids of the rdy_answer, rdy_review_next and
+    // rdy_review_submit goldens, and the Base fact lost its ", current"
     (
         "tests/golden/mcp",
         28,
-        "98c0ac186c72928d7d43fc052044cdadaa75b97e1933c5e4fec6d70690db6bf9",
+        "8d8fa8bba263cb328175048eb0ec3931d686fefbcb53f8f065723955109162a5",
     ),
+    // the shorter stored assessment (0.61.0) moved the ids and hashes of propose--module-warning
     (
         "tests/golden/mcp-wasm",
         2,
-        "44237f58088959c6fec6a4dff9e47cd28962fc64709fb1ce89eab29289399f1d",
+        "833019c5f3d3c7cc3c3c3221e86509288f7440c079b9c2c3d1a532ed99ace9ed",
     ),
     (
         "tests/golden/review",
