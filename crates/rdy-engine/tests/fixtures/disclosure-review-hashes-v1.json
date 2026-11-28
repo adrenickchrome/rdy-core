@@ -2581,7 +2581,7 @@
       "case": "S3-pubsite",
       "docs": [
         {
-          "digest": "aa7e65ca809efd77f0e927c344b2baf222dbc6f22df02d180323090763573adf",
+          "digest": "eec42e913c0e40095e5d80169e53b4c9bb5d47a689bd507f31856fc0371acdf5",
           "id": "d-PRP01",
           "path": "plan",
           "redacted": false
@@ -2594,11 +2594,6 @@
         }
       ],
       "entries": [
-        {
-          "id": "D-1N001",
-          "redaction": null,
-          "version": "e7cb91db60f84bd24fcbd70c0acbcfb05c3b485fc303d28d8544ac66328110d6"
-        },
         {
           "id": "d-PRP01",
           "redaction": null,
@@ -2635,11 +2630,6 @@
           "version": "5ede5f5033bf514599f4f2bebd9027b5077fccb95fcffcff6914cd6a0f93055a"
         },
         {
-          "id": "s-SEC03",
-          "redaction": null,
-          "version": "e2718e83e89f4e648620ef55bf7a9a781a72d05e0f65f76c44b1a7d158cd9d93"
-        },
-        {
           "id": "s-SEC04",
           "redaction": null,
           "version": "85e9a81c69756c0dc6d4e5cac37977e9b63467a931df2832d334053a8e9472c2"
@@ -2664,12 +2654,11 @@
         "6d3865dce0451f1358fb0acaa79ebb26b72ecd20a7da46983524d2e5f9077d49"
       ],
       "removed_outside_docs": [],
-      "selection_hash": "f347bba9727bc2e932903e7973e6275f685ccd55c645df2146ab5f178acc082b",
-      "selection_identity": "a271fd5c97e91ef69f3bb7996512e2a23e5a1d29e5abb3fa01ed07781e95959f",
+      "selection_hash": "ea3d85ccf3c01651ca04703294a46769bfee4de745e01c751085a8a8492f0837",
+      "selection_identity": "0986691795f8a6c4e272d202f70a41014a3ec7a26bb19f4a84fdadcdd4eabfc2",
       "shells": [
         "d-PRP01",
         "s-SEC01",
-        "s-SEC03",
         "s-SEC04",
         "s-STB01"
       ],
@@ -2921,7 +2910,7 @@
       "case": "S3-showall",
       "docs": [
         {
-          "digest": "aa7e65ca809efd77f0e927c344b2baf222dbc6f22df02d180323090763573adf",
+          "digest": "eec42e913c0e40095e5d80169e53b4c9bb5d47a689bd507f31856fc0371acdf5",
           "id": "d-PRP01",
           "path": "plan",
           "redacted": false
@@ -2934,11 +2923,6 @@
         }
       ],
       "entries": [
-        {
-          "id": "D-1N001",
-          "redaction": null,
-          "version": "e7cb91db60f84bd24fcbd70c0acbcfb05c3b485fc303d28d8544ac66328110d6"
-        },
         {
           "id": "d-PRP01",
           "redaction": null,
@@ -2975,11 +2959,6 @@
           "version": "5ede5f5033bf514599f4f2bebd9027b5077fccb95fcffcff6914cd6a0f93055a"
         },
         {
-          "id": "s-SEC03",
-          "redaction": null,
-          "version": "e2718e83e89f4e648620ef55bf7a9a781a72d05e0f65f76c44b1a7d158cd9d93"
-        },
-        {
           "id": "s-SEC04",
           "redaction": null,
           "version": "85e9a81c69756c0dc6d4e5cac37977e9b63467a931df2832d334053a8e9472c2"
@@ -3004,12 +2983,11 @@
         "6d3865dce0451f1358fb0acaa79ebb26b72ecd20a7da46983524d2e5f9077d49"
       ],
       "removed_outside_docs": [],
-      "selection_hash": "371e0f5ce5c69124e0f73e90c006e0db9aefd286c9ac75f0f154e0efcda4be7e",
-      "selection_identity": "a271fd5c97e91ef69f3bb7996512e2a23e5a1d29e5abb3fa01ed07781e95959f",
+      "selection_hash": "cadbdce5d848cc4cf34b1e91d6879c1df066cf4138a633b254f2ea02ea1edb0d",
+      "selection_identity": "0986691795f8a6c4e272d202f70a41014a3ec7a26bb19f4a84fdadcdd4eabfc2",
       "shells": [
         "d-PRP01",
         "s-SEC01",
-        "s-SEC03",
         "s-SEC04",
         "s-STB01"
       ],
@@ -3042,7 +3020,7 @@
       "case": "S3-quiet",
       "docs": [
         {
-          "digest": "aa7e65ca809efd77f0e927c344b2baf222dbc6f22df02d180323090763573adf",
+          "digest": "eec42e913c0e40095e5d80169e53b4c9bb5d47a689bd507f31856fc0371acdf5",
           "id": "d-PRP01",
           "path": "plan",
           "redacted": false
@@ -3055,11 +3033,6 @@
         }
       ],
       "entries": [
-        {
-          "id": "D-1N001",
-          "redaction": null,
-          "version": "e7cb91db60f84bd24fcbd70c0acbcfb05c3b485fc303d28d8544ac66328110d6"
-        },
         {
           "id": "d-PRP01",
           "redaction": null,
@@ -3096,11 +3069,6 @@
           "version": "5ede5f5033bf514599f4f2bebd9027b5077fccb95fcffcff6914cd6a0f93055a"
         },
         {
-          "id": "s-SEC03",
-          "redaction": null,
-          "version": "e2718e83e89f4e648620ef55bf7a9a781a72d05e0f65f76c44b1a7d158cd9d93"
-        },
-        {
           "id": "s-SEC04",
           "redaction": null,
           "version": "85e9a81c69756c0dc6d4e5cac37977e9b63467a931df2832d334053a8e9472c2"
@@ -3125,12 +3093,11 @@
         "6d3865dce0451f1358fb0acaa79ebb26b72ecd20a7da46983524d2e5f9077d49"
       ],
       "removed_outside_docs": [],
-      "selection_hash": "a1e5310b9c9c32c1b6b808ec5dd3bd15676819b71bba0481c80cf8e27603fa4d",
-      "selection_identity": "a271fd5c97e91ef69f3bb7996512e2a23e5a1d29e5abb3fa01ed07781e95959f",
+      "selection_hash": "e47551521c8fdb3959ca149c5a5c2f5041b961fc4982ecc9b681b5c5a4612af0",
+      "selection_identity": "0986691795f8a6c4e272d202f70a41014a3ec7a26bb19f4a84fdadcdd4eabfc2",
       "shells": [
         "d-PRP01",
         "s-SEC01",
-        "s-SEC03",
         "s-SEC04",
         "s-STB01"
       ],
@@ -3163,7 +3130,7 @@
       "case": "S3-orghide",
       "docs": [
         {
-          "digest": "aa7e65ca809efd77f0e927c344b2baf222dbc6f22df02d180323090763573adf",
+          "digest": "eec42e913c0e40095e5d80169e53b4c9bb5d47a689bd507f31856fc0371acdf5",
           "id": "d-PRP01",
           "path": "plan",
           "redacted": false
@@ -3176,11 +3143,6 @@
         }
       ],
       "entries": [
-        {
-          "id": "D-1N001",
-          "redaction": null,
-          "version": "e7cb91db60f84bd24fcbd70c0acbcfb05c3b485fc303d28d8544ac66328110d6"
-        },
         {
           "id": "d-PRP01",
           "redaction": null,
@@ -3217,11 +3179,6 @@
           "version": "5ede5f5033bf514599f4f2bebd9027b5077fccb95fcffcff6914cd6a0f93055a"
         },
         {
-          "id": "s-SEC03",
-          "redaction": null,
-          "version": "e2718e83e89f4e648620ef55bf7a9a781a72d05e0f65f76c44b1a7d158cd9d93"
-        },
-        {
           "id": "s-SEC04",
           "redaction": null,
           "version": "85e9a81c69756c0dc6d4e5cac37977e9b63467a931df2832d334053a8e9472c2"
@@ -3246,12 +3203,11 @@
         "6d3865dce0451f1358fb0acaa79ebb26b72ecd20a7da46983524d2e5f9077d49"
       ],
       "removed_outside_docs": [],
-      "selection_hash": "7c8c4ba757c94d83f9a4fef50cd85e967053647686b7cefad165f43c776bdf88",
-      "selection_identity": "a271fd5c97e91ef69f3bb7996512e2a23e5a1d29e5abb3fa01ed07781e95959f",
+      "selection_hash": "bf70fcb13fb9464ada9349dd17089886f6ec4881b78fe4f14cb91e02b44b54a3",
+      "selection_identity": "0986691795f8a6c4e272d202f70a41014a3ec7a26bb19f4a84fdadcdd4eabfc2",
       "shells": [
         "d-PRP01",
         "s-SEC01",
-        "s-SEC03",
         "s-SEC04",
         "s-STB01"
       ],

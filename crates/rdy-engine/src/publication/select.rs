@@ -1270,15 +1270,25 @@ fn filter(
         }
         // the kept ancestors of every other shown block hold a shown block: a planned doc or
         // section that holds one is a shell, and one that holds none is hidden
+        // a planned section counts only content (D-JXBMC, O13): a supporting block alone is none
         let mut holds: BTreeSet<&BlockId> = BTreeSet::new();
+        let mut holds_content: BTreeSet<&BlockId> = BTreeSet::new();
         for id in keep {
             if planned.contains(id) || hidden.contains(id) {
                 continue;
             }
-            let mut cur = m.get(id).and_then(|b| b.parent.as_ref());
+            let Some(b) = m.get(id) else { continue };
+            let is_content = if b.block_type == SECTION && !b.is_redacted() {
+                content.contains(id)
+            } else {
+                pack.class_of(&b.block_type) != TypeClass::Supporting
+            };
+            let mut cur = b.parent.as_ref();
             while let Some(p) = cur {
                 let Some(p) = keep.get(p) else { break };
-                if !holds.insert(p) {
+                let new_all = holds.insert(p);
+                let new_content = is_content && holds_content.insert(p);
+                if !new_all && !new_content {
                     break;
                 }
                 cur = m.get(p).and_then(|b| b.parent.as_ref());
@@ -1288,10 +1298,22 @@ fn filter(
             if hidden.contains(id) {
                 continue;
             }
-            if holds.contains(id) {
+            let is_section = m.get(id).is_some_and(|b| b.block_type == SECTION);
+            let held = if is_section {
+                holds_content.contains(id)
+            } else {
+                holds.contains(id)
+            };
+            if held {
                 shells.insert(id.clone());
             } else {
-                hidden.insert(id.clone());
+                // hidden with what it held: a supporting block under it goes too
+                let mut stack = vec![id.clone()];
+                while let Some(cur) = stack.pop() {
+                    if keep.contains(&cur) && hidden.insert(cur.clone()) {
+                        stack.extend(m.children(Some(&cur)).iter().map(|c| c.id.clone()));
+                    }
+                }
             }
         }
     }

@@ -176,7 +176,7 @@ fn fixture() -> Materialized {
         section("s-RD001", "d-PAGE1", "h"),
         stub("p-RD001", "prose", "s-RD001"),
         planned(prose("p-GA005", "s-RD001", "a")),
-        // a planned section that holds a decision only keeps its shell rule
+        // a planned section that holds a supporting block only is hidden (O13)
         planned(section("s-PD001", "d-PAGE1", "i")),
         decision("D-0AA03", "s-PD001", "a"),
         // a planned doc that holds a decision only keeps its doc rule
@@ -192,19 +192,18 @@ fn r616_hide_prunes_only_sections_emptied_by_filter() {
     assert_eq!(
         ids(&res),
         set(&[
-            "d-PAGE1", "d-PN001", "D-0AA02", "D-0AA03", "p-RD001", "n-SW001", "p-SW002", "s-EM001",
-            "s-HD001", "s-NE001", "s-PD001", "s-RD001", "s-SH001", "s-TX001"
+            "d-PAGE1", "d-PN001", "D-0AA02", "p-RD001", "n-SW001", "p-SW002", "s-EM001", "s-HD001",
+            "s-NE001", "s-RD001", "s-SH001", "s-TX001"
         ])
     );
-    // a planned section or doc that holds a shown block is a shell, a decision alone included
-    assert_eq!(
-        res.shells,
-        BTreeSet::from([bid("s-SH001"), bid("s-PD001"), bid("d-PN001")])
-    );
+    // a planned section that holds a shown block is a shell; a planned doc keeps its shell
+    // beside a decision alone
+    assert_eq!(res.shells, BTreeSet::from([bid("s-SH001"), bid("d-PN001")]));
     // every newly hidden section is hidden, with what it held, and never a shell
     let hidden: BTreeSet<String> = res.hidden_planned.ids().map(ToString::to_string).collect();
     for id in [
-        "s-QA001", "s-QA002", "s-SP001", "D-0AA01", "s-BK001", "p-GA001", "p-GA004",
+        "s-QA001", "s-QA002", "s-SP001", "D-0AA01", "s-BK001", "p-GA001", "p-GA004", "s-PD001",
+        "D-0AA03",
     ] {
         assert!(hidden.contains(id), "{id} is hidden");
         assert!(!res.shells.contains(&bid(id)), "{id} is no shell");

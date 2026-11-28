@@ -751,8 +751,8 @@ fn ab4_containers_and_surviving_children_follow_o2() {
     assert_eq!(
         ids(&public),
         set(&[
-            "D-1N001", "d-PRP01", "d-SHW01", "mm-MEM02", "n-SHP01", "n-SHP02", "n-SHP03",
-            "s-SEC01", "s-SEC03", "s-SEC04", "s-STB01"
+            "d-PRP01", "d-SHW01", "mm-MEM02", "n-SHP01", "n-SHP02", "n-SHP03", "s-SEC01",
+            "s-SEC04", "s-STB01"
         ])
     );
     assert_eq!(
@@ -760,7 +760,6 @@ fn ab4_containers_and_surviving_children_follow_o2() {
         BTreeSet::from([
             bid("d-PRP01"),
             bid("s-SEC01"),
-            bid("s-SEC03"),
             bid("s-SEC04"),
             bid("s-STB01")
         ])
@@ -779,7 +778,6 @@ fn ab4_containers_and_surviving_children_follow_o2() {
     for (id, fields) in [
         ("d-PRP01", vec!["name", "title"]),
         ("s-SEC01", vec!["title"]),
-        ("s-SEC03", vec!["title"]),
         ("s-SEC04", vec!["title"]),
     ] {
         let b = public.m.get(&bid(id)).unwrap();
