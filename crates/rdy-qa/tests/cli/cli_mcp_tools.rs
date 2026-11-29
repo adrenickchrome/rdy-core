@@ -157,7 +157,6 @@ fn r6203_flag_config_and_setup_precedence() {
     assert!(!outside.path().join(".rdy").exists());
 }
 
-#[cfg(unix)]
 #[test]
 fn r6203_setup_never_follows_a_link() {
     let w = World::new();
