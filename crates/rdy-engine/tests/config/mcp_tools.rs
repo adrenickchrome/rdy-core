@@ -61,12 +61,12 @@ fn r6203_startup_input_is_bounded() {
     let e = ToolSet::parse(&"a".repeat(1025)).unwrap_err();
     assert_eq!(e.message, "MCP tool set exceeds 1024 bytes");
     assert_eq!(e.fix, fix);
-    let e = ToolSet::parse(&vec!["rdy:write"; 13].join(",")).unwrap_err();
+    let e = ToolSet::parse(&["rdy:write"; 13].join(",")).unwrap_err();
     assert_eq!(e.message, "MCP tool set exceeds 12 ruleset ids");
     // an echoed value is bounded
     let e = ToolSet::parse(&"é".repeat(500)).unwrap_err();
     assert!(e.message.len() < 400, "{}", e.message.len());
-    assert!(ToolSet::parse(&vec!["rdy:write"; 12].join(",")).is_ok());
+    assert!(ToolSet::parse(&["rdy:write"; 12].join(",")).is_ok());
 }
 
 fn project_with(

@@ -319,7 +319,7 @@ fn r6203_startup_input_is_bounded() {
     let (dir, home) = world();
     // an invalid flag refuses before a server starts
     let too_long = "a".repeat(1025);
-    let thirteen = vec!["rdy:write"; 13].join(",");
+    let thirteen = ["rdy:write"; 13].join(",");
     for (flag, message) in [
         ("nope", "unknown MCP tool set nope"),
         (too_long.as_str(), "MCP tool set exceeds 1024 bytes"),
