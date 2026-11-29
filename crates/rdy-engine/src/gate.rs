@@ -124,6 +124,10 @@ pub struct ProposalInfo {
     /// The authority policy's verdict the assessment stores (D-ZWP7Q, O13); null for a version
     /// that is not ready.
     pub policy: Option<crate::readiness::ProposalPolicy>,
+    /// Stage 1 (D-DAXES): the card's `Instruction coverage` fact as the version's assessment
+    /// stores it, the one rdy_pending shows; omitted for a version that is not ready.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instruction_coverage: Option<crate::pending::Fact>,
 }
 
 /// The pack rule rows a propose left out past the cut (D-JQD5X), by kind.
@@ -3453,6 +3457,10 @@ impl Rdy {
             Some(w) => Some(self.store.bind_assessment_wire(&mut prepared, w)?),
             None => None,
         };
+        // the reply shows the fact the record stores, read back from it
+        let instruction_coverage = wire
+            .as_ref()
+            .and_then(crate::readiness::assessment::coverage_fact);
         let assessed = crate::readiness::Assessed {
             readiness,
             assessment: wire.map(|w| w.local()),
@@ -3542,6 +3550,7 @@ impl Rdy {
                 .as_ref()
                 .and_then(|a| a.policy.as_ref())
                 .map(crate::readiness::ProposalPolicy::from),
+            instruction_coverage,
         })
     }
 

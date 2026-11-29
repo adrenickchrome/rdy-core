@@ -15,7 +15,7 @@ use crate::tools::{McpState, W_KUNGFU, add_reminder, error_json};
 use rdy_engine::RdyError;
 use rdy_engine::answer::relay::{RelayInput, relayed};
 use rdy_engine::instruction_coverage::{
-    Addressed, CallCoverage, Due, InstructionAct, after_call, tool_acts,
+    Addressed, CallCoverage, Due, InstructionAct, Resolved, after_call, tool_acts,
 };
 use rdy_engine::instructions::{Caller, Layer, PersonHost, REMINDER, REMINDER_KEY, Valued};
 use rdy_engine::kungfu::{self as table, Owner};
@@ -470,9 +470,15 @@ impl Coverage {
 
     /// After the action: what its result addressed, the covering rulesets the caller never
     /// held, their counts, and the warnings the reply owes. A refused action addresses nothing.
-    pub(crate) fn after(&self, st: &McpState, call: CallCoverage, out: &Result<Value, RdyError>) {
+    pub(crate) fn after(
+        &self,
+        st: &McpState,
+        call: CallCoverage,
+        out: &Result<Value, RdyError>,
+        resolved: Resolved,
+    ) {
         let addressed = match out {
-            Ok(v) => Addressed::of(v, self.tool == "rdy_propose"),
+            Ok(v) => Addressed::of(v, self.tool == "rdy_propose", resolved),
             Err(_) => Addressed::Nothing,
         };
         let due = after_call(&*st.engine, call, &addressed, st.kungfu_counts.as_ref());

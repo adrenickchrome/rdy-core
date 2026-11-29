@@ -216,14 +216,17 @@ fn delta(was: &str, now: &str) -> BTreeMap<String, (String, Value)> {
 ///   `Instruction coverage` fact, and the proposal version binds that record, so the seeded
 ///   scenario's proposal, landing and tension ids moved: the agent inbox lines, the logged
 ///   tensions and the two tension keys that replace the predecessor's. The two replaced keys are
-///   the only removals, and [`RELEASE_REPLACED`] names each with the key that replaces it.
+///   the only removals, and [`RELEASE_REPLACED`] names each with the key that replaces it. The
+///   propose reply, of the CLI and of rdy_propose, carries that fact as its assessment stores it
+///   (`instruction_coverage`).
 ///
 /// A later task of the release that moves a contract surface adds its own leaves here, with the
 /// capture that writes them.
-const RELEASE_DELTA: [&str; 26] = [
+const RELEASE_DELTA: [&str; 28] = [
     "added /cli/tree/subcommands/name=mcp/args/id=describe",
     "added /cli/tree/subcommands/name=mcp/args/id=tools",
     "added /cli/tree/subcommands/name=setup/args/id=mcp_tools",
+    "added /cli/runtime/probes/propose/stdout/instruction_coverage",
     "added /config/keys/key=mcp.tools",
     "added /config/listing/configured/json/key=mcp.tools",
     "added /config/listing/configured/json_show_origin/key=mcp.tools",
@@ -236,6 +239,7 @@ const RELEASE_DELTA: [&str; 26] = [
     "added /errors_warnings/templates/RELOAD_FIX",
     "added /errors_warnings/templates/SECRET_FIX",
     "added /errors_warnings/templates/SECRET_MESSAGE",
+    "added /mcp/result_fields/rdy_propose/ok/instruction_coverage",
     "added /mcp/tools/rdy_schema/input_schema/properties/tool",
     "changed /cli/tree/subcommands/name=mcp/groups/id=McpArgs/args",
     "changed /cli/tree/subcommands/name=setup/groups/id=SetupArgs/args",

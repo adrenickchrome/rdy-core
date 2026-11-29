@@ -3,7 +3,7 @@
 use super::*;
 use rdy_engine::consequence::write_and_report;
 use rdy_engine::instruction_coverage::{
-    Addressed, CallCoverage, InstructionAct, after_call, tool_acts,
+    Addressed, CallCoverage, InstructionAct, after_call, resolving, tool_acts,
 };
 use rdy_engine::{EditBase, RdyError, ReflectsArg, one_justification_error};
 use serde::Deserialize;
@@ -21,13 +21,12 @@ pub(super) fn covered(
     proposal: bool,
     f: impl FnOnce() -> Result<Value, RdyError>,
 ) -> Result<Value, RdyError> {
-    let begun = CallCoverage::begin(cx.engine, cx.session, acts);
-    let out = f();
-    let Some(call) = begun else {
-        return out;
+    let Some(call) = CallCoverage::begin(cx.engine, cx.session, acts) else {
+        return f();
     };
+    let (out, resolved) = resolving(f);
     let addressed = match &out {
-        Ok(v) => Addressed::of(v, proposal),
+        Ok(v) => Addressed::of(v, proposal, resolved),
         Err(_) => Addressed::Nothing,
     };
     let recorder =

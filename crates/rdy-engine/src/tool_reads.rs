@@ -414,6 +414,8 @@ fn entries_in(
         root = m
             .get(&section)
             .expect("section_by_slug returns a block of m");
+        // stage-1 coverage (D-DAXES): a `<doc>#<slug>` read addresses its section too
+        crate::instruction_coverage::note_resolved(&scope, &section);
     }
     if !["compact", "markdown", "yaml"].contains(&format) {
         return Err(RdyError::new(

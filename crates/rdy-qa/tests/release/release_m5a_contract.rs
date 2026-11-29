@@ -588,11 +588,12 @@ const KEPT_TREES: [(&str, usize, &str); 12] = [
         "36c826084efec3f90f599c9be60d5930bf4f1867e3d7169fb69772bbbf559b51",
     ),
     // the shorter stored assessment (0.61.0) moved the ids and hashes of propose--module-warning,
-    // and the frozen coverage fact (0.62.0) moved them again
+    // and the frozen coverage fact (0.62.0) moved them again; its propose reply also carries
+    // that fact (`instruction_coverage`)
     (
         "tests/golden/mcp-wasm",
         2,
-        "0fe5f316a36a573f6ab1ab9f19b64686ae4eeed8dad954ca9eb7bcaab124745b",
+        "4dfecb85b9c2fb5658fdfbdd45d66a826dfd206fe273696a9bb6ebc8670c1e0d",
     ),
     // the decision side's canon@ hash and the case_hash only: Task 5 (0.61.0) moved the canon
     // state of the two cases, and the frozen coverage fact (0.62.0) moved it again

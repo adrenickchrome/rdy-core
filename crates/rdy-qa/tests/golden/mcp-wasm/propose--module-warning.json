@@ -18,6 +18,10 @@
     ]
   },
   "id": "d6494ea1c941bd872dcf16cba1e048e354a543fd1b25ca427604e2db053904d5",
+  "instruction_coverage": {
+    "name": "Instruction coverage",
+    "value": "Instruction coverage could not be read."
+  },
   "issues": [],
   "plan": {
     "by_kind": {

@@ -409,11 +409,17 @@ impl RdyServer {
                 // taken before the tool formats, so a bounded reply can reserve its size; an
                 // `rdy_session` binds only as it ends, and takes it below
                 crate::claims::take_build_warning(st);
-                let out = p.and_then(|p| f(st, p));
-                if let (Some(c), Some(b)) = (&coverage, begun) {
-                    c.after(st, b, &out);
+                match (&coverage, begun) {
+                    (Some(c), Some(b)) => {
+                        // what the action resolves is what it addresses, whatever it replies
+                        let (out, resolved) = rdy_engine::instruction_coverage::resolving(|| {
+                            p.and_then(|p| f(st, p))
+                        });
+                        c.after(st, b, &out, resolved);
+                        out
+                    }
+                    _ => p.and_then(|p| f(st, p)),
                 }
-                out
             });
             crate::claims::take_build_warning(st);
             crate::claims::deliver_build_warning(st, out)

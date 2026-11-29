@@ -1520,6 +1520,10 @@
               ]
             },
             "id": "string",
+            "instruction_coverage": {
+              "name": "string",
+              "value": "string"
+            },
             "issues": [],
             "plan": {
               "by_kind": {
@@ -23937,6 +23941,10 @@
             ]
           },
           "id": "string",
+          "instruction_coverage": {
+            "name": "string",
+            "value": "string"
+          },
           "issues": [],
           "plan": {
             "by_kind": {

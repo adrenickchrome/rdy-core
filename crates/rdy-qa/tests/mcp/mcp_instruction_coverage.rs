@@ -477,10 +477,24 @@ async fn r6206_each_supported_selector_covers_its_action() {
         let (_, v) = call(tool, args).await;
         assert_eq!(warned(&v), fx.ps(&[name]), "{tool}: {v}");
     }
-    // the same answer with no quote relays nothing; a read has no act at all
+    // the same answer with no quote relays nothing
     let (_, v) = call("rdy_answer", json!({"ref": "q-NONE0", "option": "o1"})).await;
     assert!(warned(&v).is_empty(), "{v}");
+    // a read has no act: the block it resolves gives its type and area
     let (err, v) = call("rdy_read", json!({"id": s.pay_section})).await;
+    assert!(!err, "{v}");
+    assert_eq!(warned(&v), fx.ps(&["payments", "sections"]), "{v}");
+    let (err, v) = call("rdy_read", json!({"id": s.notes_claim})).await;
+    assert!(!err, "{v}");
+    assert_eq!(warned(&v), fx.ps(&["claims"]), "{v}");
+    // other calls that address a block and write no change: the blocks they resolve
+    for tool in ["rdy_context", "rdy_impact"] {
+        let (err, v) = call(tool, json!({"id": s.pay_claim})).await;
+        assert!(!err, "{tool}: {v}");
+        assert_eq!(warned(&v), fx.ps(&["claims", "payments"]), "{tool}: {v}");
+    }
+    // a call that addresses no block has no type or area
+    let (err, v) = call("rdy_overview", json!({})).await;
     assert!(!err, "{v}");
     assert!(warned(&v).is_empty(), "{v}");
     // no reply named an `all` ruleset: it covers nothing (O12)
@@ -956,6 +970,12 @@ async fn r6206_card_surfaces_share_the_same_fact() {
     ]));
     assert_eq!(value, want);
     assert!(item.card.contains(&value), "{}", item.card);
+    // MCP: the rdy_propose reply carries the fact its assessment stored
+    assert_eq!(
+        p["instruction_coverage"],
+        json!({"name": FACT, "value": value}),
+        "{p}"
+    );
 
     // MCP: the queue of rdy_pending
     let (err, q) = c.call("rdy_pending", json!({}), me.clone()).await;
@@ -988,8 +1008,24 @@ async fn r6206_card_surfaces_share_the_same_fact() {
     drop(e);
     drop(engine);
 
-    // the CLI, once the in-process engine let the store go
+    // the CLI, once the in-process engine let the store go; first a change for a CLI propose
     let start = Instant::now();
+    let mut r = loop {
+        match Rdy::open(fx.pd.path()) {
+            Ok(r) => break r,
+            Err(e) if e.code == "E_LOCKED" && start.elapsed() < DEADLINE => {
+                tokio::task::yield_now().await;
+            }
+            Err(e) => panic!("the store never came free: {e:?}"),
+        }
+    };
+    write(
+        &mut r,
+        "cli",
+        json!([{"op": "update", "id": fx.seed.notes_claim, "body": "Notes stay short and plain."}]),
+    )
+    .unwrap();
+    r.close().unwrap();
     let q = loop {
         let (ok, q) = fx.w.json(fx.pd.path(), &["pending"]);
         if ok {
@@ -999,4 +1035,29 @@ async fn r6206_card_surfaces_share_the_same_fact() {
         tokio::task::yield_now().await;
     };
     assert_eq!(json_fact(&q, &pref), (value, item.card_hash));
+
+    // the CLI's propose: its reply carries the fact the CLI's queue shows for that version
+    let (ok, p) = fx.w.json(
+        fx.pd.path(),
+        &[
+            "propose",
+            "--title",
+            "Plain notes",
+            "--view",
+            "cli",
+            "--summary",
+            "Plain notes.",
+        ],
+    );
+    assert!(ok, "{p}");
+    let cli_ref = p["ref"].as_str().unwrap().to_string();
+    let (ok, q) = fx.w.json(fx.pd.path(), &["pending"]);
+    assert!(ok, "{q}");
+    let (cli_value, _) = json_fact(&q, &cli_ref);
+    assert!(cli_value.starts_with(NOT_HELD), "{cli_value}");
+    assert_eq!(
+        p["instruction_coverage"],
+        json!({"name": FACT, "value": cli_value}),
+        "{p}"
+    );
 }
