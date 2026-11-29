@@ -15,7 +15,7 @@ use rdy_mcp::server::{RdyServer, serve};
 use rdy_model::Role;
 use rdy_qa::edit_loop::spec_doc;
 use rdy_qa::fixtures::{project, write};
-use rdy_qa::mcp::supply_kungfu;
+use rdy_qa::mcp::{INSTRUCTIONS_TOOL, KungfuCache};
 use rdy_qa::tensions::{put, upd};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -65,6 +65,8 @@ struct Fixture {
     hub: Arc<NotifyHub>,
     mcp: Arc<HttpMcp>,
     next: AtomicU64,
+    /// The kungfu values real instructions calls delivered, per claim.
+    kungfu: KungfuCache,
 }
 
 impl Fixture {
@@ -95,6 +97,7 @@ impl Fixture {
             hub,
             mcp,
             next: AtomicU64::new(0),
+            kungfu: KungfuCache::default(),
         }
     }
 
@@ -103,11 +106,26 @@ impl Fixture {
         post(&self.mcp, &self.next, method, params).await
     }
 
-    /// `(isError, body)` of `tool`, with the fixture kungfu value supplied.
+    /// `(isError, body)` of `tool`, with the claim's kungfu value supplied: a real full
+    /// instructions call under the claim loads it first when it is not known.
     async fn call(&self, tool: &str, args: Value, meta: Value) -> (bool, Value) {
-        let mut args = args;
-        supply_kungfu(tool, &mut args);
-        self.call_raw(tool, args, meta).await
+        let args = self.valued(tool, args, &meta).await;
+        let out = self.call_raw(tool, args.clone(), meta.clone()).await;
+        if tool == INSTRUCTIONS_TOOL {
+            self.kungfu.learn_call(&meta, &args, &out.1);
+        }
+        out
+    }
+
+    /// `args` of `tool` with the claim's kungfu value, loaded by a real full instructions call
+    /// under `meta` when it is not known.
+    async fn valued(&self, tool: &str, mut args: Value, meta: &Value) -> Value {
+        if let Some(load) = self.kungfu.load_for(tool, &args, meta) {
+            let (_, v) = self.call_raw(INSTRUCTIONS_TOOL, load, meta.clone()).await;
+            self.kungfu.learn(meta, &v);
+        }
+        self.kungfu.supply(tool, &mut args, meta);
+        args
     }
 
     /// `(isError, body)` of `tool` with exactly `args`.
@@ -392,8 +410,7 @@ async fn mht3_meta_parse_order_matches_stdio() {
         assert!(http.0, "{args}: {}", http.1);
         assert_eq!(http, local, "{args}");
     }
-    let mut args = json!({});
-    supply_kungfu("rdy_tags", &mut args);
+    let args = f.valued("rdy_tags", json!({}), &a).await;
     let http = f.call_raw("rdy_tags", args.clone(), a.clone()).await;
     let local = stdio.call_raw("rdy_tags", args, a).await;
     assert!(!http.0, "{}", http.1);
@@ -483,14 +500,15 @@ async fn mht3_same_claim_keeps_pages_warnings_and_reminders() {
         f.call("rdy_session", work("agent:p", "p1"), a.clone())
             .await,
     );
-    // a read cut into pages continues on a later request of the same claim
+    // a read cut into pages continues on a later request of the same claim; these calls send
+    // no value, so no instructions call pays the reminder before the test reads it
     let first = Fixture::ok(
-        f.call("rdy_read", json!({"id": doc, "max_tokens": 300}), a.clone())
+        f.call_raw("rdy_read", json!({"id": doc, "max_tokens": 300}), a.clone())
             .await,
     );
     let next = first["next"].as_str().expect("a cut read").to_string();
     let second = Fixture::ok(
-        f.call(
+        f.call_raw(
             "rdy_read",
             json!({"page": next, "max_tokens": 300}),
             a.clone(),
@@ -501,13 +519,13 @@ async fn mht3_same_claim_keeps_pages_warnings_and_reminders() {
     assert_ne!(first["text"], second["text"]);
     // the instructions reminder is due until this claim reads its instructions
     let reminder = rdy_engine::instructions::REMINDER_KEY;
-    let ov = Fixture::ok(f.call("rdy_overview", json!({}), a.clone()).await);
+    let ov = Fixture::ok(f.call_raw("rdy_overview", json!({}), a.clone()).await);
     assert!(ov.get(reminder).is_some(), "{ov}");
     Fixture::ok(
         f.call("rdy_instructions", json!({"load": ["rdy:read"]}), a.clone())
             .await,
     );
-    let ov = Fixture::ok(f.call("rdy_overview", json!({}), a.clone()).await);
+    let ov = Fixture::ok(f.call_raw("rdy_overview", json!({}), a.clone()).await);
     assert!(ov.get(reminder).is_none(), "{ov}");
     // a missing kungfu value warns once for this claim
     let warned = |v: &Value| {
@@ -521,7 +539,7 @@ async fn mht3_same_claim_keeps_pages_warnings_and_reminders() {
     assert!(!warned(&t), "the warning went out once for this claim: {t}");
     // another claim has its own marks: its reminder is still due
     let b = claim("agent:q", "q1");
-    let ov = Fixture::ok(f.call("rdy_overview", json!({}), b).await);
+    let ov = Fixture::ok(f.call_raw("rdy_overview", json!({}), b).await);
     assert!(ov.get(reminder).is_some(), "{ov}");
 }
 

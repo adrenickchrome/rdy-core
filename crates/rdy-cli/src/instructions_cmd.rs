@@ -139,7 +139,8 @@ pub(crate) fn run(
 }
 
 /// The reply outside every project, with no meta project to serve: the person layer through
-/// this process's reader, asked as this process's actor and run.
+/// this process's reader, asked as this process's actor and run. Its value lines use this
+/// process's own secret, as a projectless server's do; the CLI takes no value and counts none.
 fn outside(env: &Env, load: Option<Vec<String>>, full: bool) -> Result<Value, ErrorReply> {
     let (actor, run) = session_env()?;
     let actor = match actor {
@@ -149,8 +150,10 @@ fn outside(env: &Env, load: Option<Vec<String>>, full: bool) -> Result<Value, Er
     let caller = Caller { actor, run };
     let load = LoadRequest::parse(&load.unwrap_or_default())?.with_full(full);
     let host = person_reader(env.no_daemon);
-    let reply = instructions::deliver(None, &load, &caller, Some(&host))?;
-    let bytes = reply.to_json()?;
+    // no project holds a secret here: the process's own, as the projectless server's (D-FPHWP)
+    let values = rdy_engine::kungfu_session::SessionValues::ephemeral()?;
+    let delivered = instructions::deliver_valued(None, &load, &caller, Some(&host), &values)?;
+    let bytes = delivered.reply.to_json()?;
     serde_json::from_slice(&bytes).map_err(|e| {
         ErrorReply::new(
             rdy_engine::E_INTERNAL,

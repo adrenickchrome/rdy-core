@@ -11,7 +11,8 @@
 //!
 //! The file is `{schema: 1, rows: [...]}`. A row is exactly `day`, `actor`, `run`, `ruleset`,
 //! `not_loaded`, `lost` and `wrong`: a UTC day, the session's actor and run (null when the
-//! session has no run), the owning ruleset's name and three saturating `u64` counters. A row
+//! session has no run), the ruleset (a built-in owner's bare name, or a stored ruleset's qualified
+//! load handle, [`is_ruleset_key`]) and three saturating `u64` counters. A row
 //! holds no value, tool argument, document id or text. The fixed bounds are the `MAX_*` and
 //! `RETAIN_DAYS` constants below; hitting one loses telemetry, never a call.
 
@@ -53,6 +54,36 @@ pub const FILE_NAME: &str = "kungfu-counts.json";
 /// The lock file's name, in `.rdy/run`. It is never replaced or deleted.
 pub const LOCK_NAME: &str = "kungfu-counts.lock";
 const RUN_DIR: &str = "run";
+/// The most bytes of a row's ruleset: the longest load handle.
+pub const MAX_RULESET_BYTES: usize = 256;
+/// The most observations one person count request carries.
+pub const MAX_OBSERVATIONS: usize = 1024;
+
+/// A row's ruleset: a built-in owner's bare name, as every earlier file holds it, or a stored
+/// ruleset's qualified load handle (`project:<doc>`, `person:<doc>`, `cited:<alias>:<doc>`, ...)
+/// of at most [`MAX_RULESET_BYTES`] printable ASCII bytes, never a built-in `rdy:` handle.
+pub fn is_ruleset_key(s: &str) -> bool {
+    if is_name(s) {
+        return true;
+    }
+    s.len() <= MAX_RULESET_BYTES
+        && s.contains(':')
+        && !s.starts_with("rdy:")
+        && !s.starts_with(':')
+        && !s.ends_with(':')
+        && s.bytes()
+            .all(|b| b.is_ascii_graphic() && b != b'"' && b != b'\\')
+}
+
+/// One miss a host counts in another project for the claimed caller: the ruleset as a reply
+/// names it, and its case. A person count request carries at most [`MAX_OBSERVATIONS`]; it holds
+/// no value, secret or instruction text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Observation {
+    pub ruleset: String,
+    pub case: Case,
+}
 
 // ---------------------------------------------------------------------------------------------
 // Days
@@ -154,7 +185,8 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
 // ---------------------------------------------------------------------------------------------
 
 /// What went wrong with a call, in the three closed cases.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Case {
     /// The caller never loaded the owning ruleset.
     NotLoaded,
@@ -380,7 +412,10 @@ pub fn parse_file(bytes: &[u8], today: Day) -> Option<Rows> {
     let mut seen: BTreeSet<(String, String, Option<String>, String)> = BTreeSet::new();
     for r in file.rows {
         let day = Day::parse(&r.day)?;
-        if !(is_actor(&r.actor) && r.run.as_deref().is_none_or(is_run) && is_name(&r.ruleset)) {
+        if !(is_actor(&r.actor)
+            && r.run.as_deref().is_none_or(is_run)
+            && is_ruleset_key(&r.ruleset))
+        {
             return None;
         }
         // a repeated key is damage even when its day has expired
@@ -637,12 +672,12 @@ impl Recorder {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
-    /// Counts one miss for the session (`actor`, `run`) against the owning `ruleset`. An identity
-    /// outside the actor, run and name grammars is not counted. Nothing here touches the disk or
+    /// Counts one miss for the session (`actor`, `run`) against `ruleset`. An identity outside the
+    /// actor and run grammars, or a ruleset outside [`is_ruleset_key`], is not counted. Nothing here touches the disk or
     /// waits on a lock held across disk work. Returns whether the miss was counted: a miss is
     /// lost when its identity is invalid or [`MAX_PENDING_ROWS`] distinct rows are waiting.
     pub fn record(&self, actor: &str, run: Option<&str>, ruleset: &str, case: Case) -> bool {
-        if !(is_actor(actor) && run.is_none_or(is_run) && is_name(ruleset)) {
+        if !(is_actor(actor) && run.is_none_or(is_run) && is_ruleset_key(ruleset)) {
             return false;
         }
         let core = &self.0.core;

@@ -17,7 +17,7 @@ use rdy_model::foreign::{
 };
 use rdy_model::{Block, BlockId, FieldValue, Hash, RepoId};
 use rdy_qa::fixtures::{land, write, writer};
-use rdy_qa::mcp::{McpClient, Reply, supply_kungfu};
+use rdy_qa::mcp::{McpClient, Reply};
 use rdy_store::codec;
 use rdy_store::format::baseline_features;
 use rdy_store::kinds;
@@ -315,7 +315,7 @@ fn rpl30_kungfu_row_is_required_and_warns() {
     assert_eq!(row.ruleset, Some("rdy:read"));
     assert_eq!(row.response, rdy_engine::kungfu::Response::Warn);
     let owner = rdy_engine::kungfu::owner("read").unwrap();
-    assert!(owner.value.starts_with("kf-"));
+    assert!(owner.tools.contains(&"rdy_links"), "{owner:?}");
     // the other hub names have no row
     for gone in ["rdy_link_export", "rdy_take_delivery", "rdy_revoke_link"] {
         assert!(rdy_engine::kungfu::policy(gone).is_none(), "{gone}");
@@ -356,9 +356,11 @@ fn rpl30_kungfu_row_is_required_and_warns() {
     assert!(miss(&v).is_empty(), "{v}");
     let r = c.call("rdy_instructions", json!({"load": ["rdy:read"]}));
     assert!(r.is_ok(), "{r:?}");
-    let mut args = json!({});
-    supply_kungfu("rdy_links", &mut args);
-    let v = body(c.call("rdy_links", args));
+    // the value the load delivered for this actor and run
+    let value = c
+        .kungfu_value("rdy_links")
+        .expect("the load delivered rdy:read's value");
+    let v = body(c.call("rdy_links", json!({"kungfu": value})));
     assert!(miss(&v).is_empty(), "{v}");
 }
 

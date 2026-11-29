@@ -6,7 +6,7 @@ use rdy_engine::kungfu_counts as kc;
 use rdy_mcp::tools::ERROR_ROWS;
 use rdy_qa::edit_loop::spec_doc;
 use rdy_qa::instructions::World;
-use rdy_qa::mcp::{DEADLINE, McpClient, Reply, fixture_value, supply_kungfu};
+use rdy_qa::mcp::{DEADLINE, McpClient, Reply, derived_value};
 use serde_json::{Value, json};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -18,9 +18,11 @@ fn body(r: Reply) -> Value {
     }
 }
 
-/// `args` with this source's value for `tool`.
-fn right(tool: &str, mut args: Value) -> Value {
-    supply_kungfu(tool, &mut args);
+/// `args` with the value of `tool` for `actor` in run `run` of the project at `dir`. These tests
+/// count `not loaded` misses, which a delivery would turn into `lost` ones, so the value is
+/// derived from the project's secret as the server derives it.
+fn right(dir: &Path, (actor, run): (&str, &str), tool: &str, mut args: Value) -> Value {
+    args["kungfu"] = json!(derived_value(dir, actor, Some(run), tool));
     args
 }
 
@@ -51,7 +53,10 @@ fn kfu5_overview_uses_cached_counts_at_every_scope() {
     }
     let mut c = raw_client(&w, pd.path(), "agent:o", "o1");
     // the landing the spec doc made: the historical scope
-    let log = body(c.call("rdy_log", right("rdy_log", json!({"limit": 1}))));
+    let log = body(c.call(
+        "rdy_log",
+        right(pd.path(), ("agent:o", "o1"), "rdy_log", json!({"limit": 1})),
+    ));
     let landing = log[0]["landing"]
         .as_str()
         .unwrap_or_else(|| panic!("a landing in {log}"))
@@ -62,7 +67,12 @@ fn kfu5_overview_uses_cached_counts_at_every_scope() {
     for scope in &scopes {
         let o = body(c.call(
             "rdy_overview",
-            right("rdy_overview", json!({"scope": scope})),
+            right(
+                pd.path(),
+                ("agent:o", "o1"),
+                "rdy_overview",
+                json!({"scope": scope}),
+            ),
         ));
         assert!(o.get("kungfu").is_none(), "{scope}: {o}");
     }
@@ -86,7 +96,12 @@ fn kfu5_overview_uses_cached_counts_at_every_scope() {
     for scope in &scopes {
         let o = body(c.call(
             "rdy_overview",
-            right("rdy_overview", json!({"scope": scope})),
+            right(
+                pd.path(),
+                ("agent:o", "o1"),
+                "rdy_overview",
+                json!({"scope": scope}),
+            ),
         ));
         assert_eq!(o["kungfu"], line(2, 1).as_str(), "{scope}: {o}");
         assert!(o.get("kungfu_counts").is_none(), "{scope}: {o}");
@@ -95,7 +110,12 @@ fn kfu5_overview_uses_cached_counts_at_every_scope() {
     // bounded replies: a small budget cuts the tree, not the string, and the string adds one line
     let small = body(c.call(
         "rdy_overview",
-        right("rdy_overview", json!({"max_tokens": 400})),
+        right(
+            pd.path(),
+            ("agent:o", "o1"),
+            "rdy_overview",
+            json!({"max_tokens": 400}),
+        ),
     ));
     assert_eq!(small["kungfu"], line(2, 1).as_str(), "{small}");
     assert!(small["kungfu"].as_str().unwrap().len() < 512);
@@ -126,7 +146,10 @@ fn kfu5_errors_reference_names_code_without_parameter() {
     let w = World::new();
     let pd = w.project();
     let mut c = raw_client(&w, pd.path(), "agent:s", "s1");
-    let schema = body(c.call("rdy_schema", right("rdy_schema", json!({}))));
+    let schema = body(c.call(
+        "rdy_schema",
+        right(pd.path(), ("agent:s", "s1"), "rdy_schema", json!({})),
+    ));
     assert_eq!(
         schema["errors"]["W_KUNGFU"],
         json!({"when": row.1, "fix": row.2}),
@@ -136,8 +159,8 @@ fn kfu5_errors_reference_names_code_without_parameter() {
     let text = schema.to_string().replace("W_KUNGFU", "");
     assert!(!text.to_lowercase().contains("kungfu"), "{text}");
     assert!(!text.contains("kf-"), "no value in the reference");
-    let value = fixture_value("rdy_tags").unwrap();
-    assert!(!schema.to_string().contains(value));
+    let value = derived_value(pd.path(), "agent:s", Some("s1"), "rdy_tags");
+    assert!(!schema.to_string().contains(&value));
 
     // no tool's input schema gains the key
     for tool in c.tools() {

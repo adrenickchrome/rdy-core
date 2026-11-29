@@ -7,6 +7,7 @@
 use crate::daemon::Served;
 use crate::platform;
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -310,25 +311,294 @@ pub struct McpClient {
     /// An eliciting session's state; `None` for every other session, which records nothing.
     eliciting: Option<Eliciting>,
     /// Sends every call's arguments unchanged ([`McpClient::raw`]). Otherwise a call with no
-    /// `kungfu` key carries this source's value for its tool ([`supply_kungfu`]).
+    /// `kungfu` key carries the session's real value for its tool ([`KungfuValues`]).
     raw: bool,
+    /// The connection's actor and run, once a successful `rdy_session` or a `_meta` claim states
+    /// them. A call before it has no session, so the server checks no value.
+    claim: Option<SessionKey>,
+    /// The values real instructions replies delivered, per actor and run.
+    kungfu: BTreeMap<SessionKey, KungfuValues>,
 }
 
-/// The kungfu value this source gives `tool`: `None` for an exempt or unknown tool. Test clients
-/// use it to stay clean; a production client never infers a value.
-pub fn fixture_value(tool: &str) -> Option<&'static str> {
-    let name = rdy_engine::kungfu::policy(tool)?
-        .ruleset?
-        .strip_prefix("rdy:")?;
-    rdy_engine::kungfu::owner(name).map(|o| o.value.as_str())
+/// An actor and its optional run.
+pub type SessionKey = (String, Option<String>);
+
+/// The tool that delivers rulesets and their values.
+pub const INSTRUCTIONS_TOOL: &str = "rdy_instructions";
+
+/// The words before an owner's value in its line.
+const OWNER_MARK: &str = "pass kungfu: \"";
+/// The words between an owner's value and its tools.
+const TOOLS_MARK: &str = "\". Tools: ";
+/// The words before a stored ruleset's value in its line.
+const STORED_MARK: &str = "Kungfu: ";
+
+/// Whether the server checks a value on `tool`: its ruleset owns it.
+pub fn owned(tool: &str) -> bool {
+    rdy_engine::kungfu::policy(tool)
+        .and_then(|p| p.ruleset)
+        .and_then(|r| r.strip_prefix("rdy:"))
+        .and_then(rdy_engine::kungfu::owner)
+        .is_some()
 }
 
-/// Adds [`fixture_value`] to `args` when `tool` has one and `args` is an object with no `kungfu`
-/// key. An explicit value stays, null included. It loads no instructions.
-pub fn supply_kungfu(tool: &str, args: &mut Value) {
-    if let (Some(value), Some(map)) = (fixture_value(tool), args.as_object_mut()) {
-        map.entry("kungfu").or_insert_with(|| json!(value));
+/// One session's kungfu values, read from the lines that real instructions replies delivered. A
+/// test client learns them from a full `rdy_instructions` call for its actor and run; nothing
+/// here derives or invents a value.
+#[derive(Clone, Debug, Default)]
+pub struct KungfuValues {
+    /// Each owned tool's value, from its owner's line.
+    tools: BTreeMap<String, String>,
+    /// Each delivered ruleset's value, by its load handle.
+    handles: BTreeMap<String, String>,
+    /// The handles a reply delivered without a request: they arrive on every reply.
+    required: BTreeSet<String>,
+}
+
+/// The handle every reply delivers.
+const BOOTSTRAP: &str = "rdy:bootstrap";
+
+/// The load handles `args` of an instructions call name, and whether it asks for every built-in.
+fn requested(args: &Value) -> (Vec<String>, bool) {
+    let load = args["load"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    (load, args["full"] == json!(true))
+}
+
+/// Whether the delivered `handle` is what the load id `id` names: itself, or its bare doc id.
+fn names(id: &str, handle: &str) -> bool {
+    id == handle || handle.strip_suffix(id).is_some_and(|h| h.ends_with(':'))
+}
+
+impl KungfuValues {
+    /// The arguments of the full instructions call that delivers every built-in owner's value,
+    /// with the values already known that it delivers again, so the reload counts no miss.
+    pub fn load_args(&self) -> Value {
+        let mut a = json!({"full": true});
+        self.supply(INSTRUCTIONS_TOOL, &mut a);
+        a
     }
+
+    /// The values in `reply`, an instructions reply's value ([`KungfuValues::learn`]).
+    pub fn from_reply(reply: &Value) -> KungfuValues {
+        let mut k = KungfuValues::default();
+        k.learn(reply);
+        k
+    }
+
+    /// Learns every value line in `reply`: an instructions reply, or any JSON holding one. Its
+    /// rows name each value's ruleset.
+    pub fn learn(&mut self, reply: &Value) {
+        self.learn_call(&Value::Null, reply);
+    }
+
+    /// [`KungfuValues::learn`] for the reply to an instructions call with `args`: a ruleset it
+    /// delivered unasked is required, and arrives on every reply.
+    pub fn learn_call(&mut self, args: &Value, reply: &Value) {
+        let (load, full) = requested(args);
+        let asked = |h: &str| {
+            !args.is_object() || load.iter().any(|l| names(l, h)) || (full && h.starts_with("rdy:"))
+        };
+        self.walk(reply, &mut |k, handle, value| {
+            k.handles.insert(handle.to_string(), value.to_string());
+            if !asked(handle) {
+                k.required.insert(handle.to_string());
+            }
+        });
+    }
+
+    fn walk(&mut self, v: &Value, on_row: &mut dyn FnMut(&mut Self, &str, &str)) {
+        match v {
+            // a tool result's text holds the reply's JSON
+            Value::String(s) => match serde_json::from_str::<Value>(s) {
+                Ok(inner @ (Value::Object(_) | Value::Array(_))) => self.walk(&inner, on_row),
+                _ => {
+                    self.learn_text(s);
+                }
+            },
+            Value::Array(a) => a.iter().for_each(|v| self.walk(v, on_row)),
+            Value::Object(m) => {
+                if let (Some(handle), Some(text)) = (m.get("ruleset"), m.get("text"))
+                    && let (Some(handle), Some(text)) = (handle.as_str(), text.as_str())
+                {
+                    if let Some(value) = self.learn_text(text) {
+                        on_row(self, handle, &value);
+                    }
+                    return;
+                }
+                m.values().for_each(|v| self.walk(v, on_row));
+            }
+            _ => {}
+        }
+    }
+
+    /// Learns the owner lines of `text`; the last value line it holds, if any.
+    fn learn_text(&mut self, text: &str) -> Option<String> {
+        let value_at = |at: usize| {
+            text.get(at..at + rdy_engine::kungfu::VALUE_BYTES)
+                .filter(|v| rdy_engine::kungfu::is_value(v))
+        };
+        let mut last = None;
+        for (i, _) in text.match_indices(OWNER_MARK) {
+            let at = i + OWNER_MARK.len();
+            let Some(value) = value_at(at) else { continue };
+            let rest = &text[at + value.len()..];
+            let Some(tools) = rest.strip_prefix(TOOLS_MARK) else {
+                continue;
+            };
+            let tools = tools.split(['.', '\n']).next().unwrap_or_default();
+            for tool in tools.split(", ").filter(|t| !t.is_empty()) {
+                self.tools.insert(tool.to_string(), value.to_string());
+            }
+            last = Some(value.to_string());
+        }
+        for (i, _) in text.match_indices(STORED_MARK) {
+            if let Some(value) = value_at(i + STORED_MARK.len()) {
+                last = Some(value.to_string());
+            }
+        }
+        last
+    }
+
+    /// The value learned for `tool`, if its owner's line was delivered.
+    pub fn value(&self, tool: &str) -> Option<&str> {
+        self.tools.get(tool).map(String::as_str)
+    }
+
+    /// The value learned for the ruleset `handle`, if a row of it was delivered.
+    pub fn of(&self, handle: &str) -> Option<&str> {
+        self.handles.get(handle).map(String::as_str)
+    }
+
+    /// Every value learned, by handle order.
+    pub fn values(&self) -> Vec<String> {
+        let all: BTreeSet<&String> = self.handles.values().chain(self.tools.values()).collect();
+        all.into_iter().cloned().collect()
+    }
+
+    /// The values an instructions call with `args` passes: those of the rulesets it delivers
+    /// again, as a careful agent passes them. A value of a ruleset the call does not deliver
+    /// would be unmatched, which makes the rulesets it asks for wrong (O10).
+    pub fn for_load(&self, args: &Value) -> Vec<String> {
+        let (load, full) = requested(args);
+        let out: BTreeSet<&String> = self
+            .handles
+            .iter()
+            .filter(|(h, _)| {
+                h.as_str() == BOOTSTRAP
+                    || self.required.contains(*h)
+                    || load.iter().any(|l| names(l, h))
+                    || (full && h.starts_with("rdy:"))
+            })
+            .map(|(_, v)| v)
+            .collect();
+        out.into_iter().cloned().collect()
+    }
+
+    /// Whether no owner's line was learned yet.
+    pub fn is_empty(&self) -> bool {
+        self.tools.is_empty()
+    }
+
+    /// Adds the learned value to `args` when it is an object with no `kungfu` key: `tool`'s value,
+    /// or for `rdy_instructions` the values of the rulesets it delivers again
+    /// ([`KungfuValues::for_load`]). An explicit value stays, null included.
+    pub fn supply(&self, tool: &str, args: &mut Value) {
+        if !args.is_object() || args.get("kungfu").is_some() {
+            return;
+        }
+        if tool == INSTRUCTIONS_TOOL {
+            let list = self.for_load(args);
+            if !list.is_empty() {
+                args["kungfu"] = json!(list);
+            }
+        } else if let Some(v) = self.value(tool) {
+            args["kungfu"] = json!(v);
+        }
+    }
+}
+
+/// The value a session of `actor` and `run` holds for `tool` in the project at `dir`, derived
+/// from that project's own secret as the server derives it. Only for a check where a delivery
+/// would change the case under test (a value the session was never delivered); every other test
+/// loads its value with a real instructions call. A tool with no owner fails the test.
+pub fn derived_value(dir: &Path, actor: &str, run: Option<&str>, tool: &str) -> String {
+    let name = rdy_engine::kungfu::policy(tool)
+        .and_then(|p| p.ruleset)
+        .and_then(|r| r.strip_prefix("rdy:"))
+        .unwrap_or_else(|| panic!("{tool} has no owner"));
+    let text = rdy_engine::kungfu_session::builtin_text(name).expect("a built-in ruleset");
+    let values = rdy_engine::kungfu_session::SessionValues::open(&dir.join(".rdy"))
+        .expect("the project's kungfu secret");
+    let caller = rdy_engine::instructions::Caller {
+        actor: actor.to_string(),
+        run: run.map(str::to_string),
+    };
+    values.value(&caller, text)
+}
+
+/// The values a test learned per claim, for clients that send requests themselves (HTTP). Each
+/// claim's values come from one real full instructions call under that claim, made by the
+/// caller when [`KungfuCache::load_for`] asks for it; nothing here derives a value.
+#[derive(Debug, Default)]
+pub struct KungfuCache(Mutex<BTreeMap<Option<SessionKey>, KungfuValues>>);
+
+impl KungfuCache {
+    fn map(&self) -> std::sync::MutexGuard<'_, BTreeMap<Option<SessionKey>, KungfuValues>> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The arguments of the full instructions call to make under `meta`'s claim before `tool`
+    /// is called with `args`: `None` when `tool` is not owned, `args` already has a `kungfu`
+    /// key, or the claim's value for `tool` is known.
+    pub fn load_for(&self, tool: &str, args: &Value, meta: &Value) -> Option<Value> {
+        let has_value = args.as_object()?.contains_key("kungfu");
+        if !owned(tool) || has_value {
+            return None;
+        }
+        let map = self.map();
+        let known = map.get(&meta_key(meta));
+        if known.is_some_and(|k| k.value(tool).is_some()) {
+            return None;
+        }
+        Some(known.cloned().unwrap_or_default().load_args())
+    }
+
+    /// Learns the value lines of `reply`, the reply to the full instructions call that
+    /// [`KungfuCache::load_for`] asked for under `meta`'s claim.
+    pub fn learn(&self, meta: &Value, reply: &Value) {
+        self.learn_call(meta, &json!({"full": true}), reply);
+    }
+
+    /// Learns the value lines of `reply`, the reply to an instructions call with `args` under
+    /// `meta`'s claim ([`KungfuValues::learn_call`]).
+    pub fn learn_call(&self, meta: &Value, args: &Value, reply: &Value) {
+        self.map()
+            .entry(meta_key(meta))
+            .or_default()
+            .learn_call(args, reply);
+    }
+
+    /// Adds `meta`'s claim's learned value for `tool` to `args` ([`KungfuValues::supply`]).
+    pub fn supply(&self, tool: &str, args: &mut Value, meta: &Value) {
+        if let Some(k) = self.map().get(&meta_key(meta)) {
+            k.supply(tool, args);
+        }
+    }
+}
+
+/// The actor and run a request's `_meta` states, if it states an actor.
+pub fn meta_key(meta: &Value) -> Option<SessionKey> {
+    let actor = meta["rdy/actor"].as_str()?.to_string();
+    let run = meta["rdy/run"].as_str().map(str::to_string);
+    Some((actor, run))
 }
 
 /// D-6XAC2: `rdy mcp --describe <name>` of the binary under test, parsed: one tool's full help.
@@ -915,6 +1185,8 @@ impl McpClient {
             stopped: false,
             eliciting: None,
             raw: false,
+            claim: None,
+            kungfu: BTreeMap::new(),
         })
     }
 
@@ -1033,7 +1305,6 @@ impl McpClient {
     /// The `tools/call` request `id` of `tool` with `args`, with `extra` beside them in its
     /// params and, in an inline session, the client context in its `_meta`.
     fn call_request(&self, id: u64, tool: &str, args: Value, extra: Option<&Value>) -> Value {
-        let args = self.prepared(tool, args);
         let mut params = json!({"name": tool, "arguments": args});
         if let Some(Eliciting {
             revision:
@@ -1065,12 +1336,131 @@ impl McpClient {
         self
     }
 
-    /// `args` as a call of `tool` sends them.
-    fn prepared(&self, tool: &str, mut args: Value) -> Value {
-        if !self.raw {
-            supply_kungfu(tool, &mut args);
+    /// `args` as a call of `tool` sends them, under the claim `meta` states or the connection's.
+    /// A raw session sends them unchanged. Otherwise an owned tool's call with no `kungfu` key
+    /// carries the session's value, loaded first by a real full instructions call when none is
+    /// known, and an instructions call carries the values already known. A call with no claim
+    /// is sent unchanged: the server checks no value there.
+    pub fn prepare(&mut self, tool: &str, mut args: Value, meta: Option<&Value>) -> Value {
+        if self.raw {
+            return args;
+        }
+        let Some(key) = meta.and_then(meta_key).or_else(|| self.claim.clone()) else {
+            return args;
+        };
+        let has_value = args.as_object().is_some_and(|m| m.contains_key("kungfu"));
+        if owned(tool)
+            && !has_value
+            && args.is_object()
+            && self
+                .kungfu
+                .get(&key)
+                .is_none_or(|k| k.value(tool).is_none())
+        {
+            self.load_values(&key, meta);
+        }
+        if let Some(k) = self.kungfu.get(&key) {
+            k.supply(tool, &mut args);
         }
         args
+    }
+
+    /// One real full instructions call for `key`, with `meta` when the claim is per request:
+    /// its value lines are learned for that actor and run.
+    fn load_values(&mut self, key: &SessionKey, meta: Option<&Value>) {
+        let args = self
+            .kungfu
+            .get(key)
+            .cloned()
+            .unwrap_or_default()
+            .load_args();
+        let extra = meta.map(|m| json!({"_meta": m}));
+        let id = self.next_id();
+        let request = self.call_request(id, INSTRUCTIONS_TOOL, args, extra.as_ref());
+        let v = if self.bound.is_some() || self.eliciting.is_some() {
+            match self.try_request(&request, id) {
+                Ok(v) => v,
+                Err(_) => return,
+            }
+        } else {
+            self.send(&request);
+            self.recv(id, DEADLINE)
+        };
+        if let Some(result) = v.get("result") {
+            let args = json!({"full": true});
+            self.kungfu
+                .entry(key.clone())
+                .or_default()
+                .learn_call(&args, result);
+        }
+    }
+
+    /// After a reply to `tool` (sent with `args` and `meta`): a successful `rdy_session` or a
+    /// `_meta` claim states the connection's actor and run, and an instructions reply's value
+    /// lines are learned. A test that sends its own request lines calls [`McpClient::prepare`]
+    /// before and this after.
+    pub fn observe(&mut self, tool: &str, args: &Value, meta: Option<&Value>, reply: &Reply) {
+        let Reply::Ok(out) = reply else {
+            return;
+        };
+        let key = if tool == "rdy_session" {
+            args["actor"]
+                .as_str()
+                .map(|a| (a.to_string(), args["run"].as_str().map(str::to_string)))
+        } else {
+            meta.and_then(meta_key)
+        };
+        if let Some(k) = &key
+            && self.claim.is_none()
+        {
+            self.claim = Some(k.clone());
+        }
+        if tool == INSTRUCTIONS_TOOL
+            && let Some(k) = key.or_else(|| self.claim.clone())
+        {
+            self.kungfu.entry(k).or_default().learn_call(args, out);
+        }
+    }
+
+    /// The session's value for `tool` under the connection's claim. When none is known, a real
+    /// full instructions call loads it first, in a raw session too: a raw test states the value
+    /// itself. A tool with no owner, or no claim, fails the test.
+    pub fn session_value(&mut self, tool: &str) -> String {
+        if self.kungfu_value(tool).is_none() {
+            let key = self
+                .claim
+                .clone()
+                .expect("a session claim before its kungfu value");
+            let args = self
+                .kungfu
+                .get(&key)
+                .cloned()
+                .unwrap_or_default()
+                .load_args();
+            let r = self.call(INSTRUCTIONS_TOOL, args);
+            assert!(
+                matches!(r, Reply::Ok(_)),
+                "the full instructions call: {r:?}"
+            );
+        }
+        self.kungfu_value(tool)
+            .unwrap_or_else(|| panic!("the instructions delivered no value for {tool}"))
+    }
+
+    /// The connection's actor and run, once a call stated them.
+    pub fn claim(&self) -> Option<&SessionKey> {
+        self.claim.as_ref()
+    }
+
+    /// The values this session learned for `key`, if any.
+    pub fn kungfu_values(&self, key: &SessionKey) -> Option<&KungfuValues> {
+        self.kungfu.get(key)
+    }
+
+    /// The value this session learned for `tool` under its connection's claim.
+    pub fn kungfu_value(&self, tool: &str) -> Option<String> {
+        let key = self.claim.as_ref()?;
+        self.kungfu.get(key)?.value(tool).map(str::to_string)
     }
 
     /// The next call's id, counted; an eliciting session refuses a call past its cap.
@@ -1085,11 +1475,15 @@ impl McpClient {
     /// Calls `tool` with `args` in a bounded session: the strict reply, or the failure, after
     /// which the session is stopped.
     pub fn try_call(&mut self, tool: &str, args: Value) -> Result<Reply, McpFailure> {
+        let args = self.prepare(tool, args, None);
         let called = (|| {
             let id = self.take_call()?;
-            let v = self.try_request(&self.call_request(id, tool, args, None), id)?;
+            let v = self.try_request(&self.call_request(id, tool, args.clone(), None), id)?;
             decode_reply(&v, true).ok_or(McpFailure::Protocol)
         })();
+        if let Ok(r) = &called {
+            self.observe(tool, &args, None, r);
+        }
         called.map_err(|failure| self.fail(failure))
     }
 
@@ -1101,12 +1495,17 @@ impl McpClient {
         args: Value,
         meta: &Value,
     ) -> Result<Reply, McpFailure> {
+        let args = self.prepare(tool, args, Some(meta));
         let extra = json!({"_meta": meta});
         let called = (|| {
             let id = self.take_call()?;
-            let v = self.try_request(&self.call_request(id, tool, args, Some(&extra)), id)?;
+            let v =
+                self.try_request(&self.call_request(id, tool, args.clone(), Some(&extra)), id)?;
             decode_reply(&v, true).ok_or(McpFailure::Protocol)
         })();
+        if let Ok(r) = &called {
+            self.observe(tool, &args, Some(meta), r);
+        }
         called.map_err(|failure| self.fail(failure))
     }
 
@@ -1144,6 +1543,7 @@ impl McpClient {
         args: Value,
         person: &mut dyn FnMut(&Value) -> PersonAct,
     ) -> Result<Reply, McpFailure> {
+        let args = self.prepare(tool, args, None);
         let mut extra: Option<Value> = None;
         loop {
             let id = self.take_call()?;
@@ -1664,14 +2064,16 @@ impl McpClient {
     }
 
     pub fn call_within(&mut self, tool: &str, args: Value, budget: Duration) -> Reply {
+        let args = self.prepare(tool, args, None);
         let id = self.next_id();
         let t = Instant::now();
         self.calls += 1;
-        let args = self.prepared(tool, args);
         self.send(&json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": tool, "arguments": args}}));
         let v = self.recv(id, budget);
         self.latencies.push((tool.to_string(), t.elapsed()));
-        decode_reply(&v, false).unwrap_or(Reply::Ok(Value::Null))
+        let reply = decode_reply(&v, false).unwrap_or(Reply::Ok(Value::Null));
+        self.observe(tool, &args, None, &reply);
+        reply
     }
 
     pub fn tools(&mut self) -> Vec<Value> {

@@ -23,7 +23,7 @@
 //! To write a candidate baseline, run the test with `RDY_CONTRACT_CAPTURE=1`: it replaces every
 //! row but `cli.tree` (rdy-cli writes that member the same way) and then compares as usual.
 use rdy_engine::RdyError;
-use rdy_engine::instructions::{Caller, Contribution, LoadRequest, PersonHost, deliver};
+use rdy_engine::instructions::{Caller, Contribution, LoadRequest, PersonHost, deliver_valued};
 use rdy_engine::instructions_config::{PersonPath, PersonSource};
 use rdy_engine::tensions::{Involved, SideRef, tension_id, tension_label, tension_vkey};
 use rdy_engine::{Scope, config_levels};
@@ -4519,10 +4519,14 @@ fn elicitation_probes(seen: &mut Seen) {
     let mut mixed = ask.clone();
     mixed["option"] = json!("later");
     mcp_probe(seen, &mut c, "rdy_answer", "rdy_answer elicit mixed", mixed);
+    // the session's value, which the probes above loaded with a real instructions call
+    let value = c
+        .kungfu_value("rdy_answer")
+        .expect("the session's rdy_answer value");
     let mut raw = |extra: Value| {
         let id = c.next_id();
         let mut args = ask.clone();
-        rdy_qa::mcp::supply_kungfu("rdy_answer", &mut args);
+        args["kungfu"] = json!(value);
         let mut params = json!({"name": "rdy_answer", "arguments": args, "_meta": {
             "rdy/actor": "agent:elc", "rdy/run": "elc",
             "io.modelcontextprotocol/protocolVersion": "2026-07-28",
@@ -8697,6 +8701,32 @@ impl PersonHost for NoStoreHost {
 /// The rows and menu that the committed guide bundle and tool table say a full reply holds. The
 /// final row of a ruleset that owns tools carries its value's line (D-Y18E1); the value hashes the
 /// bundle's source rows. Computed here and not by the code under test.
+/// `v` with every kungfu value masked: a live reply states the caller's session value (D-FPHWP),
+/// where the committed bundle's expectation states the base's static one.
+fn unvalued(v: &Value) -> Value {
+    let re = Regex::new(r"kf-[0-9a-f]{8}").expect("the value pattern");
+    serde_json::from_str(&re.replace_all(&v.to_string(), "kf-VALUE")).expect("JSON")
+}
+
+/// Whether every value `v` states is a session value: none is the base's static digest that
+/// `rows` (the bundle's expectation) states for the same row.
+fn session_valued(v: &Value, rows: &Value) {
+    let re = Regex::new(r"kf-[0-9a-f]{8}").expect("the value pattern");
+    let fixed: std::collections::BTreeSet<String> = re
+        .find_iter(&rows.to_string())
+        .map(|m| m.as_str().to_string())
+        .collect();
+    let live: Vec<String> = re
+        .find_iter(&v.to_string())
+        .map(|m| m.as_str().to_string())
+        .collect();
+    assert_eq!(live.len(), fixed.len(), "one value for each owner: {v}");
+    assert!(
+        live.iter().all(|x| !fixed.contains(x)),
+        "a static value: {v}"
+    );
+}
+
 fn bundle_reply(bundle: &Value, table: &Value) -> (Value, Value) {
     let (mut rows, mut menu) = (vec![], vec![]);
     for set in bundle["rulesets"].as_array().expect("rulesets") {
@@ -8780,17 +8810,25 @@ fn agi6_release_surface_exposes_full_and_builtin_rows() {
         run: None,
     };
     let host = NoStoreHost(world.default_meta());
+    let values = rdy_engine::kungfu_session::SessionValues::ephemeral().expect("a secret");
     let engine = |load: &LoadRequest| {
-        serde_json::to_value(deliver(None, load, &caller, Some(&host)).expect("deliver"))
-            .expect("a reply")
+        serde_json::to_value(
+            deliver_valued(None, load, &caller, Some(&host), &values)
+                .expect("deliver")
+                .reply,
+        )
+        .expect("a reply")
     };
     let full = engine(&load.clone().with_full(true));
-    assert_eq!(full["instructions"], rows);
+    assert_eq!(unvalued(&full["instructions"]), unvalued(&rows));
+    session_valued(&full["instructions"], &rows);
     assert_eq!(full["menu"], menu);
     let base = engine(&load);
     assert_eq!(
-        base["instructions"],
-        Value::Array(required.iter().map(|r| (*r).clone()).collect()),
+        unvalued(&base["instructions"]),
+        unvalued(&Value::Array(
+            required.iter().map(|r| (*r).clone()).collect()
+        )),
         "the bootstrap alone arrives without full"
     );
     assert_eq!(base["menu"], menu, "the menu is the same either way");
@@ -8799,11 +8837,15 @@ fn agi6_release_surface_exposes_full_and_builtin_rows() {
     let dir = world.project();
     let (ok, cli) = world.json(dir.path(), &["instructions", "--full"]);
     assert!(ok, "{cli}");
-    assert_eq!(cli["instructions"], rows);
+    assert_eq!(unvalued(&cli["instructions"]), unvalued(&rows));
+    session_valued(&cli["instructions"], &rows);
     assert_eq!(cli["menu"], menu);
     let (ok, cli_base) = world.json(dir.path(), &["instructions"]);
     assert!(ok, "{cli_base}");
-    assert_eq!(cli_base["instructions"], base["instructions"]);
+    assert_eq!(
+        unvalued(&cli_base["instructions"]),
+        unvalued(&base["instructions"])
+    );
     assert_eq!(cli_base["menu"], menu);
     let mut c = world.mcp(dir.path());
     assert!(
@@ -8814,9 +8856,13 @@ fn agi6_release_surface_exposes_full_and_builtin_rows() {
         .is_ok()
     );
     let mcp = c.call("rdy_instructions", json!({"full": true})).ok();
-    assert_eq!(mcp, cli, "the same JSON from MCP and the CLI");
+    assert_eq!(
+        unvalued(&mcp),
+        unvalued(&cli),
+        "the same JSON from MCP and the CLI, each with its caller's values"
+    );
     let mcp_base = c.call("rdy_instructions", json!({})).ok();
-    assert_eq!(mcp_base, cli_base);
+    assert_eq!(unvalued(&mcp_base), unvalued(&cli_base));
     drop(c);
     let elsewhere = tempfile::tempdir().expect("a folder with no project");
     let mut outside = rdy_qa::fixtures::rdy_command();
@@ -8829,7 +8875,8 @@ fn agi6_release_surface_exposes_full_and_builtin_rows() {
     let out = output_within(&mut outside, Duration::from_secs(120)).expect("run rdy");
     assert!(out.status.success(), "{out:?}");
     let reply: Value = serde_json::from_slice(&out.stdout).expect("JSON");
-    assert_eq!(reply["instructions"], rows);
+    assert_eq!(unvalued(&reply["instructions"]), unvalued(&rows));
+    session_valued(&reply["instructions"], &rows);
     assert_eq!(reply["menu"], menu);
 
     // the input and the flag are in the public surface
@@ -9032,7 +9079,8 @@ fn kfu6_packaged_delivery_matches_checked_source_plus_suffix() {
     let dir = world.project();
     let (ok, cli) = world.json(dir.path(), &["instructions", "--full"]);
     assert!(ok, "{cli}");
-    assert_eq!(cli["instructions"], rows);
+    assert_eq!(unvalued(&cli["instructions"]), unvalued(&rows));
+    session_valued(&cli["instructions"], &rows);
     assert_eq!(cli["menu"], menu);
     // MCP in the process
     let mut c = world.mcp(dir.path());
@@ -9044,7 +9092,8 @@ fn kfu6_packaged_delivery_matches_checked_source_plus_suffix() {
         .is_ok()
     );
     let direct = c.call("rdy_instructions", json!({"full": true})).ok();
-    assert_eq!(direct["instructions"], rows);
+    assert_eq!(unvalued(&direct["instructions"]), unvalued(&rows));
+    session_valued(&direct["instructions"], &rows);
     assert_eq!(direct["menu"], menu);
     drop(c);
     // MCP through the daemon proxy
@@ -9058,7 +9107,8 @@ fn kfu6_packaged_delivery_matches_checked_source_plus_suffix() {
         .is_ok()
     );
     let proxied = p.call("rdy_instructions", json!({"full": true})).ok();
-    assert_eq!(proxied["instructions"], rows);
+    assert_eq!(unvalued(&proxied["instructions"]), unvalued(&rows));
+    session_valued(&proxied["instructions"], &rows);
     assert_eq!(proxied["menu"], menu);
 }
 
@@ -10362,10 +10412,10 @@ fn m4a5_contract_changes_only_hook_surfaces() {
     // the live table also holds the tools of later releases, each pinned by its own task
     assert!(rdy_engine::kungfu::TOOLS.len() >= 62);
     let owner = rdy_engine::kungfu::owner("project-ops").expect("the project-ops value");
+    let line = owner.line("kf-00000000");
     assert!(
-        owner.suffix.contains("rdy_hook"),
-        "the ruleset's delivery line names the tool: {}",
-        owner.suffix
+        line.contains("rdy_hook"),
+        "the ruleset's delivery line names the tool: {line}"
     );
 
     // frozen: a later change is a successor fixture, and the predecessors keep their bytes

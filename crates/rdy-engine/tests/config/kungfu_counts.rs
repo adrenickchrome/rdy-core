@@ -870,3 +870,50 @@ fn kfu2_idle_recorder_observes_another_recorders_flush() {
         std::thread::sleep(Duration::from_millis(10));
     }
 }
+
+#[test]
+fn r6205_qualified_handles_count_beside_bare_names() {
+    use rdy_engine::kungfu_counts::{MAX_RULESET_BYTES, is_ruleset_key};
+    // a built-in keeps its bare name; a stored ruleset counts under its qualified load handle
+    for good in [
+        "write",
+        "project:d-ABCDE",
+        "person:d-ABCDE",
+        "cited:core:d-ABCDE",
+    ] {
+        assert!(is_ruleset_key(good), "{good}");
+    }
+    let longest = format!(
+        "project:{}",
+        "a".repeat(MAX_RULESET_BYTES - "project:".len())
+    );
+    assert!(is_ruleset_key(&longest));
+    for bad in [
+        "rdy:write".to_string(),
+        ":d-ABCDE".to_string(),
+        "project:".to_string(),
+        "project:d \u{e9}".to_string(),
+        "project:\"x".to_string(),
+        format!("{longest}a"),
+    ] {
+        assert!(!is_ruleset_key(&bad), "{bad}");
+    }
+    // a file holding both kinds reads back as written, and an earlier bare-name file stays
+    // readable
+    let mut rows = Rows::new();
+    rows.insert(key(today(), AGENT, Some("r1"), "write"), one(1, 0, 0));
+    rows.insert(
+        key(today(), AGENT, Some("r1"), "person:d-ABCDE"),
+        one(0, 1, 0),
+    );
+    rows.insert(key(today(), AGENT, None, "project:d-FGHIJ"), one(0, 0, 1));
+    let back = parse_file(&file_with(&rows), today()).expect("a valid file");
+    assert_eq!(back, rows);
+    let mut bare = Rows::new();
+    bare.insert(key(today(), ALICE, None, "read"), one(2, 0, 0));
+    assert_eq!(parse_file(&file_with(&bare), today()), Some(bare));
+    // a row with a built-in's qualified handle is not a row this file holds
+    let mut rdy = Rows::new();
+    rdy.insert(key(today(), AGENT, None, "rdy:write"), one(1, 0, 0));
+    assert_eq!(parse_file(&file_with(&rdy), today()), None);
+}

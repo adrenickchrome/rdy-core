@@ -640,3 +640,38 @@ mod tests {
         assert!(!canary.path().join("cfg").exists() && !canary_home.exists());
     }
 }
+
+/// An in-process engine's reader of the person layer over the isolated home `0`: nothing it
+/// reads is the real user's. A home with no meta project has no person layer.
+pub struct IsolatedHome(pub PathBuf);
+
+impl rdy_engine::instructions::PersonHost for IsolatedHome {
+    fn locate(&self) -> Result<PersonSource, rdy_engine::RdyError> {
+        resolve_person(
+            Platform::HOST,
+            &PathEnv {
+                home: Some(self.0.clone().into()),
+                // Windows places the default meta project from the profile, not HOME
+                user_profile: Some(self.0.clone().into()),
+                xdg_config_home: Some(self.0.join("cfg").into()),
+                ..PathEnv::default()
+            },
+        )
+    }
+
+    fn fetch(
+        &self,
+        meta: &Path,
+        load: &rdy_engine::instructions::LoadRequest,
+        _caller: &rdy_engine::instructions::Caller,
+    ) -> Result<rdy_engine::instructions::Contribution, rdy_engine::RdyError> {
+        let r = Rdy::open(meta)?;
+        let part = rdy_engine::instructions::collect(
+            &r.read(),
+            rdy_engine::instructions::Layer::Person,
+            load,
+        );
+        r.close()?;
+        part
+    }
+}

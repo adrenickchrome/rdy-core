@@ -1,38 +1,44 @@
-//! The kungfu check (FW-MH.kungfu, D-Y18E1): whether a call holds the value of the ruleset that
-//! owns its tool. It warns and counts. It never changes what a call does.
+//! The kungfu check (FW-MH.kungfu, D-Y18E1, D-FPHWP): whether a call holds the caller's session
+//! value of the ruleset that owns its tool. It warns and counts. It never changes what a call does.
 //!
 //! [`Check::of`] removes the value from a call's arguments once, as the call enters, and keeps only
-//! what it was. [`evaluate`] runs once per request, after the request's claim succeeds and before
-//! the action: it counts a miss and decides what the reply owes. [`finish`] adds that to the
-//! complete reply, after the action has used its budget, and marks a warning as sent only when a
-//! reply carried it.
-use crate::claims::{Key, Registry};
-use crate::params::{Kungfu, take_kungfu};
+//! a bounded copy of it. [`evaluate`] runs once per request, after the request's claim succeeds and
+//! before the action: it derives the caller's current value, compares, counts a miss and decides
+//! what the reply owes. [`finish`] adds that to the complete reply, after the action has used its
+//! budget, and marks a warning as sent only when a reply carried it.
+//!
+//! `rdy_instructions` takes a list of values instead ([`SuppliedList`]), which its own parser
+//! reads. [`reloaded`] attributes them to the complete rulesets a reply delivers (O10), counts the
+//! misses where they belong, and marks the delivery for the caller's session.
+use crate::params::{Kungfu, take_supplied};
 use crate::tools::{McpState, W_KUNGFU, add_reminder, error_json};
 use rdy_engine::RdyError;
-use rdy_engine::embedded_guide;
-use rdy_engine::instructions::{REMINDER, REMINDER_KEY};
+use rdy_engine::instructions::{Caller, Layer, PersonHost, REMINDER, REMINDER_KEY, Valued};
 use rdy_engine::kungfu::{self as table, Owner};
-use rdy_engine::kungfu_counts::Case;
+use rdy_engine::kungfu_counts::{Case, MAX_OBSERVATIONS, Observation, Recorder};
+use rdy_engine::kungfu_session::{SessionRegistry, SessionValues, builtin_text};
 use rmcp::model::JsonObject;
+use serde::de::{self, Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::fmt;
+use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 /// The owner that a due reminder speaks for: while it is due, its calls carry that and no warning.
 const BOOTSTRAP: &str = "bootstrap";
 
+/// The tool whose `kungfu` is a list, read by its own parser.
+pub(crate) const INSTRUCTIONS_TOOL: &str = "rdy_instructions";
+
 /// The most bytes the advisory adds to a reply's compact JSON body, with its key and separators.
 pub const ADVISORY_BYTES: usize = 512;
 
-/// The bit of the owner named `name`, with no `rdy:` prefix, in the two sets of
-/// [`crate::claims::Settings`]. A ruleset that owns no tool has none.
-pub fn bit_of(name: &str) -> Option<u16> {
-    table::owners()
-        .iter()
-        .position(|o| o.name == name)
-        .map(|i| 1 << i)
-}
+/// The most values one `rdy_instructions` call may supply.
+pub const MAX_SUPPLIED: usize = 1024;
+
+/// The fix of a reload's warning.
+pub const RELOAD_FIX: &str = "Read the ruleset below and keep its kungfu value.";
 
 /// The `W_KUNGFU` warning of a miss on `owner`'s tool.
 pub fn warning(owner: &Owner, case: Case) -> Value {
@@ -52,13 +58,177 @@ pub fn warning(owner: &Owner, case: Case) -> Value {
     json!({"code": W_KUNGFU, "message": message, "fix": fix, "ruleset": ruleset})
 }
 
+/// The `W_KUNGFU` warning of an instructions reply that delivers `handle` again, with a value that
+/// is not current (`Wrong`) or with none after an earlier load (`Lost`).
+pub fn reload_warning(handle: &str, case: Case) -> Value {
+    let message = match case {
+        Case::Wrong => "This ruleset's kungfu value is not current.",
+        Case::Lost | Case::NotLoaded => {
+            "This ruleset's kungfu value is missing after an earlier load."
+        }
+    };
+    json!({"code": W_KUNGFU, "message": message, "fix": RELOAD_FIX, "ruleset": handle})
+}
+
+/// The values a session server derives with: the serving project's secret, read once.
+pub type Values = Arc<OnceLock<SessionValues>>;
+
+/// The serving project's values for `st`: read from its secret on first use and kept. A secret
+/// that cannot be read is the bounded secret `E_IO`, and nothing is kept, so a repair holds.
+pub(crate) fn values(st: &McpState) -> Result<SessionValues, RdyError> {
+    if let Some(v) = st.kungfu_values.get() {
+        return Ok(v.clone());
+    }
+    let v = SessionValues::open(&st.engine.root().join(".rdy"))?;
+    let _ = st.kungfu_values.set(v.clone());
+    Ok(v)
+}
+
+/// What a request's scalar value was as it entered: absent, a string of a value's length (kept
+/// for the comparison after the claim), or anything else.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Supplied {
+    Missing,
+    Value(String),
+    Other,
+}
+
+impl Supplied {
+    /// The class of this value against `expected`.
+    pub fn against(&self, expected: &str) -> Kungfu {
+        match self {
+            Supplied::Missing => Kungfu::Missing,
+            Supplied::Value(s) if s.as_bytes() == expected.as_bytes() => Kungfu::Correct,
+            _ => Kungfu::Wrong,
+        }
+    }
+}
+
+/// The values one `rdy_instructions` call supplies in its hidden `kungfu` list. A list of at most
+/// [`MAX_SUPPLIED`] values of the value form, duplicates collapsed, is `Valid`. Anything else (a
+/// wrong type, a malformed element, a longer list) is `Invalid`: it keeps no element and counts as
+/// a supplied value that matches no ruleset. It never refuses the call.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum SuppliedList {
+    #[default]
+    Absent,
+    Valid(BTreeSet<String>),
+    Invalid,
+}
+
+impl SuppliedList {
+    fn holds(&self, value: &str) -> bool {
+        matches!(self, SuppliedList::Valid(s) if s.contains(value))
+    }
+}
+
+impl<'de> Deserialize<'de> for SuppliedList {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<SuppliedList, D::Error> {
+        d.deserialize_any(Shape { list: true })
+            .map(|s| s.into_list())
+    }
+}
+
+/// What one visit found: a list's verdict, or one element's value of the value form.
+enum Found {
+    List(SuppliedList),
+    Element(Option<String>),
+}
+
+impl Found {
+    fn into_list(self) -> SuppliedList {
+        match self {
+            Found::List(l) => l,
+            Found::Element(_) => SuppliedList::Invalid,
+        }
+    }
+}
+
+/// Visits any JSON value without failing: the top level of the list (`list`), or one element.
+struct Shape {
+    list: bool,
+}
+
+impl Shape {
+    fn other(&self) -> Found {
+        if self.list {
+            Found::List(SuppliedList::Invalid)
+        } else {
+            Found::Element(None)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Found {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Found, D::Error> {
+        d.deserialize_any(Shape { list: false })
+    }
+}
+
+impl<'de> Visitor<'de> for Shape {
+    type Value = Found;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("any value")
+    }
+    fn visit_str<E: de::Error>(self, s: &str) -> Result<Found, E> {
+        if self.list {
+            return Ok(self.other());
+        }
+        Ok(Found::Element(table::is_value(s).then(|| s.to_string())))
+    }
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Found, E> {
+        Ok(self.other())
+    }
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Found, E> {
+        Ok(self.other())
+    }
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Found, E> {
+        Ok(self.other())
+    }
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Found, E> {
+        Ok(self.other())
+    }
+    fn visit_unit<E: de::Error>(self) -> Result<Found, E> {
+        Ok(self.other())
+    }
+    fn visit_none<E: de::Error>(self) -> Result<Found, E> {
+        Ok(self.other())
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Found, A::Error> {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(self.other())
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Found, A::Error> {
+        if !self.list {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            return Ok(Found::Element(None));
+        }
+        let mut out = BTreeSet::new();
+        let mut n = 0usize;
+        while let Some(found) = seq.next_element::<Found>()? {
+            n += 1;
+            match found {
+                Found::Element(Some(v)) if n <= MAX_SUPPLIED => {
+                    out.insert(v);
+                }
+                _ => {
+                    // the rest is consumed and kept nowhere
+                    while seq.next_element::<IgnoredAny>()?.is_some() {}
+                    return Ok(Found::List(SuppliedList::Invalid));
+                }
+            }
+        }
+        Ok(Found::List(SuppliedList::Valid(out)))
+    }
+}
+
 /// What a reply owes after a miss.
 enum Advice {
-    /// `W_KUNGFU`, marked as sent for `key` when a complete reply carries it.
+    /// `W_KUNGFU`, marked as sent for `caller` when a complete reply carries it.
     Warn {
-        key: Key,
+        registry: Arc<SessionRegistry>,
+        caller: Caller,
         owner: &'static Owner,
-        bit: u16,
         case: Case,
     },
     /// The due reminder, in place of the warning. It marks nothing.
@@ -75,29 +245,28 @@ struct Latch {
 /// One request's value, as its call entered.
 #[derive(Clone)]
 pub(crate) struct Check {
-    /// The tool's owner and its bit; `None` for an exempt or unknown tool.
-    owned: Option<(&'static Owner, u16)>,
-    value: Kungfu,
+    /// The tool's owner; `None` for an exempt or unknown tool.
+    owner: Option<&'static Owner>,
+    supplied: Supplied,
     latch: Arc<Mutex<Latch>>,
 }
 
 impl Check {
-    /// Removes the value from `args`, for `tool`.
+    /// Removes the value from `args`, for `tool`. `rdy_instructions` keeps its list for its own
+    /// parser; it is exempt, so it has no scalar value here.
     pub(crate) fn of(tool: &str, args: &mut Option<JsonObject>) -> Check {
-        let owned = table::policy(tool)
+        let owner = table::policy(tool)
             .and_then(|p| p.ruleset)
             .and_then(|handle| handle.strip_prefix("rdy:"))
-            .and_then(|name| {
-                let i = table::owners().iter().position(|o| o.name == name)?;
-                Some((&table::owners()[i], 1 << i))
-            });
-        let expected = owned.map(|(o, _)| o.value.as_str());
-        let value = args
-            .as_mut()
-            .map_or(Kungfu::Missing, |a| take_kungfu(a, expected));
+            .and_then(table::owner);
+        let supplied = if tool == INSTRUCTIONS_TOOL {
+            Supplied::Missing
+        } else {
+            args.as_mut().map_or(Supplied::Missing, take_supplied)
+        };
         Check {
-            owned,
-            value,
+            owner,
+            supplied,
             latch: Default::default(),
         }
     }
@@ -108,56 +277,75 @@ impl Check {
 }
 
 /// The check of one request, under its claim: the state's session is the call's. A later step of
-/// the same request does nothing. A correct value clears the owner's mark and delivers nothing.
-/// A miss counts, always; a failed count changes nothing.
+/// the same request does nothing. A correct value rearms the owner's warning and delivers nothing.
+/// A miss counts, always; a failed count changes nothing. With no session marks or no readable
+/// secret there is no current value: the call runs, and nothing is evaluated.
 pub(crate) fn evaluate(st: &McpState, check: &Check) {
     let Some(session) = st.session.as_ref() else {
         return;
     };
-    let key = (session.actor.clone(), session.run.clone());
-    evaluate_for(st.hub.claims(), &key, || st.kungfu_counts.clone(), check);
+    let Some(registry) = st.engine.instruction_sessions() else {
+        return;
+    };
+    let caller = Caller {
+        actor: session.actor.clone(),
+        run: session.run.clone(),
+    };
+    let read = st
+        .hub
+        .claims()
+        .instructions_read(&(caller.actor.clone(), caller.run.clone()));
+    evaluate_for(
+        &registry,
+        || values(st).ok(),
+        &caller,
+        read,
+        || st.kungfu_counts.clone(),
+        check,
+    );
 }
 
-/// [`evaluate`] for a caller that has no state: the claims registry, the call's `key`, and the
-/// recorder of the project that owns the count, made only when a miss needs it. A server with no
-/// project passes the meta project's recorder; making it opens no store.
+/// [`evaluate`] for a caller that has no state: the session marks, the serving secret's values
+/// (made only when the tool has an owner), the call's `caller`, whether the reminder is paid, and
+/// the recorder of the project that owns the count, made only when a miss needs it.
 pub(crate) fn evaluate_for(
-    claims: &Registry,
-    key: &Key,
-    recorder: impl FnOnce() -> Option<rdy_engine::kungfu_counts::Recorder>,
+    registry: &Arc<SessionRegistry>,
+    values: impl FnOnce() -> Option<SessionValues>,
+    caller: &Caller,
+    read: bool,
+    recorder: impl FnOnce() -> Option<Recorder>,
     check: &Check,
 ) {
-    let Some((owner, bit)) = check.owned else {
+    let Some(owner) = check.owner else {
         return;
     };
     let mut latch = check.latch();
     if std::mem::replace(&mut latch.evaluated, true) {
         return;
     }
-    let marks = claims.kungfu_marks(key);
-    let case = match check.value {
+    let (Some(values), Some(text)) = (values(), builtin_text(owner.name)) else {
+        return;
+    };
+    let handle = format!("rdy:{}", owner.name);
+    let case = match check.supplied.against(&values.value(caller, text)) {
         Kungfu::Correct => {
-            if marks.warned & bit != 0 {
-                claims.clear_kungfu_warned(key, bit);
-            }
+            registry.clear_warned(caller, &handle);
             return;
         }
         Kungfu::Wrong => Case::Wrong,
-        Kungfu::Missing if marks.received & bit != 0 => Case::Lost,
+        Kungfu::Missing if registry.was_held(caller, &handle) => Case::Lost,
         Kungfu::Missing => Case::NotLoaded,
     };
     if let Some(recorder) = recorder() {
-        recorder.record(&key.0, key.1.as_deref(), owner.name, case);
+        recorder.record(&caller.actor, caller.run.as_deref(), owner.name, case);
     }
-    latch.advice = if owner.name == BOOTSTRAP && !marks.read {
+    latch.advice = if owner.name == BOOTSTRAP && !read {
         Some(Advice::Remind)
-    } else if marks.warned & bit != 0 {
-        None
     } else {
         Some(Advice::Warn {
-            key: key.clone(),
+            registry: Arc::clone(registry),
+            caller: caller.clone(),
             owner,
-            bit,
             case,
         })
     };
@@ -167,11 +355,7 @@ pub(crate) fn evaluate_for(
 /// action's result, code, fix and warnings stay as they are, and the advisory goes last. A reply
 /// that is not an object cannot carry a warning: it stays as it is, the mark stays clear, and the
 /// next object reply of that owner carries the warning.
-pub(crate) fn finish(
-    claims: &Registry,
-    check: Option<&Check>,
-    out: Result<Value, RdyError>,
-) -> Result<Value, Value> {
+pub(crate) fn finish(check: Option<&Check>, out: Result<Value, RdyError>) -> Result<Value, Value> {
     let advice = check.and_then(|c| c.latch().advice.take());
     match (advice, out) {
         (None, Ok(v)) => Ok(v),
@@ -189,68 +373,138 @@ pub(crate) fn finish(
         }
         (
             Some(Advice::Warn {
-                key,
+                registry,
+                caller,
                 owner,
-                bit,
                 case,
             }),
-            Ok(mut v),
+            out,
         ) => {
-            if v.is_object() && claims.mark_kungfu_warned(&key, bit) {
-                crate::claims::append_warning(&mut v, warning(owner, case));
+            let handle = format!("rdy:{}", owner.name);
+            match out {
+                Ok(mut v) => {
+                    if v.is_object() && registry.mark_warned(&caller, &handle) {
+                        crate::claims::append_warning(&mut v, warning(owner, case));
+                    }
+                    Ok(v)
+                }
+                Err(mut e) => {
+                    if registry.mark_warned(&caller, &handle) {
+                        e.warnings
+                            .get_or_insert_default()
+                            .push(warning(owner, case));
+                    }
+                    Err(error_json(&e))
+                }
             }
-            Ok(v)
-        }
-        (
-            Some(Advice::Warn {
-                key,
-                owner,
-                bit,
-                case,
-            }),
-            Err(mut e),
-        ) => {
-            if claims.mark_kungfu_warned(&key, bit) {
-                e.warnings
-                    .get_or_insert_default()
-                    .push(warning(owner, case));
-            }
-            Err(error_json(&e))
         }
     }
 }
 
-/// The owners whose every built-in row a complete instructions reply holds. A menu entry is no
-/// delivery, and a stored row is no built-in row.
-pub(crate) fn received_bits(reply: &Value) -> u16 {
-    let rows: BTreeSet<(&str, &str)> = reply["instructions"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|r| r["layer"] == "rdy")
-        .filter_map(|r| Some((r["ruleset"].as_str()?, r["id"].as_str()?)))
-        .collect();
-    let mut bits = 0;
-    for (i, owner) in table::owners().iter().enumerate() {
-        let handle = format!("rdy:{}", owner.name);
-        let whole = embedded_guide::RULESETS
-            .iter()
-            .find(|set| set.name == owner.name)
-            .is_some_and(|set| {
-                set.rows
-                    .iter()
-                    .all(|r| rows.contains(&(handle.as_str(), r.id)))
-            });
-        if whole {
-            bits |= 1 << i;
+/// The case of each complete ruleset an instructions reply delivers, by O10: a supplied current
+/// value is no miss; a supplied value that is the ruleset's last delivered one is `Wrong`; then,
+/// when a supplied value matched no ruleset (or the list was invalid), every ruleset left is
+/// `Wrong`; else a ruleset left that a complete reply delivered before is `Lost`, and one never
+/// delivered counts nothing. One entry per `valued` ruleset, in its order.
+pub(crate) fn classify(
+    registry: Option<&SessionRegistry>,
+    caller: &Caller,
+    supplied: &SuppliedList,
+    valued: &[Valued],
+) -> Vec<Option<Case>> {
+    let mut matched: BTreeSet<String> = BTreeSet::new();
+    // `None`: not settled yet; `Some(case)`: settled, a current value as `Some(None)`
+    let mut out: Vec<Option<Option<Case>>> = vec![None; valued.len()];
+    for (i, v) in valued.iter().enumerate() {
+        if supplied.holds(&v.value) {
+            matched.insert(v.value.clone());
+            out[i] = Some(None);
         }
     }
-    bits
+    for (i, v) in valued.iter().enumerate() {
+        if out[i].is_some() {
+            continue;
+        }
+        if let Some(last) = registry.and_then(|r| r.last_value(caller, &v.handle))
+            && supplied.holds(&last)
+        {
+            matched.insert(last);
+            out[i] = Some(Some(Case::Wrong));
+        }
+    }
+    let unmatched = match supplied {
+        SuppliedList::Absent => false,
+        SuppliedList::Invalid => true,
+        SuppliedList::Valid(s) => s.iter().any(|v| !matched.contains(v)),
+    };
+    out.into_iter()
+        .zip(valued)
+        .map(|(c, v)| match c {
+            Some(c) => c,
+            None if unmatched => Some(Case::Wrong),
+            None if registry.is_some_and(|r| r.was_held(caller, &v.handle)) => Some(Case::Lost),
+            None => None,
+        })
+        .collect()
 }
 
-/// A complete instructions reply `reply` went out for `key`: the reminder is paid, and the rulesets
-/// it holds are received, with their warning marks clear.
-pub(crate) fn note_delivered(claims: &Registry, key: &Key, reply: &Value) {
-    claims.mark_instructions_read(key);
-    claims.mark_kungfu_received(key, received_bits(reply));
+/// Where an instructions reply's misses are counted.
+pub(crate) struct Counts<'a> {
+    /// The serving project's recorder: built-in and project misses, and person ones when the
+    /// serving project is the meta project.
+    pub(crate) serving: Option<Recorder>,
+    /// The meta project at its configured path, and the host that reaches it: person misses when
+    /// the person layer is another project. They are counted there and nowhere else.
+    pub(crate) person: Option<(&'a Path, &'a dyn PersonHost)>,
+}
+
+/// After a complete instructions reply `out` for `caller`: each delivered ruleset's miss is
+/// counted where it belongs and warned in `out`, then every complete valued ruleset is marked
+/// delivered with its value. A failed count changes nothing in `out`.
+pub(crate) fn reloaded(
+    registry: Option<&SessionRegistry>,
+    caller: &Caller,
+    supplied: &SuppliedList,
+    valued: &[Valued],
+    counts: Counts<'_>,
+    out: &mut Value,
+) {
+    let cases = classify(registry, caller, supplied, valued);
+    let mut person: Vec<Observation> = vec![];
+    for (v, case) in valued.iter().zip(&cases) {
+        let Some(case) = *case else {
+            continue;
+        };
+        match (&v.layer, &counts.person) {
+            (Layer::Person, Some(_)) => {
+                if person.len() < MAX_OBSERVATIONS {
+                    person.push(Observation {
+                        ruleset: v.handle.clone(),
+                        case,
+                    });
+                }
+            }
+            (Layer::Rdy, _) => {
+                if let Some(r) = &counts.serving {
+                    let name = v.handle.strip_prefix("rdy:").unwrap_or(&v.handle);
+                    r.record(&caller.actor, caller.run.as_deref(), name, case);
+                }
+            }
+            _ => {
+                if let Some(r) = &counts.serving {
+                    r.record(&caller.actor, caller.run.as_deref(), &v.handle, case);
+                }
+            }
+        }
+        crate::claims::append_warning(out, reload_warning(&v.handle, case));
+    }
+    if let (false, Some((meta, host))) = (person.is_empty(), counts.person) {
+        // a failed person count returns the reply as it is
+        let _ = host.record(meta, caller, &person);
+    }
+    if let Some(r) = registry {
+        for v in valued {
+            r.mark_delivered(caller, &v.handle, &v.value);
+        }
+    }
 }

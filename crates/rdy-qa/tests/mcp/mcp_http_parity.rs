@@ -13,7 +13,7 @@ use rdy_mcp::notify::NotifyHub;
 use rdy_mcp::server::{DaemonBuildWarning, RdyServer, serve};
 use rdy_qa::edit_loop::{Spec, spec_doc};
 use rdy_qa::instructions::{Dir, Set, World, author};
-use rdy_qa::mcp::supply_kungfu;
+use rdy_qa::mcp::{INSTRUCTIONS_TOOL, KungfuCache};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -152,6 +152,8 @@ struct Sut {
     sent: usize,
     /// Generated identities this world's replies held so far.
     seen: Seen,
+    /// The kungfu values real instructions calls delivered, per claim.
+    kungfu: KungfuCache,
 }
 
 impl Sut {
@@ -210,6 +212,7 @@ impl Sut {
             next: 0,
             sent: 0,
             seen,
+            kungfu: KungfuCache::default(),
         }
     }
 
@@ -264,16 +267,31 @@ impl Sut {
     /// exactly that `_meta`. The kungfu value is supplied unless the arguments name one.
     async fn call(&mut self, tool: &str, args: Value, meta: Option<Value>) -> Value {
         let mut args = args;
-        supply_kungfu(tool, &mut args);
-        self.call_raw(tool, args, meta).await
+        // the claim's value, loaded first by a real full instructions call under the same claim
+        let claim = self.meta(meta.clone());
+        if let Some(load) = self.kungfu.load_for(tool, &args, &claim) {
+            let v = self.call_raw(INSTRUCTIONS_TOOL, load, meta.clone()).await;
+            self.kungfu.learn(&claim, &v);
+        }
+        self.kungfu.supply(tool, &mut args, &claim);
+        let v = self.call_raw(tool, args.clone(), meta).await;
+        if tool == INSTRUCTIONS_TOOL {
+            self.kungfu.learn_call(&claim, &args, &v);
+        }
+        v
     }
 
-    async fn call_raw(&mut self, tool: &str, args: Value, meta: Option<Value>) -> Value {
-        let meta = match (meta, self.via) {
+    /// The `_meta` a call with `meta` states on this wire.
+    fn meta(&self, meta: Option<Value>) -> Value {
+        match (meta, self.via) {
             (Some(m), _) => m,
             (None, Via::Http(_)) => json!({"rdy/actor": ACTOR, "rdy/run": RUN}),
             (None, Via::Stdio) => json!({}),
-        };
+        }
+    }
+
+    async fn call_raw(&mut self, tool: &str, args: Value, meta: Option<Value>) -> Value {
+        let meta = self.meta(meta);
         let v = self
             .rpc(
                 "tools/call",
@@ -371,6 +389,8 @@ fn masks() -> Vec<Mask> {
         ("hex", r"\b(?:for|fit) ([0-9a-f]{64})\b", 1),
         // a record line of a redaction dry run: `<kind>: <hash> (<relation>)`
         ("hex", r"(?m)^[a-z_]+: ([0-9a-f]{64}) \([a-z]+\)$", 1),
+        // a session's kungfu value: each world has its own project secret
+        ("kungfu", r"\bkf-([0-9a-f]{8})\b", 1),
         ("id", r"\b[A-Za-z]{1,3}-[0-9A-Z]{5}\b", 0),
     ]
     .iter()
@@ -1443,13 +1463,7 @@ async fn claims(x: &mut Run<'_>) {
     }
     // top-level kungfu leaves the arguments: right, stale, wrong type; a nested one is an
     // unknown input of its own place
-    x.with(
-        "rdy_tags",
-        Kind::Result,
-        with_kungfu("rdy_tags", json!({})),
-        a.clone(),
-    )
-    .await;
+    x.with("rdy_tags", Kind::Result, json!({}), a.clone()).await;
     for k in [json!("kf-00000000"), json!(null), json!(7), json!({})] {
         x.with("rdy_tags", Kind::Refusal, json!({"kungfu": k}), a.clone())
             .await;
@@ -1457,10 +1471,7 @@ async fn claims(x: &mut Run<'_>) {
     x.with(
         "rdy_search",
         Kind::Refusal,
-        with_kungfu(
-            "rdy_search",
-            json!({"query": "holds", "scope": {"kungfu": "y"}}),
-        ),
+        json!({"query": "holds", "scope": {"kungfu": "y"}}),
         a.clone(),
     )
     .await;
@@ -1469,7 +1480,7 @@ async fn claims(x: &mut Run<'_>) {
         x.with(
             "rdy_write",
             Kind::Refusal,
-            with_kungfu("rdy_write", folder(&format!("by-{role}"))),
+            folder(&format!("by-{role}")),
             with_key(a.clone(), "rdy/role", json!(role)),
         )
         .await;
@@ -1478,17 +1489,14 @@ async fn claims(x: &mut Run<'_>) {
         x.with(
             "rdy_decide",
             Kind::Refusal,
-            with_kungfu(
-                "rdy_decide",
-                json!({"statement": "No", "title": "No", "why": "no", "parent": "spec"}),
-            ),
+            json!({"statement": "No", "title": "No", "why": "no", "parent": "spec"}),
             with_key(a.clone(), "rdy/role", json!(role)),
         )
         .await;
         x.with(
             "rdy_sign",
             Kind::Refusal,
-            with_kungfu("rdy_sign", json!({"target": "tag:0.0.1"})),
+            json!({"target": "tag:0.0.1"}),
             with_key(a.clone(), "rdy/role", json!(role)),
         )
         .await;
@@ -1501,8 +1509,7 @@ async fn claims(x: &mut Run<'_>) {
         ("rdy_view", json!({"op": "show", "name": "ghost"})),
         ("rdy_land", json!({"view": "ghost"})),
     ] {
-        x.with(tool, Kind::Refusal, with_kungfu(tool, args), a.clone())
-            .await;
+        x.with(tool, Kind::Refusal, args, a.clone()).await;
     }
     x.with(
         "rdy_session",
@@ -1516,18 +1523,13 @@ async fn claims(x: &mut Run<'_>) {
         .with(
             "rdy_brief",
             Kind::Result,
-            with_kungfu("rdy_brief", json!({"path": "spec"})),
+            json!({"path": "spec"}),
             a.clone(),
         )
         .await;
     let token = brief["base"]["token"].as_str().unwrap().to_string();
     let target = x.sut.spec.a.to_string();
-    let write = |t: &str, body: &str| {
-        with_kungfu(
-            "rdy_write",
-            json!({"ops": [{"op": "update", "id": target, "body": body}], "brief": t}),
-        )
-    };
+    let write = |t: &str, body: &str| json!({"ops": [{"op": "update", "id": target, "body": body}], "brief": t});
     x.with(
         "rdy_write",
         Kind::Refusal,
@@ -1553,19 +1555,7 @@ async fn claims(x: &mut Run<'_>) {
     let stale = &x.rows.last().unwrap().reply["result"]["content"][0]["text"]["warnings"];
     assert_eq!(stale[0]["code"], "W_BRIEF_STALE", "{stale}");
     // the claim that was refused left nothing: its own writes are one view's
-    x.with(
-        "rdy_overview",
-        Kind::Effect,
-        with_kungfu("rdy_overview", json!({})),
-        a,
-    )
-    .await;
-}
-
-/// `args` with this source's kungfu value for `tool`.
-fn with_kungfu(tool: &str, mut args: Value) -> Value {
-    supply_kungfu(tool, &mut args);
-    args
+    x.with("rdy_overview", Kind::Effect, json!({}), a).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1604,11 +1594,13 @@ async fn budgets(x: &mut Run<'_>) {
         json!({"actor": ACTOR, "run": RUN, "role": "writer"}),
     )
     .await;
-    let made = x.ok("rdy_write", many(120)).await;
+    // these two send no value, so no instructions call pays the reminder before the test reads
+    // it
+    let made = x.bare("rdy_write", Kind::Result, many(120), None).await;
     let doc = made["created"]["$d"].as_str().unwrap().to_string();
     // the reminder is due until this claim reads its instructions, then it is not
     let key = rdy_engine::instructions::REMINDER_KEY;
-    let ov = x.ok("rdy_overview", json!({})).await;
+    let ov = x.bare("rdy_overview", Kind::Result, json!({}), None).await;
     assert!(ov.get(key).is_some(), "{ov}");
     // budgets: the default, a small one and a tiny one cut the same way on each wire
     for budget in [50, 120, 400, 100_000] {
@@ -1755,7 +1747,7 @@ async fn person(x: &mut Run<'_>) {
     x.with(
         "rdy_rule",
         Kind::Refusal,
-        with_kungfu("rdy_rule", add_rule("person", "Not by a reader.")),
+        add_rule("person", "Not by a reader."),
         reader,
     )
     .await;

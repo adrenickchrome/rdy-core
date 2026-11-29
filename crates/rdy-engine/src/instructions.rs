@@ -14,6 +14,7 @@ use crate::embedded_guide;
 use crate::error::{E_BAD_INPUT, E_INTERNAL, E_IO, E_LIMIT, E_NOT_FOUND, E_VALIDATION, RdyError};
 use crate::instructions_config::{PersonPath, PersonSource, resolve_person_from_env};
 use crate::kungfu;
+use crate::kungfu_session::{RulesetText, SessionValues};
 use crate::query::source_body;
 use crate::read_state::ReadState;
 use crate::rule_types::RuleRequest;
@@ -472,6 +473,11 @@ impl Contribution {
         &self.layer
     }
 
+    /// Whether the menu lists a ruleset with load handle `handle`.
+    pub fn holds(&self, handle: &str) -> bool {
+        self.menu.iter().any(|m| m.id == handle)
+    }
+
     /// The contribution of `layer` with these entries and rows, once their JSON fits
     /// `b.reply_bytes` (`E_LIMIT`). The foreign collector builds its parts here.
     pub(crate) fn assemble(
@@ -923,9 +929,10 @@ pub const META_READY_HINT: &str = "Your own rules project is ready. Reconnect th
 
 /// The contribution of the built-in guide (layer `rdy`): every ruleset on the menu, whole when
 /// required, named by `load` or asked for by `load.full()`. It is made from the static
-/// catalogue alone: no store, disk or network is read. The final row of a ruleset that owns tools
-/// carries its value's line, and a menu size counts it (D-Y18E1); the catalogue's rows stay as
-/// they are. Its reply bytes, the lines included, are bounded like a stored source's (`E_LIMIT`).
+/// catalogue alone: no store, disk or network is read. Its rows are the catalogue's source rows;
+/// the value line of a ruleset that owns tools is added for the caller by [`deliver_valued`], and
+/// a menu size counts that line (D-Y18E1), which has one length for every value. Its reply bytes
+/// are bounded like a stored source's (`E_LIMIT`).
 pub fn builtin(load: &LoadRequest) -> Result<Contribution, RdyError> {
     builtin_with(load, &BOUNDS)
 }
@@ -943,14 +950,10 @@ pub fn builtin_with(load: &LoadRequest, b: &Bounds) -> Result<Contribution, RdyE
             .map_or(0, |(o, last)| o.added_bytes(last.text));
         let bytes: u64 = set.rows.iter().map(|r| r.text.len() as u64).sum::<u64>() + added;
         if whole {
-            let last = set.rows.len().saturating_sub(1);
-            rows.extend(set.rows.iter().enumerate().map(|(i, r)| InstructionRow {
+            rows.extend(set.rows.iter().map(|r| InstructionRow {
                 id: r.id.to_string(),
                 ruleset: id.clone(),
-                text: match owner {
-                    Some(o) if i == last => o.delivered(r.text),
-                    _ => r.text.to_string(),
-                },
+                text: r.text.to_string(),
                 layer: Layer::Rdy,
                 locked: r.locked,
                 reason: vec![],
@@ -1339,6 +1342,21 @@ pub trait PersonHost: Send + Sync {
         let _ = (meta, rule);
         Err(no_rule_host())
     }
+
+    /// Counts `observations`, the person layer's misses of one instructions call, in the meta
+    /// project at `meta` for `caller` (D-YQPB6, D-FPHWP): its own count file, through the same
+    /// route as [`PersonHost::fetch`]. The meta project counts only a ruleset its contribution
+    /// holds. No value, secret or instruction text is sent. The default counts nothing; a
+    /// failure is the caller's to ignore, never the call's.
+    fn record(
+        &self,
+        meta: &Path,
+        caller: &Caller,
+        observations: &[crate::kungfu_counts::Observation],
+    ) -> Result<(), RdyError> {
+        let _ = (meta, caller, observations);
+        Ok(())
+    }
 }
 
 /// Where the person layer is for one call.
@@ -1406,6 +1424,32 @@ fn no_person_reader(meta: &Path) -> RdyError {
     )
 }
 
+/// Counts `observations` of `caller` in the count file of the project whose `.rdy` directory is
+/// `rdy_dir`: the person layer's misses that a host forwards to the meta project (D-YQPB6). Only
+/// a ruleset that `part`, this project's own person contribution, lists is counted, and at most
+/// [`crate::kungfu_counts::MAX_OBSERVATIONS`]. A count that cannot be made is dropped.
+pub fn count_person(
+    rdy_dir: &Path,
+    part: &Contribution,
+    caller: &Caller,
+    observations: &[crate::kungfu_counts::Observation],
+) {
+    let held: Vec<&crate::kungfu_counts::Observation> = observations
+        .iter()
+        .take(crate::kungfu_counts::MAX_OBSERVATIONS)
+        .filter(|o| part.layer == Layer::Person && part.holds(&o.ruleset))
+        .collect();
+    if held.is_empty() {
+        return;
+    }
+    let Ok(rec) = crate::kungfu_counts::Recorder::for_project(rdy_dir) else {
+        return;
+    };
+    for o in held {
+        rec.record(&caller.actor, caller.run.as_deref(), &o.ruleset, o.case);
+    }
+}
+
 /// [`deliver_with`] under [`BOUNDS`].
 pub fn deliver(
     project: Option<(&ReadState, &Path)>,
@@ -1429,6 +1473,18 @@ pub fn deliver_with(
     host: Option<&dyn PersonHost>,
     b: &Bounds,
 ) -> Result<Reply, RdyError> {
+    deliver_placed(project, load, caller, host, b).map(|(reply, _)| reply)
+}
+
+/// [`deliver_with`], with the meta project's path when the person layer is another project.
+fn deliver_placed(
+    project: Option<(&ReadState, &Path)>,
+    load: &LoadRequest,
+    caller: &Caller,
+    host: Option<&dyn PersonHost>,
+    b: &Bounds,
+) -> Result<(Reply, Option<PathBuf>), RdyError> {
+    let mut elsewhere = None;
     let source = match host {
         Some(h) => h.locate()?,
         None => resolve_person_from_env()?,
@@ -1453,6 +1509,7 @@ pub fn deliver_with(
             }
             let host = host.ok_or_else(|| no_person_reader(&meta))?;
             let person = host.fetch(&meta, load, caller)?;
+            elsewhere = Some(meta.clone());
             if person.layer != Layer::Person {
                 return Err(RdyError::new(
                     E_INTERNAL,
@@ -1484,7 +1541,165 @@ pub fn deliver_with(
     if n > b.reply_bytes {
         return Err(exceeded(b.reply_bytes, "bytes of reply JSON", n));
     }
-    Ok(reply)
+    Ok((reply, elsewhere))
+}
+
+/// One complete ruleset a reply delivered with a session value: its load handle, its layer and
+/// the value its line states.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Valued {
+    pub handle: String,
+    pub layer: Layer,
+    pub value: String,
+}
+
+/// One public instructions reply with its session values (D-FPHWP): the reply as the caller gets
+/// it, every value line in place, and the complete rulesets it delivered with a value, in reply
+/// order. `valued` is for the host's marks and checks; it is never part of the reply's JSON.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Delivered {
+    pub reply: Reply,
+    pub valued: Vec<Valued>,
+    /// The meta project at its configured path, when the person layer is another project: where
+    /// its misses are counted.
+    pub person: Option<PathBuf>,
+}
+
+/// [`deliver_valued_with`] under [`BOUNDS`].
+pub fn deliver_valued(
+    project: Option<(&ReadState, &Path)>,
+    load: &LoadRequest,
+    caller: &Caller,
+    host: Option<&dyn PersonHost>,
+    values: &SessionValues,
+) -> Result<Delivered, RdyError> {
+    deliver_valued_with(project, load, caller, host, values, &BOUNDS)
+}
+
+/// [`deliver_with`], then each complete ruleset that has a value gets one line at the end of its
+/// final row, stating `caller`'s value of it under `values`, the serving project's secret. A
+/// built-in owner's line is the base line with its value; a stored ruleset's is
+/// [`crate::kungfu::stored_line`]. A ruleset is complete when the reply holds it whole: required,
+/// loaded, or (a built-in one) asked for by `full`, with every row of a cited ruleset there. A
+/// partial ruleset, a menu entry, a standalone cited group and a built-in ruleset that owns no
+/// tool get no value and no line. The whole reply, lines included, is bounded (`E_LIMIT`).
+pub fn deliver_valued_with(
+    project: Option<(&ReadState, &Path)>,
+    load: &LoadRequest,
+    caller: &Caller,
+    host: Option<&dyn PersonHost>,
+    values: &SessionValues,
+    b: &Bounds,
+) -> Result<Delivered, RdyError> {
+    let (mut reply, person) = deliver_placed(project, load, caller, host, b)?;
+    let valued = add_values(&mut reply, load, project.map(|p| p.0), caller, values, b)?;
+    let n = json_len(&reply);
+    if n > b.reply_bytes {
+        return Err(exceeded(b.reply_bytes, "bytes of reply JSON", n));
+    }
+    Ok(Delivered {
+        reply,
+        valued,
+        person,
+    })
+}
+
+/// The doc id a stored handle ends with.
+fn doc_of_handle(handle: &str) -> Option<BlockId> {
+    BlockId::parse(handle.rsplit(':').next()?).ok()
+}
+
+/// Adds the value lines of the complete rulesets of `reply` and names them, in menu order.
+fn add_values(
+    reply: &mut Reply,
+    load: &LoadRequest,
+    state: Option<&ReadState>,
+    caller: &Caller,
+    values: &SessionValues,
+    b: &Bounds,
+) -> Result<Vec<Valued>, RdyError> {
+    let Reply {
+        instructions, menu, ..
+    } = reply;
+    let mut cited: Option<Inventory> = None;
+    let mut out = vec![];
+    for entry in menu.iter() {
+        let whole = entry.required
+            || match &entry.layer {
+                Layer::Rdy => entry
+                    .id
+                    .strip_prefix("rdy:")
+                    .is_some_and(|n| load.full() || load.names_builtin(n)),
+                layer => {
+                    let link = match layer {
+                        Layer::Cited(alias) => Some(alias.as_str()),
+                        _ => handle_link(layer, &entry.id),
+                    };
+                    doc_of_handle(&entry.id).is_some_and(|doc| load.names(layer, link, &doc))
+                }
+            };
+        if !whole {
+            continue;
+        }
+        let at: Vec<usize> = instructions
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.ruleset == entry.id)
+            .map(|(i, _)| i)
+            .collect();
+        let Some(&last) = at.last() else {
+            continue;
+        };
+        let owner = match &entry.layer {
+            Layer::Rdy => match entry.id.strip_prefix("rdy:").and_then(kungfu::owner) {
+                Some(o) => Some(o),
+                None => continue,
+            },
+            Layer::Project | Layer::Person => None,
+            _ => {
+                let Some(state) = state else {
+                    continue;
+                };
+                if cited.is_none() {
+                    cited = Some(crate::foreign_instructions::inventory(state, b)?);
+                }
+                let complete = cited
+                    .as_ref()
+                    .and_then(|inv| inv.entry(&entry.id))
+                    .is_some_and(|e| {
+                        e.valued
+                            && e.rows.len() == at.len()
+                            && e.rows
+                                .iter()
+                                .zip(&at)
+                                .all(|(r, i)| r.id == instructions[*i].id)
+                    });
+                if !complete {
+                    continue;
+                }
+                None
+            }
+        };
+        let text = RulesetText {
+            handle: entry.id.clone(),
+            rows: at
+                .iter()
+                .map(|i| (instructions[*i].id.clone(), instructions[*i].text.clone()))
+                .collect(),
+        };
+        let value = values.value(caller, &text);
+        let row = &mut instructions[last];
+        row.text = match owner {
+            Some(o) => o.delivered(&row.text, &value),
+            None => kungfu::stored_delivered(&row.text, &value),
+        };
+        out.push(Valued {
+            handle: entry.id.clone(),
+            layer: entry.layer.clone(),
+            value,
+        });
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

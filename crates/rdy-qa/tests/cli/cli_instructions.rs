@@ -103,11 +103,23 @@ fn q(id: &str) -> String {
     format!("person:{id}")
 }
 
-/// `rdy --json <args>` in `dir` as the world's human: the reply, which must succeed.
+/// `v` with every kungfu value masked. Each caller gets its own session values (D-FPHWP): the
+/// CLI's human, each agent run and each projectless process differ in those alone.
+fn unvalued(v: &Value) -> Value {
+    let re = regex::Regex::new(r"kf-[0-9a-f]{8}").unwrap();
+    serde_json::from_str(&re.replace_all(&v.to_string(), "kf-VALUE")).unwrap()
+}
+
+/// `rdy --json <args>` in `dir` as the world's human: the reply, which must succeed. An
+/// instructions reply comes with its values masked ([`unvalued`]).
 fn ok_json(w: &World, dir: &Path, args: &[&str]) -> Value {
     let (ok, v) = w.json(dir, args);
     assert!(ok, "rdy {args:?}: {v}");
-    v
+    if args.first() == Some(&"instructions") {
+        unvalued(&v)
+    } else {
+        v
+    }
 }
 
 /// `rdy <args>` in `dir` as the world's human: stdout, which must succeed.
@@ -147,7 +159,7 @@ fn ain5_cli_json_and_mcp_return_the_same_rules_and_menu() {
         )
         .is_ok()
     );
-    let mcp = c.call("rdy_instructions", json!({})).ok();
+    let mcp = unvalued(&c.call("rdy_instructions", json!({})).ok());
     // the built-in bootstrap comes first and whole, then the project's rules, then the person's
     assert_eq!(builtin_sets(&mcp), ["rdy:bootstrap"], "{mcp}");
     assert_eq!(
@@ -180,12 +192,13 @@ fn ain5_cli_json_and_mcp_return_the_same_rules_and_menu() {
     let br = ok_json(&w, pd.path(), &["brief", &pa.docs[0]]);
     assert!(br.get("reminder").is_none(), "{br}");
     // --load takes one or more ids and may be repeated; bare ids load when one layer holds them
-    let loaded = c
-        .call(
+    let loaded = unvalued(
+        &c.call(
             "rdy_instructions",
             json!({"load": [p(&pa.docs[1]), q(&ma.docs[1])]}),
         )
-        .ok();
+        .ok(),
+    );
     assert_eq!(authored(&loaded, "instructions").len(), 5);
     for args in [
         vec!["instructions", "--load", &p(&pa.docs[1]), &q(&ma.docs[1])],
@@ -282,7 +295,7 @@ fn ain5_config_origin_and_warnings_match_cli_and_mcp() {
         c.call("rdy_session", json!({"actor": "agent:a", "run": "a1"}))
             .is_ok()
     );
-    let mcp = c.call("rdy_instructions", json!({})).ok();
+    let mcp = unvalued(&c.call("rdy_instructions", json!({})).ok());
     let warnings = mcp["warnings"].as_array().cloned().unwrap_or_default();
     assert!(
         warnings.iter().any(|w| w["code"] == "W_CONFIG_UNKNOWN"
@@ -513,7 +526,8 @@ fn mcp_outside(w: &World, cwd: &Path) -> McpClient {
     McpClient::launch(cmd)
 }
 
-/// `rdy --json <args>` in `cwd` with no `--project`: the reply, which must succeed.
+/// `rdy --json <args>` in `cwd` with no `--project`: the reply, which must succeed, its values
+/// masked ([`unvalued`]).
 fn json_at(w: &World, cwd: &Path, args: &[&str]) -> Value {
     let mut cmd = rdy_qa::fixtures::rdy_command();
     cmd.arg("--json")
@@ -533,7 +547,7 @@ fn json_at(w: &World, cwd: &Path, args: &[&str]) -> Value {
         "rdy {args:?}: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    serde_json::from_slice(&out.stdout).expect("JSON")
+    unvalued(&serde_json::from_slice(&out.stdout).expect("JSON"))
 }
 
 #[test]
@@ -551,10 +565,10 @@ fn agi4_cli_full_matches_mcp_inside_and_outside_projects() {
         )
         .is_ok()
     );
-    let base = c.call("rdy_instructions", json!({})).ok();
+    let base = unvalued(&c.call("rdy_instructions", json!({})).ok());
     assert_eq!(builtin_sets(&base), ["rdy:bootstrap"], "{base}");
     // full: the same JSON from both, every built-in ruleset whole, nothing else added
-    let full = c.call("rdy_instructions", json!({"full": true})).ok();
+    let full = unvalued(&c.call("rdy_instructions", json!({"full": true})).ok());
     assert_eq!(ok_json(&w, pd.path(), &["instructions", "--full"]), full);
     assert_eq!(builtin_sets(&full), BUILTIN, "{full}");
     assert_eq!(
@@ -566,9 +580,10 @@ fn agi4_cli_full_matches_mcp_inside_and_outside_projects() {
     assert_eq!(full["warnings"], base["warnings"]);
     // an explicit load can add a stored optional ruleset; full still adds no stored one
     let (l1, l2) = (p(&pa.docs[1]), q(&ma.docs[1]));
-    let loaded = c
-        .call("rdy_instructions", json!({"full": true, "load": [l1, l2]}))
-        .ok();
+    let loaded = unvalued(
+        &c.call("rdy_instructions", json!({"full": true, "load": [l1, l2]}))
+            .ok(),
+    );
     assert_eq!(authored(&loaded, "instructions").len(), 5, "{loaded}");
     assert_eq!(builtin_sets(&loaded), BUILTIN);
     let rows = |v: &Value| -> Vec<String> {
@@ -591,12 +606,13 @@ fn agi4_cli_full_matches_mcp_inside_and_outside_projects() {
         assert_eq!(ok_json(&w, pd.path(), &args), loaded, "{args:?}");
     }
     // a built-in handle with full is deduplicated, and one without full adds just that ruleset
-    let both = c
-        .call(
+    let both = unvalued(
+        &c.call(
             "rdy_instructions",
             json!({"full": true, "load": ["rdy:write", "rdy:bootstrap"]}),
         )
-        .ok();
+        .ok(),
+    );
     assert_eq!(both, full);
     assert_eq!(
         ok_json(
@@ -612,9 +628,10 @@ fn agi4_cli_full_matches_mcp_inside_and_outside_projects() {
         ),
         full
     );
-    let one = c
-        .call("rdy_instructions", json!({"load": ["rdy:write"]}))
-        .ok();
+    let one = unvalued(
+        &c.call("rdy_instructions", json!({"load": ["rdy:write"]}))
+            .ok(),
+    );
     assert_eq!(builtin_sets(&one), ["rdy:bootstrap", "rdy:write"]);
     assert_eq!(
         ok_json(&w, pd.path(), &["instructions", "--load", "rdy:write"]),
@@ -635,9 +652,9 @@ fn agi4_cli_full_matches_mcp_inside_and_outside_projects() {
         )
         .is_ok()
     );
-    let o_base = o.call("rdy_instructions", json!({})).ok();
+    let o_base = unvalued(&o.call("rdy_instructions", json!({})).ok());
     assert_eq!(json_at(&w, outside.path(), &["instructions"]), o_base);
-    let o_full = o.call("rdy_instructions", json!({"full": true})).ok();
+    let o_full = unvalued(&o.call("rdy_instructions", json!({"full": true})).ok());
     assert_eq!(
         json_at(&w, outside.path(), &["instructions", "--full"]),
         o_full
@@ -658,15 +675,16 @@ fn agi4_cli_full_matches_mcp_inside_and_outside_projects() {
         )
         .is_ok()
     );
-    let n_full = n.call("rdy_instructions", json!({"full": true})).ok();
+    let n_full = unvalued(&n.call("rdy_instructions", json!({"full": true})).ok());
     assert_eq!(builtin_sets(&n_full), BUILTIN);
     assert_eq!(
         json_at(&w2, nowhere.path(), &["instructions", "--full"]),
         n_full
     );
-    let n_one = n
-        .call("rdy_instructions", json!({"load": ["rdy:review"]}))
-        .ok();
+    let n_one = unvalued(
+        &n.call("rdy_instructions", json!({"load": ["rdy:review"]}))
+            .ok(),
+    );
     assert_eq!(
         json_at(
             &w2,

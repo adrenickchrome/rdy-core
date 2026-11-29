@@ -9,9 +9,10 @@ use rdy_engine::instructions::{
 use rdy_engine::instructions_config::{PathEnv, PersonSource, Platform, resolve_person};
 use rdy_engine::kungfu;
 use rdy_engine::kungfu_counts::{self, Case};
+use rdy_engine::kungfu_session::{MAX_SESSIONS, SESSION_IDLE, SessionRegistry};
 use rdy_engine::{Rdy, RdyError, ReadState};
 use rdy_mcp::bootstrap::{ProjectlessServer, serve_projectless};
-use rdy_mcp::claims::{self, Asked, Claim, Key, MAX_SETTINGS, Registry, SETTINGS_IDLE};
+use rdy_mcp::claims::{self, Asked, Claim, Key, MAX_SETTINGS, Registry};
 use rdy_mcp::notify::NotifyHub;
 use rdy_mcp::server::{DaemonBuildWarning, REQUEST_TOO_LARGE, RdyServer, serve, serve_on};
 use rdy_mcp::tools::{self, McpState};
@@ -19,7 +20,7 @@ use rdy_model::Role;
 use rdy_qa::edit_loop::{Spec, spec_doc};
 use rdy_qa::fixtures::{land, write};
 use rdy_qa::instructions::World;
-use rdy_qa::mcp::{DEADLINE, McpClient, Reply, fixture_value, supply_kungfu};
+use rdy_qa::mcp::{DEADLINE, KungfuValues, McpClient, Reply, derived_value};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -27,8 +28,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHalf, WriteHalf};
 
+/// The session most tests here run as.
+const K1: (&str, &str) = ("agent:k", "k1");
+
+/// The session of the page tests.
+const P1: (&str, &str) = ("agent:p", "p1");
+
 /// A value no ruleset has, of the right form.
-const STALE: &str = "kf-00000000";
+pub(crate) const STALE: &str = "kf-00000000";
 
 const NOT_LOADED: &str = "This call has no kungfu value: you have not loaded this ruleset.";
 const LOST: &str = "This call has no kungfu value: you may have lost your instructions.";
@@ -36,7 +43,7 @@ const WRONG: &str =
     "This call's kungfu value is not current: your instructions may be out of date.";
 
 /// Every owner's load handle.
-const OWNERS: [&str; 9] = [
+pub(crate) const OWNERS: [&str; 9] = [
     "rdy:bootstrap",
     "rdy:write",
     "rdy:after-write",
@@ -59,7 +66,7 @@ fn warning(message: &str, ruleset: &str) -> Value {
 }
 
 /// The `W_KUNGFU` entries of a reply's body.
-fn advisories(body: &Value) -> Vec<Value> {
+pub(crate) fn advisories(body: &Value) -> Vec<Value> {
     body["warnings"]
         .as_array()
         .map(|all| {
@@ -102,12 +109,20 @@ fn with(args: Value, value: impl Into<Value>) -> Value {
     args
 }
 
-/// `args` with this source's value for `tool`.
-fn right(tool: &str, args: Value) -> Value {
-    let mut args = args;
-    supply_kungfu(tool, &mut args);
-    assert!(args.get("kungfu").is_some(), "{tool} is exempt");
-    args
+/// The session value of `tool` for `actor` in run `run` of the project at `root`, derived from
+/// that project's secret as the server derives it. These tests count `not loaded` misses, which a
+/// delivery would turn into `lost` ones; r6205 pins a delivered value equal to this one.
+fn value_of(root: &Path, (actor, run): (&str, &str), tool: &str) -> String {
+    assert!(
+        kungfu::policy(tool).and_then(|p| p.ruleset).is_some(),
+        "{tool} is exempt"
+    );
+    derived_value(root, actor, Some(run), tool)
+}
+
+/// `args` with the session value of `tool` ([`value_of`]).
+fn right(root: &Path, who: (&str, &str), tool: &str, args: Value) -> Value {
+    with(args, value_of(root, who, tool))
 }
 
 /// A raw `rdy mcp --no-daemon` of world `w` on `dir`.
@@ -132,9 +147,14 @@ fn open(c: &mut McpClient, actor: &str, run: &str) {
     assert!(r.is_ok(), "{r:?}");
 }
 
-/// Loads `handles`. A successful reply.
+/// Loads `handles`, passing the values of the rulesets it delivers again, as a careful agent
+/// does: the reload counts no miss. A successful reply.
 fn load(c: &mut McpClient, handles: &[&str]) {
-    let r = c.call("rdy_instructions", json!({"load": handles}));
+    let mut args = json!({"load": handles});
+    if let Some(k) = c.claim().and_then(|k| c.kungfu_values(k)) {
+        args["kungfu"] = json!(k.for_load(&args));
+    }
+    let r = c.call("rdy_instructions", args);
     assert!(r.is_ok(), "{r:?}");
 }
 
@@ -261,7 +281,7 @@ fn local(dir: &Path, home: &Path) -> Arc<dyn Engine> {
 }
 
 /// One JSON-RPC connection on a duplex stream. It sends what it is given.
-struct Wire {
+pub(crate) struct Wire {
     r: BufReader<ReadHalf<DuplexStream>>,
     w: WriteHalf<DuplexStream>,
     next: u64,
@@ -289,7 +309,7 @@ impl Wire {
     }
 
     /// A connection to a project server on `hub`, under session id `sid`.
-    async fn project(engine: &Arc<dyn Engine>, hub: &Arc<NotifyHub>, sid: u64) -> Wire {
+    pub(crate) async fn project(engine: &Arc<dyn Engine>, hub: &Arc<NotifyHub>, sid: u64) -> Wire {
         let (client, end) = tokio::io::duplex(1 << 20);
         let (r, w) = tokio::io::split(end);
         let server = RdyServer::new(Arc::clone(engine), Some(sid), Arc::clone(hub));
@@ -300,7 +320,7 @@ impl Wire {
     }
 
     /// A connection to a projectless server started in `dir`.
-    async fn projectless(dir: &Path, home: &Path, hub: &Arc<NotifyHub>) -> Wire {
+    pub(crate) async fn projectless(dir: &Path, home: &Path, hub: &Arc<NotifyHub>) -> Wire {
         let (client, end) = tokio::io::duplex(1 << 20);
         let (r, w) = tokio::io::split(end);
         let server =
@@ -327,7 +347,7 @@ impl Wire {
     }
 
     /// One `tools/call`'s whole message.
-    async fn message(&mut self, tool: &str, args: Value, meta: Value) -> Value {
+    pub(crate) async fn message(&mut self, tool: &str, args: Value, meta: Value) -> Value {
         self.next += 1;
         let id = self.next;
         self.send(json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
@@ -337,7 +357,7 @@ impl Wire {
     }
 
     /// `(isError, body)` of one `tools/call`.
-    async fn call(&mut self, tool: &str, args: Value, meta: Value) -> (bool, Value) {
+    pub(crate) async fn call(&mut self, tool: &str, args: Value, meta: Value) -> (bool, Value) {
         let v = self.message(tool, args, meta).await;
         let text = v["result"]["content"][0]["text"]
             .as_str()
@@ -349,7 +369,7 @@ impl Wire {
     }
 }
 
-fn claim(actor: &str, run: &str) -> Value {
+pub(crate) fn claim(actor: &str, run: &str) -> Value {
     json!({"rdy/actor": actor, "rdy/run": run})
 }
 
@@ -447,6 +467,8 @@ fn normalized(v: &Value, roots: &[String], masks: &[regex::Regex]) -> Value {
 /// One run of the script: a raw client that sends each tool's value as `mode` says.
 struct Script {
     c: McpClient,
+    /// The project's folder, whose secret the session's values come from.
+    root: PathBuf,
     mode: Mode,
     masks: Vec<regex::Regex>,
     roots: Vec<String>,
@@ -491,6 +513,7 @@ impl Script {
         .collect();
         Script {
             c,
+            root: dir.to_path_buf(),
             mode,
             masks,
             roots,
@@ -513,7 +536,8 @@ impl Script {
             ("rdy_view", json!({"op": "show", "max_tokens": 100_000})),
             ("rdy_overview", json!({"max_tokens": 100_000})),
         ] {
-            let v = body(self.c.call(tool, right(tool, args)));
+            let args = right(&self.root, SCRIPT_SESSION, tool, args);
+            let v = body(self.c.call(tool, args));
             all.push(without_warning(&v));
         }
         self.norm(&Value::Array(all))
@@ -522,17 +546,16 @@ impl Script {
     /// One call of `tool`: its reply, with the kungfu advisory removed.
     fn step(&mut self, tool: &str, args: Value) -> Value {
         let mut args = args;
-        let owner = fixture_value(tool).map(|_| {
-            kungfu::policy(tool)
-                .unwrap()
-                .ruleset
-                .unwrap()
-                .strip_prefix("rdy:")
-                .unwrap()
-                .to_string()
-        });
+        let owner = kungfu::policy(tool)
+            .and_then(|p| p.ruleset)
+            .and_then(|r| r.strip_prefix("rdy:"))
+            .filter(|name| kungfu::owner(name).is_some())
+            .map(str::to_string);
         match self.mode {
-            Mode::Correct => supply_kungfu(tool, &mut args),
+            Mode::Correct if owner.is_some() => {
+                args = right(&self.root, SCRIPT_SESSION, tool, args);
+            }
+            Mode::Correct => {}
             Mode::Absent => {}
             Mode::Wrong => args["kungfu"] = json!(STALE),
         }
@@ -568,6 +591,9 @@ impl Script {
         clean
     }
 }
+
+/// The script's actor and run.
+const SCRIPT_SESSION: (&str, &str) = ("agent:m", "m1");
 
 /// The script: every tool once at least, on the seeded spec, with each step's reply and effects
 /// compared. External services are refused before any network, and those refusals are compared
@@ -925,14 +951,14 @@ fn kfu4_three_cases_have_exact_messages() {
     // wrong: a stale value, another owner's, and values that are not strings
     let values = [
         json!(STALE),
-        json!(fixture_value("rdy_write").unwrap()),
+        json!(value_of(pd.path(), K1, "rdy_write")),
         json!(""),
         json!("x".repeat(100_000)),
         Value::Null,
         json!(1),
         json!(true),
-        json!([fixture_value("rdy_tags").unwrap()]),
-        json!({"kungfu": fixture_value("rdy_tags").unwrap()}),
+        json!([value_of(pd.path(), K1, "rdy_tags")]),
+        json!({"kungfu": value_of(pd.path(), K1, "rdy_tags")}),
     ];
     for value in values {
         load(&mut c, &["rdy:read"]);
@@ -945,7 +971,7 @@ fn kfu4_three_cases_have_exact_messages() {
 
     // the right value: no warning, and the reply never shows it
     load(&mut c, &["rdy:read"]);
-    let v = body(c.call("rdy_tags", right("rdy_tags", json!({}))));
+    let v = body(c.call("rdy_tags", right(pd.path(), K1, "rdy_tags", json!({}))));
     assert_eq!(v.get("warnings"), None, "{v}");
 
     // a bootstrap tool's fix names no ruleset to load
@@ -965,6 +991,8 @@ fn kfu4_three_cases_have_exact_messages() {
     let r = c.call(
         "rdy_view",
         right(
+            pd.path(),
+            K1,
             "rdy_view",
             json!({"op": "show", "owner": {"actor": "agent:k", "kungfu": STALE}}),
         ),
@@ -995,7 +1023,7 @@ fn kfu4_warning_rearms_after_correct_or_reload() {
     assert_eq!(totals(&rows, "review"), (1, 0, 0));
 
     // a correct value rearms that owner only
-    let v = body(c.call("rdy_tags", right("rdy_tags", json!({}))));
+    let v = body(c.call("rdy_tags", right(pd.path(), K1, "rdy_tags", json!({}))));
     assert_eq!(v.get("warnings"), None, "{v}");
     let v = body(c.call("rdy_inbox", with(json!({}), STALE)));
     assert_eq!(advisories(&v), [warning(WRONG, "rdy:read")]);
@@ -1017,7 +1045,10 @@ fn kfu4_warning_rearms_after_correct_or_reload() {
     assert!(advisories(&v).is_empty(), "{v}");
 
     // a correct value clears the mark but delivers nothing: this owner stays not loaded
-    let v = body(c.call("rdy_review", right("rdy_review", json!({"op": "list"}))));
+    let v = body(c.call(
+        "rdy_review",
+        right(pd.path(), K1, "rdy_review", json!({"op": "list"})),
+    ));
     assert_eq!(v.get("warnings"), None, "{v}");
     let v = body(c.call("rdy_review", json!({"op": "list"})));
     assert_eq!(advisories(&v), [warning(NOT_LOADED, "rdy:review")]);
@@ -1027,21 +1058,46 @@ fn kfu4_warning_rearms_after_correct_or_reload() {
     assert_eq!(totals(&rows, "review"), (3, 0, 0));
 }
 
+/// The rulesets of `caller` that `reg` holds as delivered, of every built-in.
+fn held(reg: &SessionRegistry, caller: &Caller) -> BTreeSet<String> {
+    rdy_qa::guide_bundle::rulesets()
+        .iter()
+        .map(|n| format!("rdy:{n}"))
+        .filter(|h| reg.was_held(caller, h))
+        .collect()
+}
+
+/// The rulesets an instructions reply `v` warns of: a reload with no value of a ruleset it
+/// delivered before, which shows that the session holds it.
+fn reload_misses(v: &Value) -> BTreeSet<String> {
+    advisories(v)
+        .iter()
+        .map(|w| w["ruleset"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn set(handles: &[&str]) -> BTreeSet<String> {
+    handles.iter().map(|h| h.to_string()).collect()
+}
+
 #[tokio::test]
 async fn kfu4_receipt_follows_complete_rows() {
     let world = in_process();
     let hub = NotifyHub::new();
     let mut c = Wire::project(&world.engine, &hub, 1).await;
     let meta = claim("agent:r", "r1");
-    let bit = |name: &str| rdy_mcp::kungfu::bit_of(name).unwrap();
-    let received = |hub: &NotifyHub, k: &Key| hub.claims().get(k).map_or(0, |s| s.kungfu_received);
-    let all: u16 = OWNERS
-        .iter()
-        .fold(0, |n, o| n | bit(o.strip_prefix("rdy:").unwrap()));
-    let k = key("agent:r", "r1");
+    let reg = world
+        .engine
+        .instruction_sessions()
+        .expect("the project's marks");
+    let caller = Caller {
+        actor: "agent:r".into(),
+        run: Some("r1".into()),
+    };
+    let all = set(&OWNERS);
 
     // nothing yet
-    assert_eq!(received(&hub, &k), 0);
+    assert!(held(&reg, &caller).is_empty());
     // a failed load marks nothing, and the reminder stays owed
     let (err, _) = c
         .call(
@@ -1051,7 +1107,7 @@ async fn kfu4_receipt_follows_complete_rows() {
         )
         .await;
     assert!(err);
-    assert_eq!(received(&hub, &k), 0);
+    assert!(held(&reg, &caller).is_empty());
     let (_, v) = c.call("rdy_read", json!({"id": "x"}), meta.clone()).await;
     assert_eq!(v["reminder"], REMINDER, "{v}");
 
@@ -1059,8 +1115,8 @@ async fn kfu4_receipt_follows_complete_rows() {
     let (err, v) = c.call("rdy_instructions", json!({}), meta.clone()).await;
     assert!(!err, "{v}");
     assert_eq!(v["menu"].as_array().unwrap().len(), 12, "{v}");
-    assert_eq!(received(&hub, &k), bit("bootstrap"));
-    // a load adds its owner, and clears both marks
+    assert_eq!(held(&reg, &caller), set(&["rdy:bootstrap"]));
+    // a load adds its owner, and rearms the warnings of what it delivered
     let (_, v) = c.call("rdy_trace", json!({"id": "x"}), meta.clone()).await;
     assert_eq!(advisories(&v), [warning(NOT_LOADED, "rdy:read")], "{v}");
     let (_, v) = c
@@ -1075,11 +1131,15 @@ async fn kfu4_receipt_follows_complete_rows() {
         )
         .await;
     assert!(!err);
-    assert_eq!(received(&hub, &k), bit("bootstrap") | bit("write"));
-    let saved = hub.claims().get(&k).unwrap();
-    assert_eq!(saved.kungfu_warned & bit("bootstrap"), 0);
-    assert_ne!(saved.kungfu_warned & bit("read"), 0);
-    // sets that own no tool add no bit
+    assert_eq!(held(&reg, &caller), set(&["rdy:bootstrap", "rdy:write"]));
+    // bootstrap went out again, so its warning is due; read's stays sent
+    let (_, v) = c
+        .call("rdy_search", json!({"query": "x"}), meta.clone())
+        .await;
+    assert_eq!(advisories(&v), [warning(LOST, "rdy:bootstrap")], "{v}");
+    let (_, v) = c.call("rdy_trace", json!({"id": "x"}), meta.clone()).await;
+    assert!(advisories(&v).is_empty(), "{v}");
+    // sets that own no tool hold no value, so they add no mark
     let (err, _) = c
         .call(
             "rdy_instructions",
@@ -1089,26 +1149,25 @@ async fn kfu4_receipt_follows_complete_rows() {
         .await;
     assert!(!err);
     assert_eq!(
-        received(&hub, &k),
-        bit("bootstrap") | bit("write") | bit("read")
+        held(&reg, &caller),
+        set(&["rdy:bootstrap", "rdy:write", "rdy:read"])
     );
-    // full: all nine, and no mark stays
+    // full: all nine, and every warning is due again
     let (err, _) = c
         .call("rdy_instructions", json!({"full": true}), meta.clone())
         .await;
     assert!(!err);
-    let saved = hub.claims().get(&k).unwrap();
-    assert_eq!(saved.kungfu_received, all);
-    assert_eq!(saved.kungfu_warned, 0);
-    assert_eq!(all.count_ones(), 9);
+    assert_eq!(held(&reg, &caller), all);
+    assert_eq!(all.len(), 9);
+    let (_, v) = c.call("rdy_trace", json!({"id": "x"}), meta.clone()).await;
+    assert_eq!(advisories(&v), [warning(LOST, "rdy:read")], "{v}");
 
-    // the projectless server, in its own registry
+    // the projectless server, in its own marks: a reload with no value shows what it holds
     let outside = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
     let bare = NotifyHub::new();
     let mut p = Wire::projectless(outside.path(), home.path(), &bare).await;
     let meta = claim("agent:p", "p1");
-    let k = key("agent:p", "p1");
     let (err, _) = p
         .call(
             "rdy_instructions",
@@ -1117,12 +1176,14 @@ async fn kfu4_receipt_follows_complete_rows() {
         )
         .await;
     assert!(err);
-    assert_eq!(received(&bare, &k), 0);
-    let (err, _) = p
+    let (err, v) = p.call("rdy_instructions", json!({}), meta.clone()).await;
+    assert!(!err, "{v}");
+    assert!(reload_misses(&v).is_empty(), "nothing held yet: {v}");
+    let (err, v) = p
         .call("rdy_instructions", with(json!({}), STALE), meta.clone())
         .await;
     assert!(!err);
-    assert_eq!(received(&bare, &k), bit("bootstrap"));
+    assert_eq!(reload_misses(&v), set(&["rdy:bootstrap"]), "{v}");
     let (err, _) = p
         .call(
             "rdy_instructions",
@@ -1131,12 +1192,26 @@ async fn kfu4_receipt_follows_complete_rows() {
         )
         .await;
     assert!(!err);
-    assert_eq!(received(&bare, &k), bit("bootstrap") | bit("review"));
+    let (_, v) = p
+        .call(
+            "rdy_instructions",
+            json!({"load": ["rdy:review"]}),
+            meta.clone(),
+        )
+        .await;
+    assert_eq!(
+        reload_misses(&v),
+        set(&["rdy:bootstrap", "rdy:review"]),
+        "{v}"
+    );
     let (err, _) = p
         .call("rdy_instructions", json!({"full": true}), meta.clone())
         .await;
     assert!(!err);
-    assert_eq!(received(&bare, &k), all);
+    let (_, v) = p
+        .call("rdy_instructions", json!({"full": true}), meta.clone())
+        .await;
+    assert_eq!(reload_misses(&v), all, "{v}");
 
     // a reply past its bound marks nothing, on either server: the bound is checked first
     let many: Vec<String> = (0..1025).map(|i| format!("d-{i:05}")).collect();
@@ -1145,30 +1220,41 @@ async fn kfu4_receipt_follows_complete_rows() {
         .call(
             "rdy_instructions",
             json!({"full": true, "load": many}),
-            other,
+            other.clone(),
         )
         .await;
     assert!(err, "{v}");
-    assert_eq!(received(&bare, &key("agent:q", "q1")), 0);
+    let (_, v) = p.call("rdy_instructions", json!({}), other).await;
+    assert!(reload_misses(&v).is_empty(), "{v}");
 }
 
 #[tokio::test]
 async fn kfu4_settings_survive_reconnect_and_expire_on_restart() {
-    let world = in_process();
+    let dir = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    drop(Rdy::init(dir.path(), "rdy-standard").unwrap());
     let start = Instant::now();
     let at = Arc::new(Mutex::new(start));
     let clock = Arc::clone(&at);
-    let hub = NotifyHub::with_claims(Registry::with_clock(Arc::new(move || {
+    // the marks are the engine's: the clock is theirs
+    let marks = Arc::new(SessionRegistry::with_clock(Arc::new(move || {
         *clock.lock().unwrap()
     })));
+    let engine: Arc<dyn Engine> = Arc::new(
+        Local::open(dir.path())
+            .unwrap()
+            .with_person_host(Arc::new(Home(home.path().to_path_buf())))
+            .with_instruction_sessions(Arc::clone(&marks)),
+    );
+    let hub = NotifyHub::new();
     let meta = claim("agent:a", "r1");
 
-    let mut one = Wire::project(&world.engine, &hub, 1).await;
+    let mut one = Wire::project(&engine, &hub, 1).await;
     let (_, v) = one.call("rdy_tags", json!({}), meta.clone()).await;
     assert_eq!(advisories(&v), [warning(NOT_LOADED, "rdy:read")], "{v}");
     // the reconnect shares the registry: the mark stays
     drop(one);
-    let mut two = Wire::project(&world.engine, &hub, 2).await;
+    let mut two = Wire::project(&engine, &hub, 2).await;
     let (_, v) = two.call("rdy_inbox", json!({}), meta.clone()).await;
     assert!(advisories(&v).is_empty(), "{v}");
     // a repeated session keeps both sets
@@ -1187,7 +1273,7 @@ async fn kfu4_settings_survive_reconnect_and_expire_on_restart() {
         .await;
     assert!(!err);
     drop(two);
-    let mut three = Wire::project(&world.engine, &hub, 3).await;
+    let mut three = Wire::project(&engine, &hub, 3).await;
     let (err, v) = three.call("rdy_session", session, json!({})).await;
     assert!(!err, "{v}");
     let (_, v) = three
@@ -1197,7 +1283,7 @@ async fn kfu4_settings_survive_reconnect_and_expire_on_restart() {
 
     // another actor and another run have their own
     for (actor, run) in [("agent:b", "r1"), ("agent:a", "r2")] {
-        let mut c = Wire::project(&world.engine, &hub, 4).await;
+        let mut c = Wire::project(&engine, &hub, 4).await;
         let (_, v) = c.call("rdy_tags", json!({}), claim(actor, run)).await;
         assert_eq!(
             advisories(&v),
@@ -1206,21 +1292,46 @@ async fn kfu4_settings_survive_reconnect_and_expire_on_restart() {
         );
     }
 
-    // an hour idle clears the entry: both sets go with it
-    *at.lock().unwrap() = start + SETTINGS_IDLE;
-    let mut late = Wire::project(&world.engine, &hub, 5).await;
+    // an hour idle clears the entry: both marks go with it
+    *at.lock().unwrap() = start + SESSION_IDLE;
+    let mut late = Wire::project(&engine, &hub, 5).await;
     let (_, v) = late
         .call("rdy_review", json!({"op": "list"}), meta.clone())
         .await;
     assert_eq!(advisories(&v), [warning(NOT_LOADED, "rdy:review")], "{v}");
 
-    // a restarted server has a registry of its own
+    // a restarted server has marks of its own: what this one held is gone
+    let (err, _) = late
+        .call(
+            "rdy_instructions",
+            json!({"load": ["rdy:review"]}),
+            meta.clone(),
+        )
+        .await;
+    assert!(!err);
+    drop((late, three, engine, marks));
+    let restarted = reopen(dir.path(), home.path()).await;
     let fresh = NotifyHub::new();
-    let mut back = Wire::project(&world.engine, &fresh, 6).await;
+    let mut back = Wire::project(&restarted, &fresh, 6).await;
     let (_, v) = back
         .call("rdy_review", json!({"op": "list"}), meta.clone())
         .await;
     assert_eq!(advisories(&v), [warning(NOT_LOADED, "rdy:review")], "{v}");
+}
+
+/// [`local`] on `dir` once the servers of an earlier engine on it have let its store go. The
+/// deadline is a hang guard.
+async fn reopen(dir: &Path, home: &Path) -> Arc<dyn Engine> {
+    let start = Instant::now();
+    loop {
+        match Local::open(dir) {
+            Ok(l) => return Arc::new(l.with_person_host(Arc::new(Home(home.to_path_buf())))),
+            Err(e) if e.code == "E_LOCKED" && start.elapsed() < DEADLINE => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(e) => panic!("the store never came free: {e:?}"),
+        }
+    }
 }
 
 /// The real daemon: a reconnect shares its registry, and its restart clears it.
@@ -1250,101 +1361,39 @@ fn kfu4_a_daemon_restart_brings_the_warning_back() {
 #[test]
 fn kfu4_kungfu_marks_cannot_exhaust_functional_settings() {
     let k = |n: usize| (format!("agent:a{n:04}"), None::<String>);
-    let bit = rdy_mcp::kungfu::bit_of("read").unwrap();
-    let full = || {
-        let r = Registry::new();
-        for n in 0..MAX_SETTINGS {
-            assert!(r.mark_kungfu_warned(&k(n), bit));
-        }
-        assert_eq!(r.len(), MAX_SETTINGS);
-        r
+    let caller = |n: usize| Caller {
+        actor: format!("agent:a{n:04}"),
+        run: None,
     };
     let new = ("agent:new".to_string(), None::<String>);
 
-    // a new mark over the cap is skipped, and no entry grows
-    let r = full();
-    assert!(
-        r.mark_kungfu_warned(&new, bit),
-        "the warning still goes out"
-    );
-    assert_eq!(r.len(), MAX_SETTINGS);
-    assert!(r.get(&new).is_none());
-
-    // each admission reclaims the first kungfu-only key in map order, and no other
-    let r = full();
-    r.check_room(&new).unwrap();
-    assert!(r.get(&k(0)).is_none());
-    assert!(r.get(&k(1)).is_some());
-    assert_eq!(r.len(), MAX_SETTINGS - 1);
-    r.save(&new, "v".into(), Role::Writer, None).unwrap();
-    assert_eq!(r.len(), MAX_SETTINGS);
-
-    let r = full();
-    r.save(&new, "v".into(), Role::Writer, Some(true)).unwrap();
-    assert_eq!(r.len(), MAX_SETTINGS);
-    assert!(r.get(&k(0)).is_none());
-    assert_eq!(r.get(&new).unwrap().role, Some(Role::Writer));
-
-    let r = full();
-    r.save_dedupe(&new, true, || "v".into()).unwrap();
-    assert_eq!(r.len(), MAX_SETTINGS);
-    assert!(r.get(&k(0)).is_none());
-    assert!(r.get(&new).unwrap().dedupe);
-
-    // the same key is promoted, not reclaimed, and keeps both sets: dedupe true and false
-    for dedupe in [true, false] {
-        let r = full();
-        r.mark_kungfu_received(&k(7), bit);
-        r.mark_kungfu_warned(&k(7), rdy_mcp::kungfu::bit_of("write").unwrap());
-        r.save_dedupe(&k(7), dedupe, || "seven".into()).unwrap();
-        assert_eq!(r.len(), MAX_SETTINGS);
-        let s = r.get(&k(7)).unwrap();
-        assert_eq!(s.view.as_deref(), Some("seven"));
-        assert_eq!(s.role, Some(Role::Writer));
-        assert_eq!(s.dedupe, dedupe);
-        assert_eq!(s.kungfu_received, bit);
-        assert_eq!(s.kungfu_warned, rdy_mcp::kungfu::bit_of("write").unwrap());
-        assert!(r.get(&k(0)).is_some(), "the promotion reclaims nothing");
-        // a promoted entry is functional now
-        r.check_room(&new).unwrap();
-        r.save(&k(7), "again".into(), Role::Reader, None).unwrap();
-        let s = r.get(&k(7)).unwrap();
-        assert_eq!(s.view.as_deref(), Some("again"));
-        assert_eq!(s.kungfu_received, bit, "a save keeps both sets");
-    }
-
-    // mixed entries: functional state stays; only kungfu-only entries go, in map order, and
-    // admissions interleave with new marks
+    // the marks live in the engine's session marks, never in the claims registry: a full set of
+    // marks leaves every functional setting its room
+    let marks = SessionRegistry::new();
     let r = Registry::new();
     for n in 0..MAX_SETTINGS {
-        if n % 2 == 0 {
-            r.save(&k(n), format!("v{n}"), Role::Reader, None).unwrap();
-        } else {
-            r.mark_kungfu_warned(&k(n), bit);
-        }
+        assert!(marks.mark_warned(&caller(n), "rdy:read"));
+        r.save(&k(n), format!("v{n}"), Role::Reader, None).unwrap();
     }
-    r.save(&("agent:x1".into(), None), "x".into(), Role::Writer, None)
-        .unwrap();
-    assert!(r.get(&k(1)).is_none());
-    assert!(r.get(&k(3)).is_some());
-    assert!(r.get(&k(0)).is_some());
-    assert!(r.mark_kungfu_warned(&("agent:y".into(), None), bit));
-    assert!(
-        r.get(&("agent:y".to_string(), None)).is_none(),
-        "a new mark never evicts"
-    );
-    r.save_dedupe(&("agent:x2".into(), None), false, || "x".into())
-        .unwrap();
-    assert!(r.get(&k(3)).is_none());
-    assert!(r.get(&k(5)).is_some());
     assert_eq!(r.len(), MAX_SETTINGS);
-    for n in (0..MAX_SETTINGS).step_by(2) {
+    assert_eq!(marks.sessions(), MAX_SETTINGS.min(MAX_SESSIONS));
+    // a new mark past the session cap gives way by an old mark, never by a setting
+    for n in MAX_SETTINGS..MAX_SESSIONS + 8 {
+        assert!(marks.mark_warned(&caller(n), "rdy:read"));
+    }
+    assert_eq!(marks.sessions(), MAX_SESSIONS);
+    assert!(marks.mark_warned(&caller(MAX_SESSIONS + 8), "rdy:read"));
+    assert_eq!(r.len(), MAX_SETTINGS);
+    for n in 0..MAX_SETTINGS {
         assert_eq!(
             r.get(&k(n)).unwrap().view,
             Some(format!("v{n}")),
             "functional state stays"
         );
     }
+    // a full claims registry refuses a new functional setting, whatever the marks hold
+    let e = r.check_room(&new).unwrap_err();
+    assert_eq!(e.code, "E_LIMIT");
 
     // entries with a build mark or a read mark are functional
     let r = Registry::new();
@@ -1356,7 +1405,6 @@ fn kfu4_kungfu_marks_cannot_exhaust_functional_settings() {
             1 => r.mark_instructions_read(&k(n)),
             _ => r.save(&k(n), "v".into(), Role::Writer, None).unwrap(),
         }
-        r.mark_kungfu_warned(&k(n), bit);
     }
     // the full registry keeps its refusal, on all three paths
     let limit = "saved session settings exceed 1024 sessions";
@@ -1369,11 +1417,17 @@ fn kfu4_kungfu_marks_cannot_exhaust_functional_settings() {
     assert_eq!(r.len(), MAX_SETTINGS);
     assert!(r.get(&new).is_none());
 
-    // through the real doors: a new rdy_session, then a new `_meta` dedupe save
+    // through the real doors, with the engine's marks full: a new rdy_session, then a new
+    // `_meta` dedupe save
+    let full = Arc::new(SessionRegistry::new());
+    for n in 0..MAX_SESSIONS {
+        full.mark_warned(&caller(n), "rdy:read");
+    }
     let dir = tempfile::tempdir().unwrap();
     let rdy = Rdy::init(dir.path(), "rdy-standard").unwrap();
-    let engine: Arc<dyn Engine> = Arc::new(Local::new(rdy));
-    let hub = NotifyHub::with_claims(full());
+    let engine: Arc<dyn Engine> =
+        Arc::new(Local::new(rdy).with_instruction_sessions(Arc::clone(&full)));
+    let hub = NotifyHub::new();
     let mut st = McpState::new(Arc::clone(&engine));
     st.hub = Arc::clone(&hub);
     let v = tools::rdy_session(
@@ -1393,7 +1447,8 @@ fn kfu4_kungfu_marks_cannot_exhaust_functional_settings() {
     let out = claims::call(&mut other, Some(&asked), "rdy_tags", |_| Ok(json!({})));
     assert!(out.is_ok(), "{out:?}");
     assert!(hub.claims().get(&key("agent:meta", "m1")).unwrap().dedupe);
-    assert_eq!(hub.claims().len(), MAX_SETTINGS);
+    assert_eq!(hub.claims().len(), 2);
+    assert_eq!(full.sessions(), MAX_SESSIONS, "the doors evicted no mark");
 }
 
 // ------------------------------------------------------------------- the reminder
@@ -1443,7 +1498,7 @@ fn kfu4_reminder_replaces_only_bootstrap_warning() {
     }
     // an ordinary refusal carries it too, and keeps its own fields
     let bad = json!({"id": "d-NONE1", "scope": "canon"});
-    let r = c.call("rdy_read", right("rdy_read", bad.clone()));
+    let r = c.call("rdy_read", right(pd.path(), K1, "rdy_read", bad.clone()));
     let plain = body(r);
     assert!(plain.get("reminder").is_none(), "{plain}");
     let r = c.call("rdy_read", bad);
@@ -1457,7 +1512,7 @@ fn kfu4_reminder_replaces_only_bootstrap_warning() {
 
     // a correct value: overview and brief as before; no other tool gains it
     for (tool, args) in &calls {
-        let v = body(c.call(tool, right(tool, args.clone())));
+        let v = body(c.call(tool, right(pd.path(), K1, tool, args.clone())));
         assert!(advisories(&v).is_empty(), "{tool}: {v}");
         if *tool == "rdy_overview" || *tool == "rdy_brief" {
             assert_eq!(v["reminder"], REMINDER, "{tool}: {v}");
@@ -1512,6 +1567,9 @@ impl Engine for Stale {
     fn leases(&self) -> Arc<rdy_engine::semantic::lease::LeaseRegistry> {
         self.inner.leases()
     }
+    fn instruction_sessions(&self) -> Option<Arc<SessionRegistry>> {
+        self.inner.instruction_sessions()
+    }
 }
 
 #[tokio::test]
@@ -1557,7 +1615,12 @@ async fn kfu4_claim_and_early_refusals_stay_unchanged() {
     let (err, got) = c
         .call(
             "rdy_tags",
-            right("rdy_tags", json!({})),
+            right(
+                &world.engine.root(),
+                ("agent:a", "r1"),
+                "rdy_tags",
+                json!({}),
+            ),
             claim("agent:a", "r1"),
         )
         .await;
@@ -1736,6 +1799,9 @@ impl Engine for Noticing {
     fn leases(&self) -> Arc<rdy_engine::semantic::lease::LeaseRegistry> {
         self.inner.leases()
     }
+    fn instruction_sessions(&self) -> Option<Arc<SessionRegistry>> {
+        self.inner.instruction_sessions()
+    }
     fn pack_generation(&self) -> u64 {
         self.generation.load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -1758,7 +1824,12 @@ async fn kfu4_warning_preserves_errors_budgets_and_other_warnings() {
     let clean = c
         .message(
             "rdy_answer",
-            right("rdy_answer", stale.clone()),
+            right(
+                &engine.root(),
+                ("agent:relay", "r1"),
+                "rdy_answer",
+                stale.clone(),
+            ),
             meta.clone(),
         )
         .await;
@@ -1838,7 +1909,12 @@ async fn kfu4_warning_preserves_errors_budgets_and_other_warnings() {
         let a = t
             .call(
                 "rdy_coverage",
-                right("rdy_coverage", args.clone()),
+                right(
+                    &tiny.root(),
+                    ("agent:t", "t1"),
+                    "rdy_coverage",
+                    args.clone(),
+                ),
                 meta.clone(),
             )
             .await;
@@ -1890,7 +1966,12 @@ async fn kfu4_warning_preserves_errors_budgets_and_other_warnings() {
     let a = t
         .call(
             "rdy_publication_check",
-            right("rdy_publication_check", check.clone()),
+            right(
+                &closed.root(),
+                ("agent:t", "t1"),
+                "rdy_publication_check",
+                check.clone(),
+            ),
             meta.clone(),
         )
         .await;
@@ -1909,7 +1990,7 @@ fn kfu4_array_reply_keeps_the_warning_due() {
     seeded(pd.path());
     let mut c = in_session(&w, pd.path(), "agent:k", "k1");
     let args = json!({"limit": 2});
-    let plain = body(c.call("rdy_log", right("rdy_log", args.clone())));
+    let plain = body(c.call("rdy_log", right(pd.path(), K1, "rdy_log", args.clone())));
     assert!(plain.is_array(), "{plain}");
     let v = body(c.call("rdy_log", args.clone()));
     assert_eq!(v, plain, "the action's reply stays unchanged");
@@ -1960,17 +2041,20 @@ fn kfu4_warning_keeps_page_boundaries() {
     let lines = |v: &Value| v["text"].as_str().unwrap().lines().count();
     let budget = (200..4000)
         .find(|b| {
-            let at = body(c.call("rdy_read", right("rdy_read", read(*b))));
-            let less = body(c.call("rdy_read", right("rdy_read", read(*b - 128))));
+            let at = body(c.call("rdy_read", right(pd.path(), P1, "rdy_read", read(*b))));
+            let less = body(c.call("rdy_read", right(pd.path(), P1, "rdy_read", read(*b - 128))));
             at["truncated"] == json!(true) && lines(&at) > lines(&less)
         })
         .expect("a budget at a block's edge");
 
     // first and next pages, for a correct value and for a due warning: equal session states
-    let first = body(c.call("rdy_read", right("rdy_read", read(budget))));
+    let first = body(c.call("rdy_read", right(pd.path(), P1, "rdy_read", read(budget))));
     let cursor = first["next"].as_str().unwrap().to_string();
     let next_args = json!({"page": cursor, "max_tokens": budget});
-    let second = body(c.call("rdy_read", right("rdy_read", next_args.clone())));
+    let second = body(c.call(
+        "rdy_read",
+        right(pd.path(), P1, "rdy_read", next_args.clone()),
+    ));
     for value in [None, Some(json!(STALE)), Some(Value::Null)] {
         let shaped = |args: Value| match &value {
             Some(x) => with(args, x.clone()),
@@ -2057,6 +2141,9 @@ impl Engine for Seeded {
     }
     fn leases(&self) -> Arc<rdy_engine::semantic::lease::LeaseRegistry> {
         self.inner.leases()
+    }
+    fn instruction_sessions(&self) -> Option<Arc<SessionRegistry>> {
+        self.inner.instruction_sessions()
     }
 }
 
@@ -2170,9 +2257,12 @@ fn budget_run(mode: Mode, budget: u64) -> BudgetRun {
         for (tool, args) in steps {
             let mut args = args;
             args["max_tokens"] = json!(budget);
+            let owned = kungfu::policy(tool).and_then(|p| p.ruleset).is_some();
             match mode {
-                Mode::Correct => supply_kungfu(tool, &mut args),
-                Mode::Absent => {}
+                Mode::Correct if owned => {
+                    args = right(&engine.root(), ("agent:m", "m1"), tool, args);
+                }
+                Mode::Correct | Mode::Absent => {}
                 Mode::Wrong => args["kungfu"] = json!(STALE),
             }
             called.insert(tool.to_string());
@@ -2215,7 +2305,7 @@ fn kfu4_advisory_stays_within_its_bound() {
     let pd = w.project();
     let mut c = in_session(&w, pd.path(), "agent:k", "k1");
     load(&mut c, &["rdy:read"]);
-    let clean = body(c.call("rdy_tags", right("rdy_tags", json!({})))).to_string();
+    let clean = body(c.call("rdy_tags", right(pd.path(), K1, "rdy_tags", json!({})))).to_string();
     let warned = body(c.call("rdy_tags", json!({}))).to_string();
     assert!(warned.len() > clean.len());
     assert!(warned.len() - clean.len() <= 512, "{warned}");
@@ -2273,39 +2363,46 @@ fn kfu4_qa_values_are_explicitly_bypassable() {
     let env = w.env();
     let pairs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
 
-    // the helper: only an owned tool, only an object, only an absent key
+    // the helper holds only what a real reply delivered: nothing before a load
     let mut a = json!({});
-    supply_kungfu("rdy_tags", &mut a);
-    assert_eq!(a["kungfu"], fixture_value("rdy_tags").unwrap());
-    let mut a = json!({});
-    supply_kungfu("rdy_session", &mut a);
+    KungfuValues::default().supply("rdy_tags", &mut a);
     assert_eq!(a, json!({}));
-    let mut a = json!({"kungfu": null});
-    supply_kungfu("rdy_tags", &mut a);
-    assert_eq!(a, json!({"kungfu": null}));
-    let mut a = json!({"kungfu": STALE});
-    supply_kungfu("rdy_tags", &mut a);
-    assert_eq!(a, json!({"kungfu": STALE}));
-    let mut a = json!([]);
-    supply_kungfu("rdy_tags", &mut a);
-    assert_eq!(a, json!([]));
-    assert_eq!(fixture_value("rdy_nowhere"), None);
 
-    // a default client supplies a value and loads nothing: the reminder stays owed
+    // a default client loads the session's value with one real full instructions call
     let mut c = McpClient::start_with_env(pd.path(), &pairs);
     open(&mut c, "agent:d", "d1");
     let v = body(c.call("rdy_tags", json!({})));
     assert_eq!(v.get("warnings"), None, "{v}");
+    let value = c.kungfu_value("rdy_tags").expect("the delivered value");
+    assert_eq!(value, value_of(pd.path(), ("agent:d", "d1"), "rdy_tags"));
+    // the call was a real instructions call: the reminder is paid
     let v = body(c.call("rdy_overview", json!({})));
-    assert_eq!(
-        v["reminder"], REMINDER,
-        "the client sent no instructions call"
-    );
+    assert!(v.get("reminder").is_none(), "{v}");
     assert!(advisories(&v).is_empty(), "{v}");
+
+    // the helper: only an owned tool, only an object, only an absent key
+    let k = c.kungfu_values(c.claim().unwrap()).unwrap().clone();
+    let mut a = json!({});
+    k.supply("rdy_tags", &mut a);
+    assert_eq!(a["kungfu"], json!(value));
+    let mut a = json!({});
+    k.supply("rdy_session", &mut a);
+    assert_eq!(a, json!({}));
+    let mut a = json!({"kungfu": null});
+    k.supply("rdy_tags", &mut a);
+    assert_eq!(a, json!({"kungfu": null}));
+    let mut a = json!({"kungfu": STALE});
+    k.supply("rdy_tags", &mut a);
+    assert_eq!(a, json!({"kungfu": STALE}));
+    let mut a = json!([]);
+    k.supply("rdy_tags", &mut a);
+    assert_eq!(a, json!([]));
+    assert_eq!(k.value("rdy_nowhere"), None);
+
     // an explicit value stays
     let v = body(c.call("rdy_tags", with(json!({}), STALE)));
     assert_eq!(advisories(&v), [warning(WRONG, "rdy:read")], "{v}");
-    let v = body(c.call("rdy_tags", right("rdy_tags", json!({}))));
+    let v = body(c.call("rdy_tags", with(json!({}), value.clone())));
     assert_eq!(v.get("warnings"), None, "{v}");
     let v = body(c.call("rdy_tags", with(json!({}), Value::Null)));
     assert_eq!(advisories(&v), [warning(WRONG, "rdy:read")], "{v}");
@@ -2361,7 +2458,7 @@ mod nightly {
             assert!(
                 hub.claims()
                     .get(&key("agent:p", "p1"))
-                    .is_none_or(|s| s.kungfu_received == 0 && !s.instructions_read),
+                    .is_none_or(|s| !s.instructions_read),
                 "nothing marked"
             );
         });

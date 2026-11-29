@@ -26,8 +26,8 @@ pub fn rulesets() -> Vec<String> {
         .collect()
 }
 
-/// The rules of the ruleset `name`, in bundle order, each with the text that rdy delivers: the
-/// last rule of a ruleset that owns tools carries its value line (`rdy_engine::kungfu`).
+/// The rules of the ruleset `name`, in bundle order, each with its source text. A reply adds the
+/// session's value line to the last rule of a ruleset that owns tools ([`delivered`]).
 pub fn rules(name: &str) -> Vec<Rule> {
     let b = bundle();
     let set = b["rulesets"]
@@ -37,20 +37,34 @@ pub fn rules(name: &str) -> Vec<Rule> {
         .find(|s| s["name"] == name)
         .unwrap_or_else(|| panic!("the bundle has no ruleset {name}"));
     let rows = set["rows"].as_array().expect("a ruleset has rows");
-    let last = rows.len().saturating_sub(1);
     rows.iter()
+        .map(|r| Rule {
+            ruleset: name.to_string(),
+            id: r["id"].as_str().expect("a rule id").to_string(),
+            text: r["text"].as_str().expect("a rule text").to_string(),
+        })
+        .collect()
+}
+
+/// The value a delivered owner line states in `text`, if it has one.
+pub fn line_value(text: &str) -> Option<String> {
+    let start = text.rfind("pass kungfu: \"")? + "pass kungfu: \"".len();
+    let v = text.get(start..start + rdy_engine::kungfu::VALUE_BYTES)?;
+    rdy_engine::kungfu::is_value(v).then(|| v.to_string())
+}
+
+/// `want`, the source rules of ruleset `name`, as a reply delivers them with `value`: the last
+/// rule of an owner carries its line. A ruleset that owns no tool is unchanged.
+pub fn delivered(name: &str, want: &[Rule], value: &str) -> Vec<Rule> {
+    let last = want.len().saturating_sub(1);
+    want.iter()
         .enumerate()
         .map(|(i, r)| {
-            let text = r["text"].as_str().expect("a rule text");
             let text = match rdy_engine::kungfu::owner(name) {
-                Some(o) if i == last => o.delivered(text),
-                _ => text.to_string(),
+                Some(o) if i == last => o.delivered(&r.text, value),
+                _ => r.text.clone(),
             };
-            Rule {
-                ruleset: name.to_string(),
-                id: r["id"].as_str().expect("a rule id").to_string(),
-                text,
-            }
+            Rule { text, ..r.clone() }
         })
         .collect()
 }
@@ -99,6 +113,17 @@ pub fn assert_served(c: &mut McpClient, sets: &[&str]) {
         assert!(!want.is_empty(), "the bundle's ruleset {set} is empty");
         let got: Vec<&Rule> = got.iter().filter(|r| r.ruleset == *set).collect();
         let got: Vec<Rule> = got.into_iter().cloned().collect();
+        // an owner's line states the session's value, of the value form
+        let want = match rdy_engine::kungfu::owner(set) {
+            Some(_) => {
+                let value = got
+                    .last()
+                    .and_then(|r| line_value(&r.text))
+                    .unwrap_or_else(|| panic!("rdy:{set} is served with no value line"));
+                delivered(set, &want, &value)
+            }
+            None => want,
+        };
         assert_eq!(got, want, "rdy:{set} is not served as the bundle holds it");
     }
 }

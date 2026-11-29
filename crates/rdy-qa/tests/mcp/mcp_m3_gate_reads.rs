@@ -51,6 +51,8 @@ struct Client {
     r: BufReader<ReadHalf<DuplexStream>>,
     w: WriteHalf<DuplexStream>,
     next: u64,
+    /// The kungfu values a real instructions call delivered for the claim.
+    kungfu: rdy_qa::mcp::KungfuCache,
 }
 
 impl Client {
@@ -60,6 +62,7 @@ impl Client {
             r: BufReader::new(r),
             w: wr,
             next: 1,
+            kungfu: Default::default(),
         };
         c.send(
             json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
@@ -87,10 +90,21 @@ impl Client {
     }
 
     async fn start(&mut self, name: &str, mut args: Value) -> u64 {
-        rdy_qa::mcp::supply_kungfu(name, &mut args);
+        let meta = json!({"rdy/actor": "agent:relay", "rdy/run": "r1"});
+        // the claim's kungfu value, from a real full instructions call first when not known
+        if let Some(load) = self.kungfu.load_for(name, &args, &meta) {
+            let id = self.next;
+            self.next += 1;
+            self.send(json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": {"name": rdy_qa::mcp::INSTRUCTIONS_TOOL, "arguments": load, "_meta": meta}}))
+                .await;
+            let msg = self.recv().await;
+            assert_eq!(msg["id"], id, "{msg}");
+            self.kungfu.learn(&meta, &msg["result"]);
+        }
+        self.kungfu.supply(name, &mut args, &meta);
         let id = self.next;
         self.next += 1;
-        let meta = json!({"rdy/actor": "agent:relay", "rdy/run": "r1"});
         self.send(json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
             "params": {"name": name, "arguments": args, "_meta": meta}}))
             .await;

@@ -334,9 +334,11 @@ enum Mode {
     Wrong,
 }
 
-fn valued(mode: Mode, mut args: Value) -> Value {
+/// `args` with `mode`'s value: the session's own, which `c` loads with a real instructions call
+/// when none is known yet, none, or a stale one.
+fn valued(c: &mut McpClient, mode: Mode, mut args: Value) -> Value {
     match mode {
-        Mode::Correct => rdy_qa::mcp::supply_kungfu("rdy_rule", &mut args),
+        Mode::Correct => args["kungfu"] = json!(c.session_value("rdy_rule")),
         Mode::Absent => {}
         Mode::Wrong => args["kungfu"] = json!(STALE),
     }
@@ -369,7 +371,8 @@ fn run_forms(mode: Mode, order: [bool; 2]) -> Run {
         } else {
             stray_answer("project")
         };
-        let (is_err, v) = match c.call("rdy_rule", valued(mode, args)) {
+        let args = valued(&mut c, mode, args);
+        let (is_err, v) = match c.call("rdy_rule", args) {
             Reply::Ok(v) => (false, v),
             Reply::ToolError(v) => (true, v),
             Reply::RpcError(e) => panic!("a protocol error: {e}"),
@@ -473,10 +476,12 @@ fn rtc5_projectless_rule_counts_once_at_meta() {
     assert_eq!(e["code"], "E_BAD_INPUT", "{e}");
     assert_eq!(counted(&meta, "write", 4), (3, 1, 0));
     // a correct value counts nothing
-    let v = body(c.call(
-        "rdy_rule",
-        valued(Mode::Correct, add("person", "Answer in British English.")),
-    ));
+    let args = valued(
+        &mut c,
+        Mode::Correct,
+        add("person", "Answer in British English."),
+    );
+    let v = body(c.call("rdy_rule", args));
     assert!(v["scope"] == "person" || v["code"].is_string(), "{v}");
     assert_eq!(totals(&file_rows(&meta), "write"), (3, 1, 0));
 }

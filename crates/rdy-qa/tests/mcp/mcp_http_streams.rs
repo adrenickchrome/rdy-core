@@ -97,6 +97,8 @@ struct Fixture {
     hub: Arc<NotifyHub>,
     mcp: HttpMcp,
     next: AtomicU64,
+    /// The kungfu values real instructions calls delivered, per claim.
+    kungfu: rdy_qa::mcp::KungfuCache,
 }
 
 impl Fixture {
@@ -123,7 +125,21 @@ impl Fixture {
             hub,
             mcp,
             next: AtomicU64::new(0),
+            kungfu: Default::default(),
         }
+    }
+
+    /// `args` of `tool` with the claim's kungfu value, which a real full instructions call under
+    /// the claim (as revision `revision` states it in `meta`) loads first when it is not known.
+    async fn valued(&self, revision: &str, tool: &str, mut args: Value, meta: &Value) -> Value {
+        if let Some(load) = self.kungfu.load_for(tool, &args, meta) {
+            let params =
+                json!({"name": rdy_qa::mcp::INSTRUCTIONS_TOOL, "arguments": load, "_meta": meta});
+            let reply = self.reply(revision, "tools/call", params).await;
+            self.kungfu.learn(meta, &reply["result"]);
+        }
+        self.kungfu.supply(tool, &mut args, meta);
+        args
     }
 
     /// One JSON-RPC request of revision `revision`, as a client sends it, and its open response.
@@ -209,13 +225,12 @@ impl Fixture {
 
     /// One `rdy_answer` call's `result`, with `extra` beside its parameters.
     async fn answer(&self, revision: &str, claim: Value, args: Value, extra: Value) -> Value {
-        let mut args = args;
-        rdy_qa::mcp::supply_kungfu("rdy_answer", &mut args);
         let meta = if revision == MODERN {
             modern(claim)
         } else {
             claim
         };
+        let args = self.valued(revision, "rdy_answer", args, &meta).await;
         let mut params = json!({"name": "rdy_answer", "arguments": args, "_meta": meta});
         for (k, v) in extra.as_object().unwrap() {
             params[k] = v.clone();
@@ -777,8 +792,9 @@ async fn mht4_elicitation_resumes_across_requests_for_same_claim() {
     let item = w.card(&r);
     let c = claim("agent:relay", "r1");
     // the first request ends with its card waiting; its client goes before it reads the reply
-    let mut args = ask(&item);
-    rdy_qa::mcp::supply_kungfu("rdy_answer", &mut args);
+    let args = w
+        .valued(MODERN, "rdy_answer", ask(&item), &modern(c.clone()))
+        .await;
     let (_, o) = w
         .open(
             MODERN,

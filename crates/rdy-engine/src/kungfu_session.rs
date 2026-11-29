@@ -20,12 +20,14 @@ use crate::error::{E_IO, RdyError};
 use crate::instructions::Caller;
 use rdy_store::{fileid, pio};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::Path;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 /// The secret's file name, in `.rdy/run`.
 pub const SECRET_NAME: &str = "kungfu-secret";
@@ -325,4 +327,254 @@ impl Drop for Held {
     fn drop(&mut self) {
         let _ = self.0.unlock();
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The delivery marks of agent sessions (O4, O10)
+// ---------------------------------------------------------------------------------------------
+
+/// How long a session's marks live after the last call that used them; at this age they are
+/// gone. It is the claim registry's idle time.
+pub const SESSION_IDLE: Duration = Duration::from_secs(3600);
+/// The most sessions (actor and run) one registry holds.
+pub const MAX_SESSIONS: usize = 1024;
+/// The most ruleset handles one session holds.
+pub const MAX_SESSION_HANDLES: usize = 10_000;
+/// The most handle entries one registry holds over every session: one project's.
+pub const MAX_HANDLES: usize = 100_000;
+/// The most bytes in one handle a registry keeps: the longest load id.
+pub const MAX_HANDLE_BYTES: usize = 256;
+
+/// A monotonic clock: the registry reads the time through it, so a test can set the time.
+pub type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
+
+/// A session's key: its actor and its run.
+type Key = (String, Option<String>);
+
+fn key_of(caller: &Caller) -> Key {
+    (caller.actor.clone(), caller.run.clone())
+}
+
+/// What one session knows of one ruleset.
+#[derive(Clone, Debug, Default)]
+struct Mark {
+    /// A complete delivery of the ruleset went out to the session.
+    delivered: bool,
+    /// The value that delivery carried.
+    last: Option<String>,
+    /// A `W_KUNGFU` of the ruleset went out since the last delivery or correct value.
+    warned: bool,
+}
+
+struct Marks {
+    touched: Instant,
+    handles: BTreeMap<String, Mark>,
+}
+
+#[derive(Default)]
+struct Entries {
+    sessions: BTreeMap<Key, Marks>,
+    /// The handle entries over every session.
+    handles: usize,
+}
+
+impl Entries {
+    /// Drops the session `key`, with its handles.
+    fn drop_session(&mut self, key: &Key) {
+        if let Some(m) = self.sessions.remove(key) {
+            self.handles -= m.handles.len();
+        }
+    }
+
+    /// Drops the least recently touched session other than `keep`, ties by actor and run bytes.
+    /// Whether one went.
+    fn evict(&mut self, keep: &Key) -> bool {
+        let oldest = self
+            .sessions
+            .iter()
+            .filter(|(k, _)| *k != keep)
+            .min_by(|(ka, a), (kb, b)| a.touched.cmp(&b.touched).then_with(|| ka.cmp(kb)))
+            .map(|(k, _)| k.clone());
+        match oldest {
+            Some(k) => {
+                self.drop_session(&k);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The mark of `handle` in session `key`, made when absent, the session touched at `now`. A
+    /// full registry gives way by its least recently touched other session; a session full of
+    /// handles, a handle past [`MAX_HANDLE_BYTES`] or no room left makes no mark: `None`.
+    fn mark(&mut self, key: &Key, handle: &str, now: Instant) -> Option<&mut Mark> {
+        if handle.len() > MAX_HANDLE_BYTES {
+            return None;
+        }
+        if !self.sessions.contains_key(key) {
+            while self.sessions.len() >= MAX_SESSIONS {
+                if !self.evict(key) {
+                    return None;
+                }
+            }
+            self.sessions.insert(
+                key.clone(),
+                Marks {
+                    touched: now,
+                    handles: BTreeMap::new(),
+                },
+            );
+        }
+        let held = self
+            .sessions
+            .get(key)
+            .is_some_and(|m| m.handles.contains_key(handle));
+        if !held {
+            if self.sessions.get(key).map_or(0, |m| m.handles.len()) >= MAX_SESSION_HANDLES {
+                return None;
+            }
+            while self.handles >= MAX_HANDLES {
+                if !self.evict(key) {
+                    return None;
+                }
+            }
+        }
+        let marks = self.sessions.get_mut(key)?;
+        marks.touched = now;
+        if !held {
+            marks.handles.insert(handle.to_string(), Mark::default());
+            self.handles += 1;
+        }
+        marks.handles.get_mut(handle)
+    }
+}
+
+/// The delivery marks of one project's agent sessions, by actor and run (O4): which rulesets a
+/// complete reply delivered, with the value it carried, and which warnings went out. In memory
+/// only: a restart loses them. They hold no role, no view and no HTTP state, so they never take
+/// the room of a functional session setting. At most [`MAX_SESSIONS`] sessions,
+/// [`MAX_SESSION_HANDLES`] handles in one session and [`MAX_HANDLES`] in all; a session idle for
+/// [`SESSION_IDLE`] is purged first, and under pressure the least recently touched other session
+/// gives way. A mark that finds no room is skipped: no call is refused for it.
+pub struct SessionRegistry {
+    clock: Clock,
+    entries: Mutex<Entries>,
+}
+
+impl fmt::Debug for SessionRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SessionRegistry { .. }")
+    }
+}
+
+impl Default for SessionRegistry {
+    fn default() -> SessionRegistry {
+        SessionRegistry::with_clock(Arc::new(Instant::now))
+    }
+}
+
+impl SessionRegistry {
+    pub fn new() -> SessionRegistry {
+        SessionRegistry::default()
+    }
+
+    /// A registry that reads the time from `clock`.
+    pub fn with_clock(clock: Clock) -> SessionRegistry {
+        SessionRegistry {
+            clock,
+            entries: Mutex::new(Entries::default()),
+        }
+    }
+
+    /// The entries with every idle session purged, and the time now.
+    fn live(&self) -> (MutexGuard<'_, Entries>, Instant) {
+        let now = (self.clock)();
+        let mut e = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let idle: Vec<Key> = e
+            .sessions
+            .iter()
+            .filter(|(_, m)| now.saturating_duration_since(m.touched) >= SESSION_IDLE)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in idle {
+            e.drop_session(&k);
+        }
+        (e, now)
+    }
+
+    /// The mark of `handle` for `caller`, if any, with the session touched.
+    fn read<T>(&self, caller: &Caller, handle: &str, f: impl FnOnce(&Mark) -> T) -> Option<T> {
+        let (mut e, now) = self.live();
+        let m = e.sessions.get_mut(&key_of(caller))?;
+        m.touched = now;
+        m.handles.get(handle).map(f)
+    }
+
+    /// Records that a complete reply delivered `handle` to `caller` with `value`: the ruleset is
+    /// held, `value` is its last value, and its warning rearms.
+    pub fn mark_delivered(&self, caller: &Caller, handle: &str, value: &str) {
+        let (mut e, now) = self.live();
+        if let Some(m) = e.mark(&key_of(caller), handle, now) {
+            m.delivered = true;
+            m.last = Some(value.to_string());
+            m.warned = false;
+        }
+    }
+
+    /// Whether a complete reply delivered `handle` to `caller` while its marks live.
+    pub fn was_held(&self, caller: &Caller, handle: &str) -> bool {
+        self.read(caller, handle, |m| m.delivered).unwrap_or(false)
+    }
+
+    /// The value the last complete delivery of `handle` to `caller` carried.
+    pub fn last_value(&self, caller: &Caller, handle: &str) -> Option<String> {
+        self.read(caller, handle, |m| m.last.clone()).flatten()
+    }
+
+    /// Marks `handle`'s warning as sent for `caller`: true only for the first warning since the
+    /// last delivery or correct value. With no room for the mark the warning goes out again: a
+    /// later reply may repeat it, and no call is refused.
+    pub fn mark_warned(&self, caller: &Caller, handle: &str) -> bool {
+        let (mut e, now) = self.live();
+        match e.mark(&key_of(caller), handle, now) {
+            Some(m) => !std::mem::replace(&mut m.warned, true),
+            None => true,
+        }
+    }
+
+    /// Rearms `handle`'s warning for `caller`: a correct value came. It makes no mark.
+    pub fn clear_warned(&self, caller: &Caller, handle: &str) {
+        let (mut e, now) = self.live();
+        if let Some(m) = e.sessions.get_mut(&key_of(caller)) {
+            m.touched = now;
+            if let Some(mark) = m.handles.get_mut(handle) {
+                mark.warned = false;
+            }
+        }
+    }
+
+    /// The live sessions.
+    pub fn sessions(&self) -> usize {
+        self.live().0.sessions.len()
+    }
+
+    /// The live handle entries over every session.
+    pub fn handles(&self) -> usize {
+        self.live().0.handles
+    }
+}
+
+/// The source text of each built-in ruleset, made once per process: what a value of a built-in
+/// ruleset binds.
+pub fn builtin_text(name: &str) -> Option<&'static RulesetText> {
+    static TEXTS: OnceLock<Vec<RulesetText>> = OnceLock::new();
+    TEXTS
+        .get_or_init(|| {
+            embedded_guide::RULESETS
+                .iter()
+                .filter_map(|s| RulesetText::builtin(s.name))
+                .collect()
+        })
+        .iter()
+        .find(|t| t.handle.strip_prefix("rdy:") == Some(name))
 }

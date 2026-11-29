@@ -5,7 +5,7 @@ use rdy_engine::Rdy;
 use rdy_model::BlockId;
 use rdy_qa::daemon::{Hosted, Served, short_tempdir};
 use rdy_qa::fixtures::{land, write};
-use rdy_qa::mcp::{McpClient, Reply, supply_kungfu};
+use rdy_qa::mcp::{KungfuValues, McpClient, Reply};
 use rdy_qa::mcp_http::{Endpoint, LEGACY, call, claim, legacy, pairs};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -113,7 +113,21 @@ fn stdio(c: &mut McpClient, args: Value) -> (bool, Value) {
 }
 
 fn http(ep: &Endpoint, mut args: Value) -> (bool, Value) {
-    supply_kungfu("rdy_export", &mut args);
+    // the session's value, from a real full instructions call for its actor and run
+    let (_, loaded) = ep
+        .post(
+            &pairs(&legacy(LEGACY[0])),
+            &call(
+                1,
+                "rdy_instructions",
+                json!({"full": true}),
+                claim("agent:h", "h1"),
+            ),
+        )
+        .tool();
+    let k = KungfuValues::from_reply(&loaded);
+    k.supply("rdy_instructions", &mut json!({}));
+    k.supply("rdy_export", &mut args);
     let (err, v) = ep
         .post(
             &pairs(&legacy(LEGACY[0])),

@@ -127,6 +127,8 @@ struct Transports<'a> {
     s: &'a Served,
     ep: Endpoint,
     next: u64,
+    /// The kungfu values a real full instructions call delivered, per run.
+    kungfu: std::collections::BTreeMap<String, rdy_qa::mcp::KungfuValues>,
 }
 
 impl<'a> Transports<'a> {
@@ -135,6 +137,7 @@ impl<'a> Transports<'a> {
             s,
             ep: endpoint(s),
             next: 1,
+            kungfu: Default::default(),
         }
     }
 
@@ -164,10 +167,27 @@ impl<'a> Transports<'a> {
     /// `rdy_import` over HTTP, with the claim `ACTOR` in run `run`.
     fn http(&mut self, run: &str, args: Value) -> Result<Value, Value> {
         self.next += 1;
-        // a chat client states the kungfu value of the ruleset it loaded; the test supplies the
-        // fixture's, as the stdio client does, so the reply carries no kungfu warning
+        // a chat client states the kungfu value of the ruleset it loaded; the test loads the
+        // session's with a real full instructions call, as the stdio client does, so the reply
+        // carries no kungfu warning
+        if !self.kungfu.contains_key(run) {
+            self.next += 1;
+            let r = self.ep.post(
+                &pairs(&legacy(LEGACY[1])),
+                &call(
+                    self.next,
+                    rdy_qa::mcp::INSTRUCTIONS_TOOL,
+                    json!({"full": true}),
+                    claim(ACTOR, run),
+                ),
+            );
+            let mut k = rdy_qa::mcp::KungfuValues::default();
+            k.learn(&r.tool().1);
+            assert!(!k.is_empty(), "the instructions reply delivered no value");
+            self.kungfu.insert(run.to_string(), k);
+        }
         let mut a = import_args(run, &args);
-        rdy_qa::mcp::supply_kungfu("rdy_import", &mut a);
+        self.kungfu[run].supply("rdy_import", &mut a);
         let r = self.ep.post(
             &pairs(&legacy(LEGACY[1])),
             &call(self.next, "rdy_import", a, claim(ACTOR, run)),

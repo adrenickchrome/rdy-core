@@ -79,13 +79,16 @@ fn decode(v: &Value) -> Reply {
 }
 
 /// `tools/call` of `tool` with `args` and the request metadata `meta`.
-fn call_meta(c: &mut McpClient, tool: &str, mut args: Value, meta: Value) -> Reply {
-    rdy_qa::mcp::supply_kungfu(tool, &mut args);
+fn call_meta(c: &mut McpClient, tool: &str, args: Value, meta: Value) -> Reply {
+    // the claim's kungfu value, which the client loads with a real instructions call
+    let args = c.prepare(tool, args, Some(&meta));
     let id = c.next_id();
     let line = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
         "params": {"name": tool, "arguments": args, "_meta": meta}});
     c.send_raw(&line.to_string());
-    decode(&c.recv(id, DEADLINE))
+    let reply = decode(&c.recv(id, DEADLINE));
+    c.observe(tool, &args, Some(&meta), &reply);
+    reply
 }
 
 fn claim(actor: &str, run: &str) -> Value {
@@ -449,8 +452,9 @@ fn ain4_reminder_is_per_actor_and_run_and_clears_after_success() {
         open(&mut a3, "agent:b", "r1", "writer");
         assert_eq!(overview(&mut a3, json!({}))["reminder"], REMINDER);
     }
-    // over the wire: a claim by rdy_session, a reconnect while the settings live, a restart
-    let mut c = w.mcp(pd.path());
+    // over the wire: a claim by rdy_session, a reconnect while the settings live, a restart. The
+    // clients are raw: the QA helper's own instructions load would clear the reminder first
+    let mut c = w.mcp(pd.path()).raw();
     let s = c.call(
         "rdy_session",
         json!({"actor": "agent:x", "run": "x1", "role": "writer"}),
@@ -465,15 +469,15 @@ fn ain4_reminder_is_per_actor_and_run_and_clears_after_success() {
             .is_none()
     );
     drop(c);
-    let mut c = w.mcp(pd.path());
+    let mut c = w.mcp(pd.path()).raw();
     let ov = call_meta(&mut c, "rdy_overview", json!({}), claim("agent:x", "x1")).ok();
     assert!(ov.get("reminder").is_none(), "the daemon kept it: {ov}");
-    let mut y = w.mcp(pd.path());
+    let mut y = w.mcp(pd.path()).raw();
     let ov = call_meta(&mut y, "rdy_overview", json!({}), claim("agent:y", "y1")).ok();
     assert_eq!(ov["reminder"], REMINDER);
     drop((c, y));
     w.stop(pd.path());
-    let mut c = w.mcp(pd.path());
+    let mut c = w.mcp(pd.path()).raw();
     let ov = call_meta(&mut c, "rdy_overview", json!({}), claim("agent:x", "x1")).ok();
     assert_eq!(ov["reminder"], REMINDER, "a restart resets it");
 }
@@ -529,7 +533,7 @@ fn ain4_tool_inputs_are_closed_and_reader_calls_write_no_content() {
     author(pd.path(), "Small changes keep review cheap", PROJECT_SETS);
     author(md.path(), "One spelling in every reply", META_SETS);
     w.person(md.path());
-    let mut c = w.mcp(pd.path());
+    let mut c = w.mcp(pd.path()).raw();
     let s = c.call(
         "rdy_session",
         json!({"actor": "agent:r", "run": "r1", "role": "reader", "view": "canon"}),

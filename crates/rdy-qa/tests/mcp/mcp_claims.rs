@@ -33,13 +33,16 @@ fn decode(v: &Value) -> Reply {
 }
 
 /// `tools/call` of `tool` with `args` and the request metadata `meta`.
-fn call_meta(c: &mut McpClient, tool: &str, mut args: Value, meta: Value) -> Reply {
-    rdy_qa::mcp::supply_kungfu(tool, &mut args);
+fn call_meta(c: &mut McpClient, tool: &str, args: Value, meta: Value) -> Reply {
+    // the claim's kungfu value, which the client loads with a real instructions call
+    let args = c.prepare(tool, args, Some(&meta));
     let id = c.next_id();
     let line = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
         "params": {"name": tool, "arguments": args, "_meta": meta}});
     c.send_raw(&line.to_string());
-    decode(&c.recv(id, DEADLINE))
+    let reply = decode(&c.recv(id, DEADLINE));
+    c.observe(tool, &args, Some(&meta), &reply);
+    reply
 }
 
 /// The raw reply to a request `method` with `params`.

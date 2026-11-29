@@ -165,6 +165,12 @@ pub trait Engine: Send + Sync {
     fn hook_host(&self) -> Option<Arc<dyn crate::hooks::HookHost>> {
         None
     }
+    /// The delivery marks of this project's agent sessions (O4,
+    /// [`crate::kungfu_session::SessionRegistry`]): one instance per open project, shared by every
+    /// connection and request that serves it. An engine with none skips every advisory mark.
+    fn instruction_sessions(&self) -> Option<Arc<crate::kungfu_session::SessionRegistry>> {
+        None
+    }
 }
 
 /// `E_SITE` for an engine that runs without a daemon: the live site is the daemon's.
@@ -573,6 +579,8 @@ pub struct Local {
     person: Option<Arc<dyn crate::instructions::PersonHost>>,
     /// The host's installer of local hooks, when the host gave one ([`Local::with_hook_host`]).
     hooks: Option<Arc<dyn crate::hooks::HookHost>>,
+    /// The project's agent session marks ([`Engine::instruction_sessions`]).
+    sessions: Arc<crate::kungfu_session::SessionRegistry>,
 }
 
 impl Local {
@@ -581,7 +589,18 @@ impl Local {
             rdy: Mutex::new(rdy),
             person: None,
             hooks: None,
+            sessions: Arc::new(crate::kungfu_session::SessionRegistry::new()),
         }
+    }
+
+    /// This engine with `sessions` as its agent session marks ([`Engine::instruction_sessions`]):
+    /// a host that keeps them across engines, or a test with its own clock.
+    pub fn with_instruction_sessions(
+        mut self,
+        sessions: Arc<crate::kungfu_session::SessionRegistry>,
+    ) -> Local {
+        self.sessions = sessions;
+        self
     }
 
     /// This engine with `host` as its reader of the person layer ([`Engine::person_host`]).
@@ -708,6 +727,10 @@ impl Engine for Local {
 
     fn hook_host(&self) -> Option<Arc<dyn crate::hooks::HookHost>> {
         self.hooks.clone()
+    }
+
+    fn instruction_sessions(&self) -> Option<Arc<crate::kungfu_session::SessionRegistry>> {
+        Some(Arc::clone(&self.sessions))
     }
 }
 

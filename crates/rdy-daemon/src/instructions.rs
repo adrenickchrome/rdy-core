@@ -25,6 +25,7 @@ use rdy_engine::instructions::{
     self, Caller, Contribution, ForwardedRule, Layer, LoadRequest, PersonHost,
 };
 use rdy_engine::instructions_config::{PathEnv, PersonSource, Platform, resolve_person};
+use rdy_engine::kungfu_counts::{MAX_OBSERVATIONS, Observation};
 use rdy_engine::rules::approval::run_rule;
 use rdy_engine::rules::{Destination, RuleOrigin};
 use rdy_engine::signing_crypto::{AgentIdentity, CallCancel, SigningAgent, SigningCall};
@@ -104,6 +105,26 @@ impl PersonReader {
         let part = part?;
         closed?;
         Ok(Some(part))
+    }
+
+    /// Counts `observations` in the unused store at `meta`, opened here once and closed: false when
+    /// a process holds it.
+    fn count_unused(
+        meta: &Path,
+        caller: &Caller,
+        observations: &[Observation],
+    ) -> Result<bool, RdyError> {
+        let rdy = match Rdy::open(meta) {
+            Ok(r) => r,
+            Err(e) if e.code == E_LOCKED || e.code == E_HELD_BY_READER => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        let part = instructions::collect(&rdy.read(), Layer::Person, &LoadRequest::default());
+        let closed = rdy.close();
+        let part = part?;
+        closed?;
+        instructions::count_person(&meta.join(".rdy"), &part, caller, observations);
+        Ok(true)
     }
 
     /// The contribution of `meta` as its daemon reads it, asked as `caller`.
@@ -359,6 +380,26 @@ impl PersonHost for PersonReader {
             return Ok(part);
         }
         self.ask_daemon(meta, load, caller)
+    }
+
+    /// The person misses `observations` of `caller`, counted in the meta project at `meta` by the
+    /// route [`PersonHost::fetch`] takes: the private ctl request with its `counts`, or an unused
+    /// store opened here. No value, secret or text is sent.
+    fn record(
+        &self,
+        meta: &Path,
+        caller: &Caller,
+        observations: &[Observation],
+    ) -> Result<(), RdyError> {
+        rdy_engine::config_levels::require_project(meta)?;
+        if self.mode == Mode::Direct && PersonReader::count_unused(meta, caller, observations)? {
+            return Ok(());
+        }
+        let n = observations.len().min(MAX_OBSERVATIONS);
+        let args = json!({"load": [], "part": true, "counts": &observations[..n]});
+        let session = json!({"actor": caller.actor, "run": caller.run});
+        self.ask(meta, "count", session, "instructions", args, None)
+            .map(drop)
     }
 
     /// The meta project at `meta`, as [`PersonHost::fetch`] finds it. A direct run uses an unused

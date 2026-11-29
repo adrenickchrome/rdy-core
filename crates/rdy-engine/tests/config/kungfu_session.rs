@@ -1133,55 +1133,42 @@ fn r6204_inventory_limits_reuse_instruction_bounds() {
 
 #[test]
 fn r6204_static_delivery_is_unchanged_before_wiring() {
+    // the source rows hold no value: a value line is added at delivery, for the caller
     let load = LoadRequest::default().with_full(true);
     let before = serde_json::to_value(instructions::builtin(&load).unwrap()).unwrap();
-    // making a project secret changes no delivered byte
+    // making a project secret changes no source byte
     let (_t, rdy) = bare();
     let sv = SessionValues::open_with(&rdy, &fixed(9)).unwrap();
     let after = serde_json::to_value(instructions::builtin(&load).unwrap()).unwrap();
     assert_eq!(before, after);
     assert_eq!(kungfu::owners().len(), 9);
     let rows = before["instructions"].as_array().unwrap();
+    let who = caller(AGENT, None);
+    let delivered =
+        instructions::deliver_valued(None, &load, &who, Some(&crate::kungfu::NoPerson), &sv)
+            .unwrap();
+    let valued = serde_json::to_value(&delivered.reply).unwrap();
+    let valued = valued["instructions"].as_array().unwrap();
     for set in embedded_guide::RULESETS {
         let handle = format!("rdy:{}", set.name);
         let mine: Vec<&Value> = rows.iter().filter(|r| r["ruleset"] == handle).collect();
         assert_eq!(mine.len(), set.rows.len(), "{handle}");
-        let last = mine.last().unwrap()["text"].as_str().unwrap();
+        for (row, src) in mine.iter().zip(set.rows) {
+            assert_eq!(row["text"], src.text, "{handle}: the source row");
+        }
+        let out: Vec<&Value> = valued.iter().filter(|r| r["ruleset"] == handle).collect();
+        let last = out.last().unwrap()["text"].as_str().unwrap();
         let raw = set.rows.last().unwrap().text;
         match kungfu::owner(set.name) {
             Some(o) => {
-                // the static value and its line, as at the base
-                assert_eq!(last, o.delivered(raw), "{handle}");
-                assert!(last.contains(&format!("pass kungfu: \"{}\"", o.value)));
-                let session = sv.value(
-                    &caller(AGENT, None),
-                    &RulesetText::builtin(set.name).unwrap(),
-                );
-                assert!(
-                    !last.contains(&session),
-                    "{handle}: no session value is delivered yet"
-                );
+                // the session value and its line, in the base's words
+                let session = sv.value(&who, &RulesetText::builtin(set.name).unwrap());
+                assert_eq!(last, o.delivered(raw, &session), "{handle}");
             }
             None => assert_eq!(last, raw, "{handle} gets no line"),
         }
-        for (row, src) in mine.iter().zip(set.rows).take(set.rows.len() - 1) {
+        for (row, src) in out.iter().zip(set.rows).take(set.rows.len() - 1) {
             assert_eq!(row["text"], src.text);
         }
-    }
-    // the static owner values still derive from the source rows alone
-    for o in kungfu::owners() {
-        let set = embedded_guide::RULESETS
-            .iter()
-            .find(|s| s.name == o.name)
-            .unwrap();
-        let mut h = Sha256::new();
-        for r in set.rows {
-            h.update(r.text.as_bytes());
-        }
-        let d = h.finalize();
-        assert_eq!(
-            o.value,
-            format!("kf-{:02x}{:02x}{:02x}{:02x}", d[0], d[1], d[2], d[3])
-        );
     }
 }

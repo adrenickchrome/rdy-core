@@ -542,6 +542,8 @@ fn hsa8_a_paused_hub_call_does_not_block_other_sessions() {
     let mut b = McpClient::start_proxy_at(s.dir.path(), &env);
     session(&mut a, "agent:a", Some("ra"));
     session(&mut b, "agent:b", Some("rb"));
+    // A's sign-out with A's kungfu value, which A loads with a real instructions call first
+    let sign_out = a.prepare("rdy_auth", json!({"op": "sign_out", "install": o}), None);
     hub.reply(Reply::json(200, &sub(METADATA_REPLY, &o)));
     hub.reply(Reply::empty(200));
     hub.accept_n(2);
@@ -549,9 +551,7 @@ fn hsa8_a_paused_hub_call_does_not_block_other_sessions() {
     let id = a.next_id();
     a.send_raw(
         &json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
-            "params": {"name": "rdy_auth", "arguments": {
-                "op": "sign_out", "install": o,
-                "kungfu": rdy_qa::mcp::fixture_value("rdy_auth")}}})
+            "params": {"name": "rdy_auth", "arguments": sign_out}})
         .to_string(),
     );
     gate.arrived

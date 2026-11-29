@@ -12,7 +12,7 @@ use rdy_mcp::notify::NotifyHub;
 use rdy_mcp::server::{DaemonBuildWarning, serve_on};
 use rdy_model::Role;
 use rdy_qa::daemon::{Served, short_tempdir};
-use rdy_qa::mcp::McpClient;
+use rdy_qa::mcp::{INSTRUCTIONS_TOOL, KungfuCache, McpClient, meta_key};
 use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -43,6 +43,13 @@ struct Conn {
     r: BufReader<ReadHalf<DuplexStream>>,
     w: WriteHalf<DuplexStream>,
     next: u64,
+    engine: Arc<dyn Engine>,
+    hub: Arc<NotifyHub>,
+    sid: u64,
+    /// The claim this connection is bound to, once a call states one.
+    bound: Option<Value>,
+    /// The kungfu values a real instructions call delivered, per claim.
+    kungfu: KungfuCache,
 }
 
 impl Conn {
@@ -68,6 +75,11 @@ impl Conn {
             r: BufReader::new(cr),
             w: cw,
             next: 0,
+            engine: Arc::clone(engine),
+            hub: Arc::clone(hub),
+            sid,
+            bound: None,
+            kungfu: KungfuCache::default(),
         };
         c.request(
             "initialize",
@@ -99,7 +111,32 @@ impl Conn {
 
     /// `(isError, the reply's body)` of a tool call.
     async fn call(&mut self, tool: &str, mut args: Value, meta: Value) -> (bool, Value) {
-        rdy_qa::mcp::supply_kungfu(tool, &mut args);
+        // the claim's kungfu value, from a real full instructions call under the same claim on a
+        // connection of its own with no build warning, so this one's warning stays unsent
+        let claim = match (meta_key(&meta), &self.bound) {
+            (Some(_), _) => Some(meta.clone()),
+            (None, b) => b.clone(),
+        };
+        if let Some(claim) = &claim {
+            if let Some(load) = self.kungfu.load_for(tool, &args, claim) {
+                let mut l = Conn::start(&self.engine, self.sid + 1_000_000, &self.hub, None).await;
+                let (_, v) = l.call_raw(INSTRUCTIONS_TOOL, load, claim.clone()).await;
+                self.kungfu.learn(claim, &v);
+            }
+            self.kungfu.supply(tool, &mut args, claim);
+        }
+        if self.bound.is_none() {
+            if meta_key(&meta).is_some() {
+                self.bound = Some(meta.clone());
+            } else if tool == "rdy_session" {
+                self.bound = Some(json!({"rdy/actor": args["actor"], "rdy/run": args["run"]}));
+            }
+        }
+        self.call_raw(tool, args, meta).await
+    }
+
+    /// `(isError, the reply's body)` of a tool call with exactly `args`.
+    async fn call_raw(&mut self, tool: &str, args: Value, meta: Value) -> (bool, Value) {
         let v = self
             .request(
                 "tools/call",
@@ -138,8 +175,12 @@ fn key(actor: &str, run: &str) -> (String, Option<String>) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mh5_mcp_warns_once_for_the_bound_actor_and_run() {
     let dir = short_tempdir();
-    let engine: Arc<dyn Engine> =
-        Arc::new(Local::new(Rdy::init(dir.path(), "rdy-standard").unwrap()));
+    let home = tempfile::tempdir().unwrap();
+    let engine: Arc<dyn Engine> = Arc::new(
+        Local::new(Rdy::init(dir.path(), "rdy-standard").unwrap()).with_person_host(Arc::new(
+            rdy_qa::instructions::IsolatedHome(home.path().to_path_buf()),
+        )),
+    );
     let hub = NotifyHub::new();
     let w = || Some(warning(THIRD));
 
@@ -281,7 +322,10 @@ async fn mh5_mcp_warns_once_for_the_bound_actor_and_run() {
 
     // standalone: no warning value, no record
     let mut s = Conn::start(&engine, 32, &hub, None).await;
-    let (_, v) = s.call("rdy_tags", json!({}), claim("agent:n", "r1")).await;
+    // sent with no value: an instructions call to load one would leave its own record
+    let (_, v) = s
+        .call_raw("rdy_tags", json!({}), claim("agent:n", "r1"))
+        .await;
     assert_eq!(warned(&v), 0, "{v}");
     assert!(hub.claims().get(&key("agent:n", "r1")).is_none());
 

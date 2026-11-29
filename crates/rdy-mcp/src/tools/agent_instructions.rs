@@ -17,6 +17,11 @@ pub struct InstructionsParams {
     pub full: bool,
     /// Rulesets to load, by their menu ids (project:<doc-id> or person:<doc-id>); a bare doc id loads when only one layer holds it. Required rules arrive without asking.
     pub load: Option<Vec<String>>,
+    /// The hidden list of the session's kungfu values (D-FPHWP): no schema shows it, and any
+    /// value parses ([`crate::kungfu::SuppliedList`]).
+    #[serde(default)]
+    #[schemars(skip)]
+    pub kungfu: crate::kungfu::SuppliedList,
 }
 
 /// The tokens the reminder takes in a reply, with its key.
@@ -51,18 +56,20 @@ pub(crate) fn reply_value(reply: &Reply) -> Result<Value, RdyError> {
 }
 
 /// One instructions call as `caller`: the load ids are checked first, then the project's
-/// captured state and the person layer are read and merged ([`instructions::deliver`]). `None`
-/// for `project` is a call outside any project.
+/// captured state and the person layer are read and merged, and each complete ruleset that has a
+/// value gets its line ([`instructions::deliver_valued`]). `None` for `project` is a call outside
+/// any project.
 pub(crate) fn instructions_reply(
     project: Option<(&ReadState, &std::path::Path)>,
     host: Option<&dyn instructions::PersonHost>,
     caller: &Caller,
     load: Option<Vec<String>>,
     full: bool,
-) -> Result<Value, RdyError> {
+    values: &rdy_engine::kungfu_session::SessionValues,
+) -> Result<(Value, instructions::Delivered), RdyError> {
     let load = LoadRequest::parse(&load.unwrap_or_default())?.with_full(full);
-    let reply = instructions::deliver(project, &load, caller, host)?;
-    reply_value(&reply)
+    let delivered = instructions::deliver_valued(project, &load, caller, host, values)?;
+    Ok((reply_value(&delivered.reply)?, delivered))
 }
 
 /// The one line a reply carries when a built-in ruleset it delivers owns tools outside the
@@ -95,19 +102,38 @@ pub fn rdy_instructions(st: &mut McpState, p: InstructionsParams) -> Result<Valu
         actor: s.actor.clone(),
         run: s.run.clone(),
     };
+    // the serving project's secret: a delivery that cannot state a valid value is refused
+    let values = crate::kungfu::values(st)?;
     let state = st.engine.read();
     let root = st.engine.root();
     let host = st.engine.person_host();
-    let out = instructions_reply(
+    let (mut out, delivered) = instructions_reply(
         Some((&state, &root)),
         host.as_deref(),
         &caller,
         p.load,
         p.full,
+        &values,
     )?;
-    let mut out = out;
+    drop(state);
     add_unlisted_note(&st.tool_set, &mut out);
-    // only a complete reply clears the reminder and marks what it holds; a refusal leaves both
-    crate::kungfu::note_delivered(st.hub.claims(), &(s.actor, s.run), &out);
+    // only a complete reply counts, warns and marks; a refusal leaves every mark as it was
+    let registry = st.engine.instruction_sessions();
+    let person = match (&delivered.person, &host) {
+        (Some(meta), Some(h)) => Some((meta.as_path(), h.as_ref())),
+        _ => None,
+    };
+    crate::kungfu::reloaded(
+        registry.as_deref(),
+        &caller,
+        &p.kungfu,
+        &delivered.valued,
+        crate::kungfu::Counts {
+            serving: st.kungfu_counts.clone(),
+            person,
+        },
+        &mut out,
+    );
+    st.hub.claims().mark_instructions_read(&(s.actor, s.run));
     Ok(out)
 }

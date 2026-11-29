@@ -377,7 +377,7 @@ impl RdyServer {
     /// has used its budget by now, so the advisory moves no page boundary.
     pub(crate) fn reply(&self, out: Result<serde_json::Value, RdyError>) -> CallToolResult {
         let check = CALL.try_with(|c| c.kungfu.clone()).ok();
-        match kungfu::finish(self.hub.claims(), check.as_ref(), out) {
+        match kungfu::finish(check.as_ref(), out) {
             Ok(v) => CallToolResult::success(vec![ContentBlock::text(v.to_string())]),
             Err(v) => CallToolResult::error(vec![ContentBlock::text(v.to_string())]),
         }

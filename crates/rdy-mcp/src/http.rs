@@ -406,6 +406,8 @@ pub struct HttpMcp {
     engine: Arc<dyn Engine>,
     hub: Arc<NotifyHub>,
     kungfu_counts: Option<rdy_engine::kungfu_counts::Recorder>,
+    /// The serving project's kungfu values, shared by every request state.
+    kungfu_values: crate::kungfu::Values,
     leases: Arc<LeaseRegistry>,
     lease_clock: LeaseClock,
     listen: ListenCapacity,
@@ -433,6 +435,7 @@ impl HttpMcp {
         let open = Arc::clone(&listens);
         HttpMcp {
             kungfu_counts: proto.kungfu_counts(),
+            kungfu_values: Default::default(),
             leases: engine.leases(),
             proto,
             engine,
@@ -504,6 +507,7 @@ impl HttpMcp {
         st.hub = Arc::clone(&self.hub);
         st.lease_owner = lease_owner;
         st.kungfu_counts = self.kungfu_counts.clone();
+        st.kungfu_values = Arc::clone(&self.kungfu_values);
         st.bound = key;
         st.http = true;
         st.tool_set = self.proto.tool_set().clone();
@@ -1531,17 +1535,19 @@ mod tests {
         ("agent:q".to_string(), Some("q1".to_string()))
     }
 
-    /// An `rdy_write` of claim agent:q/q1 that makes one folder, `name`.
-    fn lsc1_write(id: u64, name: &str) -> Value {
+    /// An `rdy_write` of claim agent:q/q1 that makes one folder, `name`, with the claim's current
+    /// value of `rdy:write`, derived from the gate's project secret as the server derives it.
+    fn lsc1_write(g: &Gate, id: u64, name: &str) -> Value {
         let mut args = json!({"ops": [{"op": "create", "type": "folder", "id": "$f",
             "fields": {"name": name, "title": name}}]});
-        let owner = rdy_engine::kungfu::policy("rdy_write")
-            .and_then(|p| p.ruleset)
-            .and_then(|r| r.strip_prefix("rdy:"))
-            .and_then(rdy_engine::kungfu::owner);
-        if let Some(o) = owner {
-            args["kungfu"] = json!(o.value);
-        }
+        let values =
+            rdy_engine::kungfu_session::SessionValues::open(&g.engine.root().join(".rdy")).unwrap();
+        let caller = rdy_engine::instructions::Caller {
+            actor: "agent:q".into(),
+            run: Some("q1".into()),
+        };
+        let text = rdy_engine::kungfu_session::builtin_text("write").unwrap();
+        args["kungfu"] = json!(values.value(&caller, text));
         call(id, "rdy_write", args, claim("agent:q", "q1"))
     }
 
@@ -1599,12 +1605,12 @@ mod tests {
         let mut g = Gate::new();
         let key = lsc1_key();
         // call 1 takes the turn and stops in its write
-        let one = lsc1_spawn(&g.mcp, lsc1_write(1, "one"), None);
+        let one = lsc1_spawn(&g.mcp, lsc1_write(&g, 1, "one"), None);
         g.write_comes("call 1 writes").await;
         // call 2 waits for the turn, counted by the daemon
         let (permit_tx, mut permit_released) = tokio::sync::mpsc::unbounded_channel();
         let activity = Activity::new(Box::new(Permit(permit_tx)), None);
-        let two = lsc1_spawn(&g.mcp, lsc1_write(2, "two"), Some(activity));
+        let two = lsc1_spawn(&g.mcp, lsc1_write(&g, 2, "two"), Some(activity));
         lsc1_until("call 2 waits for its turn", || g.reached() == 2).await;
         assert_eq!(g.mcp.queued(&key), 2);
         // its client closes the response while call 1 still holds the turn
@@ -1623,7 +1629,7 @@ mod tests {
         for i in 0..MAX_WAITING_CALLS as u64 {
             waiting.push(lsc1_spawn(
                 &g.mcp,
-                lsc1_write(10 + i, &format!("w{i}")),
+                lsc1_write(&g, 10 + i, &format!("w{i}")),
                 None,
             ));
             lsc1_until("the new call waits for its turn", || {
@@ -1659,9 +1665,9 @@ mod tests {
         let mut g = Gate::new();
         let key = lsc1_key();
         // call 1 holds the turn and stops in its write; call 2 waits behind it
-        let one = lsc1_spawn(&g.mcp, lsc1_write(1, "one"), None);
+        let one = lsc1_spawn(&g.mcp, lsc1_write(&g, 1, "one"), None);
         g.write_comes("call 1 writes").await;
-        let two = lsc1_spawn(&g.mcp, lsc1_write(2, "two"), None);
+        let two = lsc1_spawn(&g.mcp, lsc1_write(&g, 2, "two"), None);
         lsc1_until("call 2 waits for its turn", || g.reached() == 2).await;
         // both clients close their responses: the started call first
         lsc1_close(one).await;
@@ -1690,13 +1696,13 @@ mod tests {
         let mut g = Gate::new();
         let key = lsc1_key();
         // call 1 holds the turn; calls 2, 3 and 4 wait in that order
-        let one = lsc1_spawn(&g.mcp, lsc1_write(1, "one"), None);
+        let one = lsc1_spawn(&g.mcp, lsc1_write(&g, 1, "one"), None);
         g.write_comes("call 1 writes").await;
-        let two = lsc1_spawn(&g.mcp, lsc1_write(2, "two"), None);
+        let two = lsc1_spawn(&g.mcp, lsc1_write(&g, 2, "two"), None);
         lsc1_until("call 2 waits", || g.reached() == 2).await;
-        let three = lsc1_spawn(&g.mcp, lsc1_write(3, "three"), None);
+        let three = lsc1_spawn(&g.mcp, lsc1_write(&g, 3, "three"), None);
         lsc1_until("call 3 waits", || g.reached() == 3).await;
-        let four = lsc1_spawn(&g.mcp, lsc1_write(4, "four"), None);
+        let four = lsc1_spawn(&g.mcp, lsc1_write(&g, 4, "four"), None);
         lsc1_until("call 4 waits", || g.reached() == 4).await;
         // call 3's client goes
         lsc1_close(three).await;
@@ -1726,7 +1732,7 @@ mod tests {
     async fn lsc1_a_cancelled_waiting_resource_read_is_withdrawn() {
         let mut g = Gate::new();
         let key = lsc1_key();
-        let one = lsc1_spawn(&g.mcp, lsc1_write(1, "one"), None);
+        let one = lsc1_spawn(&g.mcp, lsc1_write(&g, 1, "one"), None);
         g.write_comes("call 1 writes").await;
         // a resource read of the same claim waits for the turn too
         let (permit_tx, mut permit_released) = tokio::sync::mpsc::unbounded_channel();

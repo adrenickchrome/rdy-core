@@ -71,12 +71,39 @@ pub fn take_kungfu(args: &mut JsonObject, expected: Option<&str>) -> Kungfu {
     }
 }
 
+/// Removes the top-level `kungfu` key from `args` and keeps what it was: a string of a value's
+/// length is kept for the comparison after the call's claim, and anything else is only `Other`.
+/// No longer string is copied.
+pub fn take_supplied(args: &mut JsonObject) -> crate::kungfu::Supplied {
+    use crate::kungfu::Supplied;
+    match args.remove(KUNGFU) {
+        None => Supplied::Missing,
+        Some(Value::String(s)) if s.len() == rdy_engine::kungfu::VALUE_BYTES => Supplied::Value(s),
+        Some(_) => Supplied::Other,
+    }
+}
+
 /// Parses `args` as `P` after removing the undeclared top-level `kungfu` argument. Use this for
-/// tool arguments; [`parse_params_strict`] is for internal objects.
+/// tool arguments; [`parse_params_strict`] is for internal objects. `rdy_instructions` keeps its
+/// `kungfu` list for its own hidden field; every other key still meets the strict parser, and a
+/// refusal never names `kungfu`.
 pub fn parse_params<P: DeserializeOwned + JsonSchema + 'static>(
     tool: &str,
     mut args: JsonObject,
 ) -> Result<P, RdyError> {
+    if tool == crate::kungfu::INSTRUCTIONS_TOOL && args.contains_key(KUNGFU) {
+        let value = Value::Object(args);
+        return match P::deserialize(&value) {
+            Ok(p) => Ok(p),
+            Err(e) => {
+                let mut rest = value;
+                if let Some(m) = rest.as_object_mut() {
+                    m.remove(KUNGFU);
+                }
+                Err(refusal::<P>(tool, &rest, e))
+            }
+        };
+    }
     args.remove(KUNGFU);
     parse_params_strict(tool, args)
 }
@@ -90,15 +117,19 @@ pub fn parse_params_strict<P: DeserializeOwned + JsonSchema + 'static>(
     args: JsonObject,
 ) -> Result<P, RdyError> {
     let value = Value::Object(args);
-    let e = match P::deserialize(&value) {
-        Ok(p) => return Ok(p),
-        Err(e) => e,
-    };
+    match P::deserialize(&value) {
+        Ok(p) => Ok(p),
+        Err(e) => Err(refusal::<P>(tool, &value, e)),
+    }
+}
+
+/// The refusal of `value` as `P`'s arguments, after serde refused it with `e`.
+fn refusal<P: JsonSchema + 'static>(tool: &str, value: &Value, e: serde_json::Error) -> RdyError {
     let miss = schema_for_input::<P>().ok().and_then(|s| {
         let schema = Value::Object((*s).clone());
-        locate(&value, &schema, &schema, "")
+        locate(value, &schema, &schema, "")
     });
-    Err(match miss {
+    match miss {
         Some(Miss::Wrong {
             path,
             expected,
@@ -137,7 +168,7 @@ pub fn parse_params_strict<P: DeserializeOwned + JsonSchema + 'static>(
                 format!("check each parameter against the tool's input schema (tools/list){hint}"),
             )
         }),
-    })
+    }
 }
 
 /// The fix of an `id` argument to `rdy_links`: the tool reads links between projects, and a

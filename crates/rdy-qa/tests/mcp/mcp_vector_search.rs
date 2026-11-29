@@ -13,7 +13,7 @@ use rdy_mcp::http::HttpMcp;
 use rdy_mcp::notify::NotifyHub;
 use rdy_mcp::server::{RdyServer, serve};
 use rdy_qa::fixtures::*;
-use rdy_qa::mcp::supply_kungfu;
+use rdy_qa::mcp::{INSTRUCTIONS_TOOL, KungfuCache};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -163,6 +163,8 @@ struct World {
     next: AtomicU64,
     session: Session,
     cwd: PathBuf,
+    /// The kungfu values a real instructions call delivered for the claim.
+    kungfu: KungfuCache,
 }
 
 impl World {
@@ -188,22 +190,37 @@ impl World {
             next: AtomicU64::new(0),
             session: as_agent(ACTOR, RUN),
             cwd,
+            kungfu: KungfuCache::default(),
         };
         (w, t)
     }
 
+    /// `args` with the claim's kungfu value for rdy_search, which a real full instructions call
+    /// over HTTP loads first. Every transport serves one engine, so the value is the same.
+    async fn valued(&self, mut args: Value) -> Value {
+        if let Some(load) = self.kungfu.load_for("rdy_search", &args, &claim()) {
+            let v = self.http_raw(INSTRUCTIONS_TOOL, load).await;
+            self.kungfu.learn(&claim(), &v);
+        }
+        self.kungfu.supply("rdy_search", &mut args, &claim());
+        args
+    }
+
     async fn stdio(&mut self, args: Value) -> Reply {
-        let mut args = args;
-        supply_kungfu("rdy_search", &mut args);
+        let args = self.valued(args).await;
         self.stdio.call("rdy_search", args).await
     }
 
     async fn http(&self, args: Value) -> Reply {
-        let mut args = args;
-        supply_kungfu("rdy_search", &mut args);
+        let args = self.valued(args).await;
+        decode(&self.http_raw("rdy_search", args).await)
+    }
+
+    /// The JSON-RPC reply of `tool` with exactly `args` over HTTP, under the claim.
+    async fn http_raw(&self, tool: &str, args: Value) -> Value {
         let id = self.next.fetch_add(1, Ordering::SeqCst) + 1;
         let body = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
-            "params": {"name": "rdy_search", "arguments": args, "_meta": claim()}});
+            "params": {"name": tool, "arguments": args, "_meta": claim()}});
         let p = self
             .http
             .post(
@@ -217,7 +234,7 @@ impl World {
             )
             .await;
         assert_eq!(p.status, 200, "{p:?}");
-        decode(&p.reply())
+        p.reply()
     }
 
     fn daemon(&self, args: Value) -> Reply {

@@ -137,8 +137,11 @@ struct Client {
     next: u64,
     inline: Option<Value>,
     claim: Value,
-    /// Adds this source's kungfu value when a call has none. [`Client::raw`] turns it off.
+    /// Adds the claim's kungfu value when a call has none, loaded first by a real full
+    /// instructions call. [`Client::raw`] turns it off.
     supply: bool,
+    /// The kungfu values real instructions calls delivered, per claim.
+    kungfu: rdy_qa::mcp::KungfuCache,
 }
 
 impl Client {
@@ -151,6 +154,7 @@ impl Client {
             inline,
             claim: json!({"rdy/actor": "agent:relay", "rdy/run": "r1"}),
             supply: true,
+            kungfu: Default::default(),
         }
     }
 
@@ -214,10 +218,31 @@ impl Client {
         Value::Object(meta)
     }
 
+    /// `args` of `name` with the claim's kungfu value, which a real full instructions call
+    /// under the claim loads first when it is not known.
+    async fn valued(&mut self, name: &str, mut args: Value) -> Value {
+        let meta = self.meta();
+        if let Some(load) = self.kungfu.load_for(name, &args, &meta) {
+            let id = self.next;
+            self.next += 1;
+            let params =
+                json!({"name": rdy_qa::mcp::INSTRUCTIONS_TOOL, "arguments": load, "_meta": meta});
+            self.send(
+                json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": params}),
+            )
+            .await;
+            let msg = self.recv().await;
+            assert_eq!(msg["id"], id, "{msg}");
+            self.kungfu.learn(&meta, &msg["result"]);
+        }
+        self.kungfu.supply(name, &mut args, &meta);
+        args
+    }
+
     /// Sends one `rdy_answer` call with `extra` beside its arguments. Its request id.
     async fn start(&mut self, mut args: Value, extra: Value) -> u64 {
         if self.supply {
-            rdy_qa::mcp::supply_kungfu("rdy_answer", &mut args);
+            args = self.valued("rdy_answer", args).await;
         }
         let id = self.next;
         self.next += 1;
@@ -256,8 +281,8 @@ impl Client {
     }
 
     /// Any other tool's value.
-    async fn tool(&mut self, name: &str, mut args: Value) -> Value {
-        rdy_qa::mcp::supply_kungfu(name, &mut args);
+    async fn tool(&mut self, name: &str, args: Value) -> Value {
+        let args = self.valued(name, args).await;
         let id = self.next;
         self.next += 1;
         let params = json!({"name": name, "arguments": args, "_meta": self.meta()});
@@ -1560,8 +1585,7 @@ fn reaffirm() -> (World, String) {
 // -- an imported proposal over the real transport
 
 /// The project's stdio proxy, as a client that states its 2026-07-28 context in each request.
-fn inline_line(id: u64, mut args: Value, extra: Value) -> String {
-    rdy_qa::mcp::supply_kungfu("rdy_answer", &mut args);
+fn inline_line(id: u64, args: Value, extra: Value) -> String {
     let mut params = json!({"name": "rdy_answer", "arguments": args, "_meta": {
         "rdy/actor": "agent:a1", "rdy/run": "a1",
         "io.modelcontextprotocol/protocolVersion": V_NEW,
@@ -1610,6 +1634,8 @@ fn ui10_an_imported_proposal_still_needs_the_person_through_the_proxy() {
         .unwrap()
         .clone();
     let args = json!({"ref": pref, "card_hash": card["card_hash"], "elicit": true});
+    // the session's value, from a real instructions call under the same claim
+    let args = c.prepare("rdy_answer", args, None);
     // the older flow crosses the proxy both ways: the request out, the person's reply back
     let id = c.next_id();
     let mut old = serde_json::from_str::<Value>(&inline_line(id, args.clone(), json!({}))).unwrap();
@@ -2127,10 +2153,12 @@ const KF_WRONG: &str =
 #[tokio::test]
 async fn kfu4_elicitation_strips_value_on_initial_and_continued_calls() {
     let stale = json!("kf-00000000");
-    let right = rdy_qa::mcp::fixture_value("rdy_answer").unwrap();
 
     // the inline family: the form carries nothing; the continuation's own value decides
     let (w, item) = approval();
+    // never delivered here, so a missing value stays `not loaded`: the session's value is
+    // derived from the project's secret, as the server derives it
+    let right = rdy_qa::mcp::derived_value(w.dir.path(), "agent:relay", Some("r1"), "rdy_answer");
     let mut c = Client::inline(&w, 1, form_caps()).raw();
     let args = ask(&item);
     // a value does not reach the raw input check, and an option beside it still does

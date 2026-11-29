@@ -3,8 +3,9 @@
 use crate::build;
 
 use rdy_engine::embedded_guide::{BUNDLE, BUNDLE_SHA256, RULESETS};
-use rdy_engine::instructions::{self, LoadRequest, Reply};
+use rdy_engine::instructions::{self, Caller, LoadRequest, Reply};
 use rdy_engine::kungfu;
+use rdy_engine::kungfu_session::{SessionValues, builtin_text};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -50,11 +51,6 @@ fn hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// `kf-` and the first eight digest digits, computed apart from the code under test.
-fn expected_value(text: &str) -> String {
-    format!("kf-{}", &hex(text.as_bytes())[..8])
-}
-
 fn set(name: &str) -> &'static rdy_engine::embedded_guide::Ruleset {
     RULESETS
         .iter()
@@ -62,15 +58,26 @@ fn set(name: &str) -> &'static rdy_engine::embedded_guide::Ruleset {
         .expect("a built-in ruleset")
 }
 
-fn source_of(name: &str) -> String {
-    set(name).rows.iter().map(|r| r.text).collect()
+/// One process-wide session secret and caller: the values a reply here carries.
+fn session() -> &'static SessionValues {
+    static VALUES: std::sync::OnceLock<SessionValues> = std::sync::OnceLock::new();
+    VALUES.get_or_init(|| SessionValues::ephemeral().expect("a session secret"))
+}
+
+fn caller() -> Caller {
+    Caller {
+        actor: "agent:k".into(),
+        run: Some("k1".into()),
+    }
+}
+
+/// The session value of the built-in `name`.
+fn value_of(name: &str) -> String {
+    session().value(&caller(), builtin_text(name).expect("a built-in"))
 }
 
 fn line_of(name: &str, tools: &str) -> String {
-    format!(
-        "{LINE_START}{}\". Tools: {tools}.\n",
-        expected_value(&source_of(name))
-    )
+    format!("{LINE_START}{}\". Tools: {tools}.\n", value_of(name))
 }
 
 fn table_text() -> String {
@@ -99,10 +106,40 @@ fn refusal_of_bytes(bytes: &[u8]) -> String {
 
 const INVALID: &str = "kungfu catalogue: invalid table";
 
+/// A person host with no person layer: its default meta project does not exist.
+pub(crate) struct NoPerson;
+
+impl instructions::PersonHost for NoPerson {
+    fn locate(
+        &self,
+    ) -> Result<rdy_engine::instructions_config::PersonSource, rdy_engine::RdyError> {
+        Ok(rdy_engine::instructions_config::PersonSource {
+            path: rdy_engine::instructions_config::PersonPath::Default(
+                std::env::temp_dir().join("rdy-kfu1-no-person").join("meta"),
+            ),
+            origin: None,
+            warnings: vec![],
+            config_file: None,
+        })
+    }
+
+    fn fetch(
+        &self,
+        _meta: &Path,
+        _load: &LoadRequest,
+        _caller: &Caller,
+    ) -> Result<instructions::Contribution, rdy_engine::RdyError> {
+        panic!("no person layer is read")
+    }
+}
+
+/// The public reply outside a project, with the session's value lines.
 fn reply(load: &[&str], full: bool) -> Reply {
     let ids: Vec<String> = load.iter().map(|s| (*s).to_string()).collect();
     let load = LoadRequest::parse(&ids).unwrap().with_full(full);
-    instructions::merge(vec![instructions::builtin(&load).unwrap()], &load).unwrap()
+    instructions::deliver_valued(None, &load, &caller(), Some(&NoPerson), session())
+        .unwrap()
+        .reply
 }
 
 #[test]
@@ -131,28 +168,24 @@ fn kfu1_digest_is_byte_exact_and_excludes_suffix() {
         build::value_of(["cafe\u{301}"])
     );
 
-    // the real owners hash their whole source, the split bootstrap rows in order
+    // a session value binds each owner's whole source, the split bootstrap rows in order
     let boot = set("bootstrap");
     assert_eq!(boot.rows.len(), 3);
-    let joined: String = boot.rows.iter().map(|r| r.text).collect();
-    assert_eq!(
-        kungfu::owner("bootstrap").unwrap().value,
-        expected_value(&joined)
-    );
-    assert_eq!(
-        kungfu::owner("bootstrap").unwrap().value,
-        build::value_of(boot.rows.iter().map(|r| r.text))
-    );
     for (name, _) in OWNERS {
         let owner = kungfu::owner(name).unwrap();
-        let source = source_of(name);
-        assert_eq!(owner.value, expected_value(&source), "{name}");
-        // the delivered line is outside the hash, and adding it changes no source byte
+        let text = builtin_text(name).unwrap();
+        let rows: Vec<&str> = text.rows.iter().map(|(_, t)| t.as_str()).collect();
+        let source: Vec<&str> = set(name).rows.iter().map(|r| r.text).collect();
+        assert_eq!(rows, source, "{name}");
+        // the delivered line is outside the value, and adding it changes no source byte
+        let value = value_of(name);
         let last = set(name).rows.last().unwrap().text;
-        let delivered = owner.delivered(last);
+        let delivered = owner.delivered(last, &value);
         assert!(delivered.starts_with(last), "{name}");
-        let with_line = format!("{}{}", &source[..source.len() - last.len()], delivered);
-        assert_ne!(expected_value(&with_line), owner.value, "{name}");
+        assert!(delivered.ends_with(&owner.line(&value)), "{name}");
+        let mut with_line = text.clone();
+        with_line.rows.last_mut().unwrap().1 = delivered;
+        assert_ne!(session().value(&caller(), &with_line), value, "{name}");
     }
 
     // one LF comes before the line only when the source's final byte is not LF
@@ -177,7 +210,7 @@ fn kfu1_digest_is_byte_exact_and_excludes_suffix() {
 fn kfu1_owners_have_distinct_values() {
     let owners = kungfu::owners();
     assert_eq!(owners.len(), 9);
-    let mut values: Vec<&str> = owners.iter().map(|o| o.value.as_str()).collect();
+    let mut values: Vec<String> = owners.iter().map(|o| value_of(o.name)).collect();
     values.sort_unstable();
     values.dedup();
     assert_eq!(values.len(), 9);

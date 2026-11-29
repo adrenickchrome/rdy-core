@@ -13,6 +13,10 @@
 //! Who acts follows D-4PHYQ as on the project server: the first valid explicit claim, by
 //! `rdy_session` or by `_meta`, binds the connection, and the session settings (with the
 //! instructions read bit) live in the server's claims registry.
+//!
+//! The kungfu values (D-FPHWP) have no project secret here: the server uses the process's one
+//! ephemeral secret and keeps its sessions' delivery marks itself. A meta project that a later
+//! connection serves uses its own secret.
 
 use crate::claims::{self, Asked, Key};
 use crate::kungfu::{self, Check};
@@ -24,6 +28,7 @@ use crate::tools::{self, InstructionsParams, RuleParams, SessionParams};
 use rdy_engine::instructions::{Caller, PersonHost};
 use rdy_engine::instructions_config::PersonPath;
 use rdy_engine::kungfu_counts::Recorder;
+use rdy_engine::kungfu_session::{SessionRegistry, SessionValues};
 use rdy_engine::signing_crypto::{SigningAgent, UnavailableAgent};
 use rdy_engine::{E_INTERNAL, RdyError};
 use rdy_model::Role;
@@ -52,6 +57,8 @@ struct Projectless {
     bound: Option<Key>,
     /// The count recorder of the meta project last counted against, with its path.
     recorder: Option<(PathBuf, Recorder)>,
+    /// The delivery marks of this server's sessions.
+    sessions: Arc<SessionRegistry>,
 }
 
 /// The projectless server of one connection.
@@ -70,7 +77,7 @@ impl ProjectlessServer {
     /// A server for a connection started in `dir`, outside any project, that reads the person
     /// layer through `host`. `hub` holds its claims registry.
     pub fn new(dir: &Path, host: Arc<dyn PersonHost>, hub: Arc<NotifyHub>) -> ProjectlessServer {
-        // the kungfu values are ready before the first call
+        // the kungfu owners are ready before the first call
         rdy_engine::kungfu::owners();
         // the project server's own listing of the two tools: the same names, descriptions and
         // closed input schemas
@@ -93,6 +100,7 @@ impl ProjectlessServer {
                 hub,
                 bound: None,
                 recorder: None,
+                sessions: Arc::new(SessionRegistry::new()),
             })),
             tools: Arc::new(tools),
             rule: Arc::new(rule),
@@ -194,8 +202,34 @@ fn instructions(
         actor: key.0.clone(),
         run: key.1.clone(),
     };
-    let out = tools::instructions_reply(None, Some(st.host.as_ref()), &caller, p.load, p.full)?;
-    crate::kungfu::note_delivered(st.hub.claims(), &key, &out);
+    let values = SessionValues::ephemeral()?;
+    let (mut out, delivered) = tools::instructions_reply(
+        None,
+        Some(st.host.as_ref()),
+        &caller,
+        p.load,
+        p.full,
+        &values,
+    )?;
+    let serving = delivered
+        .valued
+        .iter()
+        .any(|v| v.layer == rdy_engine::instructions::Layer::Rdy)
+        .then(|| meta_recorder_in(st))
+        .flatten();
+    let person = delivered
+        .person
+        .as_deref()
+        .map(|meta| (meta, st.host.as_ref()));
+    kungfu::reloaded(
+        Some(&st.sessions),
+        &caller,
+        &p.kungfu,
+        &delivered.valued,
+        kungfu::Counts { serving, person },
+        &mut out,
+    );
+    st.hub.claims().mark_instructions_read(&key);
     Ok(out)
 }
 
@@ -219,7 +253,7 @@ fn rule(
     check: &Check,
     args: rmcp::model::JsonObject,
 ) -> Result<Value, RdyError> {
-    let (key, role, hub, host) = {
+    let (key, role, hub, host, sessions) = {
         let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
         let key = claims::claimed_key(asked, st.bound.as_ref())?;
         st.hub.claims().touch(&key);
@@ -229,13 +263,25 @@ fn rule(
             .and_then(Asked::role)
             .or(saved.and_then(|s| s.role))
             .unwrap_or(Role::Writer);
-        (key, role, Arc::clone(&st.hub), Arc::clone(&st.host))
+        (
+            key,
+            role,
+            Arc::clone(&st.hub),
+            Arc::clone(&st.host),
+            Arc::clone(&st.sessions),
+        )
     };
     let session = claims::agent_session(key.0.clone(), key.1.clone(), role)?;
+    let caller = Caller {
+        actor: key.0.clone(),
+        run: key.1.clone(),
+    };
     // the one count of this request, at the meta project's recorder: outside its store
     kungfu::evaluate_for(
-        hub.claims(),
-        &key,
+        &sessions,
+        || SessionValues::ephemeral().ok(),
+        &caller,
+        hub.claims().instructions_read(&key),
         || meta_recorder(state, host.as_ref()),
         check,
     );
@@ -244,27 +290,42 @@ fn rule(
 }
 
 /// The count recorder of the meta project, kept for the connection. It opens the project's `.rdy`
-/// directory and nothing else; a place that has none counts nothing.
+/// directory and nothing else; a place that has none counts nothing. The host is asked outside the
+/// state lock.
 fn meta_recorder(state: &Mutex<Projectless>, host: &dyn PersonHost) -> Option<Recorder> {
-    let path = match host.locate().ok()?.path {
-        PersonPath::Override(p) | PersonPath::Default(p) => p,
-        PersonPath::Unavailable => return None,
-    };
+    let path = meta_path(host)?;
+    let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
+    recorder_at(&mut st, path)
+}
+
+/// [`meta_recorder`] under the state lock already held, for a call that holds it anyway.
+fn meta_recorder_in(st: &mut Projectless) -> Option<Recorder> {
+    let path = meta_path(st.host.as_ref())?;
+    recorder_at(st, path)
+}
+
+/// Where the host places the meta project.
+fn meta_path(host: &dyn PersonHost) -> Option<PathBuf> {
+    match host.locate().ok()?.path {
+        PersonPath::Override(p) | PersonPath::Default(p) => Some(p),
+        PersonPath::Unavailable => None,
+    }
+}
+
+/// The recorder of the meta project at `path`, kept in `st`.
+fn recorder_at(st: &mut Projectless, path: PathBuf) -> Option<Recorder> {
+    if let Some((at, rec)) = &st.recorder
+        && *at == path
     {
-        let st = state.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some((at, rec)) = &st.recorder
-            && *at == path
-        {
-            return Some(rec.clone());
-        }
+        return Some(rec.clone());
     }
     let rec = Recorder::for_project(&path.join(".rdy")).ok()?;
-    state.lock().unwrap_or_else(|p| p.into_inner()).recorder = Some((path, rec.clone()));
+    st.recorder = Some((path, rec.clone()));
     Some(rec)
 }
 
-fn result(check: &Check, claims: &claims::Registry, r: Result<Value, RdyError>) -> CallToolResult {
-    match kungfu::finish(claims, Some(check), r) {
+fn result(check: &Check, r: Result<Value, RdyError>) -> CallToolResult {
+    match kungfu::finish(Some(check), r) {
         Ok(v) => CallToolResult::success(vec![ContentBlock::text(v.to_string())]),
         Err(v) => CallToolResult::error(vec![ContentBlock::text(v.to_string())]),
     }
@@ -290,14 +351,10 @@ impl ServerHandler for ProjectlessServer {
         // D-Y18E1: the value leaves the arguments here, once; only `rdy_rule` has an owner
         let mut args = request.arguments;
         let check = Check::of(&name, &mut args);
-        let claims_hub = {
-            let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            Arc::clone(&st.hub)
-        };
         let out = self
             .call(name, args.unwrap_or_default(), asked, check.clone())
             .await;
-        Ok(result(&check, claims_hub.claims(), out).into())
+        Ok(result(&check, out).into())
     }
 
     async fn list_tools(

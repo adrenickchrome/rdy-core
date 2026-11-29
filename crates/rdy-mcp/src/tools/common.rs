@@ -83,6 +83,9 @@ pub struct McpState {
     /// The project's local count of kungfu misses (D-Y18E1). `RdyServer::new` sets it; a session
     /// with no recorder counts nothing and works the same.
     pub kungfu_counts: Option<rdy_engine::kungfu_counts::Recorder>,
+    /// The serving project's kungfu values (D-FPHWP), read from its secret on first use and shared
+    /// by the states of one server ([`crate::kungfu::values`]).
+    pub kungfu_values: crate::kungfu::Values,
     /// mht3: this state serves MCP over HTTP: one actor and run's state, or one claimless
     /// request's. An HTTP request binds no connection, so a claim disagreement has its own words.
     pub http: bool,
@@ -137,6 +140,7 @@ impl McpState {
             build_warning: None,
             build_warning_due: None,
             kungfu_counts: None,
+            kungfu_values: Default::default(),
             http: false,
             tool_set: rdy_engine::mcp_tools::ToolSet::full(),
         }

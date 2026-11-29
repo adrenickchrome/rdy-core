@@ -11,6 +11,17 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 /// The names the project server lists, sorted.
 async fn registered() -> Vec<String> {
+    let mut names: Vec<String> = listed()
+        .await
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_string())
+        .collect();
+    names.sort();
+    names
+}
+
+/// The tools the project server lists, in its order.
+async fn listed() -> Vec<Value> {
     let dir = tempfile::tempdir().unwrap();
     let rdy = Rdy::init(dir.path(), "rdy-standard").unwrap();
     let server = RdyServer::new(std::sync::Arc::new(Local::new(rdy)), None, NotifyHub::new());
@@ -36,14 +47,7 @@ async fn registered() -> Vec<String> {
         );
         let v: Value = serde_json::from_str(&line).unwrap();
         if v["id"] == json!(2) {
-            let mut names: Vec<String> = v["result"]["tools"]
-                .as_array()
-                .expect("tools")
-                .iter()
-                .map(|t| t["name"].as_str().unwrap().to_string())
-                .collect();
-            names.sort();
-            return names;
+            return v["result"]["tools"].as_array().expect("tools").clone();
         }
     }
 }
@@ -72,4 +76,17 @@ async fn kfu3_every_registered_tool_has_one_policy() {
     assert_eq!(exempt, ["rdy_instructions", "rdy_session"]);
     let owners: BTreeSet<&str> = kungfu::TOOLS.iter().filter_map(|p| p.ruleset).collect();
     assert_eq!(owners.len(), 9);
+}
+
+#[tokio::test]
+async fn r6205_no_listed_schema_names_the_value() {
+    // the instructions call takes its value list as a hidden field: no listing, description or
+    // schema names it, and no other tool's does either
+    let tools = listed().await;
+    assert_eq!(tools.len(), 65);
+    for t in &tools {
+        let text = t.to_string().to_lowercase();
+        assert!(!text.contains("kungfu"), "{}", t["name"]);
+        assert!(!text.contains("kf-"), "{}", t["name"]);
+    }
 }

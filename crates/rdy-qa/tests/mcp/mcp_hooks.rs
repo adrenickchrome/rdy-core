@@ -20,7 +20,7 @@ use rdy_qa::daemon::short_tempdir;
 use rdy_qa::fixtures::project;
 use rdy_qa::git_repo::GitRepo;
 use rdy_qa::instructions::{Dir, World};
-use rdy_qa::mcp::{McpClient, Reply, fixture_value};
+use rdy_qa::mcp::{McpClient, Reply};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -534,7 +534,6 @@ fn m4a4_kungfu_warns_without_blocking_hooks() {
     let p = kungfu::policy("rdy_hook").expect("a row");
     assert_eq!(p.ruleset, Some("rdy:project-ops"));
     assert_eq!(p.response, kungfu::Response::Warn);
-    let right = fixture_value("rdy_hook").expect("a value");
 
     let w = World::new().with_long_hook_deadline();
     let pd = w.project();
@@ -564,6 +563,8 @@ fn m4a4_kungfu_warns_without_blocking_hooks() {
     let action = without_advisory(&never);
     assert_eq!(action["kind"], "edit", "{action}");
     load(&mut c);
+    // the session's value, as the load delivered it
+    let right = c.kungfu_value("rdy_hook").expect("a value");
     let lost = call(&mut c, None);
     assert_eq!(advisories(&lost), [warning(LOST)], "{lost}");
     assert_eq!(without_advisory(&lost), action);

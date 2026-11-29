@@ -49,6 +49,9 @@ pub struct Shared {
     pub briefs: Arc<BriefRegistry>,
     /// The project's lease registry for review requests, taken from the `Rdy` the same way.
     pub leases: Arc<LeaseRegistry>,
+    /// The delivery marks of the project's agent sessions (O4): every MCP connection, HTTP
+    /// request and ctl call this daemon serves shares them; a restart loses them.
+    pub instruction_sessions: Arc<rdy_engine::kungfu_session::SessionRegistry>,
     /// The MCP sessions connected to this daemon, who they are and what they subscribed to
     /// (ib10). A session leaves it when it ends (a session-end hook).
     pub hub: Arc<NotifyHub>,
@@ -136,6 +139,7 @@ impl Shared {
                 pack_error: Mutex::new(None),
                 briefs,
                 leases,
+                instruction_sessions: Default::default(),
                 hub,
                 notify,
                 site,
@@ -369,6 +373,10 @@ impl Engine for DaemonEngine {
             .get()
             .map_or(env!("CARGO_PKG_VERSION"), |(v, _)| v.as_str());
         Some(Arc::new(crate::instructions::PersonReader::daemon(version)))
+    }
+
+    fn instruction_sessions(&self) -> Option<Arc<rdy_engine::kungfu_session::SessionRegistry>> {
+        Some(Arc::clone(&self.0.instruction_sessions))
     }
 
     /// The local hook host (FW-HOOK, FW-L3): this project, run by this daemon's own binary
