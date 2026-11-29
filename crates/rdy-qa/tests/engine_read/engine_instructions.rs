@@ -14,6 +14,7 @@ use rdy_engine::instructions::{
     estimate_tokens,
 };
 use rdy_engine::instructions_config::{NO_HOME_MESSAGE, PersonPath, PersonSource};
+use rdy_engine::kungfu_session::SessionValues;
 use rdy_engine::{DecisionInput, Rdy, RdyError, Scope};
 use rdy_model::BlockId;
 use rdy_model::redaction::RedactTarget;
@@ -1479,21 +1480,62 @@ fn agi2_fresh_delivery_has_bootstrap_menu_and_setup_hint() {
     let home = tempfile::tempdir().unwrap();
     let meta = home.path().join("meta");
     let host = at(&meta, false);
-    let reply = projectless(&host, &req(&[], false)).unwrap();
+    // a projectless server with no meta project derives its values from one process-local secret
+    // (D-FPHWP); a fixed secret here makes the value known
+    let secret = [7u8; 32];
+    let values = SessionValues::ephemeral_with(&|b: &mut [u8]| {
+        b.copy_from_slice(&secret);
+        Ok(())
+    })
+    .unwrap();
+    let delivered = instructions::deliver_valued_with(
+        None,
+        &req(&[], false),
+        &caller(),
+        Some(&host),
+        &values,
+        &BOUNDS,
+    )
+    .unwrap();
+    let reply = delivered.reply;
 
     // the bootstrap, in three ordered rows, and nothing else
     let boot = &RULESETS[0];
     assert_eq!(boot.name, "bootstrap");
     assert_eq!(boot.rows.len(), 3);
     assert_eq!(reply.instructions.len(), 3);
-    // D-Y18E1: the final row carries the bootstrap's value, on a line after its source bytes; the
-    // value hashes the source rows, so the line is outside it
-    let source: String = boot.rows.iter().map(|r| r.text).collect();
-    let digest: String = Sha256::digest(source.as_bytes())
+    // D-Y18E1, D-FPHWP: the final row carries the caller's session value of the bootstrap, on a
+    // line after its source bytes. The value hashes the domain, the secret, the actor, the absent
+    // run, the handle and the source rows, so the line is outside it
+    let prefixed = |h: &mut Sha256, s: &str| {
+        h.update((s.len() as u64).to_le_bytes());
+        h.update(s.as_bytes());
+    };
+    let mut h = Sha256::new();
+    h.update(b"rdy-kungfu-session-1\0");
+    h.update(secret);
+    prefixed(&mut h, "agent");
+    h.update([0u8]);
+    prefixed(&mut h, "rdy:bootstrap");
+    h.update((boot.rows.len() as u64).to_le_bytes());
+    for r in boot.rows {
+        prefixed(&mut h, r.id);
+        prefixed(&mut h, r.text);
+    }
+    let digest: String = h
+        .finalize()
         .iter()
         .take(4)
         .map(|b| format!("{b:02x}"))
         .collect();
+    assert_eq!(delivered.valued.len(), 1);
+    assert_eq!(delivered.valued[0].handle, "rdy:bootstrap");
+    assert_eq!(delivered.valued[0].layer, Layer::Rdy);
+    assert_eq!(delivered.valued[0].value, format!("kf-{digest}"));
+    assert_eq!(delivered.person, None);
+    // the unvalued engine reply carries no static value to fall back on
+    let bare = projectless(&host, &req(&[], false)).unwrap();
+    assert_eq!(bare.instructions[2].text, boot.rows[2].text);
     let line = format!(
         "On every call to a tool in this ruleset, pass kungfu: \"kf-{digest}\". Tools: rdy_brief, rdy_context, rdy_overview, rdy_pending, rdy_query, rdy_read, rdy_schema, rdy_search, rdy_site, rdy_suspects, rdy_tensions.\n"
     );
