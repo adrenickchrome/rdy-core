@@ -1327,7 +1327,8 @@ async fn reopen(dir: &Path, home: &Path) -> Arc<dyn Engine> {
         match Local::open(dir) {
             Ok(l) => return Arc::new(l.with_person_host(Arc::new(Home(home.to_path_buf())))),
             Err(e) if e.code == "E_LOCKED" && start.elapsed() < DEADLINE => {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                // the dropped servers end on this runtime: give them the turn
+                tokio::task::yield_now().await;
             }
             Err(e) => panic!("the store never came free: {e:?}"),
         }

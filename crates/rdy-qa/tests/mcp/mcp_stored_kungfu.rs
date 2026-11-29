@@ -261,7 +261,7 @@ fn settle(rec: &Recorder) {
     while !rec.settled() {
         rec.nudge();
         assert!(start.elapsed() < DEADLINE, "the counts never settled");
-        std::thread::sleep(Duration::from_millis(5));
+        std::thread::yield_now();
     }
 }
 
@@ -302,7 +302,8 @@ async fn free_store(dir: &Path) -> Rdy {
                 if (e.code == "E_LOCKED" || e.code == "E_HELD_BY_READER")
                     && start.elapsed() < DEADLINE =>
             {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                // the dropped servers end on this runtime: give them the turn
+                tokio::task::yield_now().await;
             }
             Err(e) => panic!("the store never came free: {e:?}"),
         }
@@ -364,7 +365,8 @@ impl Fx {
                     );
                 }
                 Err(e) if e.code == "E_LOCKED" && start.elapsed() < DEADLINE => {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    // the dropped servers end on this runtime: give them the turn
+                    tokio::task::yield_now().await;
                 }
                 Err(e) => panic!("the store never came free: {e:?}"),
             }
@@ -564,14 +566,14 @@ async fn r6205_current_old_missing_and_full_delivery() {
     assert!(!err, "{first}");
     assert_eq!(delivered(&first), [b, p, q]);
     assert_eq!(
-        rows_of(&first, &p),
+        rows_of(&first, p),
         with_line(&fx.project_src(0), &base(&fx.project_src(0)))
     );
     assert_eq!(
-        rows_of(&first, &q),
+        rows_of(&first, q),
         with_line(&fx.person_src(0), &base(&fx.person_src(0)))
     );
-    assert_eq!(rows_of(&first, &b), builtin_rows("bootstrap", &base(&boot)));
+    assert_eq!(rows_of(&first, b), builtin_rows("bootstrap", &base(&boot)));
     assert!(advisories(&first).is_empty(), "{first}");
     for h in [b, p, q] {
         assert!(marks.was_held(&a1, h), "{h}");
@@ -598,7 +600,7 @@ async fn r6205_current_old_missing_and_full_delivery() {
 
     // an old value: the first rule changes, so its ruleset's value does; the old one is the
     // one last delivered, so it is wrong, with the new text and value
-    let old_p = value_in(&first, &p).unwrap();
+    let old_p = value_in(&first, p).unwrap();
     drop((c, engine));
     let edited = "Write small changes.\n\nKeep one idea per change.\n\nName the change.";
     {
@@ -626,9 +628,9 @@ async fn r6205_current_old_missing_and_full_delivery() {
         )
         .await;
     assert!(!err, "{v}");
-    assert_eq!(rows_of(&v, &p), with_line(&now_p, &new_p));
+    assert_eq!(rows_of(&v, p), with_line(&now_p, &new_p));
     assert_eq!(warned(&v), expect(&[(Miss::Wrong, p)]));
-    assert_eq!(marks.last_value(&a1, &p), Some(new_p.clone()));
+    assert_eq!(marks.last_value(&a1, p), Some(new_p.clone()));
 
     // a value no ruleset has: every requested ruleset left is wrong, the new load too
     let (err, v) = c
@@ -640,7 +642,7 @@ async fn r6205_current_old_missing_and_full_delivery() {
         .await;
     assert!(!err, "{v}");
     assert_eq!(
-        rows_of(&v, &t),
+        rows_of(&v, t),
         with_line(&fx.project_src(1), &base(&fx.project_src(1)))
     );
     assert_eq!(
@@ -722,7 +724,7 @@ async fn r6205_current_old_missing_and_full_delivery() {
         tallied(&[(q, (0, 2, 2))])
     );
     // the overview's line says the serving project's totals; the call passes its value
-    let vb = value_in(&full, &b).unwrap();
+    let vb = value_in(&full, b).unwrap();
     let (err, o) = c
         .call("rdy_overview", json!({"kungfu": vb}), me.clone())
         .await;
@@ -956,7 +958,7 @@ async fn r6205_person_failure_does_not_change_the_action() {
         let (e2, again) = c.call("rdy_instructions", json!({}), me.clone()).await;
         assert!(!e1 && !e2, "{first} {again}");
         // the marks are the same either way
-        assert_eq!(marks.last_value(&a1, &q), value_in(&again, &q));
+        assert_eq!(marks.last_value(&a1, q), value_in(&again, q));
         replies.push((first, again));
         if failing {
             // the failure reached the reader once, with the one person miss and nothing else
@@ -1033,13 +1035,13 @@ async fn r6205_reconnect_restart_and_no_run_are_defined() {
     assert!(advisories(&v).is_empty(), "{v}");
     let sv = fx.values();
     assert_eq!(
-        rows_of(&v, &p),
+        rows_of(&v, p),
         with_line(&fx.project_src(0), &sv.value(&bare, &fx.project_src(0)))
     );
     for (now, before) in values_in(&v).iter().zip(&values) {
         assert_ne!(now, before);
     }
-    assert!(marks.was_held(&bare, &p));
+    assert!(marks.was_held(&bare, p));
     let counts = tally(&fx.served, "agent:a", Some("r1"));
     assert_eq!(counts, tallied(&[("bootstrap", (0, 1, 0)), (p, (0, 1, 0))]));
     assert!(tally(&fx.served, "agent:a", None).is_empty());
@@ -1200,6 +1202,29 @@ fn outside(cwd: &Path, env: &[(String, String)], args: &[&str]) -> Value {
     serde_json::from_slice(&out.stdout).expect("JSON")
 }
 
+/// `(not_loaded, lost, wrong)` by ruleset of `actor`'s rows in `rdy status --json`.
+fn status_rows(s: &Served, actor: &str) -> BTreeMap<String, (u64, u64, u64)> {
+    let out = s.rdy(&["--json", "status"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).expect("JSON");
+    let mut all: BTreeMap<String, (u64, u64, u64)> = BTreeMap::new();
+    for r in v["kungfu_counts"].as_array().into_iter().flatten() {
+        if r["actor"] == actor {
+            let t = all
+                .entry(r["ruleset"].as_str().unwrap().to_string())
+                .or_default();
+            t.0 += r["not_loaded"].as_u64().unwrap();
+            t.1 += r["lost"].as_u64().unwrap();
+            t.2 += r["wrong"].as_u64().unwrap();
+        }
+    }
+    all
+}
+
 /// The project of the transport tests: the project sets, and its secret made, so that every copy
 /// holds the same ids and the same secret.
 fn served_project() -> (Served, Authored) {
@@ -1248,10 +1273,10 @@ fn r6205_cli_stdio_http_and_projectless_agree() {
     };
     let c1 = cli(&s);
     assert_eq!(delivered(&c1)[..3], [b, p, t]);
-    assert_eq!(rows_of(&c1, &t), with_line(&tsrc, &sv.value(&a1, &tsrc)));
+    assert_eq!(rows_of(&c1, t), with_line(&tsrc, &sv.value(&a1, &tsrc)));
     let boot = RulesetText::builtin("bootstrap").unwrap();
     assert_eq!(
-        rows_of(&c1, &b),
+        rows_of(&c1, b),
         builtin_rows("bootstrap", &sv.value(&a1, &boot))
     );
     let c2 = cli(&s);
@@ -1284,18 +1309,23 @@ fn r6205_cli_stdio_http_and_projectless_agree() {
         misses,
         expect(&[(Miss::Lost, b), (Miss::Lost, p), (Miss::Lost, t)])
     );
-    // those misses reach the project's own count file
+    // those misses are the project's, exactly, and reach its own count file; each status
+    // request is the pace of the wait, and the deadline a hang guard
     let start = Instant::now();
     loop {
+        let st = status_rows(&s, "agent:a");
         let keys = file_keys(s.dir.path());
         if keys.contains(t) && keys.contains(p) && keys.contains("bootstrap") {
+            assert_eq!(
+                st,
+                tallied(&[("bootstrap", (0, 1, 0)), (p, (0, 1, 0)), (t, (0, 1, 0))])
+            );
             break;
         }
         assert!(
             start.elapsed() < DEADLINE,
             "the counts never reached the file: {keys:?}"
         );
-        std::thread::sleep(Duration::from_millis(20));
     }
     drop(c);
 
@@ -1561,13 +1591,14 @@ fn r6205_counts_and_secrets_stay_out_of_dump_clone() {
     let again = c.call("rdy_instructions", json!({"load": [t]})).ok();
     assert!(warned(&again).contains(&reload(Miss::Lost, &t)), "{again}");
     drop(c);
+    // each status request is the pace of the wait, and the deadline a hang guard
     let start = Instant::now();
     while !file_keys(s.dir.path()).contains(&t) {
         assert!(
             start.elapsed() < DEADLINE,
             "the count never reached the file"
         );
-        std::thread::sleep(Duration::from_millis(20));
+        status_rows(&s, marker);
     }
     let secret = std::fs::read(s.dir.path().join(".rdy/run").join(SECRET_NAME)).unwrap();
     assert_eq!(secret.len(), 32);

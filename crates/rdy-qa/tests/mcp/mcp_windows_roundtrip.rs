@@ -11,7 +11,7 @@ use rdy_qa::daemon::Served;
 use rdy_qa::golden;
 use rdy_qa::mcp::McpClient;
 use rdy_qa::signing::{TestKey, sign_record, vector};
-use serde_json::json;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
@@ -167,11 +167,16 @@ fn wx26a_chat_first_tutorial_matches_cli_parity() {
     }
     assert_eq!(cli["body"], "Open C:\\work\\docs and read the page.");
 
-    // the instructions: one reply from the tool and from the command
+    // the instructions: one reply from the tool and from the command, apart from the session
+    // values each caller gets (D-FPHWP)
     let chat = c.call("rdy_instructions", json!({})).ok();
     let (ok, cli) = s.json(&["--json", "instructions"]);
     assert!(ok, "{cli}");
-    assert_eq!(chat, cli);
+    let unvalued = |v: &Value| -> Value {
+        let re = regex::Regex::new(r"kf-[0-9a-f]{8}").unwrap();
+        serde_json::from_str(&re.replace_all(&v.to_string(), "kf-VALUE")).unwrap()
+    };
+    assert_eq!(unvalued(&chat), unvalued(&cli));
 
     // the exported Markdown tree: the same files, byte for byte, from the tool and from the command
     let by_tool = s.dir.path().join("by-tool");

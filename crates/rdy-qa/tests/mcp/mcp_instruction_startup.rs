@@ -714,6 +714,11 @@ fn ain5_full_chat_authoring_and_loading_survive_restart() {
         authored_col(&v, "instructions", "layer"),
         ["person", "person"]
     );
+    // the human's values and the agent's differ (D-FPHWP); the rest is the same reply
     let cli = rdy_at(&w, &meta, &["--json", "instructions"]);
-    assert_eq!(json_of(&cli), v);
+    let unvalued = |v: &Value| -> Value {
+        let re = regex::Regex::new(r"kf-[0-9a-f]{8}").unwrap();
+        serde_json::from_str(&re.replace_all(&v.to_string(), "kf-VALUE")).unwrap()
+    };
+    assert_eq!(unvalued(&json_of(&cli)), unvalued(&v));
 }
