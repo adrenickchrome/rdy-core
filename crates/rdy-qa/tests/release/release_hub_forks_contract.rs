@@ -68,7 +68,7 @@ const LATER: [(&str, &str); 4] = [
 
 /// The latest successor of [`CURRENT`], which every selector names now; [`CURRENT`] is frozen
 /// since its first successor.
-const SELECTED: &str = "rdy-0620-v1.json";
+const SELECTED: &str = "rdy-0630-v1.json";
 
 /// The source file of each current-fixture selector, from the workspace root.
 const SELECTORS: [&str; 3] = [

@@ -53,7 +53,7 @@ const NEXT: [(&str, &str); 6] = [
 ];
 
 /// The successor of the last of [`NEXT`], which every selector names now.
-const SELECTED: &str = "rdy-0620-v1.json";
+const SELECTED: &str = "rdy-0630-v1.json";
 
 /// The source file of each current-fixture selector, from the workspace root.
 const SELECTORS: [&str; 3] = [

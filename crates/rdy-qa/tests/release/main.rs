@@ -3,7 +3,7 @@
 //! (`tlay1_` checks). Keep the list sorted.
 mod release_0590_contract;
 mod release_0610_contract;
-mod release_0620_contract;
+mod release_0630_contract;
 mod release_contract;
 mod release_dark_figure_formats;
 mod release_disclosure_contract;

@@ -20,7 +20,7 @@ const HUB_PORTS_V1_SHA: &str = "1ca4ac7975b5518125d3ff65dc119f7e3d46e8305fc018a5
 const CURRENT: &str = "m5a-v1.json";
 
 /// The successor of [`CURRENT`], which every selector names now; [`CURRENT`] is frozen since.
-const SUCCESSOR: &str = "rdy-0620-v1.json";
+const SUCCESSOR: &str = "rdy-0630-v1.json";
 
 /// The fixtures before [`SUCCESSOR`], in order, each frozen since its own successor: every
 /// selector named them before.

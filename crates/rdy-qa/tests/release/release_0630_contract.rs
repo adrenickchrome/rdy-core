@@ -1,6 +1,6 @@
-//! r6202 (D-TXFHR, D-E30RA, D-6XAC2): the contract fixture of release 0.62.0.
+//! r6302 (D-TXFHR, D-E30RA, D-6XAC2): the contract fixture of release 0.63.0.
 //!
-//! `rdy-0620-v1.json` is the current fixture. It started as a byte copy of `rdy-0610-v1.json`,
+//! `rdy-0630-v1.json` is the current fixture. It started as a byte copy of `rdy-0610-v1.json`,
 //! the fixture release 0.61.0 shipped with, which is frozen from here on, and every selector
 //! names the successor. The tests here keep every earlier fixture as it was, pin the leaf delta
 //! from the predecessor to the tasks of this release, and pin that nothing vanishes: no
@@ -18,7 +18,7 @@ const PREDECESSOR: &str = "rdy-0610-v1.json";
 const PREDECESSOR_SHA: &str = "0d8e7c8b0d314269964cb313bed88d80a82f37e20e5f46219e26a9779cf2f1ea";
 
 /// This release's fixture, which every selector names.
-const SELECTED: &str = "rdy-0620-v1.json";
+const SELECTED: &str = "rdy-0630-v1.json";
 
 /// The source file of each current-fixture selector, from the workspace root.
 const SELECTORS: [&str; 3] = [
@@ -216,10 +216,10 @@ const RELEASE_DELTA: [&str; 5] = [
     "changed /cli/tree/subcommands/name=mcp/groups/id=McpArgs/args",
 ];
 
-/// r6202: every selector names this release's fixture and no earlier one, every earlier fixture
+/// r6302: every selector names this release's fixture and no earlier one, every earlier fixture
 /// keeps its bytes, and the folder holds those and this release's fixture and no other.
 #[test]
-fn r6202_successor_keeps_every_frozen_fixture() {
+fn r6302_successor_keeps_every_frozen_fixture() {
     for file in SELECTORS {
         let text =
             std::fs::read_to_string(root().join(file)).unwrap_or_else(|e| panic!("{file}: {e}"));
@@ -260,11 +260,11 @@ fn r6202_successor_keeps_every_frozen_fixture() {
     );
 }
 
-/// r6202: the leaf delta from [`PREDECESSOR`] is exactly the closed set [`RELEASE_DELTA`], each
+/// r6302: the leaf delta from [`PREDECESSOR`] is exactly the closed set [`RELEASE_DELTA`], each
 /// leaf traced to an integrated task of this release, and nothing of the predecessor vanishes:
 /// no leaf is removed, and every top-level row of the predecessor is there, in order.
 #[test]
-fn r6202_successor_delta_names_its_tasks() {
+fn r6302_successor_delta_names_its_tasks() {
     let mut ours: Vec<String> = delta(PREDECESSOR, SELECTED)
         .into_iter()
         .map(|(path, (kind, _))| format!("{kind} {path}"))

@@ -1,6 +1,6 @@
 //! r6116 (D-TXFHR, D-E30RA): the contract fixture of release 0.61.0.
 //!
-//! `rdy-0610-v1.json` was the current fixture until its successor `rdy-0620-v1.json`, and
+//! `rdy-0610-v1.json` was the current fixture until its successor `rdy-0630-v1.json`, and
 //! release 0.61.0 shipped with it; it is frozen since. It started as a byte copy of
 //! `rdy-0590-v1.json`, the fixture release 0.60.0 shipped with, which is frozen from here on. The tests here keep every earlier fixture as it was, pin the leaf delta
 //! from the predecessor to the tasks of this release, and pin that nothing vanishes: no
@@ -24,7 +24,7 @@ const SELECTED: &str = "rdy-0610-v1.json";
 const SELECTED_SHA: &str = "0d8e7c8b0d314269964cb313bed88d80a82f37e20e5f46219e26a9779cf2f1ea";
 
 /// The successor of [`SELECTED`], which every selector names now.
-const SUCCESSOR: &str = "rdy-0620-v1.json";
+const SUCCESSOR: &str = "rdy-0630-v1.json";
 
 /// The source file of each current-fixture selector, from the workspace root.
 const SELECTORS: [&str; 3] = [
