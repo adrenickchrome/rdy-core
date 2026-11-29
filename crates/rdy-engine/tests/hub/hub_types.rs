@@ -1472,3 +1472,18 @@ fn si3_machine_name_defaults_to_the_host_name() {
     }
     assert!(MACHINE_NAME_HOST_FIX.contains("--machine-name"));
 }
+
+#[test]
+fn r62014_clone_and_deserialize_keep_the_secret_contract() {
+    let original = Secret::new("rdyh_a_value");
+    let copy = original.clone();
+    assert_eq!(copy, original);
+    assert_eq!(copy.expose(), "rdyh_a_value");
+    assert_ne!(copy.expose().as_ptr(), original.expose().as_ptr());
+    drop(original);
+    assert_eq!(copy.expose(), "rdyh_a_value");
+    let parsed: Secret = serde_json::from_str("\"rdyh_a_value\"").unwrap();
+    assert_eq!(parsed, copy);
+    assert_eq!(parsed.expose(), "rdyh_a_value");
+    assert_eq!(format!("{parsed:?}"), "Secret(redacted)");
+}

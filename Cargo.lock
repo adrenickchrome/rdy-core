@@ -2264,6 +2264,7 @@ dependencies = [
  "time",
  "ureq",
  "url",
+ "zeroize",
  "zstd",
 ]
 

@@ -511,13 +511,14 @@ fn check_endpoint(
 
 /// A token or device code. Debug is redacted; there is no Display or Serialize. Only
 /// [`Secret::expose`] gives the bytes, for the credential encoder, the OAuth and bearer request
-/// encoder and the explicit machine-token reply.
+/// encoder and the explicit machine-token reply. The owned buffer is zeroed on drop; copies held
+/// elsewhere (encoders, request buffers, the allocator) are not covered.
 #[derive(Clone, PartialEq, Eq)]
-pub struct Secret(String);
+pub struct Secret(zeroize::Zeroizing<String>);
 
 impl Secret {
     pub fn new(value: impl Into<String>) -> Secret {
-        Secret(value.into())
+        Secret(zeroize::Zeroizing::new(value.into()))
     }
 
     /// The secret bytes. Every caller is a named encoder.
@@ -534,7 +535,28 @@ impl fmt::Debug for Secret {
 
 impl<'de> Deserialize<'de> for Secret {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Secret, D::Error> {
-        String::deserialize(d).map(Secret)
+        String::deserialize(d).map(|v| Secret(zeroize::Zeroizing::new(v)))
+    }
+}
+
+#[cfg(test)]
+mod secret_tests {
+    use super::*;
+    use zeroize::{Zeroize, Zeroizing};
+
+    /// Compile-time check: the owned buffer is a `Zeroizing<String>`.
+    fn buffer(s: &Secret) -> &Zeroizing<String> {
+        &s.0
+    }
+
+    #[test]
+    fn r62014_secret_owns_a_zeroizing_buffer() {
+        let secret = Secret::new("rdyh_a_value");
+        assert_eq!(buffer(&secret).as_str(), "rdyh_a_value");
+        // The wrapper's clearing operation runs on an owned copy, before release.
+        let mut owned = Zeroizing::new(String::from("rdyh_a_value"));
+        owned.zeroize();
+        assert!(owned.is_empty());
     }
 }
 
