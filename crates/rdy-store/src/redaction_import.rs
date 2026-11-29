@@ -276,16 +276,32 @@ fn locate(
 /// does not describe and an uncovered embedding are `RedactionCorrupt` at the frame; work over
 /// the caps is `RedactionLimit`.
 pub(crate) fn bootstrap_holder(readers: &[File]) -> Result<Authorization, StoreError> {
+    bootstrap_holder_with_evidence(readers).map(|(auth, _)| auth)
+}
+
+/// [`bootstrap_holder`], with the evidence the open's tail check reads: when damage ends the
+/// marker rule's scan before the sealed end, the holes the first pass derived over every sealed
+/// batch (each apply's proof checked), which the authorization leaves out past the scan's end.
+/// They only let the tail check find a committed batch behind the damage, so the open refuses
+/// it instead of cutting it. They never authorize a read. Empty when the scan reaches the
+/// sealed end.
+pub(crate) fn bootstrap_holder_with_evidence(
+    readers: &[File],
+) -> Result<(Authorization, Holes), StoreError> {
     let c = collect(readers)?;
     let mut upto = c.sealed_end.unwrap_or(Location {
         segment: 0,
         offset: 0,
     });
+    let mut evidence: Option<Holes> = None;
     loop {
         let auth = holder_of(&c, readers, upto, upto)?;
         let end = segment::acknowledged_end(readers, &auth.holes)?;
         if end >= upto {
-            return Ok(auth);
+            return Ok((auth, evidence.unwrap_or_default()));
+        }
+        if evidence.is_none() {
+            evidence = Some(auth.holes);
         }
         upto = end;
     }

@@ -1820,16 +1820,29 @@ fn check_log(
 /// may resolve through a carried residue), and any failure refuses the open. The index plays no part. A load checks a complete ingested log with it before it
 /// finishes the store.
 pub(crate) fn bootstrap(readers: &[File]) -> Result<Authorization, StoreError> {
+    bootstrap_with_evidence(readers).map(|(auth, _)| auth)
+}
+
+/// [`bootstrap`], with the evidence the open's tail check reads: when the scan's end leaves
+/// applies, carried records, foreign proofs or fetched applies out, the holes its first pass
+/// found the scan's end with, over every sealed batch. They only let the tail check find a
+/// committed batch behind damage, so the open refuses it instead of cutting it. They never
+/// authorize a read. Empty when nothing is left out.
+pub(crate) fn bootstrap_with_evidence(
+    readers: &[File],
+) -> Result<(Authorization, Holes), StoreError> {
     let c = collect(readers)?;
     if c.applies.is_empty() && c.requests.is_empty() && c.carried.is_empty() && c.synced.is_empty()
     {
-        return Ok(Authorization::default());
+        return Ok((Authorization::default(), Holes::new()));
     }
     let mut applies: Vec<&ApplyFrame> = c.applies.iter().collect();
     let mut below = Location {
         segment: u32::MAX,
         offset: u64::MAX,
     };
+    let mut first: Option<Holes> = None;
+    let mut evidence = Holes::new();
     let end = loop {
         let mut holes = candidate_holes(&c, readers, &applies)?;
         crate::redaction_carried::candidate_holes(&c, below, &mut holes);
@@ -1851,7 +1864,13 @@ pub(crate) fn bootstrap(readers: &[File]) -> Result<Authorization, StoreError> {
             synced_below(&c, below),
         ) == before
         {
+            if let Some(f) = first {
+                evidence = f;
+            }
             break end;
+        }
+        if first.is_none() {
+            first = Some(holes);
         }
     };
     let (mut auth, sel) = validate(&c, readers, &applies, None)?;
@@ -1870,7 +1889,7 @@ pub(crate) fn bootstrap(readers: &[File]) -> Result<Authorization, StoreError> {
         .filter(|(l, _)| *l < end)
         .copied()
         .collect();
-    Ok(auth)
+    Ok((auth, evidence))
 }
 
 /// How many carried record frames lie before `below`.

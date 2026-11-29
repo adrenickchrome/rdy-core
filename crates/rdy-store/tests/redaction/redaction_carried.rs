@@ -1643,3 +1643,167 @@ fn hc3_fallible_decode_gives_exactly_what_the_decoder_gives() {
         assert!(decode_carried(b).is_err(), "{what}");
     }
 }
+
+/// The holder at `holder` takes the history of `tag` from the closed store at `from`.
+fn take_from(from: &Path, holder: &Path, tag: Hash, file: &Path) {
+    let s = Store::open(from).unwrap();
+    let r = s.reader();
+    std::fs::write(file, stream(&r, tag).unwrap()).unwrap();
+    let t: Tag = r.get_typed(kinds::TAG, &tag).unwrap();
+    drop(r);
+    drop(s);
+    let mut h = Store::open(holder).unwrap();
+    h.take_batches(
+        &[std::fs::File::open(file).unwrap()],
+        &rdy_store::take_batch::UploadTarget {
+            tag: t.name,
+            landing: t.landing,
+        },
+        incoming,
+    )
+    .unwrap();
+}
+
+/// A holder that took v0 from the source, then v1 from a copy where a person removed the
+/// secret: the holder's path, the end of its first take, and its frames. The second take's
+/// batch holds the secret's encoding-1 CHANGE as a dropped frame (an all-zero payload) that
+/// an apply of the same batch authorizes.
+fn two_takes(src: &Src) -> (PathBuf, Location, Vec<Framed>) {
+    let removed = src.at("removed");
+    copy_store(&src.path, &removed);
+    authorized_batch_fixture(
+        &removed,
+        &[RequestSpec::new("work", src.targets()).at(60)],
+        &FixtureOptions::approved(Proof::local_human()),
+    );
+    drop(Store::open(&removed).unwrap());
+    let holder = src.at("holder");
+    let repo = {
+        let s = Store::open(&src.path).unwrap();
+        s.repo_id().unwrap().unwrap()
+    };
+    drop(Store::create_holder(&holder, repo).unwrap());
+    take_from(&src.path, &holder, src.v0, &src.at("v0.rdysync"));
+    let first_take_end = {
+        let s = Store::open(&holder).unwrap();
+        s.log_end()
+    };
+    take_from(&removed, &holder, src.v1, &src.at("v1.rdysync"));
+    let frames = framed_at(&holder);
+    let c = find(&frames, kinds::CHANGE, src.change_id);
+    assert!(
+        c.loc >= first_take_end,
+        "the change came with the second take"
+    );
+    let seg = &log_bytes(&holder)[&format!("seg-{:06}.log", c.loc.segment)];
+    let raw = seg[c.loc.offset as usize + 4];
+    assert_eq!(rdy_store::codec::logical_kind(raw), kinds::CHANGE);
+    assert_ne!(raw, kinds::CHANGE, "an encoding-1 CHANGE");
+    let start = c.loc.offset as usize + HEADER as usize;
+    assert!(seg[start..start + c.len as usize].iter().all(|b| *b == 0));
+    {
+        let s = Store::open(&holder).unwrap();
+        assert!(proof_at(&s, c.loc).is_some(), "the hole is authorized");
+    }
+    (holder, first_take_end, frames)
+}
+
+/// The quarantine files in the holder's segment directory.
+fn torn_files(holder: &Path) -> Vec<String> {
+    let mut out: Vec<String> = std::fs::read_dir(holder.join("segments"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(".torn-"))
+        .collect();
+    out.sort();
+    out
+}
+
+/// Damage in the first take's batch, which the second take's committed batch follows, and no
+/// index floor: the open finds that batch behind the damage through the hole its own apply
+/// authorizes (read by its logical kind) and refuses as it refuses any damage an acknowledged
+/// batch follows. Nothing is cut and no quarantine file appears. Before the fix the open
+/// succeeded and cut both takes.
+#[test]
+fn r6208_open_refuses_damage_before_a_takes_versioned_hole() {
+    let src = source();
+    let (holder, first_take_end, frames) = two_takes(&src);
+    let c = find(&frames, kinds::CHANGE, src.change_id);
+    let kept = find(&frames, kinds::BLOCK, src.kept.version_hash());
+    assert!(kept.loc < first_take_end && kept.loc.segment == c.loc.segment);
+    let seg = log_bytes(&holder)[&format!("seg-{:06}.log", kept.loc.segment)].clone();
+    let byte = seg[kept.loc.offset as usize + HEADER as usize];
+    poke(&holder, &kept, 0, byte ^ 0x01);
+    std::fs::remove_file(holder.join("index.redb")).unwrap();
+    let before = log_bytes(&holder);
+
+    let lengths = |m: &BTreeMap<String, Vec<u8>>| {
+        m.iter()
+            .map(|(k, v)| (k.clone(), v.len()))
+            .collect::<Vec<_>>()
+    };
+    let opened = Store::open(&holder).map(drop);
+    assert_eq!(
+        lengths(&log_bytes(&holder)),
+        lengths(&before),
+        "nothing is cut"
+    );
+    assert!(log_bytes(&holder) == before, "no acknowledged byte changes");
+    assert_eq!(torn_files(&holder), Vec::<String>::new(), "no quarantine");
+    let e = opened.err().expect("damage a take's batch follows");
+    let stop = kept.loc.offset;
+    let want = format!(
+        "corruption at offset {stop} in {} damages acknowledged data; refusing to truncate. Frames before offset {stop} are intact: move the damaged segment aside or restore it from backup, then reopen",
+        rdy_store::segment::seg_path(&holder.join("segments"), kept.loc.segment).display()
+    );
+    assert!(matches!(e, StoreError::Io(_)), "{e:?}");
+    assert!(e.to_string().contains(&want), "{e}");
+    // the read-only open refuses it the same way, and writes nothing
+    let ro = Store::open_source_read_only(&holder).map(drop);
+    let e = ro.err().expect("the read-only open refuses too");
+    assert!(e.to_string().contains(&want), "{e}");
+    assert!(
+        log_bytes(&holder) == before,
+        "the read-only open changes nothing"
+    );
+}
+
+/// The same two takes, with the damage in the second take's own batch, the last one: no
+/// committed batch follows it, so it is a torn tail. The hole its apply authorizes does not
+/// make a damaged batch whole: the open quarantines the batch and cuts the log at the first
+/// take's end, as before.
+#[test]
+fn r6208_damage_in_the_last_take_is_still_a_torn_tail() {
+    let src = source();
+    let (holder, first_take_end, frames) = two_takes(&src);
+    let other = find(&frames, kinds::BLOCK, src.other.version_hash());
+    assert!(
+        other.loc >= first_take_end,
+        "the other block came with the second take"
+    );
+    let name = format!("seg-{:06}.log", other.loc.segment);
+    let seg = log_bytes(&holder)[&name].clone();
+    let byte = seg[other.loc.offset as usize + HEADER as usize];
+    poke(&holder, &other, 0, byte ^ 0x01);
+    std::fs::remove_file(holder.join("index.redb")).unwrap();
+    let before = log_bytes(&holder)[&name].clone();
+
+    let s = Store::open(&holder).unwrap();
+    assert_eq!(
+        s.log_end(),
+        first_take_end,
+        "the log ends at the first take"
+    );
+    drop(s);
+    let cut = first_take_end.offset as usize;
+    let after = &log_bytes(&holder)[&name];
+    assert_eq!(after.len(), cut, "the log is cut at the first take's end");
+    assert!(after[..] == before[..cut], "only the torn tail is cut");
+    let torn = torn_files(&holder);
+    assert_eq!(torn, vec![format!("{name}.torn-{cut}")]);
+    let q = std::fs::read(holder.join("segments").join(&torn[0])).unwrap();
+    assert!(
+        q[..] == before[cut..],
+        "the quarantine holds the tail's bytes"
+    );
+}

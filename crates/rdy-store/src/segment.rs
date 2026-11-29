@@ -1384,6 +1384,33 @@ pub fn log_has_marker(dir: &Path) -> io::Result<bool> {
     Ok(false)
 }
 
+/// The redaction bootstrap of an open, by the mode the log's first batch sets: the
+/// authorization, and the evidence its tail check reads (`redaction_import`'s and
+/// `redaction_io`'s `*_with_evidence`).
+fn bootstrap_open(readers: &[File]) -> Result<(Authorization, Holes), StoreError> {
+    match crate::redaction_import::log_mode(readers)? {
+        crate::holder::StoreMode::Holder => {
+            crate::redaction_import::bootstrap_holder_with_evidence(readers)
+        }
+        crate::holder::StoreMode::Project => redaction_io::bootstrap_with_evidence(readers),
+    }
+}
+
+/// The holes the tail check reads: the authorized `holes`, then each hole of the bootstrap's
+/// `evidence` that they do not hold. The evidence holes past the scan's end let the check find
+/// a committed batch behind damage, which it refuses to cut. These holes never reach a reader:
+/// reads use `holes` alone.
+fn tail_holes(holes: &Holes, evidence: Holes) -> std::borrow::Cow<'_, Holes> {
+    if evidence.is_empty() {
+        return std::borrow::Cow::Borrowed(holes);
+    }
+    let mut all = holes.clone();
+    for (loc, hole) in evidence {
+        all.entry(loc).or_insert(hole);
+    }
+    std::borrow::Cow::Owned(all)
+}
+
 impl SegmentLog {
     pub fn open(dir: &Path, max_len: u64) -> io::Result<SegmentLog> {
         SegmentLog::open_acked(dir, max_len, None)
@@ -1482,13 +1509,10 @@ impl SegmentLog {
         crate::dedup::register(&readers, &spans);
         // the mode the first batch sets decides the bootstrap: a holder's applies are checked by
         // their logical tuples (`redaction_import`), a project's by their own spans' places
-        let auth = Arc::new(match crate::redaction_import::log_mode(&readers)? {
-            crate::holder::StoreMode::Holder => {
-                crate::redaction_import::bootstrap_holder(&readers)?
-            }
-            crate::holder::StoreMode::Project => redaction_io::bootstrap(&readers)?,
-        });
+        let (auth, evidence) = bootstrap_open(&readers)?;
+        let auth = Arc::new(auth);
         let holes = &auth.holes;
+        let tail_holes = tail_holes(holes, evidence);
         let mut last = (readers.len() - 1) as u32;
         let mut writer = OpenOptions::new()
             .read(true)
@@ -1528,8 +1552,8 @@ impl SegmentLog {
             .into());
         }
         // the tail check reads the batches after the damage as the scan read the log: through
-        // the authorized holes and the span map
-        let tail = check_tail(&writer, dir, last, &scan, file_len, floor, holes, ov)
+        // the authorized holes and the span map, with the bootstrap's evidence past the damage
+        let tail = check_tail(&writer, dir, last, &scan, file_len, floor, &tail_holes, ov)
             .map_err(|e| damage_refusal(e, &writer, last, scan.stop, file_len))?;
         drop(map);
         let mut quarantined = vec![];
@@ -1601,13 +1625,10 @@ impl SegmentLog {
         }
         // the bootstrap reads mapped payloads through the loaded map, as the writable open does
         crate::dedup::register(&readers, &spans);
-        let auth = Arc::new(match crate::redaction_import::log_mode(&readers)? {
-            crate::holder::StoreMode::Holder => {
-                crate::redaction_import::bootstrap_holder(&readers)?
-            }
-            crate::holder::StoreMode::Project => redaction_io::bootstrap(&readers)?,
-        });
+        let (auth, evidence) = bootstrap_open(&readers)?;
+        let auth = Arc::new(auth);
         let holes = &auth.holes;
+        let tail_holes = tail_holes(holes, evidence);
         let last = (readers.len() - 1) as u32;
         let f = &readers[last as usize];
         let file_len = f.metadata()?.len();
@@ -1643,8 +1664,9 @@ impl SegmentLog {
                 )
                 .into());
             }
-            // the tail check reads the batches after the damage as the scan read the log
-            refuse_acknowledged_damage(f, dir, last, &scan, file_len, floor, holes, ov)?;
+            // the tail check reads the batches after the damage as the scan read the log, with
+            // the bootstrap's evidence past the damage
+            refuse_acknowledged_damage(f, dir, last, &scan, file_len, floor, &tail_holes, ov)?;
             (scan, prev)
         };
         let (boundary, ignored) = if let Some((prev_len, _)) = prev_boundary {
