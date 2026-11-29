@@ -392,6 +392,7 @@ fn ok11_upgrade_mcp_cli_json_and_errors_match() {
         RdyError::from(StoreError::Upgrade {
             failure,
             backup: None,
+            detail: None,
         })
     };
     for (failure, code, message, fix) in [

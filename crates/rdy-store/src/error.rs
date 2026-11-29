@@ -142,11 +142,13 @@ pub enum StoreError {
     /// (E_STORE_FORMAT).
     #[error("the store needs an upgrade before it can open")]
     UpgradeRequired,
-    /// A store upgrade that failed (`crate::upgrade`); `backup` is the backup it kept, if any.
-    #[error("{}", upgrade_message(*failure, backup.as_deref()))]
+    /// A store upgrade that failed (`crate::upgrade`); `backup` is the backup it kept, if any,
+    /// and `detail` the failed check's own error text, if any.
+    #[error("{}", upgrade_message(*failure, backup.as_deref(), detail.as_deref()))]
     Upgrade {
         failure: UpgradeFailure,
         backup: Option<PathBuf>,
+        detail: Option<String>,
     },
 }
 
@@ -235,14 +237,24 @@ impl UpgradeFailure {
     }
 }
 
-/// The message of an upgrade failure: the failure's text, then `; backup: {name}` when a
-/// backup was kept, where `{name}` is the backup's file name (the receipt's `backup`), never
-/// a path.
-pub fn upgrade_message(failure: UpgradeFailure, backup: Option<&std::path::Path>) -> String {
-    match backup.and_then(|b| b.file_name()) {
-        Some(name) => format!("{}; backup: {}", failure.message(), name.to_string_lossy()),
-        None => failure.message().to_string(),
+/// The message of an upgrade failure: the failure's text, then `: {detail}` when the failed
+/// check gave its own error text, then `; backup: {name}` when a backup was kept, where
+/// `{name}` is the backup's file name (the receipt's `backup`), never a path.
+pub fn upgrade_message(
+    failure: UpgradeFailure,
+    backup: Option<&std::path::Path>,
+    detail: Option<&str>,
+) -> String {
+    let mut out = failure.message().to_string();
+    if let Some(d) = detail {
+        out.push_str(": ");
+        out.push_str(d);
     }
+    if let Some(name) = backup.and_then(|b| b.file_name()) {
+        out.push_str("; backup: ");
+        out.push_str(&name.to_string_lossy());
+    }
+    out
 }
 
 impl From<std::io::Error> for StoreError {

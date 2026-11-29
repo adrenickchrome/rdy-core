@@ -891,6 +891,17 @@ pub(crate) fn check_typed_context(
     Ok(())
 }
 
+/// [`check_typed_context`] of the `incoming` records of any record `source` whose links follow
+/// `features`, against the `holder`'s tables (a hub move's push over its holder).
+pub(crate) fn check_typed_context_of(
+    source: &mut dyn ObjectSource,
+    features: StoreFeatures,
+    holder: Option<&crate::StoreReader>,
+    incoming: &[ObjectKey],
+) -> Result<(), StreamError> {
+    check_typed_context(&mut Plain(source, features), holder, incoming)
+}
+
 /// The PLAN records of a canon state's take (D-4PV25): each whole version or delta decodes, a
 /// delta folds over its carried chain, and each keeps its record rules
 /// (`crate::plan::invalid_record`). Its links to records behind the frontier (`stable`,

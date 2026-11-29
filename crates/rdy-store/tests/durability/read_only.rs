@@ -678,7 +678,8 @@ fn ok9_a_plan_that_cannot_be_made_never_opens() {
                 e,
                 StoreError::Upgrade {
                     failure: UpgradeFailure::BackupFileType,
-                    backup: None
+                    backup: None,
+                    detail: None
                 }
             ),
             "{policy:?}: {e:?}"

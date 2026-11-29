@@ -313,6 +313,7 @@ impl Rdy {
         let from = rdy_store::format::read_format_file(&dir)?.ok_or(StoreError::Upgrade {
             failure: rdy_store::error::UpgradeFailure::Moved,
             backup: None,
+            detail: None,
         })?;
         let receipt = self
             .store
@@ -323,13 +324,15 @@ impl Rdy {
             .ok_or(StoreError::Upgrade {
                 failure: rdy_store::error::UpgradeFailure::Moved,
                 backup: None,
+                detail: None,
             })?;
         let backup = dir.parent().map(|p| p.join(&receipt.backup));
         completion_point(CompletionPhase::BeforeFsck)?;
-        if self.fsck().is_err() {
+        if let Err(e) = self.fsck() {
             return Err(StoreError::Upgrade {
                 failure: rdy_store::error::UpgradeFailure::FsckFailed,
                 backup,
+                detail: Some(e.message),
             }
             .into());
         }

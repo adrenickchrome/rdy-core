@@ -250,7 +250,9 @@ fn copy_of(backup: &Path, rel: &str) -> PathBuf {
 
 fn upgrade_error(e: StoreError) -> (UpgradeFailure, Option<PathBuf>) {
     match e {
-        StoreError::Upgrade { failure, backup } => (failure, backup),
+        StoreError::Upgrade {
+            failure, backup, ..
+        } => (failure, backup),
         other => panic!("not an upgrade failure: {other:?}"),
     }
 }
@@ -1157,14 +1159,17 @@ fn ok5_holder_uses_holder_store_check() {
     let dir = holder(base.path(), false);
     let old_format = format_text(&dir);
     let name = backup_name(&baseline_features(), terminal(&dir));
-    {
+    let check = {
         let s = Store::open(&dir).unwrap();
-        assert!(s.check_holder().is_err());
-    }
+        s.check_holder().unwrap_err().to_string()
+    };
+    // the failure carries the holder check's own text
     let e = upgrade(&dir).unwrap_err();
     assert_eq!(
         e.to_string(),
-        format!("the upgrade batch is durable, but the store check failed; backup: {name}")
+        format!(
+            "the upgrade batch is durable, but the store check failed: {check}; backup: {name}"
+        )
     );
     assert_eq!(
         upgrade_error(e),

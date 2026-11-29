@@ -1662,7 +1662,11 @@ mod tests {
         let name = format!(".store-upgrade-{}-{}", "a".repeat(64), "b".repeat(64));
         let backup = PathBuf::from("/somewhere/.rdy").join(&name);
         let of = |failure, backup: Option<PathBuf>| {
-            let e = RdyError::from(StoreError::Upgrade { failure, backup });
+            let e = RdyError::from(StoreError::Upgrade {
+                failure,
+                backup,
+                detail: None,
+            });
             (e.code, e.message, e.fix)
         };
         let moved = "the store changed after the upgrade was planned";

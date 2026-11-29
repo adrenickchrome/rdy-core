@@ -20,6 +20,7 @@ mod link_export;
 mod link_take;
 mod load_chain;
 mod move_removal_reads;
+mod plan_order;
 mod prepared_pull;
 mod repo_links_journey;
 mod stream;

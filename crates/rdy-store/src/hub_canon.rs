@@ -476,6 +476,33 @@ fn refused(m: impl Into<String>) -> StoreError {
     StoreError::Refused(m.into())
 }
 
+/// A move batch's records over the holder's, as a record source: a record of the batch first.
+struct MoveSource<'a> {
+    records: &'a [(u8, Vec<u8>)],
+    by_key: HashMap<ObjectKey, usize>,
+    store: crate::closure::StoreSource<'a>,
+}
+
+impl crate::sync_proof::ObjectSource for MoveSource<'_> {
+    fn record(
+        &mut self,
+        key: ObjectKey,
+    ) -> Result<Option<crate::sync_stream::StreamRecord>, crate::stream_error::StreamError> {
+        let Some(&i) = self.by_key.get(&key) else {
+            return self.store.record(key);
+        };
+        let (raw, payload) = &self.records[i];
+        let encoding = crate::codec::split(*raw, payload)
+            .map_err(|e| crate::stream_error::StreamError::from_record(0, 0, &e))?
+            .version;
+        Ok(Some(crate::sync_stream::StreamRecord::Present {
+            key,
+            encoding,
+            payload: payload.clone(),
+        }))
+    }
+}
+
 /// The plan's objects over the holder: what a move reads before it writes.
 struct Overlay<'a> {
     reader: &'a StoreReader,
@@ -878,6 +905,7 @@ impl StoreReader {
         }
         let checked_at = self.index().indexed_upto()?;
         self.check_move_records(&features, &records, facts.as_deref())?;
+        self.check_move_context(&features, &records)?;
         let overlay = Overlay::new(self, &records);
         let is_landing = overlay.has(kinds::LANDING, &head)?;
         let is_op = overlay.has(kinds::VIEW_OP, &head)?;
@@ -959,6 +987,45 @@ impl StoreReader {
             })),
             facts: None,
         })
+    }
+
+    /// The typed context of a move batch's new plans and plan answers over the batch and this
+    /// holder, in any order, as a take checks an upload's (`stream_source::check_typed_context`):
+    /// a break is `StoreError::Refused` with fsck's own text.
+    fn check_move_context(
+        &self,
+        features: &StoreFeatures,
+        records: &[(u8, Vec<u8>)],
+    ) -> Result<(), StoreError> {
+        let mut source = MoveSource {
+            records,
+            by_key: HashMap::new(),
+            store: crate::closure::StoreSource {
+                reader: self,
+                end: crate::closure::END_OF_LOG,
+            },
+        };
+        let mut incoming = Vec::new();
+        for (i, (raw, payload)) in records.iter().enumerate() {
+            let key = ObjectKey {
+                kind: crate::codec::logical_kind(*raw),
+                hash: Hash::of(payload),
+            };
+            source.by_key.insert(key, i);
+            // a record the holder holds already is not incoming
+            if !self.has_kind(key.kind, &key.hash)? {
+                incoming.push(key);
+            }
+        }
+        incoming.sort_unstable();
+        incoming.dedup();
+        crate::stream_source::check_typed_context_of(
+            &mut source,
+            features.clone(),
+            Some(self),
+            &incoming,
+        )
+        .map_err(|e| refused(e.to_string()))
     }
 
     /// The record checks of a move batch over this holder (see [`StoreReader::check_move_batch`]).
