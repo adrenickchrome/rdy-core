@@ -103,10 +103,7 @@ fn r6203_calls_outside_the_set_still_work() {
         // a reader is refused the same way whatever the listing says
         session(&mut c, "reader");
         let refused = c.call("rdy_write", json!({"ops": create.clone()}));
-        let refused = (
-            refused.code().map(str::to_string),
-            format!("{refused:?}").len() > 0,
-        );
+        let refused = refused.code().map(str::to_string);
         // a writer's write and an unlisted read both run
         session(&mut c, "writer");
         let wrote = c.call("rdy_write", json!({"ops": create.clone()}));
@@ -119,7 +116,7 @@ fn r6203_calls_outside_the_set_still_work() {
         ));
     }
     assert_eq!(results[0], results[1], "a listing never changes an answer");
-    assert!(results[0].0.0.is_some(), "a reader's write is refused");
+    assert!(results[0].0.is_some(), "a reader's write is refused");
 }
 
 #[test]
@@ -379,13 +376,13 @@ fn r6203_the_daemon_takes_the_flag_for_mcp_only() {
                 assert_eq!(e.message, message);
             }
             Attempt::Starting(p) => {
-                let e = rt
-                    .block_on(p.wait(
-                        std::time::Instant::now() + std::time::Duration::from_secs(60),
-                        &mut |_| {},
-                    ))
-                    .err()
-                    .expect("refused");
+                let waited = rt.block_on(p.wait(
+                    std::time::Instant::now() + std::time::Duration::from_secs(60),
+                    &mut |_| {},
+                ));
+                let Err(e) = waited else {
+                    panic!("the hello was not refused: {message}");
+                };
                 assert_eq!(e.code, "E_BAD_INPUT");
                 assert_eq!(e.message, message);
             }
