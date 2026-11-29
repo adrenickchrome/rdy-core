@@ -5532,7 +5532,8 @@ fn mcp_row() -> Value {
     let (d, r) = rdy_qa::fixtures::project();
     drop(r);
     let mut c = isolated_mcp(d.path());
-    let mut tools = c.tools();
+    // D-6XAC2: the listing shows compact schemas; the accepted inputs are the full help's
+    let mut tools = c.full_tools();
     tools.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
     assert!(tools.len() > 20, "the server lists its tools");
     fn sort_required(v: &mut Value) {
