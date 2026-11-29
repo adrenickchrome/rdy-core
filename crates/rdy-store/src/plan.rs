@@ -1639,13 +1639,13 @@ impl StoreReader {
                     } => {
                         let e = entries(*kind, *hash, loc, payload, &r)?;
                         redo.take(&r, e, &mut es, *kind, *hash, loc, payload, None)?;
-                        r.note(*kind, *hash, loc)?;
+                        r.note(crate::codec::logical_kind(*kind), *hash, loc)?;
                         (*kind, *hash, payload.len() as u64)
                     }
                     crate::dump::Frame::Dropped {
                         kind, hash, len, ..
                     } => {
-                        r.note(*kind, *hash, loc)?;
+                        r.note(crate::codec::logical_kind(*kind), *hash, loc)?;
                         (*kind, *hash, u64::from(*len))
                     }
                 };

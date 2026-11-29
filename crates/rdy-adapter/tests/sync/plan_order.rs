@@ -454,12 +454,24 @@ fn reindexed(
             },
         )
         .unwrap();
+    let before = s.index_dump_for_tests().unwrap();
+    let segments = segment_bytes(&root);
     let done = {
         let _limits = rdy_store::replay_limits_for_tests(8, cap);
         let done = s.reindex().map_err(|e| e.to_string());
         (rdy_store::replay_counts_for_tests().0, done)
     };
-    if done.1.is_ok() {
+    if done.1.is_err() {
+        // a refused rebuild leaves the index, the log and the format as they were, and no temp
+        assert_eq!(s.index_dump_for_tests().unwrap(), before);
+        assert_eq!(segment_bytes(&root), segments);
+        assert!(!store_dir(&root).join("index.redb.tmp").exists());
+        drop(s);
+        let s = Store::open_with_policy(&store_dir(&root), OpenPolicy::RequireCurrent).unwrap();
+        assert_eq!(s.index_dump_for_tests().unwrap(), before);
+        assert_eq!(segment_bytes(&root), segments);
+        drop(s);
+    } else {
         s.check_holder()
             .unwrap_or_else(|e| panic!("holder check after reindex: {e}"));
         drop(s);
@@ -469,6 +481,25 @@ fn reindexed(
         h.close().unwrap();
     }
     (frames, done.0, done.1)
+}
+
+/// The bytes of the holder at `root`'s segments and FORMAT file, by name.
+fn segment_bytes(root: &Path) -> Vec<(String, Vec<u8>)> {
+    let dir = store_dir(root);
+    let mut out: Vec<(String, Vec<u8>)> = std::fs::read_dir(dir.join("segments"))
+        .unwrap()
+        .map(|e| {
+            let e = e.unwrap();
+            (
+                e.file_name().to_string_lossy().into_owned(),
+                std::fs::read(e.path()).unwrap(),
+            )
+        })
+        .collect();
+    out.sort();
+    let format = rdy_store::format::FORMAT_FILE;
+    out.push((format.into(), std::fs::read(dir.join(format)).unwrap()));
+    out
 }
 
 /// A replay commits again as soon as no frame of its batch waits: once the object a moved
@@ -517,7 +548,7 @@ fn a_replay_holds_its_commit_only_while_a_frame_waits() {
 }
 
 /// A record that waits for an object past the replay's wait cap fails the replay, which names
-/// its batch; the index stays as it was.
+/// its batch; the index, the log and the format stay as they were, also after a reopen.
 #[test]
 fn a_replay_past_the_wait_cap_fails_and_names_the_batch() {
     let _clock = rdy_engine::pin_clock(AT);
