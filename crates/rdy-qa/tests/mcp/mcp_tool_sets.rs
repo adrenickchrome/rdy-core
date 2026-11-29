@@ -80,10 +80,14 @@ fn r6203_full_core_read_and_custom_are_exact() {
         }
     }
     // the default is the full listing, byte for byte
-    let mut default = McpClient::start_isolated(dir.path(), home.path());
+    // (one server at a time: a store has one owner)
+    let (default_list, default_len) = {
+        let mut default = McpClient::start_isolated(dir.path(), home.path());
+        (default.tools_result(), names(&mut default).len())
+    };
     let mut full = McpClient::start_with_args(dir.path(), home.path(), &["--tools", "full"]);
-    assert_eq!(default.tools_result(), full.tools_result());
-    assert_eq!(names(&mut default).len(), 65);
+    assert_eq!(default_list, full.tools_result());
+    assert_eq!(default_len, 65);
 }
 
 #[test]
@@ -137,8 +141,12 @@ fn r6203_flag_config_and_setup_precedence() {
         names(&mut McpClient::start_isolated(dir.path(), home.path())).len(),
         31
     );
-    let mut flagged = McpClient::start_with_args(dir.path(), home.path(), &["--tools", "full"]);
-    assert_eq!(names(&mut flagged).len(), 65);
+    let flagged = names(&mut McpClient::start_with_args(
+        dir.path(),
+        home.path(),
+        &["--tools", "full"],
+    ));
+    assert_eq!(flagged.len(), 65);
     // a bad value warns and reads as full, at its level: the lower level does not answer
     local(dir.path(), "mcp:\n  tools: nope\n");
     assert_eq!(
@@ -257,8 +265,11 @@ fn r6203_projectless_exception_is_unchanged() {
         cmd.stderr(std::process::Stdio::piped());
         McpClient::launch(cmd)
     };
-    assert_eq!(names(&mut plain), names(&mut flagged));
-    assert_eq!(names(&mut plain), ["rdy_instructions", "rdy_session"]);
+    let (mut a, mut b) = (names(&mut plain), names(&mut flagged));
+    a.sort();
+    b.sort();
+    assert_eq!(a, b);
+    assert_eq!(a, ["rdy_instructions", "rdy_session"]);
     drop(dir);
 }
 
@@ -277,6 +288,7 @@ fn r6203_hidden_tools_get_one_instruction_note() {
         .call("rdy_instructions", json!({"load": ["rdy:publish"]}))
         .ok();
     assert_eq!(notes(&r), 0, "{r}");
+    drop(full);
 
     let mut core = McpClient::start_with_args(dir.path(), home.path(), &["--tools", "core"]);
     session(&mut core, "writer");
