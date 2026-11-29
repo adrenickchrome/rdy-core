@@ -203,11 +203,15 @@ fn delta(was: &str, now: &str) -> BTreeMap<String, (String, Value)> {
 /// - compact tool discovery and full help: the `describe` flag of `rdy mcp` (and its place in
 ///   the flag group), and the optional `tool` parameter of `rdy_schema`. The tool rows read each
 ///   input schema from full help, so the compact listing moves no other row.
+/// - session-bound ruleset values: the message and fix of the refusal when the private secret
+///   cannot be read (`SECRET_MESSAGE`, `SECRET_FIX`).
 ///
 /// A later task of the release that moves a contract surface adds its own leaves here, with the
 /// capture that writes them.
-const RELEASE_DELTA: [&str; 3] = [
+const RELEASE_DELTA: [&str; 5] = [
     "added /cli/tree/subcommands/name=mcp/args/id=describe",
+    "added /errors_warnings/templates/SECRET_FIX",
+    "added /errors_warnings/templates/SECRET_MESSAGE",
     "added /mcp/tools/rdy_schema/input_schema/properties/tool",
     "changed /cli/tree/subcommands/name=mcp/groups/id=McpArgs/args",
 ];

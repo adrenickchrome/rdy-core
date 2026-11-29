@@ -8879,7 +8879,8 @@ fn agi6_release_surface_exposes_full_and_builtin_rows() {
 
 /// kfu6 (D-Y18E1): the release surface keeps the argument undisclosed. Every tool's input schema
 /// stays closed and holds no word of it; the errors reference names only the code `W_KUNGFU`,
-/// with no parameter, no way to send a value and no value.
+/// with no parameter, no way to send a value and no value. The other mentions name the private
+/// secret and its file, in the two pinned texts of the refusal when it cannot be read.
 #[test]
 fn kfu6_release_surface_keeps_argument_undisclosed() {
     let fixture = read_fixture();
@@ -8934,13 +8935,32 @@ fn kfu6_release_surface_keeps_argument_undisclosed() {
             "Call rdy_instructions and load the ruleset named by the warning."
         ])
     );
-    let errors = fixture["errors_warnings"].to_string();
+    // the refusal when the private secret cannot be read names the secret's file, and no
+    // parameter, no way to send a value and no value: its two texts are pinned here and left
+    // out of the count
+    let mut surface = fixture["errors_warnings"].clone();
+    let templates = surface["templates"].as_object_mut().expect("the templates");
+    for (name, text) in [
+        ("SECRET_MESSAGE", "cannot read the private kungfu secret"),
+        (
+            "SECRET_FIX",
+            "repair .rdy/run/kungfu-secret, then load the ruleset again",
+        ),
+    ] {
+        assert_eq!(
+            templates.remove(name),
+            Some(json!(format!("\"{text}\""))),
+            "{name} is the secret refusal's text"
+        );
+    }
+    let errors = surface.to_string();
     assert_eq!(
         errors.matches("W_KUNGFU").count(),
         errors.to_lowercase().matches("kungfu").count(),
-        "the code name is the only mention of the word in the errors surface"
+        "the code name is the only other mention of the word in the errors surface"
     );
-    assert!(!errors.contains("kf-"), "no value in the errors surface");
+    let all = fixture["errors_warnings"].to_string();
+    assert!(!all.contains("kf-"), "no value in the errors surface");
     assert!(
         fixture["errors_warnings"]["codes"]["W_KUNGFU"].is_string(),
         "the code constant is listed"

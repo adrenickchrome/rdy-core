@@ -21620,6 +21620,8 @@
       "RUN_FIX": "\"use 1 to 64 letters, digits, -, _ or ., with a letter or digit at each end; not none, work, canon, inflight, reaffirm-\\u{2026} or adopt-\\u{2026}\"",
       "SCOPE_FIX": "\"See the latest docs, or open the list of versions, proposals and views.\"",
       "SCOPE_MESSAGE": "\"This link names a version, view, proposal or profile that is not on the site now. A view or proposal leaves the site when its work lands or stops.\"",
+      "SECRET_FIX": "\"repair .rdy/run/kungfu-secret, then load the ruleset again\"",
+      "SECRET_MESSAGE": "\"cannot read the private kungfu secret\"",
       "SELECTOR_FIX": "\"use all, area:<name>, type:<name>, or act:<write|decide|propose|relay|review|publish|redact>\"",
       "SELECTOR_LIMIT_FIX": "\"write 1 to 1024 selectors in applies_to, each at most 256 bytes\"",
       "SETTINGS_FIX": "\"fix the config syntax, duplicate keys or aliases\"",
