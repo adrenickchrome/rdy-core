@@ -14863,15 +14863,6 @@
               ]
             },
             {
-              "action": "set",
-              "id": "describe",
-              "long": "describe",
-              "num_args": "1",
-              "value_names": [
-                "TOOL"
-              ]
-            },
-            {
               "action": "set_true",
               "defaults": [
                 "false"
@@ -14918,7 +14909,6 @@
           "groups": [
             {
               "args": [
-                "describe",
                 "http_config"
               ],
               "id": "McpArgs",
@@ -30554,13 +30544,6 @@
           "properties": {
             "block_type": {
               "description": "Describe one block type; omit to list all types.",
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "tool": {
-              "description": "One tool's full help: its whole description and input schema, as `rdy mcp --describe`\nprints them. Not with block_type.",
               "type": [
                 "string",
                 "null"
