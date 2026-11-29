@@ -215,11 +215,12 @@ fn delta(was: &str, now: &str) -> BTreeMap<String, (String, Value)> {
 ///   (`COVERAGE_MESSAGE`, `COVERAGE_MORE_FIX`). Each stored assessment's card now holds the
 ///   `Instruction coverage` fact, and the proposal version binds that record, so the seeded
 ///   scenario's proposal, landing and tension ids moved: the agent inbox lines, the logged
-///   tensions and the two tension keys that replace the predecessor's.
+///   tensions and the two tension keys that replace the predecessor's. The two replaced keys are
+///   the only removals, and [`RELEASE_REPLACED`] names each with the key that replaces it.
 ///
 /// A later task of the release that moves a contract surface adds its own leaves here, with the
 /// capture that writes them.
-const RELEASE_DELTA: [&str; 24] = [
+const RELEASE_DELTA: [&str; 26] = [
     "added /cli/tree/subcommands/name=mcp/args/id=describe",
     "added /cli/tree/subcommands/name=mcp/args/id=tools",
     "added /cli/tree/subcommands/name=setup/args/id=mcp_tools",
@@ -244,7 +245,32 @@ const RELEASE_DELTA: [&str; 24] = [
     "changed /config/listing/defaults/text_show_origin",
     "changed /derived_identities/scenario/inboxes/agent:a/a",
     "changed /derived_identities/scenario/logged_tensions",
+    "removed /derived_identities/scenario/tensions/tn-b9e76046fd54",
+    "removed /derived_identities/scenario/tensions/tn-faacbc876888",
 ];
+
+/// The derived identities this release replaces, each as (predecessor path, successor path).
+/// The `Instruction coverage` fact moves the seeded scenario's landing id, so the two
+/// edit-collision tensions that name the landing get new ids. The pairs follow the fixtures'
+/// `tension_opened` lines: in each fixture the first replaces 4c8116c45adb on change
+/// 37579917da30. This closed list is the only exception to "nothing vanishes".
+const RELEASE_REPLACED: [(&str, &str); 2] = [
+    (
+        "/derived_identities/scenario/tensions/tn-b9e76046fd54",
+        "/derived_identities/scenario/tensions/tn-e7e272e443af",
+    ),
+    (
+        "/derived_identities/scenario/tensions/tn-faacbc876888",
+        "/derived_identities/scenario/tensions/tn-e643016220fd",
+    ),
+];
+
+/// The value at a `/`-separated path of a keyed fixture, if it is there.
+fn at<'v>(v: &'v Value, path: &str) -> Option<&'v Value> {
+    path.split('/')
+        .skip(1)
+        .try_fold(v, |v, k| v.as_object()?.get(k))
+}
 
 /// r6302: every selector names this release's fixture and no earlier one, every earlier fixture
 /// keeps its bytes, and the folder holds those and this release's fixture and no other.
@@ -300,8 +326,23 @@ fn r6302_successor_delta_names_its_tasks() {
         .map(|(path, (kind, _))| format!("{kind} {path}"))
         .collect();
     ours.sort();
-    let vanished: Vec<&String> = ours.iter().filter(|l| l.starts_with("removed ")).collect();
-    assert!(vanished.is_empty(), "nothing vanishes: {vanished:?}");
+    let vanished: Vec<&str> = ours
+        .iter()
+        .filter_map(|l| l.strip_prefix("removed "))
+        .collect();
+    let replaced: Vec<&str> = RELEASE_REPLACED.iter().map(|(old, _)| *old).collect();
+    assert_eq!(
+        vanished, replaced,
+        "nothing vanishes but the replaced derived identities"
+    );
+    let (was, now) = (keyed(&read(PREDECESSOR)), keyed(&read(SELECTED)));
+    for (old, new) in RELEASE_REPLACED {
+        let before = at(&was, old).unwrap_or_else(|| panic!("{PREDECESSOR} holds {old}"));
+        let after = at(&now, new).unwrap_or_else(|| panic!("{SELECTED} holds {new}"));
+        assert!(at(&now, old).is_none(), "{SELECTED} no longer holds {old}");
+        assert_eq!(before, after, "{new} keeps the value of {old}");
+        assert_eq!(after, "open", "{new} is open");
+    }
     let mut want: Vec<String> = RELEASE_DELTA.iter().map(|s| s.to_string()).collect();
     want.sort();
     assert_eq!(
