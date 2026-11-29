@@ -151,6 +151,7 @@ fn di5_a_ready_proposal_is_one_batch_card() {
             "Reversibility",
             "Consequences",
             "Change plan",
+            "Instruction coverage",
             "Tensions",
             "Coverage",
             "Confidence",

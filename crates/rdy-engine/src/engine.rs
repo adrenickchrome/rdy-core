@@ -697,6 +697,11 @@ impl Engine for Local {
         // a read-only store runs no write closure (D-WWAK7): the store's own gate refuses its
         // appends too
         r.ensure_writable()?;
+        // stage 1 (D-DAXES): a propose's coverage fact reads this engine's session marks
+        r.set_instruction_env(crate::instruction_coverage::InstructionEnv {
+            sessions: Some(Arc::clone(&self.sessions)),
+            person: self.person.clone(),
+        });
         let out = f(&mut r);
         let sealed = r.seal_open();
         match (out, sealed) {

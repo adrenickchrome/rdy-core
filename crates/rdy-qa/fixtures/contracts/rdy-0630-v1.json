@@ -19789,9 +19789,9 @@
           {
             "event": "pending_added",
             "ids": [
-              "a10e9a1a5d5ba361ac3785b4424f0caadf99548d29e63e326f7e69379cec1888"
+              "67412b00cd9654b098931672c88ee146e1efe247a9f1c140506457eacf1655e7"
             ],
-            "line": "P-a10e9a1a5d5b@1 waits for an answer; read rdy_pending"
+            "line": "P-67412b00cd96@1 waits for an answer; read rdy_pending"
           },
           {
             "event": "intent_posted",
@@ -19811,46 +19811,46 @@
           {
             "event": "pending_added",
             "ids": [
-              "4b1672593ccc0481131b6575e86bcb2b1432c14e208f79e5941f9086032cf450"
+              "584ec101fff3a4ba35801acee6ccdcecc4630efab31bdf226396f70fade77653"
             ],
-            "line": "P-4b1672593ccc@1 waits for an answer; read rdy_pending"
+            "line": "P-584ec101fff3@1 waits for an answer; read rdy_pending"
           },
           {
             "event": "landed",
             "ids": [
-              "9726304fb900a1f58bdd308defd5d7da7cb9878c65367f78d5e52a6734d87369",
-              "4b1672593ccc0481131b6575e86bcb2b1432c14e208f79e5941f9086032cf450"
+              "86a234cc8f2c9c336128b759870b46e361ea0ec12771915f121666e2cf135d7d",
+              "584ec101fff3a4ba35801acee6ccdcecc4630efab31bdf226396f70fade77653"
             ],
-            "line": "landing 9726304fb900 of view work changed 1 blocks in your areas (payments)"
+            "line": "landing 86a234cc8f2c of view work changed 1 blocks in your areas (payments)"
           },
           {
             "event": "view_rebased",
             "ids": [
-              "9726304fb900a1f58bdd308defd5d7da7cb9878c65367f78d5e52a6734d87369",
+              "86a234cc8f2c9c336128b759870b46e361ea0ec12771915f121666e2cf135d7d",
               "d31c17dae8c0ad358656fcf02af98d3d4d5214f5d8d7b5bab2a51c9e6dd7d9e4"
             ],
-            "line": "your view a rebased onto landing 9726304fb900 with 1 conflicts"
+            "line": "your view a rebased onto landing 86a234cc8f2c with 1 conflicts"
           },
           {
             "event": "tension_opened",
             "ids": [
-              "b9e76046fd54fb198c5ea074217682a43f99382f7ae7600aef6d3ee247c74567",
+              "e7e272e443afc8ce012361b98eafbe2f35d58aa55a9abfd2bf043cbf6a7852dd",
               "37579917da30b6c6a43687d7325fbfa0452c3d28fd38260f6163b5cc5c764328"
             ],
-            "line": "tension b9e76046fd54 replaces 4c8116c45adb on your change 37579917da30 (edit_collision, blocking): landing 9726304fb900"
+            "line": "tension e7e272e443af replaces 4c8116c45adb on your change 37579917da30 (edit_collision, blocking): landing 86a234cc8f2c"
           }
         ]
       },
       "logged_suspects": [],
       "logged_tensions": [
         "tn-26128692ed56",
-        "tn-b9e76046fd54",
-        "tn-faacbc876888"
+        "tn-e643016220fd",
+        "tn-e7e272e443af"
       ],
       "tensions": {
         "tn-26128692ed56": "open",
-        "tn-b9e76046fd54": "open",
-        "tn-faacbc876888": "open"
+        "tn-e643016220fd": "open",
+        "tn-e7e272e443af": "open"
       },
       "transitions": 3
     },
@@ -21586,6 +21586,7 @@
       "LOST_FIX": "\"run rdy status: it finishes the commit if the store recorded it\"",
       "MACHINE_NAME_HOST_FIX": "\"pass a machine name with --machine-name, or machine_name in rdy_auth start\"",
       "MCP_HUMAN_CLAIM_FIX": "\"claim your own agent: actor, and relay the person's words with rdy_answer\"",
+      "MORE_FIX": "\"Load each named ruleset with rdy_instructions; the next reply names the rest.\"",
       "NAME_DOC_FIX": "\"pass doc: rdy_policy {op: \\\"init\\\", doc} / rdy policy init --doc <doc>\"",
       "NEIGHBOR_ENTITY_FIX": "\"update the block for the removed values\"",
       "NEIGHBOR_SECTION_FIX": "\"a block in its section changed: check that it still holds, and update it if not; no repin is needed\"",
@@ -21790,6 +21791,7 @@
       "VERSION_FIX": "\"the rdy that starts the daemon must be this client's version: check which rdy is on PATH\"",
       "WALK_FIX": "\"trace a governing decision with a smaller depth\"",
       "WARNING_FIX": "\"Review these references before you share the output.\"",
+      "WARNING_MESSAGE": "\"A ruleset covers this action and has not been loaded.\"",
       "WRITE_CHANGE_FIX": "\"Re-affirm these decisions in smaller groups, one write for each group.\"",
       "WRITE_FIX": "\"Write these blocks in smaller groups, one write for each group.\"",
       "W_REDACTION_COPIES_MESSAGE": "\"This removes bytes from this store. It cannot erase exports, renders, dumps, clones, published files, working copies, backups, or filesystem snapshots.\"",

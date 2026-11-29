@@ -9,7 +9,7 @@
           "Rules"
         ],
         "id": "D-REKH0",
-        "side": "canon@6b28870fbc720b8818752775490e736037eb12329a1576157582efda8be154ef",
+        "side": "canon@e703414c613f395f60d5f2f02dbb415c9d59323e171b35039a0832794c55326b",
         "text": [
           {
             "field": "statement",
@@ -53,7 +53,7 @@
       ]
     }
   },
-  "case_hash": "285cee7d909863c585d49ec28c464dfb2fc2b0429a3866cf2d977c1b2c43fb0b",
+  "case_hash": "80bcb6b50b201e4e404e6f619205fc31bbff8f05bb73023ba810b7bbe03a4029",
   "kind": "tension",
   "lease_expires_at": "2025-10-09T09:03:20Z",
   "request": "rq-fa03f79641a2"

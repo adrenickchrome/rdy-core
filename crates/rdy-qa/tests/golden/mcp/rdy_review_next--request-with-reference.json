@@ -32,7 +32,7 @@
           "Rules"
         ],
         "id": "c-WKHEZ",
-        "side": "canon@6b28870fbc720b8818752775490e736037eb12329a1576157582efda8be154ef",
+        "side": "canon@e703414c613f395f60d5f2f02dbb415c9d59323e171b35039a0832794c55326b",
         "text": [
           {
             "field": "body",
@@ -58,7 +58,7 @@
       ]
     }
   },
-  "case_hash": "b41d288686d01f981c40ed00d7a2988f45a2e8fc28d7e509c21dcd62c5d0cfd5",
+  "case_hash": "b3cd3d926385101b5c5e14bc2381c940aba8223c96cefe1df0cccb4df7b6da10",
   "kind": "tension",
   "lease_expires_at": "2025-10-09T09:03:20Z",
   "request": "rq-e6db2a9b28b7"

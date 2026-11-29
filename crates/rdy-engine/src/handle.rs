@@ -501,6 +501,7 @@ impl Rdy {
             recheck: None,
             transition_error: None,
             full_publish_panics: 0,
+            instruction_env: Default::default(),
         };
         r.invalidate();
         r

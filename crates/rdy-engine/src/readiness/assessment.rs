@@ -9,8 +9,8 @@
 
 use crate::coverage::{Confidence, CoverageIssue, Dimension, Level, Rollup};
 use crate::error::E_VALIDATION;
-use crate::pending::Item;
 use crate::pending::card::inner_card_hash;
+use crate::pending::{Fact, Item};
 use crate::plan::lifecycle::PlanSummary;
 use crate::tensions::{TensionInfo, TensionSeverity, TensionStatus};
 use crate::{CoverageGate, ProposalRef};
@@ -40,6 +40,8 @@ pub const MAX_SUSPECT_ROWS: usize = 1_000;
 const CONFIG_DOMAIN: &[u8] = b"rdy-assessment-config-1\0";
 /// The domain of [`pack_digest`].
 const PACK_DOMAIN: &[u8] = b"rdy-assessment-pack-1\0";
+/// The card fact the coverage fact follows.
+const CHANGE_PLAN: &str = "Change plan";
 /// What a cut text ends with.
 const CUT_MARK: &str = "...";
 /// The fix of a reach over [`MAX_ROWS`] and of a record too large to store (O9).
@@ -568,14 +570,62 @@ pub fn build_wire(
 ) -> Result<AssessmentV2, Issue> {
     let mut w = AssessmentV2::of(a);
     w.foreign = foreign;
-    if w.validate().is_err() || codec::fits_latest(kinds::ASSESSMENT, &w).is_err() {
+    wire_fits(pref, &w)?;
+    Ok(w)
+}
+
+/// Whether the store can write `w` and read it back (O9), as [`build_wire`] checks it.
+fn wire_fits(pref: &ProposalRef, w: &AssessmentV2) -> Result<(), Issue> {
+    if w.validate().is_err() || codec::fits_latest(kinds::ASSESSMENT, w).is_err() {
         return Err(too_large(pref));
     }
-    let (raw, payload) = codec::item_new(kinds::ASSESSMENT, &w);
+    let (raw, payload) = codec::item_new(kinds::ASSESSMENT, w);
     codec::split(raw, &payload)
         .and_then(|o| codec::decode_bounded_split::<AssessmentV2>(&o))
         .map_err(|_| too_large(pref))?;
-    Ok(w)
+    Ok(())
+}
+
+/// Stage 1 (D-DAXES, O5): `card` and its record `w` with `fact` right after `Change plan` (last,
+/// on a card without it). The record's line is the fact's whole stored text, and its card hash
+/// is computed again over the card that holds the fact. Err: a record the store would refuse
+/// (O9).
+pub(crate) fn with_card_fact(
+    pref: &ProposalRef,
+    w: &mut AssessmentV2,
+    card: &mut Item,
+    fact: Fact,
+) -> Result<(), Issue> {
+    let at = card
+        .facts
+        .iter()
+        .position(|f| f.name == CHANGE_PLAN)
+        .map_or(card.facts.len(), |i| i + 1);
+    let line = cut_text(format!("{}: {}", fact.name, fact.value));
+    card.facts.insert(at, fact);
+    let prefix = format!("{CHANGE_PLAN}: ");
+    let line_at = w
+        .card
+        .facts
+        .iter()
+        .position(|l| l.starts_with(&prefix))
+        .map_or(w.card.facts.len(), |i| i + 1);
+    w.card.facts.insert(line_at, line);
+    w.card.hash = inner_card_hash(card);
+    wire_fits(pref, w)
+}
+
+/// Stage 1: the `Instruction coverage` fact a stored record's card holds, as stored.
+pub(crate) fn coverage_fact(w: &AssessmentV2) -> Option<Fact> {
+    let prefix = format!("{}: ", crate::instruction_coverage::FACT);
+    w.card
+        .facts
+        .iter()
+        .find_map(|l| l.strip_prefix(&prefix))
+        .map(|value| Fact {
+            name: crate::instruction_coverage::FACT.into(),
+            value: value.to_string(),
+        })
 }
 
 #[cfg(test)]

@@ -1,5 +1,5 @@
 {
-  "cursor": "0.25646.0",
+  "cursor": "0.25894.0",
   "entries": [
     {
       "event": "tension_opened",
@@ -12,9 +12,9 @@
     {
       "event": "pending_added",
       "ids": [
-        "782e737d0b315bb958561f101849c5ce4cae4f96178fd7ff0609152c4d9c53dd"
+        "f5cf0e972879b45a46dca60aa0cf3cb26432b3bea358d17377bbcdad5a2e1f67"
       ],
-      "line": "P-782e737d0b31@1 waits for an answer; read rdy_pending"
+      "line": "P-f5cf0e972879@1 waits for an answer; read rdy_pending"
     },
     {
       "event": "intent_posted",
@@ -34,33 +34,33 @@
     {
       "event": "pending_added",
       "ids": [
-        "d5c30f934bb8e757c224a78c11b2878a83a91c1c95949ef1e252d65d0ca41423"
+        "0573f77868e31bad559aaa27f5ac68329c1fe1897a87daa41c11172f968739ac"
       ],
-      "line": "P-d5c30f934bb8@1 waits for an answer; read rdy_pending"
+      "line": "P-0573f77868e3@1 waits for an answer; read rdy_pending"
     },
     {
       "event": "landed",
       "ids": [
-        "4c67fd5abd3df1fdaf9b80de4ac7ec643c36e2c873a973c24559ecb92dedf117",
-        "d5c30f934bb8e757c224a78c11b2878a83a91c1c95949ef1e252d65d0ca41423"
+        "8bb5fbd024f8a9e6ecd68f53d76cf3ec78e8ab08265ca8baad57b1e198e62dd1",
+        "0573f77868e31bad559aaa27f5ac68329c1fe1897a87daa41c11172f968739ac"
       ],
-      "line": "landing 4c67fd5abd3d of view work changed 1 blocks in your areas (payments)"
+      "line": "landing 8bb5fbd024f8 of view work changed 1 blocks in your areas (payments)"
     },
     {
       "event": "view_rebased",
       "ids": [
-        "4c67fd5abd3df1fdaf9b80de4ac7ec643c36e2c873a973c24559ecb92dedf117",
+        "8bb5fbd024f8a9e6ecd68f53d76cf3ec78e8ab08265ca8baad57b1e198e62dd1",
         "bce2a3c98b506c9a23307517914f1779fb6df62c52f29ab08c43070f9feec506"
       ],
-      "line": "your view a rebased onto landing 4c67fd5abd3d with 1 conflicts"
+      "line": "your view a rebased onto landing 8bb5fbd024f8 with 1 conflicts"
     },
     {
       "event": "tension_opened",
       "ids": [
-        "6b70b2706c3b9a070c1f80c9ad826b60e66a6baddaf7d9d6026cc5ef96546146",
+        "f7d9be867878cf4cd289124af4b5882175b3ea2f943354c37e1625251a7e03cc",
         "2efc20d1e3fd38179973d9fbedf4727321db175e658f9dd34a6dce32caf43040"
       ],
-      "line": "tension 6b70b2706c3b replaces c2ee3f30f301 on your change 2efc20d1e3fd (edit_collision, blocking): landing 4c67fd5abd3d"
+      "line": "tension f7d9be867878 replaces c2ee3f30f301 on your change 2efc20d1e3fd (edit_collision, blocking): landing 8bb5fbd024f8"
     }
   ],
   "more": false

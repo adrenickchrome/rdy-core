@@ -20,6 +20,7 @@ mod dogfood061_plan;
 mod dogfood061_propose;
 mod gate;
 mod governing_routes;
+mod instruction_coverage;
 mod landing_order;
 mod plan_affects;
 mod plan_api;

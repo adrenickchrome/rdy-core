@@ -1114,6 +1114,7 @@ fn cp12_batch_facts_and_recommendation_reasons_are_exact() {
             "Reversibility",
             "Consequences",
             "Change plan",
+            "Instruction coverage",
             "Tensions",
             "Coverage",
             "Confidence",

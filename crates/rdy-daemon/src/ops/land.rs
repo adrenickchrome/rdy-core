@@ -77,19 +77,32 @@ pub(super) fn propose(cx: &OpContext, a: ProposeArgs) -> Result<Value, RdyError>
         .map(PlanAnswerInput::from)
         .collect();
     check_plan_request(&PlanQuery::default(), &answers)?;
-    propose_and_report(cx.engine, a.max_tokens, move |r| {
-        let req = ProposePlanRequest {
-            view: &view,
-            title: &a.title,
-            changes: None,
-            summary: a.summary.as_deref(),
-            alternatives: a.alternatives.as_ref(),
-            plan_answers: &answers,
-        };
-        match relay {
-            None => r.propose_plan(&s, req),
-            Some(relay) => r.propose_plan_as(&s, &person, &relay, false, req),
-        }
+    // stage 1 (D-DAXES, O5): the coverage map's propose act, and relay when the relay table
+    // yields a relay for the session
+    let mut acts = rdy_engine::instruction_coverage::tool_acts("rdy_propose");
+    if let Some(relay) = &relay
+        && matches!(
+            rdy_engine::answer::relay::relayed(&s, &person, relay, false),
+            Ok((_, Some(_)))
+        )
+    {
+        acts.insert(rdy_engine::instruction_coverage::InstructionAct::Relay);
+    }
+    super::edit::covered(cx, acts, true, move || {
+        propose_and_report(cx.engine, a.max_tokens, move |r| {
+            let req = ProposePlanRequest {
+                view: &view,
+                title: &a.title,
+                changes: None,
+                summary: a.summary.as_deref(),
+                alternatives: a.alternatives.as_ref(),
+                plan_answers: &answers,
+            };
+            match relay {
+                None => r.propose_plan(&s, req),
+                Some(relay) => r.propose_plan_as(&s, &person, &relay, false, req),
+            }
+        })
     })
 }
 

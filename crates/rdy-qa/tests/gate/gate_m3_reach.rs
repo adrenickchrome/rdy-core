@@ -432,6 +432,7 @@ fn ab10_a_key_that_lands_as_written_adds_no_keys_fact() {
         "Reversibility",
         "Consequences",
         "Change plan",
+        "Instruction coverage",
         "Tensions",
         "Coverage",
         "Confidence",

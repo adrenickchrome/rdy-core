@@ -2,9 +2,66 @@
 //! keys_assign and edit_block.
 use super::*;
 use rdy_engine::consequence::write_and_report;
+use rdy_engine::instruction_coverage::{
+    Addressed, CallCoverage, InstructionAct, after_call, tool_acts,
+};
 use rdy_engine::{EditBase, RdyError, ReflectsArg, one_justification_error};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
+
+/// Stage 1 (D-DAXES, O5): the reply `f` gives for an agent session's CLI action with acts
+/// `acts`, with the coverage warnings it owes after every other warning, counted through this
+/// project's recorder. `proposal`: the reply's `id` is the proposal version it wrote. The
+/// session's actor and run and the daemon's shared session marks decide what was held. A human
+/// session's action gets no agent-coverage advice. It never changes what the action does.
+pub(super) fn covered(
+    cx: &OpContext,
+    acts: BTreeSet<InstructionAct>,
+    proposal: bool,
+    f: impl FnOnce() -> Result<Value, RdyError>,
+) -> Result<Value, RdyError> {
+    let begun = CallCoverage::begin(cx.engine, cx.session, acts);
+    let out = f();
+    let Some(call) = begun else {
+        return out;
+    };
+    let addressed = match &out {
+        Ok(v) => Addressed::of(v, proposal),
+        Err(_) => Addressed::Nothing,
+    };
+    let recorder =
+        rdy_engine::kungfu_counts::Recorder::for_project(&cx.engine.root().join(".rdy")).ok();
+    let Some(due) = after_call(cx.engine, call, &addressed, recorder.as_ref()) else {
+        return out;
+    };
+    match out {
+        Ok(mut v) => {
+            // a reply that is not an object cannot carry a warning: every warning stays due
+            if v.is_object() {
+                let rows = due.rows();
+                if let Some(obj) = v.as_object_mut() {
+                    match obj.get_mut("warnings").and_then(Value::as_array_mut) {
+                        Some(all) => all.extend(rows),
+                        None => {
+                            obj.insert("warnings".into(), Value::Array(rows));
+                        }
+                    }
+                }
+            }
+            Ok(v)
+        }
+        Err(mut e) => {
+            e.warnings.get_or_insert_default().extend(due.rows());
+            Err(e)
+        }
+    }
+}
+
+/// The acts of a CLI write: write.
+fn write_acts() -> BTreeSet<InstructionAct> {
+    tool_acts("rdy_write")
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -97,6 +154,10 @@ pub(super) struct EditBlockArgs {
 }
 
 pub(super) fn new_folder(cx: &OpContext, a: NewFolderArgs) -> Result<Value, RdyError> {
+    covered(cx, write_acts(), false, || new_folder_uncovered(cx, a))
+}
+
+fn new_folder_uncovered(cx: &OpContext, a: NewFolderArgs) -> Result<Value, RdyError> {
     let s = cx.session.clone();
     let view = view_of(&s, a.view);
     let (v, name) = (view.clone(), view.clone());
@@ -108,6 +169,10 @@ pub(super) fn new_folder(cx: &OpContext, a: NewFolderArgs) -> Result<Value, RdyE
 }
 
 pub(super) fn new_doc(cx: &OpContext, a: NewDocArgs) -> Result<Value, RdyError> {
+    covered(cx, write_acts(), false, || new_doc_uncovered(cx, a))
+}
+
+fn new_doc_uncovered(cx: &OpContext, a: NewDocArgs) -> Result<Value, RdyError> {
     let s = cx.session.clone();
     let view = view_of(&s, a.view);
     let (v, name) = (view.clone(), view.clone());
@@ -132,6 +197,10 @@ const PROFILE_TYPE: &str = "publication_profile";
 /// briefing, consequence, role, view ownership) is the write path's own; nothing is checked or
 /// stored here. `trail` is left out of the fields when absent, so the audience's default holds.
 pub(super) fn new_profile(cx: &OpContext, a: NewProfileArgs) -> Result<Value, RdyError> {
+    covered(cx, write_acts(), false, || new_profile_uncovered(cx, a))
+}
+
+fn new_profile_uncovered(cx: &OpContext, a: NewProfileArgs) -> Result<Value, RdyError> {
     let mut fields = serde_json::Map::new();
     fields.insert("key".into(), json!(a.key));
     fields.insert("title".into(), json!(a.title));
@@ -194,6 +263,18 @@ fn create_supporting(
 /// The briefed create of [`create_supporting`] for the whole create op `op` (its body and links
 /// too), under `parent`.
 pub(super) fn create_briefed(
+    cx: &OpContext,
+    op: Value,
+    parent: Option<String>,
+    view: Option<String>,
+    message: String,
+) -> Result<Value, RdyError> {
+    covered(cx, write_acts(), false, || {
+        create_briefed_uncovered(cx, op, parent, view, message)
+    })
+}
+
+fn create_briefed_uncovered(
     cx: &OpContext,
     op: Value,
     parent: Option<String>,
@@ -313,6 +394,10 @@ pub(super) fn keys_assign(cx: &OpContext, a: KeysAssignArgs) -> Result<Value, Rd
 }
 
 pub(super) fn edit_block(cx: &OpContext, a: EditBlockArgs) -> Result<Value, RdyError> {
+    covered(cx, write_acts(), false, || edit_block_uncovered(cx, a))
+}
+
+fn edit_block_uncovered(cx: &OpContext, a: EditBlockArgs) -> Result<Value, RdyError> {
     check_max_tokens(a.max_tokens)?;
     let s = cx.session.clone();
     let view = view_of(&s, a.view);

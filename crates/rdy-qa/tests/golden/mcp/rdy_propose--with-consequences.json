@@ -1,7 +1,7 @@
 {
   "assessment": null,
   "blocking": [],
-  "canon_at": "5cc314dee28ce243e16b242305f3ba1ee9772c96dc98f2a0fedae50b4da806b8",
+  "canon_at": "0ac01713797987b1fd63774a75e22536764cd7be2e088b313454b9ed369f43c7",
   "changes": 1,
   "conflicts": [],
   "consequences": [
@@ -16,7 +16,7 @@
       },
       "block": "c-WKHEZ",
       "follow_up": "confirm",
-      "id": "cq-b75d1c1ebdec3eab",
+      "id": "cq-27bbfbf78709d2bb",
       "kind": "suspect"
     }
   ],
@@ -32,13 +32,13 @@
       }
     ]
   },
-  "id": "17128b5cfd78ecea7d14a8c3c84f7785d88320400b375cfdfd6bc06501cdce2e",
+  "id": "253de46689652db93673ff523a7b21f49ab5c1b03aab108dc091dcf5a5e4e487",
   "issues": [
     {
       "block": null,
       "code": "E_BLOCKING_TENSION",
       "fix": "resolve each with a change, repin the citation, or dismiss it (rdy resolve <tn-…> --dismiss <reason>; a reviewer of another actor or a human); rdy tensions --involving <change> lists them, a form only this landing gives with its proposal",
-      "message": "landing P-17128b5cfd78@1 would put 2 blocking tension(s) into canon",
+      "message": "landing P-253de4668965@1 would put 2 blocking tension(s) into canon",
       "severity": "error"
     },
     {
@@ -116,8 +116,8 @@
   },
   "policy": null,
   "ready": false,
-  "ref": "P-17128b5cfd78@1",
-  "stable": "17128b5cfd78ecea7d14a8c3c84f7785d88320400b375cfdfd6bc06501cdce2e",
+  "ref": "P-253de4668965@1",
+  "stable": "253de46689652db93673ff523a7b21f49ab5c1b03aab108dc091dcf5a5e4e487",
   "summary": "Rewords A and C.",
   "tensions": [
     {

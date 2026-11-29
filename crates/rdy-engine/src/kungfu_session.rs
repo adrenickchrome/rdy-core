@@ -542,6 +542,12 @@ impl SessionRegistry {
         }
     }
 
+    /// Whether `handle`'s warning for `caller` is due: none went out since the last delivery or
+    /// correct value. It makes no mark.
+    pub fn warning_due(&self, caller: &Caller, handle: &str) -> bool {
+        self.read(caller, handle, |m| !m.warned).unwrap_or(true)
+    }
+
     /// Rearms `handle`'s warning for `caller`: a correct value came. It makes no mark.
     pub fn clear_warned(&self, caller: &Caller, handle: &str) {
         let (mut e, now) = self.live();

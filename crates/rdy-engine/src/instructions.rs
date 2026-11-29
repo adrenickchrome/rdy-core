@@ -473,6 +473,11 @@ impl Contribution {
         &self.layer
     }
 
+    /// The menu: every ruleset of the source, with its distinct selectors as hints.
+    pub fn menu(&self) -> &[MenuEntry] {
+        &self.menu
+    }
+
     /// Whether the menu lists a ruleset with load handle `handle`.
     pub fn holds(&self, handle: &str) -> bool {
         self.menu.iter().any(|m| m.id == handle)

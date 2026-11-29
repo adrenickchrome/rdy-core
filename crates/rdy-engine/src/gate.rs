@@ -2897,7 +2897,7 @@ impl Rdy {
         s: &Session,
         req: ProposePlanRequest<'_>,
     ) -> Result<ProposalInfo, RdyError> {
-        self.propose_relayed(s, req, None)
+        self.propose_relayed(s, req, None, s)
     }
 
     /// `propose_with` on the person's word (O32, C3, D-KQ4CA), under the relay table
@@ -2953,7 +2953,7 @@ impl Rdy {
     ) -> Result<ProposalInfo, RdyError> {
         let (who, relay) = relayed(s, person, relay, mcp).map_err(|e| e.error())?;
         let Some(relay) = relay else {
-            return self.propose_relayed(s, req, None);
+            return self.propose_relayed(s, req, None, s);
         };
         let view = req.view;
         let st = self.read();
@@ -2971,7 +2971,9 @@ impl Rdy {
             ));
         }
         drop(st);
-        self.propose_relayed(&who, req, Some(relay))
+        // the relaying agent's session is the proposer of the coverage fact (stage 1, D-DAXES);
+        // the person stays the version's provenance
+        self.propose_relayed(&who, req, Some(relay), s)
     }
 
     /// The one propose writer (`propose_plan`), as `s`, with the person's relay when `s` is the
@@ -2980,12 +2982,15 @@ impl Rdy {
     /// batch, then the pin refresh (D-XF2HP, if any) in its own, and the plan computed again
     /// after them (O1); then readiness runs on the version,
     /// and the version, the relay's answer, the bound plan and, for a ready version, its
-    /// assessment are written in one batch, and published once (D-ME2HD).
+    /// assessment are written in one batch, and published once (D-ME2HD). A ready version's card
+    /// holds the `Instruction coverage` fact of `proposer`'s session (stage 1, D-DAXES, O5):
+    /// the covering rulesets it never held, frozen with the card's hash.
     fn propose_relayed(
         &mut self,
         s: &Session,
         req: ProposePlanRequest<'_>,
         relay: Option<Relay>,
+        proposer: &Session,
     ) -> Result<ProposalInfo, RdyError> {
         let ProposePlanRequest {
             view,
@@ -3417,7 +3422,33 @@ impl Rdy {
                 },
             )
         };
-        let (readiness, wire) = assessed;
+        let (mut readiness, mut wire) = assessed;
+        // stage 1 (D-DAXES, O5): the covering rulesets the proposing session never held, frozen
+        // on the card right after `Change plan` and bound by its hash
+        if let (Some(w), Some(card)) = (wire.as_mut(), readiness.card.as_mut()) {
+            let now = self.read();
+            let caller = crate::instructions::Caller {
+                actor: proposer.actor.clone(),
+                run: proposer.run.clone(),
+            };
+            let value = crate::instruction_coverage::proposer_fact(
+                &now,
+                &self.root,
+                &self.instruction_env,
+                &caller,
+                prepared.proposal(),
+            );
+            let fact = crate::pending::Fact {
+                name: crate::instruction_coverage::FACT.into(),
+                value,
+            };
+            if let Err(issue) = crate::readiness::assessment::with_card_fact(&pref, w, card, fact) {
+                readiness.issues = vec![issue];
+                readiness.card = None;
+                readiness.policy = None;
+                wire = None;
+            }
+        }
         let assessment = match &wire {
             Some(w) => Some(self.store.bind_assessment_wire(&mut prepared, w)?),
             None => None,
@@ -3717,6 +3748,25 @@ impl Rdy {
             e.issues = readiness.issues;
             return Ok(e);
         };
+        // stage 1 (D-DAXES, O5): the proposer's coverage fact is history, copied as the stored
+        // record holds it, never worked out again from the approver's session
+        let stored_coverage = match st
+            .reader()
+            .assessment_of_proposal(&pref.version, st.seq())?
+        {
+            Some(h) => {
+                crate::readiness::assessment::coverage_fact(&st.reader().assessment_wire(&h)?)
+            }
+            None => None,
+        };
+        if let Some(fact) = stored_coverage
+            && let Err(issue) =
+                crate::readiness::assessment::with_card_fact(pref, &mut a, &mut card, fact)
+        {
+            let mut e = RdyError::new(E_PROPOSAL_MOVED, message, O11_FIX);
+            e.issues = vec![issue];
+            return Ok(e);
+        }
         // the fresh record assesses the version on the canon it was computed on, so the next
         // approval's freshness reads the landings after it
         a.base = st.canon_head();

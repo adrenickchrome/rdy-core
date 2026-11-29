@@ -1,7 +1,7 @@
 {
   "content": [
     {
-      "text": "{\"act\":\"reject_proposal\",\"answer\":\"78a7a1aaf4c70cfa9cbb38c33e893f0310d41650034c8ca17164addd8ffff325\",\"assurance\":\"local\",\"label\":\"Reject\",\"landing\":null,\"next\":null,\"option\":\"reject\",\"ref\":\"P-31a2b04cbd74@1\",\"relayed_by\":null}",
+      "text": "{\"act\":\"reject_proposal\",\"answer\":\"a66383bec44acd1860646f2b196067a634221c5ef4642e1df1d06d9d801b0277\",\"assurance\":\"local\",\"label\":\"Reject\",\"landing\":null,\"next\":null,\"option\":\"reject\",\"ref\":\"P-f11d126900b5@1\",\"relayed_by\":null}",
       "type": "text"
     }
   ],

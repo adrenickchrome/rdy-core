@@ -13,6 +13,10 @@
 use crate::params::{Kungfu, take_supplied};
 use crate::tools::{McpState, W_KUNGFU, add_reminder, error_json};
 use rdy_engine::RdyError;
+use rdy_engine::answer::relay::{RelayInput, relayed};
+use rdy_engine::instruction_coverage::{
+    Addressed, CallCoverage, Due, InstructionAct, after_call, tool_acts,
+};
 use rdy_engine::instructions::{Caller, Layer, PersonHost, REMINDER, REMINDER_KEY, Valued};
 use rdy_engine::kungfu::{self as table, Owner};
 use rdy_engine::kungfu_counts::{Case, MAX_OBSERVATIONS, Observation, Recorder};
@@ -399,6 +403,115 @@ pub(crate) fn finish(check: Option<&Check>, out: Result<Value, RdyError>) -> Res
             }
         }
     }
+}
+
+/// The tools whose relay parser can yield a relay over MCP, and where their quote is: at the
+/// top level, or in `relay` (rdy_propose).
+fn relay_input(tool: &str, args: &Option<JsonObject>) -> Option<RelayInput> {
+    let args = args.as_ref()?;
+    let src = match tool {
+        "rdy_answer" | "rdy_tag" | "rdy_dispute" => args,
+        "rdy_propose" => args.get("relay")?.as_object()?,
+        _ => return None,
+    };
+    let text = |k: &str| src.get(k).and_then(Value::as_str).map(str::to_string);
+    Some(RelayInput {
+        relayed_by: None,
+        evidence: Some(text("evidence")?),
+        question: text("question"),
+        session_ref: text("session_ref"),
+        kind: None,
+    })
+}
+
+/// The coverage check of one request (stage 1, D-DAXES, O5): its tool and the relay its
+/// arguments ask for, read once as the call enters; the warnings it owes, kept from the action
+/// to the complete reply. It advises and counts. It never changes what a call does.
+#[derive(Clone)]
+pub(crate) struct Coverage {
+    tool: String,
+    relay: Option<RelayInput>,
+    due: Arc<Mutex<Option<Due>>>,
+}
+
+impl Coverage {
+    /// The check of a call of `tool` with `args`. `rdy_session` and `rdy_instructions` keep
+    /// their own claim and delivery behaviour and get none.
+    pub(crate) fn of(tool: &str, args: &Option<JsonObject>) -> Option<Coverage> {
+        if tool == INSTRUCTIONS_TOOL || tool == crate::claims::SESSION_TOOL {
+            return None;
+        }
+        Some(Coverage {
+            tool: tool.to_string(),
+            relay: relay_input(tool, args),
+            due: Default::default(),
+        })
+    }
+
+    /// The call's acts: the tool's, and relay when the existing relay parser yields a relay for
+    /// the session.
+    fn acts(&self, st: &McpState, session: &rdy_engine::Session) -> BTreeSet<InstructionAct> {
+        let mut acts = tool_acts(&self.tool);
+        if let Some(input) = &self.relay
+            && let Ok(person) = rdy_engine::human_actor_for_env(&st.engine.root())
+            && matches!(relayed(session, &person, input, true), Ok((_, Some(_))))
+        {
+            acts.insert(InstructionAct::Relay);
+        }
+        acts
+    }
+
+    /// Taken under the call's claim, before the action: the session's acts and the state the
+    /// action starts on. None for a human session or a call with no session.
+    pub(crate) fn begin(&self, st: &McpState) -> Option<CallCoverage> {
+        let session = st.session.as_ref()?;
+        CallCoverage::begin(&*st.engine, session, self.acts(st, session))
+    }
+
+    /// After the action: what its result addressed, the covering rulesets the caller never
+    /// held, their counts, and the warnings the reply owes. A refused action addresses nothing.
+    pub(crate) fn after(&self, st: &McpState, call: CallCoverage, out: &Result<Value, RdyError>) {
+        let addressed = match out {
+            Ok(v) => Addressed::of(v, self.tool == "rdy_propose"),
+            Err(_) => Addressed::Nothing,
+        };
+        let due = after_call(&*st.engine, call, &addressed, st.kungfu_counts.as_ref());
+        *self.due.lock().unwrap_or_else(PoisonError::into_inner) = due;
+    }
+
+    /// The rows the complete reply `v` (an object, or a refusal's JSON) carries last.
+    fn append(&self, v: &mut Value) {
+        let due = self
+            .due
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let Some(due) = due else {
+            return;
+        };
+        // a reply that is not an object cannot carry a warning: every warning stays due
+        if !v.is_object() {
+            return;
+        }
+        for row in due.rows() {
+            crate::claims::append_warning(v, row);
+        }
+    }
+}
+
+/// [`finish`], then the coverage rows the request owes, after every other warning.
+pub(crate) fn finish_with(
+    check: Option<&Check>,
+    coverage: Option<&Coverage>,
+    out: Result<Value, RdyError>,
+) -> Result<Value, Value> {
+    let mut done = finish(check, out);
+    if let Some(c) = coverage {
+        match &mut done {
+            Ok(v) | Err(v) => c.append(v),
+        }
+    }
+    done
 }
 
 /// The case of each complete ruleset an instructions reply delivers, by O10: a supplied current

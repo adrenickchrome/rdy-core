@@ -108,6 +108,8 @@ struct ToolCall {
     claim: Option<crate::claims::Asked>,
     /// What the request's kungfu value was (D-Y18E1), taken once at `call_tool`.
     kungfu: Check,
+    /// The request's instruction coverage check (stage 1, D-DAXES), taken once at `call_tool`.
+    coverage: Option<kungfu::Coverage>,
 }
 
 /// The signer of one tool call: the session's agent serving that call
@@ -377,7 +379,8 @@ impl RdyServer {
     /// has used its budget by now, so the advisory moves no page boundary.
     pub(crate) fn reply(&self, out: Result<serde_json::Value, RdyError>) -> CallToolResult {
         let check = CALL.try_with(|c| c.kungfu.clone()).ok();
-        match kungfu::finish(check.as_ref(), out) {
+        let coverage = CALL.try_with(|c| c.coverage.clone()).ok().flatten();
+        match kungfu::finish_with(check.as_ref(), coverage.as_ref(), out) {
             Ok(v) => CallToolResult::success(vec![ContentBlock::text(v.to_string())]),
             Err(v) => CallToolResult::error(vec![ContentBlock::text(v.to_string())]),
         }
@@ -394,16 +397,23 @@ impl RdyServer {
     ) -> Result<serde_json::Value, RdyError> {
         let asked = CALL.try_with(|c| c.claim.clone()).ok().flatten();
         let check = CALL.try_with(|c| c.kungfu.clone()).ok();
+        let coverage = CALL.try_with(|c| c.coverage.clone()).ok().flatten();
         self.blocking(tool, notice, move |st| {
             let out = crate::claims::call(st, asked.as_ref(), tool, |st| {
                 // the claim succeeded: a miss counts now, a refused call's too
                 if let Some(check) = &check {
                     kungfu::evaluate(st, check);
                 }
+                // stage 1 (D-DAXES): the call's acts and the state its action starts on
+                let begun = coverage.as_ref().and_then(|c| c.begin(st));
                 // taken before the tool formats, so a bounded reply can reserve its size; an
                 // `rdy_session` binds only as it ends, and takes it below
                 crate::claims::take_build_warning(st);
-                f(st, p?)
+                let out = p.and_then(|p| f(st, p));
+                if let (Some(c), Some(b)) = (&coverage, begun) {
+                    c.after(st, b, &out);
+                }
+                out
             });
             crate::claims::take_build_warning(st);
             crate::claims::deliver_build_warning(st, out)
@@ -574,6 +584,7 @@ impl ServerHandler for RdyServer {
         };
         // D-Y18E1: the value leaves the arguments here, so no route below sees it
         let kungfu = Check::of(&request.name, &mut request.arguments);
+        let coverage = kungfu::Coverage::of(&request.name, &request.arguments);
         // the HTTP claim's calls run one at a time, in its turn (mht3); a call cancelled before
         // its turn is withdrawn and never runs (D-52A2G)
         let ct = context.ct.clone();
@@ -602,6 +613,7 @@ impl ServerHandler for RdyServer {
             },
             claim,
             kungfu,
+            coverage,
         };
         // D-6M0AF: an elicited answer is a protocol exchange, so it runs before the tool router,
         // which can only build a complete result
@@ -1624,6 +1636,7 @@ mod tests {
             cancelled: Arc::new(|| false),
             claim: None,
             kungfu: Check::of("", &mut None),
+            coverage: None,
         };
         let keys = |st: &mut McpState| st.agent.identities().map(|k| serde_json::json!(k.len()));
         let sign = |st: &mut McpState| st.agent.sign(&[1], &[2]).map(|_| serde_json::Value::Null);

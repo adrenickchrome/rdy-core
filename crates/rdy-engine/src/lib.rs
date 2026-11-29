@@ -78,6 +78,7 @@ mod import_facts;
 pub mod import_prepared;
 pub mod inbox;
 pub mod inflight;
+pub mod instruction_coverage;
 pub mod instructions;
 pub mod instructions_config;
 pub mod intent;
@@ -330,4 +331,7 @@ pub struct Rdy {
     transition_error: Option<RdyError>,
     /// Test hook: how many of the next `Delta::Full` publishes panic (0 in every real run).
     full_publish_panics: u32,
+    /// What the host gives a propose for its `Instruction coverage` fact: the agent session
+    /// marks and the person-layer reader (stage 1, D-DAXES). Empty until a host sets it.
+    instruction_env: instruction_coverage::InstructionEnv,
 }

@@ -35,7 +35,7 @@ pub const MAX_SETTINGS: usize = 1024;
 pub const SETTINGS_IDLE: Duration = Duration::from_secs(3600);
 
 /// The tool whose arguments are a claim of their own.
-const SESSION_TOOL: &str = "rdy_session";
+pub(crate) const SESSION_TOOL: &str = "rdy_session";
 
 /// The name refusals of `_meta` give as their place.
 const META: &str = "_meta";

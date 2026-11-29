@@ -9,7 +9,7 @@
           "Rules"
         ],
         "id": "D-FXQB6",
-        "side": "canon@6dbe64f1a5f99dee8e9658dadacafd7bad0b17948f64e59fb570e888d435f19c",
+        "side": "canon@61bd9619dd0fe0db490e0e7c637dfa9e666dc7bb02522f1cb2e86092d23e21fb",
         "text": [
           {
             "field": "statement",
@@ -58,5 +58,5 @@
       ]
     }
   },
-  "case_hash": "9c6a293272e9c2a799e054d251fabfc14cf2e5819762cd4c2aea2ab6f3a202be"
+  "case_hash": "87578fceacebfc608e9706b2352503ad524fbb9420230a310f26e0eaaa35238b"
 }

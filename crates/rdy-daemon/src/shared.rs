@@ -288,7 +288,16 @@ impl Engine for DaemonEngine {
     }
 
     fn write(&self, f: WriteFn) -> Result<Value, RdyError> {
-        self.0.writer.run(f)
+        // stage 1 (D-DAXES): a propose's coverage fact reads this daemon's shared session marks
+        // and its reader of the person layer
+        let env = rdy_engine::instruction_coverage::InstructionEnv {
+            sessions: Some(Arc::clone(&self.0.instruction_sessions)),
+            person: self.person_host(),
+        };
+        self.0.writer.run(Box::new(move |r| {
+            r.set_instruction_env(env);
+            f(r)
+        }))
     }
 
     fn read_serialized(&self, f: ReadFn) -> Result<Value, RdyError> {
