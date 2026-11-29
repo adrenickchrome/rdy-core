@@ -206,14 +206,30 @@ fn delta(was: &str, now: &str) -> BTreeMap<String, (String, Value)> {
 /// - session-bound ruleset values: the message and fix of the refusal when the private secret
 ///   cannot be read (`SECRET_MESSAGE`, `SECRET_FIX`).
 ///
+/// - fixed tool sets: the `tools` flag of `rdy mcp`, the `mcp_tools` flag of `rdy setup` (with
+///   their places in the flag groups), and the `mcp.tools` config key with its default row in
+///   the config listings.
+///
 /// A later task of the release that moves a contract surface adds its own leaves here, with the
 /// capture that writes them.
-const RELEASE_DELTA: [&str; 5] = [
+const RELEASE_DELTA: [&str; 17] = [
     "added /cli/tree/subcommands/name=mcp/args/id=describe",
+    "added /cli/tree/subcommands/name=mcp/args/id=tools",
+    "added /cli/tree/subcommands/name=setup/args/id=mcp_tools",
+    "added /config/keys/key=mcp.tools",
+    "added /config/listing/configured/json/key=mcp.tools",
+    "added /config/listing/configured/json_show_origin/key=mcp.tools",
+    "added /config/listing/defaults/json/key=mcp.tools",
+    "added /config/listing/defaults/json_show_origin/key=mcp.tools",
     "added /errors_warnings/templates/SECRET_FIX",
     "added /errors_warnings/templates/SECRET_MESSAGE",
     "added /mcp/tools/rdy_schema/input_schema/properties/tool",
     "changed /cli/tree/subcommands/name=mcp/groups/id=McpArgs/args",
+    "changed /cli/tree/subcommands/name=setup/groups/id=SetupArgs/args",
+    "changed /config/listing/configured/text",
+    "changed /config/listing/configured/text_show_origin",
+    "changed /config/listing/defaults/text",
+    "changed /config/listing/defaults/text_show_origin",
 ];
 
 /// r6302: every selector names this release's fixture and no earlier one, every earlier fixture
