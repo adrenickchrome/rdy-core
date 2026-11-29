@@ -372,7 +372,7 @@ pub fn missing(
 /// The code of a coverage warning: the kungfu advisory's.
 pub const W_KUNGFU: &str = "W_KUNGFU";
 /// The message of a coverage warning.
-pub const WARNING_MESSAGE: &str = "A ruleset covers this action and has not been loaded.";
+pub const COVERAGE_MESSAGE: &str = "A ruleset covers this action and has not been loaded.";
 /// The most warning rows one reply carries.
 pub const MAX_WARNING_ROWS: usize = 8;
 /// The most bytes of compact JSON the coverage rows add to one reply.
@@ -387,7 +387,7 @@ pub fn warning_fix(handle: &str) -> String {
 pub fn warning(handle: &str) -> Value {
     json!({
         "code": W_KUNGFU,
-        "message": WARNING_MESSAGE,
+        "message": COVERAGE_MESSAGE,
         "fix": warning_fix(handle),
         "ruleset": handle,
     })
@@ -399,12 +399,12 @@ pub fn more_text(count: usize) -> String {
 }
 
 /// The fix of the count row: the rulesets it leaves out stay due.
-pub const MORE_FIX: &str =
+pub const COVERAGE_MORE_FIX: &str =
     "Load each named ruleset with rdy_instructions; the next reply names the rest.";
 
 /// The row that counts the `count` warnings a reply leaves for later, with no handle.
 pub fn more(count: usize) -> Value {
-    json!({"code": W_KUNGFU, "message": more_text(count), "fix": MORE_FIX})
+    json!({"code": W_KUNGFU, "message": more_text(count), "fix": COVERAGE_MORE_FIX})
 }
 
 fn row_bytes(v: &Value) -> usize {

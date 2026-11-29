@@ -561,41 +561,45 @@ const EARLIER: [(&str, &str); 13] = [
 const KEPT_TREES: [(&str, usize, &str); 12] = [
     // the landing and redaction hashes only: the neighbor plan records (0.61.0) changed the
     // sealed PLAN ids that each landing names; the shorter stored assessment and the briefed pin
-    // refresh (0.61.0) moved the landing, removal request, selection and doc ids once more
+    // refresh (0.61.0) moved the landing, removal request, selection and doc ids once more; the
+    // frozen coverage fact (0.62.0) moved the proposal and landing ids again
     (
         "tests/golden/disclosure_review",
         4,
-        "68aeb333e432bdcd6430c2cb5811e1a68298df282142c3aaaf17361a88a41d31",
+        "7068f17fce0c3f5e89f78de018238da62b8df958aba8c0eb58b2d727039d2cba",
     ),
     // each page's cursor and ids only: the span maps' manifest entries, the plan answer deltas
     // (0.59.0), the neighbor plan records (0.61.0) and the shorter stored assessment (0.61.0)
-    // moved the log end and the ids; every entry is unchanged
+    // moved the log end and the ids, and the frozen coverage fact (0.62.0) moved them again;
+    // every entry is unchanged
     (
         "tests/golden/inbox",
         2,
-        "205673e8adf61c66187de03d1f379a1012131a13ae9525ffbb2fdd4e8d68ee31",
+        "fc428d82e140d2578c1528be396076e32e33ebe3741ff0cb36fa034d8d6b317c",
     ),
     // less the four goldens that span maps (0.59.0) moved, [`LATER_OWNED`]; the shorter stored
     // assessment (0.61.0) moved the P-ids, hashes and ids of the rdy_answer, rdy_review_next and
     // rdy_review_submit goldens, and the Base fact lost its ", current"; Task 8 (0.61.0) added
-    // the `vector_neighbors` rows of the decisions that rdy_import--writer creates
+    // the `vector_neighbors` rows of the decisions that rdy_import--writer creates; the frozen
+    // coverage fact (0.62.0) moved the P-ids and hashes again and adds its card line
     (
         "tests/golden/mcp",
         28,
-        "c91190593b537af29f8281ca3bf38c3ea5c6953043e20ad10f403fc670065cec",
+        "36c826084efec3f90f599c9be60d5930bf4f1867e3d7169fb69772bbbf559b51",
     ),
-    // the shorter stored assessment (0.61.0) moved the ids and hashes of propose--module-warning
+    // the shorter stored assessment (0.61.0) moved the ids and hashes of propose--module-warning,
+    // and the frozen coverage fact (0.62.0) moved them again
     (
         "tests/golden/mcp-wasm",
         2,
-        "833019c5f3d3c7cc3c3c3221e86509288f7440c079b9c2c3d1a532ed99ace9ed",
+        "0fe5f316a36a573f6ab1ab9f19b64686ae4eeed8dad954ca9eb7bcaab124745b",
     ),
     // the decision side's canon@ hash and the case_hash only: Task 5 (0.61.0) moved the canon
-    // state of the two cases
+    // state of the two cases, and the frozen coverage fact (0.62.0) moved it again
     (
         "tests/golden/review",
         2,
-        "79d88c6c19f8b2c9ae978ebbcd084cde66a977458ba8c82adaab8f064bf372da",
+        "f909300cd9f54bbff3ee668cfe9a97b5bbd032589e7985fb499fe1d37608ea7e",
     ),
     (
         "tests/golden/site",
@@ -603,11 +607,12 @@ const KEPT_TREES: [(&str, usize, &str); 12] = [
         "d151c47db80e1155976b92597b8862ee07e7d06dc1de80079d0cbad4fb767cdc",
     ),
     // the Content-Length of the three approval page heads only: the Base fact lost its
-    // ", current" (0.61.0), 18 bytes on each page
+    // ", current" (0.61.0), 18 bytes on each page; the fixed theme script's hash (0.62.0) and the
+    // frozen coverage fact (0.62.0) moved the heads again
     (
         "tests/golden/site_http",
         12,
-        "b8a9c564f39cbb312fad9b5b6454ceaac0ab10730fd9db49274af56763d32539",
+        "e534494b7b5c97778a25eefb05ac4976603ead64c67c2713601eff6e37498fc5",
     ),
     (
         "tests/golden/snapshot-delta",

@@ -211,9 +211,15 @@ fn delta(was: &str, now: &str) -> BTreeMap<String, (String, Value)> {
 ///   their places in the flag groups), and the `mcp.tools` config key with its default row in
 ///   the config listings.
 ///
+/// - selector coverage (stage 1): the message of a coverage warning and the fix of its count row
+///   (`COVERAGE_MESSAGE`, `COVERAGE_MORE_FIX`). Each stored assessment's card now holds the
+///   `Instruction coverage` fact, and the proposal version binds that record, so the seeded
+///   scenario's proposal, landing and tension ids moved: the agent inbox lines, the logged
+///   tensions and the two tension keys that replace the predecessor's.
+///
 /// A later task of the release that moves a contract surface adds its own leaves here, with the
 /// capture that writes them.
-const RELEASE_DELTA: [&str; 18] = [
+const RELEASE_DELTA: [&str; 24] = [
     "added /cli/tree/subcommands/name=mcp/args/id=describe",
     "added /cli/tree/subcommands/name=mcp/args/id=tools",
     "added /cli/tree/subcommands/name=setup/args/id=mcp_tools",
@@ -222,6 +228,10 @@ const RELEASE_DELTA: [&str; 18] = [
     "added /config/listing/configured/json_show_origin/key=mcp.tools",
     "added /config/listing/defaults/json/key=mcp.tools",
     "added /config/listing/defaults/json_show_origin/key=mcp.tools",
+    "added /derived_identities/scenario/tensions/tn-e643016220fd",
+    "added /derived_identities/scenario/tensions/tn-e7e272e443af",
+    "added /errors_warnings/templates/COVERAGE_MESSAGE",
+    "added /errors_warnings/templates/COVERAGE_MORE_FIX",
     "added /errors_warnings/templates/RELOAD_FIX",
     "added /errors_warnings/templates/SECRET_FIX",
     "added /errors_warnings/templates/SECRET_MESSAGE",
@@ -232,6 +242,8 @@ const RELEASE_DELTA: [&str; 18] = [
     "changed /config/listing/configured/text_show_origin",
     "changed /config/listing/defaults/text",
     "changed /config/listing/defaults/text_show_origin",
+    "changed /derived_identities/scenario/inboxes/agent:a/a",
+    "changed /derived_identities/scenario/logged_tensions",
 ];
 
 /// r6302: every selector names this release's fixture and no earlier one, every earlier fixture
