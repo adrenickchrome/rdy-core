@@ -327,6 +327,7 @@ fn ok11_start_upgrades_before_serving() {
     for case in ["passes", "fsck_fails"] {
         let s = Served::new();
         let root = s.dir.path().to_path_buf();
+        let mut check = String::new();
         if case == "fsck_fails" {
             // a tag the full fsck refuses, which the store check alone lets through
             let landing = land_a_doc(&root);
@@ -345,7 +346,7 @@ fn ok11_start_upgrades_before_serving() {
                 })
                 .unwrap();
             r.seal_open().unwrap();
-            assert!(r.fsck().is_err(), "fsck fails");
+            check = r.fsck().expect_err("fsck fails").message;
             r.close().unwrap();
         }
         make_pending(&root);
@@ -416,7 +417,9 @@ fn ok11_start_upgrades_before_serving() {
                     (
                         E_UPGRADE_FAILED,
                         format!(
-                            "the upgrade batch is durable, but the store check failed; backup: {}",
+                            // the failure carries the fsck's own text
+                            "the upgrade batch is durable, but the store check failed: {check}; \
+                             backup: {}",
                             names[0]
                         ),
                         "stop the daemon and restore the backup before retrying"
