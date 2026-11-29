@@ -41,8 +41,7 @@ use rdy_store::view::ViewOp;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::File;
 use std::io::{BufReader, Seek, SeekFrom};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 pub use rdy_engine::stream_check::{CheckedBatchFile, check_batch_file};
@@ -156,11 +155,14 @@ impl CheckedQuarantine {
 /// or a view, at the same log place. Then the quarantine's own checked records are moved in
 /// through the store's move, as on the holder. The landing check reads a quarantined landing
 /// there, so the holder itself stores nothing before the hub's move. The directory is removed
-/// when the scratch drops.
+/// when the scratch drops: the snapshot goes first, then the handle closes, then the directory
+/// guard (the last field) removes the tree.
 pub(crate) struct Scratch {
-    dir: PathBuf,
     handle: Option<StoreHandle>,
     snap: Option<Snapshot>,
+    /// The random, private directory; declared last so that it drops after the explicit `Drop`
+    /// has closed the holder.
+    dir: tempfile::TempDir,
 }
 
 impl Scratch {
@@ -169,18 +171,39 @@ impl Scratch {
     /// a force. The records are the ones the quarantine checked: the batch files are not read
     /// again.
     fn make(snap: &Snapshot, checked: &CheckedQuarantine) -> Result<Scratch, RdyError> {
-        let dir = scratch_dir()?;
-        let mut out = Scratch {
-            dir,
+        let mut out = Scratch::empty(private_scratch_dir(harden)?);
+        out.copy_of(snap)?;
+        out.move_in(snap, checked)?;
+        Ok(out)
+    }
+
+    /// A scratch with no holder yet, in `dir`.
+    fn empty(dir: tempfile::TempDir) -> Scratch {
+        Scratch {
             handle: None,
             snap: None,
-        };
-        let dump = out.dir.join("holder.rdydump");
+            dir,
+        }
+    }
+
+    /// Makes the holder: a dump of `snap`'s published state, loaded below the scratch directory.
+    /// The dump is removed once loaded.
+    fn copy_of(&mut self, snap: &Snapshot) -> Result<(), RdyError> {
+        let dump = self.dir.path().join("holder.rdydump");
         snap.read_state().dump(&dump)?;
-        let root = out.dir.join("holder");
+        let root = self.dir.path().join("holder");
         rdy_engine::load::load(&dump, &root)?;
         std::fs::remove_file(&dump).map_err(io)?;
-        let h = out.handle.insert(StoreHandle::open_holder(&root)?);
+        self.handle = Some(StoreHandle::open_holder(&root)?);
+        Ok(())
+    }
+
+    /// Moves the checked push into the holder and takes the snapshot.
+    fn move_in(&mut self, snap: &Snapshot, checked: &CheckedQuarantine) -> Result<(), RdyError> {
+        let h = self
+            .handle
+            .as_ref()
+            .expect("a copied scratch has its holder");
         let tip = snap.canon();
         let mv = match tip {
             None => CanonMove::Seed,
@@ -197,8 +220,8 @@ impl Scratch {
                 ));
             }
         }
-        out.snap = Some(h.snapshot()?);
-        Ok(out)
+        self.snap = Some(h.snapshot()?);
+        Ok(())
     }
 
     /// The scratch holder's snapshot, with the push taken.
@@ -209,26 +232,41 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
+        // the snapshot, then the handle; the directory guard drops after this body
         self.snap = None;
         if let Some(h) = self.handle.take() {
             let _ = h.close();
         }
-        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
-/// A new private directory for a scratch holder, under the system's temporary directory.
-fn scratch_dir() -> Result<PathBuf, RdyError> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let base = std::env::temp_dir();
-    loop {
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = base.join(format!("rdy-landing-check-{}-{n}", std::process::id()));
-        match std::fs::create_dir(&dir) {
-            Ok(()) => return Ok(dir),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(io(e)),
-        }
+/// Hardens `path` as a private directory: the platform call of `rdy_store::pio`.
+fn harden(path: &Path) -> std::io::Result<()> {
+    rdy_store::pio::make_private_dir(path)
+}
+
+/// A new random directory for a scratch holder, under the system's temporary directory, made
+/// private (through `harden`) and checked private before anything is written into it. A
+/// failure removes the still-empty directory.
+fn private_scratch_dir(
+    harden: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<tempfile::TempDir, RdyError> {
+    let dir = tempfile::Builder::new()
+        .prefix("rdy-landing-check-")
+        .tempdir()
+        .map_err(io)?;
+    let not_private = || {
+        RdyError::new(
+            E_IO,
+            "the landing-check scratch directory is not private",
+            "check the temporary directory permissions and try again",
+        )
+    };
+    harden(dir.path()).map_err(|_| not_private())?;
+    let open = rdy_store::pio::open_dir(dir.path()).map_err(|_| not_private())?;
+    match rdy_store::pio::privacy(&open) {
+        Ok(p) if p.mine && p.private => Ok(dir),
+        _ => Err(not_private()),
     }
 }
 
@@ -798,4 +836,95 @@ fn dedup(features: Vec<rdy_store::format::StoreFeature>) -> Vec<rdy_store::forma
         .into_iter()
         .filter(|f| seen.insert(f.name.clone()))
         .collect()
+}
+
+#[cfg(test)]
+mod scratch_tests {
+    use super::*;
+
+    /// A holder in a fresh directory, with its snapshot.
+    fn source() -> (tempfile::TempDir, StoreHandle) {
+        let dir = tempfile::tempdir().unwrap();
+        let h = StoreHandle::create_holder(&dir.path().join("src"), RepoId::new()).unwrap();
+        (dir, h)
+    }
+
+    #[test]
+    fn r62013_scratch_is_private_before_dump() {
+        let mut seen = Vec::new();
+        let a = private_scratch_dir(|p| {
+            // the pre-dump seam: the directory exists and is empty
+            assert_eq!(std::fs::read_dir(p).unwrap().count(), 0);
+            harden(p)
+        })
+        .unwrap();
+        let b = private_scratch_dir(harden).unwrap();
+        seen.push(a.path().to_path_buf());
+        seen.push(b.path().to_path_buf());
+        assert_ne!(seen[0], seen[1]);
+        for d in &seen {
+            let open = rdy_store::pio::open_dir(d).unwrap();
+            let p = rdy_store::pio::privacy(&open).unwrap();
+            assert!(p.mine && p.private);
+        }
+        // a failed hardening refuses and removes the empty directory
+        let mut path = None;
+        let e = private_scratch_dir(|p| {
+            path = Some(p.to_path_buf());
+            Err(std::io::Error::other("no"))
+        })
+        .unwrap_err();
+        assert_eq!(e.code, E_IO);
+        assert_eq!(
+            e.message,
+            "the landing-check scratch directory is not private"
+        );
+        assert!(!path.unwrap().exists());
+    }
+
+    #[test]
+    fn r62013_scratch_closes_holder_before_cleanup() {
+        let dir = private_scratch_dir(harden).unwrap();
+        let path = dir.path().to_path_buf();
+        let root = path.join("holder");
+        let mut s = Scratch::empty(dir);
+        s.handle = Some(StoreHandle::create_holder(&root, RepoId::new()).unwrap());
+        s.snap = Some(s.handle.as_ref().unwrap().snapshot().unwrap());
+        assert!(root.exists());
+        drop(s);
+        // the holder was closed first, so its lock no longer blocks removal and the tree is gone
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn r62013_failed_scratch_leaves_no_dump() {
+        let (_keep, src) = source();
+        let snap = src.snapshot().unwrap();
+        let dir = private_scratch_dir(harden).unwrap();
+        let path = dir.path().to_path_buf();
+        let mut s = Scratch::empty(dir);
+        // the dump exists at the start of copy_of; a failed load leaves nothing behind
+        std::fs::write(path.join("holder"), b"in the way").unwrap();
+        let r = s.copy_of(&snap);
+        assert!(r.is_err());
+        drop(s);
+        assert!(!path.exists());
+        assert!(!path.join("holder.rdydump").exists());
+    }
+
+    #[test]
+    fn r62013_scratch_never_changes_the_source_holder() {
+        let (_keep, src) = source();
+        let snap = src.snapshot().unwrap();
+        let canon = snap.canon();
+        let d0 = tempfile::tempdir().unwrap();
+        let before = src.dump(&d0.path().join("a.rdydump")).unwrap();
+        let mut s = Scratch::empty(private_scratch_dir(harden).unwrap());
+        s.copy_of(&snap).unwrap();
+        drop(s);
+        let after = src.dump(&d0.path().join("b.rdydump")).unwrap();
+        assert_eq!(snap.canon(), canon);
+        assert_eq!(src.snapshot().unwrap().canon(), canon);
+        assert_eq!(before.chain_end(), after.chain_end());
+    }
 }
