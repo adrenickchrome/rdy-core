@@ -54,7 +54,7 @@ impl Hello {
         }
         rdy_engine::mcp_tools::ToolSet::parse(text)
             .map(Some)
-            .map_err(|e| ErrorReply::new(&e.code, e.message, e.fix))
+            .map_err(|e| ErrorReply::new(e.code, e.message, e.fix))
     }
 }
 
