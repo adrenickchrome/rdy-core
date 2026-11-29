@@ -18498,6 +18498,15 @@
         "type": "Any"
       },
       {
+        "default": "full",
+        "key": "mcp.tools",
+        "levels": [
+          "local",
+          "user"
+        ],
+        "type": "Any"
+      },
+      {
         "default": null,
         "key": "instructions.person",
         "levels": [
@@ -18792,6 +18801,16 @@
           },
           {
             "file": null,
+            "key": "mcp.tools",
+            "level": "default",
+            "levels": [
+              "local",
+              "user"
+            ],
+            "value": "full"
+          },
+          {
+            "file": null,
             "key": "instructions.person",
             "level": null,
             "levels": [
@@ -19084,6 +19103,16 @@
           },
           {
             "file": null,
+            "key": "mcp.tools",
+            "level": "default",
+            "levels": [
+              "local",
+              "user"
+            ],
+            "value": "full"
+          },
+          {
+            "file": null,
             "key": "instructions.person",
             "level": null,
             "levels": [
@@ -19092,8 +19121,8 @@
             "value": null
           }
         ],
-        "text": "pack = rdy-standard  # set at: project\nname = unset  # set at: project\ndescription = unset  # set at: project\nsite.base_path = /  # set at: project\nreviews.require_up_to_date = false  # set at: project\nreviews.lease_ttl = 10  # set at: project\ndecisions.home = unset  # set at: project\ncode_repos = unset  # set at: project\ncode_paths = unset  # set at: local, user\ncoverage.target = 80  # set at: project\ncoverage.gate = off  # set at: project\nviews.idle_days = 4  # set at: local, project, user\nserve.start_timeout = 30  # set at: local, project, user\nserve.idle_timeout = 600  # set at: local, project, user\nserve.site_port = unset  # set at: local, project, user\nserve.site_lan = false  # set at: local, project, user\nserve.site_lan_address = unset  # set at: local, user\nserve.ui = true  # set at: local, user\nserve.mcp_http = false  # set at: local, user\npropose.cadence = break  # set at: local, project, user\npropose.changes = 7  # set at: local, project, user\nactor = human:qa  # set at: local, user\nsigning.key = unset  # set at: local, user\nsigning.agent_key = unset  # set at: local, user\nsigning.sign = always  # set at: local, user\nsigning.allowed_signers = unset  # set at: local, user\nremotes.origin = {url: https://hub.example.com/team, mode: share}  # set at: local, project, user\nhub.installs = unset  # set at: local, user\ninstructions.person = unset  # set at: user\n",
-        "text_show_origin": "pack = rdy-standard  # <path>/.rdy.yaml  # set at: project\nname = unset  # unset  # set at: project\ndescription = unset  # unset  # set at: project\nsite.base_path = /  # default  # set at: project\nreviews.require_up_to_date = false  # default  # set at: project\nreviews.lease_ttl = 10  # default  # set at: project\ndecisions.home = unset  # unset  # set at: project\ncode_repos = unset  # unset  # set at: project\ncode_paths = unset  # unset  # set at: local, user\ncoverage.target = 80  # default  # set at: project\ncoverage.gate = off  # default  # set at: project\nviews.idle_days = 4  # <path>/rdy/config.yaml  # set at: local, project, user\nserve.start_timeout = 30  # default  # set at: local, project, user\nserve.idle_timeout = 600  # default  # set at: local, project, user\nserve.site_port = unset  # unset  # set at: local, project, user\nserve.site_lan = false  # default  # set at: local, project, user\nserve.site_lan_address = unset  # unset  # set at: local, user\nserve.ui = true  # default  # set at: local, user\nserve.mcp_http = false  # default  # set at: local, user\npropose.cadence = break  # default  # set at: local, project, user\npropose.changes = 7  # <path>/.rdy.yaml  # set at: local, project, user\nactor = human:qa  # <path>/rdy/config.yaml  # set at: local, user\nsigning.key = unset  # unset  # set at: local, user\nsigning.agent_key = unset  # unset  # set at: local, user\nsigning.sign = always  # <path>/.rdy/local.yaml  # set at: local, user\nsigning.allowed_signers = unset  # unset  # set at: local, user\nremotes.origin = {url: https://hub.example.com/team, mode: share}  # <path>/.rdy/local.yaml  # set at: local, project, user\nhub.installs = unset  # unset  # set at: local, user\ninstructions.person = unset  # unset  # set at: user\n"
+        "text": "pack = rdy-standard  # set at: project\nname = unset  # set at: project\ndescription = unset  # set at: project\nsite.base_path = /  # set at: project\nreviews.require_up_to_date = false  # set at: project\nreviews.lease_ttl = 10  # set at: project\ndecisions.home = unset  # set at: project\ncode_repos = unset  # set at: project\ncode_paths = unset  # set at: local, user\ncoverage.target = 80  # set at: project\ncoverage.gate = off  # set at: project\nviews.idle_days = 4  # set at: local, project, user\nserve.start_timeout = 30  # set at: local, project, user\nserve.idle_timeout = 600  # set at: local, project, user\nserve.site_port = unset  # set at: local, project, user\nserve.site_lan = false  # set at: local, project, user\nserve.site_lan_address = unset  # set at: local, user\nserve.ui = true  # set at: local, user\nserve.mcp_http = false  # set at: local, user\npropose.cadence = break  # set at: local, project, user\npropose.changes = 7  # set at: local, project, user\nactor = human:qa  # set at: local, user\nsigning.key = unset  # set at: local, user\nsigning.agent_key = unset  # set at: local, user\nsigning.sign = always  # set at: local, user\nsigning.allowed_signers = unset  # set at: local, user\nremotes.origin = {url: https://hub.example.com/team, mode: share}  # set at: local, project, user\nhub.installs = unset  # set at: local, user\nmcp.tools = full  # set at: local, user\ninstructions.person = unset  # set at: user\n",
+        "text_show_origin": "pack = rdy-standard  # <path>/.rdy.yaml  # set at: project\nname = unset  # unset  # set at: project\ndescription = unset  # unset  # set at: project\nsite.base_path = /  # default  # set at: project\nreviews.require_up_to_date = false  # default  # set at: project\nreviews.lease_ttl = 10  # default  # set at: project\ndecisions.home = unset  # unset  # set at: project\ncode_repos = unset  # unset  # set at: project\ncode_paths = unset  # unset  # set at: local, user\ncoverage.target = 80  # default  # set at: project\ncoverage.gate = off  # default  # set at: project\nviews.idle_days = 4  # <path>/rdy/config.yaml  # set at: local, project, user\nserve.start_timeout = 30  # default  # set at: local, project, user\nserve.idle_timeout = 600  # default  # set at: local, project, user\nserve.site_port = unset  # unset  # set at: local, project, user\nserve.site_lan = false  # default  # set at: local, project, user\nserve.site_lan_address = unset  # unset  # set at: local, user\nserve.ui = true  # default  # set at: local, user\nserve.mcp_http = false  # default  # set at: local, user\npropose.cadence = break  # default  # set at: local, project, user\npropose.changes = 7  # <path>/.rdy.yaml  # set at: local, project, user\nactor = human:qa  # <path>/rdy/config.yaml  # set at: local, user\nsigning.key = unset  # unset  # set at: local, user\nsigning.agent_key = unset  # unset  # set at: local, user\nsigning.sign = always  # <path>/.rdy/local.yaml  # set at: local, user\nsigning.allowed_signers = unset  # unset  # set at: local, user\nremotes.origin = {url: https://hub.example.com/team, mode: share}  # <path>/.rdy/local.yaml  # set at: local, project, user\nhub.installs = unset  # unset  # set at: local, user\nmcp.tools = full  # default  # set at: local, user\ninstructions.person = unset  # unset  # set at: user\n"
       },
       "defaults": {
         "json": [
@@ -19374,6 +19403,16 @@
               "user"
             ],
             "value": null
+          },
+          {
+            "file": null,
+            "key": "mcp.tools",
+            "level": "default",
+            "levels": [
+              "local",
+              "user"
+            ],
+            "value": "full"
           },
           {
             "file": null,
@@ -19666,6 +19705,16 @@
           },
           {
             "file": null,
+            "key": "mcp.tools",
+            "level": "default",
+            "levels": [
+              "local",
+              "user"
+            ],
+            "value": "full"
+          },
+          {
+            "file": null,
             "key": "instructions.person",
             "level": null,
             "levels": [
@@ -19674,8 +19723,8 @@
             "value": null
           }
         ],
-        "text": "pack = rdy-standard  # set at: project\nname = unset  # set at: project\ndescription = unset  # set at: project\nsite.base_path = /  # set at: project\nreviews.require_up_to_date = false  # set at: project\nreviews.lease_ttl = 10  # set at: project\ndecisions.home = unset  # set at: project\ncode_repos = unset  # set at: project\ncode_paths = unset  # set at: local, user\ncoverage.target = 80  # set at: project\ncoverage.gate = off  # set at: project\nviews.idle_days = 14  # set at: local, project, user\nserve.start_timeout = 30  # set at: local, project, user\nserve.idle_timeout = 600  # set at: local, project, user\nserve.site_port = unset  # set at: local, project, user\nserve.site_lan = false  # set at: local, project, user\nserve.site_lan_address = unset  # set at: local, user\nserve.ui = true  # set at: local, user\nserve.mcp_http = false  # set at: local, user\npropose.cadence = break  # set at: local, project, user\npropose.changes = 10  # set at: local, project, user\nactor = human:qa  # set at: local, user\nsigning.key = unset  # set at: local, user\nsigning.agent_key = unset  # set at: local, user\nsigning.sign = auto  # set at: local, user\nsigning.allowed_signers = unset  # set at: local, user\nremotes = unset  # set at: local, project, user\nhub.installs = unset  # set at: local, user\ninstructions.person = unset  # set at: user\n",
-        "text_show_origin": "pack = rdy-standard  # <path>/.rdy.yaml  # set at: project\nname = unset  # unset  # set at: project\ndescription = unset  # unset  # set at: project\nsite.base_path = /  # default  # set at: project\nreviews.require_up_to_date = false  # default  # set at: project\nreviews.lease_ttl = 10  # default  # set at: project\ndecisions.home = unset  # unset  # set at: project\ncode_repos = unset  # unset  # set at: project\ncode_paths = unset  # unset  # set at: local, user\ncoverage.target = 80  # default  # set at: project\ncoverage.gate = off  # default  # set at: project\nviews.idle_days = 14  # default  # set at: local, project, user\nserve.start_timeout = 30  # default  # set at: local, project, user\nserve.idle_timeout = 600  # default  # set at: local, project, user\nserve.site_port = unset  # unset  # set at: local, project, user\nserve.site_lan = false  # default  # set at: local, project, user\nserve.site_lan_address = unset  # unset  # set at: local, user\nserve.ui = true  # default  # set at: local, user\nserve.mcp_http = false  # default  # set at: local, user\npropose.cadence = break  # default  # set at: local, project, user\npropose.changes = 10  # default  # set at: local, project, user\nactor = human:qa  # <path>/rdy/config.yaml  # set at: local, user\nsigning.key = unset  # unset  # set at: local, user\nsigning.agent_key = unset  # unset  # set at: local, user\nsigning.sign = auto  # default  # set at: local, user\nsigning.allowed_signers = unset  # unset  # set at: local, user\nremotes = unset  # unset  # set at: local, project, user\nhub.installs = unset  # unset  # set at: local, user\ninstructions.person = unset  # unset  # set at: user\n"
+        "text": "pack = rdy-standard  # set at: project\nname = unset  # set at: project\ndescription = unset  # set at: project\nsite.base_path = /  # set at: project\nreviews.require_up_to_date = false  # set at: project\nreviews.lease_ttl = 10  # set at: project\ndecisions.home = unset  # set at: project\ncode_repos = unset  # set at: project\ncode_paths = unset  # set at: local, user\ncoverage.target = 80  # set at: project\ncoverage.gate = off  # set at: project\nviews.idle_days = 14  # set at: local, project, user\nserve.start_timeout = 30  # set at: local, project, user\nserve.idle_timeout = 600  # set at: local, project, user\nserve.site_port = unset  # set at: local, project, user\nserve.site_lan = false  # set at: local, project, user\nserve.site_lan_address = unset  # set at: local, user\nserve.ui = true  # set at: local, user\nserve.mcp_http = false  # set at: local, user\npropose.cadence = break  # set at: local, project, user\npropose.changes = 10  # set at: local, project, user\nactor = human:qa  # set at: local, user\nsigning.key = unset  # set at: local, user\nsigning.agent_key = unset  # set at: local, user\nsigning.sign = auto  # set at: local, user\nsigning.allowed_signers = unset  # set at: local, user\nremotes = unset  # set at: local, project, user\nhub.installs = unset  # set at: local, user\nmcp.tools = full  # set at: local, user\ninstructions.person = unset  # set at: user\n",
+        "text_show_origin": "pack = rdy-standard  # <path>/.rdy.yaml  # set at: project\nname = unset  # unset  # set at: project\ndescription = unset  # unset  # set at: project\nsite.base_path = /  # default  # set at: project\nreviews.require_up_to_date = false  # default  # set at: project\nreviews.lease_ttl = 10  # default  # set at: project\ndecisions.home = unset  # unset  # set at: project\ncode_repos = unset  # unset  # set at: project\ncode_paths = unset  # unset  # set at: local, user\ncoverage.target = 80  # default  # set at: project\ncoverage.gate = off  # default  # set at: project\nviews.idle_days = 14  # default  # set at: local, project, user\nserve.start_timeout = 30  # default  # set at: local, project, user\nserve.idle_timeout = 600  # default  # set at: local, project, user\nserve.site_port = unset  # unset  # set at: local, project, user\nserve.site_lan = false  # default  # set at: local, project, user\nserve.site_lan_address = unset  # unset  # set at: local, user\nserve.ui = true  # default  # set at: local, user\nserve.mcp_http = false  # default  # set at: local, user\npropose.cadence = break  # default  # set at: local, project, user\npropose.changes = 10  # default  # set at: local, project, user\nactor = human:qa  # <path>/rdy/config.yaml  # set at: local, user\nsigning.key = unset  # unset  # set at: local, user\nsigning.agent_key = unset  # unset  # set at: local, user\nsigning.sign = auto  # default  # set at: local, user\nsigning.allowed_signers = unset  # unset  # set at: local, user\nremotes = unset  # unset  # set at: local, project, user\nhub.installs = unset  # unset  # set at: local, user\nmcp.tools = full  # default  # set at: local, user\ninstructions.person = unset  # unset  # set at: user\n"
       }
     },
     "local_file": ".rdy/local.yaml",
