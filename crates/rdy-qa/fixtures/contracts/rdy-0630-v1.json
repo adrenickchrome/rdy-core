@@ -14872,6 +14872,15 @@
               ]
             },
             {
+              "action": "set",
+              "id": "tools",
+              "long": "tools",
+              "num_args": "1",
+              "value_names": [
+                "SET"
+              ]
+            },
+            {
               "action": "set_true",
               "defaults": [
                 "false"
@@ -14919,7 +14928,8 @@
             {
               "args": [
                 "describe",
-                "http_config"
+                "http_config",
+                "tools"
               ],
               "id": "McpArgs",
               "multiple": true,
@@ -15034,6 +15044,15 @@
               ]
             },
             {
+              "action": "set",
+              "id": "mcp_tools",
+              "long": "mcp-tools",
+              "num_args": "1",
+              "value_names": [
+                "SET"
+              ]
+            },
+            {
               "action": "set_true",
               "defaults": [
                 "false"
@@ -15081,7 +15100,8 @@
             {
               "args": [
                 "code_hook",
-                "edit_hook"
+                "edit_hook",
+                "mcp_tools"
               ],
               "id": "SetupArgs",
               "multiple": true,
