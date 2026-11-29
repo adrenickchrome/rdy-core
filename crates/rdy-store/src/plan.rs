@@ -765,14 +765,15 @@ impl Held for NoneHeld {
 /// and the BLOCK and LANDING frames already seen in this pass that the index does not hold yet.
 /// Its buffers grow by fallible reservation, one entry per frame of the pass.
 ///
-/// A lookup that finds neither is marked ([`Resolver::take_missed`]): a batch may hold a record
-/// before the BLOCK or LANDING it names (a hub's move writes a push in its file order), so the
-/// pass derives that frame again once its whole batch is noted ([`BatchRedo`]).
+/// A lookup that finds neither is marked with the hash it looked for
+/// ([`Resolver::take_missed`]): a batch may hold a record before the BLOCK or LANDING it names
+/// (a hub's move writes a push in its file order), so the pass keeps that frame until the
+/// object comes ([`BatchRedo`]).
 pub(crate) struct Resolver<'a> {
     held: &'a dyn Held,
     blocks: HashMap<Hash, Location>,
     landings: HashMap<Hash, Location>,
-    missed: Cell<bool>,
+    missed: Cell<Option<Hash>>,
 }
 
 impl<'a> Resolver<'a> {
@@ -781,13 +782,19 @@ impl<'a> Resolver<'a> {
             held,
             blocks: HashMap::new(),
             landings: HashMap::new(),
-            missed: Cell::new(false),
+            missed: Cell::new(None),
         }
     }
 
-    /// Whether a lookup missed since the last call.
-    pub(crate) fn take_missed(&self) -> bool {
-        self.missed.replace(false)
+    /// The first hash a lookup missed since the last call.
+    pub(crate) fn take_missed(&self) -> Option<Hash> {
+        self.missed.take()
+    }
+
+    fn miss(&self, h: &Hash) {
+        if self.missed.get().is_none() {
+            self.missed.set(Some(*h));
+        }
     }
 
     /// Notes the frame of `kind` and `hash` at `loc`, once its entries are taken.
@@ -815,7 +822,7 @@ impl<'a> Resolver<'a> {
             None => self.held.block_id(v),
         }?;
         if id.is_none() {
-            self.missed.set(true);
+            self.miss(v);
         }
         Ok(id)
     }
@@ -826,25 +833,75 @@ impl<'a> Resolver<'a> {
             None => self.held.landing_at(l),
         }?;
         if at.is_none() {
-            self.missed.set(true);
+            self.miss(l);
         }
         Ok(at)
     }
 }
 
-/// The frames of one batch whose rows a [`Resolver`] lookup missed, each with where its rows
-/// stand in the pass's row list: once the batch's every frame is noted, each is derived again
-/// and its rows replace the first ones in place, so the rows keep log order. The index's rows
-/// of a batch are then the same whatever the order of its frames, at append, in a replay and in
-/// fsck alike.
+/// A [`Held`] over a store's index that holds only what stands before `start`, the batch
+/// being walked: fsck and the deferral fold read a batch as its append did, when the index
+/// held the batches before it and the resolver the batch's frames before each one.
+pub(crate) struct HeldBefore<'a> {
+    reader: &'a StoreReader,
+    pub(crate) start: Cell<Location>,
+}
+
+impl<'a> HeldBefore<'a> {
+    pub(crate) fn new(reader: &'a StoreReader) -> HeldBefore<'a> {
+        HeldBefore {
+            reader,
+            start: Cell::new(Location {
+                segment: 0,
+                offset: 0,
+            }),
+        }
+    }
+
+    fn before(&self, kind: u8, h: &Hash) -> Result<bool, StoreError> {
+        Ok(self
+            .reader
+            .index()
+            .typed(kind, h)?
+            .is_some_and(|at| at < self.start.get()))
+    }
+}
+
+impl Held for HeldBefore<'_> {
+    fn block_id(&self, v: &Hash) -> Result<Option<BlockId>, StoreError> {
+        if !self.before(kinds::BLOCK, v)? {
+            return Ok(None);
+        }
+        self.reader.block_id(v)
+    }
+
+    fn block_id_at(&self, loc: Location, v: &Hash) -> Result<Option<BlockId>, StoreError> {
+        self.reader.block_id_at(loc, v)
+    }
+
+    fn landing_at(&self, l: &Hash) -> Result<Option<Location>, StoreError> {
+        Ok(self
+            .reader
+            .index()
+            .typed(kinds::LANDING, l)?
+            .filter(|at| *at < self.start.get()))
+    }
+}
+
+/// The frames of one batch whose rows a [`Resolver`] lookup missed, each kept with the hash it
+/// waits for. A kept frame gives no rows where it stands; it is derived again just after the
+/// BLOCK or LANDING it waits for is noted, and its rows go there ([`BatchRedo::on_noted`]); one
+/// whose object never comes is derived at the batch's end ([`BatchRedo::finish`]). The rule
+/// reads the frames in log order only, so append, replay, fsck and the deferral fold give the
+/// same rows in the same order, and only the frames still waiting are held.
 #[derive(Default)]
 pub(crate) struct BatchRedo {
-    frames: Vec<RedoFrame>,
+    kept: BTreeMap<u64, RedoFrame>,
+    waits: HashMap<Hash, Vec<u64>>,
+    next: u64,
 }
 
 struct RedoFrame {
-    at: usize,
-    len: usize,
     kind: u8,
     hash: Hash,
     loc: Location,
@@ -852,8 +909,8 @@ struct RedoFrame {
     checked: Option<u64>,
 }
 
-/// One frame [`BatchRedo::finish`] derives again: its kind, hash, position, payload and checked
-/// index link count, as it was first derived.
+/// One frame a [`BatchRedo`] derives again: its kind, hash, position, payload and checked index
+/// link count, as it was first derived.
 pub(crate) struct Redone<'a> {
     pub(crate) kind: u8,
     pub(crate) hash: Hash,
@@ -862,62 +919,124 @@ pub(crate) struct Redone<'a> {
     pub(crate) checked: Option<u64>,
 }
 
+impl RedoFrame {
+    fn redone(&self) -> Redone<'_> {
+        Redone {
+            kind: self.kind,
+            hash: self.hash,
+            loc: self.loc,
+            payload: &self.payload,
+            checked: self.checked,
+        }
+    }
+}
+
+/// The derivation of one kept frame against the pass's resolver.
+pub(crate) type Derive<'d> =
+    &'d dyn Fn(&Resolver<'_>, Redone<'_>) -> Result<Vec<IndexEntry>, StoreError>;
+
+fn grow() -> StoreError {
+    StoreError::Refused("the plan index pass could not grow".into())
+}
+
 impl BatchRedo {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.frames.is_empty()
+    /// Whether a kept frame still waits: a pass may not mark its rows indexed past it.
+    pub(crate) fn waiting(&self) -> bool {
+        !self.kept.is_empty()
     }
 
-    /// Notes the frame whose `len` rows start at `at` in the row list, when `r`'s lookups for
-    /// it missed.
+    /// The rows `es` of the frame just derived by `r`, put on `out`; or, when one of `r`'s
+    /// lookups missed, none, and the frame is kept until the object it looked for comes.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn note_if_missed(
+    pub(crate) fn take(
         &mut self,
         r: &Resolver<'_>,
-        at: usize,
-        len: usize,
+        es: Vec<IndexEntry>,
+        out: &mut Vec<IndexEntry>,
         kind: u8,
         hash: Hash,
         loc: Location,
         payload: &[u8],
         checked: Option<u64>,
     ) -> Result<(), StoreError> {
-        if !r.take_missed() {
+        let Some(missed) = r.take_missed() else {
+            out.try_reserve(es.len()).map_err(|_| grow())?;
+            out.extend(es);
             return Ok(());
-        }
-        let grow = || StoreError::Refused("the plan index pass could not grow".into());
-        self.frames.try_reserve(1).map_err(|_| grow())?;
+        };
         let mut copy = Vec::new();
         copy.try_reserve_exact(payload.len()).map_err(|_| grow())?;
         copy.extend_from_slice(payload);
-        self.frames.push(RedoFrame {
-            at,
-            len,
-            kind,
-            hash,
-            loc,
-            payload: copy,
-            checked,
-        });
+        self.keep(
+            missed,
+            RedoFrame {
+                kind,
+                hash,
+                loc,
+                payload: copy,
+                checked,
+            },
+        )
+    }
+
+    fn keep(&mut self, missed: Hash, f: RedoFrame) -> Result<(), StoreError> {
+        let id = self.next;
+        self.next += 1;
+        self.waits.try_reserve(1).map_err(|_| grow())?;
+        let w = self.waits.entry(missed).or_default();
+        w.try_reserve(1).map_err(|_| grow())?;
+        w.push(id);
+        self.kept.insert(id, f);
         Ok(())
     }
 
-    /// Derives each noted frame again by `derive` and puts its rows in place of its first ones
-    /// in `rows`; then holds no frame.
+    /// After the frame of logical kind `kind` and hash `hash` is noted in `r`: each kept frame
+    /// that waits for it, in log order, is derived again by `derive`; its rows go on `out`, or
+    /// it waits again for the next object it misses.
+    pub(crate) fn on_noted(
+        &mut self,
+        r: &Resolver<'_>,
+        kind: u8,
+        hash: &Hash,
+        out: &mut Vec<IndexEntry>,
+        derive: Derive<'_>,
+    ) -> Result<(), StoreError> {
+        if !matches!(kind, kinds::BLOCK | kinds::LANDING) {
+            return Ok(());
+        }
+        let Some(ids) = self.waits.remove(hash) else {
+            return Ok(());
+        };
+        for id in ids {
+            let Some(f) = self.kept.remove(&id) else {
+                continue;
+            };
+            let es = derive(r, f.redone())?;
+            match r.take_missed() {
+                Some(next) => self.keep(next, f)?,
+                None => {
+                    out.try_reserve(es.len()).map_err(|_| grow())?;
+                    out.extend(es);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// At the batch's end: each frame still kept, in log order, gives the rows `derive` reads
+    /// now; then none is kept.
     pub(crate) fn finish(
         &mut self,
-        rows: &mut Vec<IndexEntry>,
-        mut derive: impl FnMut(Redone<'_>) -> Result<Vec<IndexEntry>, StoreError>,
+        r: &Resolver<'_>,
+        out: &mut Vec<IndexEntry>,
+        derive: Derive<'_>,
     ) -> Result<(), StoreError> {
-        // the last first, so each earlier frame's place stays where it was noted
-        for f in self.frames.drain(..).rev() {
-            let es = derive(Redone {
-                kind: f.kind,
-                hash: f.hash,
-                loc: f.loc,
-                payload: &f.payload,
-                checked: f.checked,
-            })?;
-            rows.splice(f.at..f.at + f.len, es);
+        self.waits.clear();
+        for (_, f) in std::mem::take(&mut self.kept) {
+            let es = derive(r, f.redone())?;
+            r.take_missed();
+            out.try_reserve(es.len()).map_err(|_| grow())?;
+            out.extend(es);
         }
         Ok(())
     }
@@ -1500,47 +1619,40 @@ impl StoreReader {
         end: Location,
         rows: &mut BTreeMap<(BlockId, BlockId), Option<DeferralRow>>,
     ) -> Result<(), StoreError> {
-        let mut r = Resolver::new(self);
+        let held = HeldBefore::new(self);
+        let mut r = Resolver::new(&held);
         let mut redo = BatchRedo::default();
+        let derive: Derive<'_> = &|r, f| entries(f.kind, f.hash, f.loc, f.payload, r);
         self.for_each_batch(end, |b| {
             r.clear();
-            // the batch's entries in log order, each frame's over the whole batch (as the index
-            // derives them), then folded
+            held.start.set(b.start);
+            // the batch's entries in log order, as the index derives them, then folded
             let mut es: Vec<IndexEntry> = vec![];
             let mut at = b.start;
             for f in &b.frames {
                 let loc = at;
-                let len = match f {
+                let (kind, hash, len) = match f {
                     crate::dump::Frame::Present {
                         kind,
                         hash,
                         payload,
                     } => {
                         let e = entries(*kind, *hash, loc, payload, &r)?;
-                        redo.note_if_missed(
-                            &r,
-                            es.len(),
-                            e.len(),
-                            *kind,
-                            *hash,
-                            loc,
-                            payload,
-                            None,
-                        )?;
-                        es.extend(e);
+                        redo.take(&r, e, &mut es, *kind, *hash, loc, payload, None)?;
                         r.note(*kind, *hash, loc)?;
-                        payload.len() as u64
+                        (*kind, *hash, payload.len() as u64)
                     }
                     crate::dump::Frame::Dropped {
                         kind, hash, len, ..
                     } => {
                         r.note(*kind, *hash, loc)?;
-                        u64::from(*len)
+                        (*kind, *hash, u64::from(*len))
                     }
                 };
+                redo.on_noted(&r, crate::codec::logical_kind(kind), &hash, &mut es, derive)?;
                 at.offset += FRAME_HEADER + len;
             }
-            redo.finish(&mut es, |f| entries(f.kind, f.hash, f.loc, f.payload, &r))?;
+            redo.finish(&r, &mut es, derive)?;
             for e in &es {
                 if let Some((b, c)) = pair_of(e)
                     && let Some(row) = rows.get_mut(&(b.clone(), c.clone()))
@@ -1865,7 +1977,10 @@ impl StoreReader {
         // the derived rows the log gives, from the same entries and reducer as the index
         let want = crate::index::Index::in_memory()?;
         let mut rows: Vec<IndexEntry> = vec![];
-        let mut r = Resolver::new(self);
+        // a batch's rows read the index only before the batch, as its append did
+        let held = HeldBefore::new(self);
+        let mut r = Resolver::new(&held);
+        let derive: Derive<'_> = &|r, f| checked_entries(f.kind, f.hash, f.loc, f.payload, r);
         // the batches a fetch or a fork's take wrote (`redaction_io::marks_fetched`): their plans
         // came from another store, so they keep the holder's rules and move no plan ref
         let fetched = if holder {
@@ -1896,10 +2011,8 @@ impl StoreReader {
             let kind = crate::codec::logical_kind(raw);
             rows.extend(self.readiness_entries(raw, hash, at, payload, residue)?);
             if kind == kinds::BATCH_COMMIT {
-                // the batch's rows as the index derives them: over the whole batch
-                redo.finish(&mut rows, |f| {
-                    checked_entries(f.kind, f.hash, f.loc, f.payload, &r)
-                })?;
+                // the batch's rows as the index derives them
+                redo.finish(&r, &mut rows, derive)?;
                 let from_fetch = fetched.contains(&batch_start);
                 self.check_batch_plans(
                     &mut pending,
@@ -1917,6 +2030,7 @@ impl StoreReader {
             }
             if batch.is_empty() {
                 batch_start = at;
+                held.start.set(at);
             }
             // a frame whose encoding does not split is the frame checks' to report; a PLAN's is
             // its damage
@@ -1937,8 +2051,7 @@ impl StoreReader {
                         _ => (kind, payload),
                     };
                     let es = checked_entries(k, hash, at, p, &r)?;
-                    redo.note_if_missed(&r, rows.len(), es.len(), k, hash, at, p, None)?;
-                    rows.extend(es);
+                    redo.take(&r, es, &mut rows, k, hash, at, p, None)?;
                 }
                 if kind == kinds::PLAN {
                     let from_fetch = fetched.contains(&batch_start);
@@ -1961,13 +2074,12 @@ impl StoreReader {
                 return Err(StoreError::corrupt_at(at));
             }
             r.note(kind, hash, at)?;
+            redo.on_noted(&r, kind, &hash, &mut rows, derive)?;
             batch.push((kind, hash));
             Ok(())
         })?;
         // a batch the index holds past its last marker
-        redo.finish(&mut rows, |f| {
-            checked_entries(f.kind, f.hash, f.loc, f.payload, &r)
-        })?;
+        redo.finish(&r, &mut rows, derive)?;
         let from_fetch = fetched.contains(&batch_start);
         self.check_batch_plans(
             &mut pending,

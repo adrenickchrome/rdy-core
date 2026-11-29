@@ -99,6 +99,8 @@ pub use store::{
     StoreLock, StoreReader, capture_notices_for_tests, check_chunk_len, drop_unclean_for_tests,
     lock_error, notice, on_leftover_checked_for_tests, unclean_closes_for_tests,
 };
+#[doc(hidden)]
+pub use store::{replay_counts_for_tests, replay_limits_for_tests};
 mod state;
 pub use state::{
     AdoptProposeRequest, ConflictKind, MergeConflict, OrderOnlyEdits, PinAdoption, PreparedTag,

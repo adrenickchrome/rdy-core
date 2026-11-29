@@ -37,13 +37,18 @@ fn source(dir: &Path) -> (RepoId, Hash) {
 /// [`source`], each later landing with a decision block too when `decisions` is set, so its
 /// seal names a decision.
 fn source_with(dir: &Path, decisions: bool) -> (RepoId, Hash) {
+    source_of(dir, decisions, 4)
+}
+
+/// [`source_with`] with `landings` landings.
+fn source_of(dir: &Path, decisions: bool, landings: usize) -> (RepoId, Hash) {
     std::fs::create_dir_all(dir).unwrap();
     drop(Rdy::init(dir, "rdy-standard").unwrap());
     let mut r = Rdy::open(dir).unwrap();
     let repo = r.store().reader().repo_id().unwrap().unwrap();
     let mut head = None;
     let mut doc: Option<String> = None;
-    for i in 0..4 {
+    for i in 0..landings {
         // the first landing makes the doc; each later one adds a block to it, an exception the
         // approver confirms, so its plan is a chain of a bound version and a sealed one
         let ops = match &doc {
@@ -132,6 +137,13 @@ fn confirm_exceptions(r: &mut Rdy, p: &rdy_engine::ProposalInfo) {
 /// keys, each written to its own file under `out`; the files in reverse page order, as a hub
 /// may hand them to its check.
 fn reversed_pages(dir: &Path, head: Hash, limit: usize, out: &Path) -> Vec<PathBuf> {
+    let mut paths = pages(dir, head, limit, out);
+    paths.reverse();
+    paths
+}
+
+/// The pages of [`reversed_pages`] in page order, as files under `out`.
+fn pages(dir: &Path, head: Hash, limit: usize, out: &Path) -> Vec<PathBuf> {
     let h = StoreHandle::open(dir).unwrap();
     let s = h.snapshot().unwrap();
     let mut pages: Vec<Vec<ObjectKey>> = vec![];
@@ -157,7 +169,6 @@ fn reversed_pages(dir: &Path, head: Hash, limit: usize, out: &Path) -> Vec<PathB
     }
     drop(s);
     h.close().unwrap();
-    paths.reverse();
     paths
 }
 
@@ -404,5 +415,122 @@ fn a_moved_decision_seal_before_its_landing_passes_fsck_and_reindex() {
     let h = StoreHandle::open_holder(&root).unwrap();
     h.fsck()
         .unwrap_or_else(|e| panic!("fsck after reindex: {e}"));
+    h.close().unwrap();
+}
+
+/// The pages in reverse order: each page's seals wait for landings of the next file.
+fn reversed(mut p: Vec<PathBuf>) -> Vec<PathBuf> {
+    p.reverse();
+    p
+}
+
+/// A holder seeded by a move, in the file order `order`, of a source with `landings` decision landings, its
+/// log's frame count, and the most frames its reindex read while a frame waited, with commits
+/// of 8 frames and a wait cap of `cap`; the reindex's error, if any.
+fn reindexed(
+    dir: &Path,
+    landings: usize,
+    cap: u64,
+    order: fn(Vec<PathBuf>) -> Vec<PathBuf>,
+) -> (u64, u64, Result<(), String>) {
+    let (repo, head) = source_of(&dir.join("p"), true, landings);
+    let paths = order(pages(&dir.join("p"), head, 4, dir));
+    let root = dir.join("hub");
+    let h = StoreHandle::create_holder(&root, repo).unwrap();
+    seed(&h, &paths, head);
+    h.close().unwrap();
+    let mut s = Store::open_with_policy(&store_dir(&root), OpenPolicy::RequireCurrent).unwrap();
+    let mut frames = 0u64;
+    s.reader()
+        .for_each_record_from(
+            Location {
+                segment: 0,
+                offset: 0,
+            },
+            s.log_end(),
+            |_, _, _| {
+                frames += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+    let done = {
+        let _limits = rdy_store::replay_limits_for_tests(8, cap);
+        let done = s.reindex().map_err(|e| e.to_string());
+        (rdy_store::replay_counts_for_tests().0, done)
+    };
+    if done.1.is_ok() {
+        s.check_holder()
+            .unwrap_or_else(|e| panic!("holder check after reindex: {e}"));
+        drop(s);
+        let h = StoreHandle::open_holder(&root).unwrap();
+        h.fsck()
+            .unwrap_or_else(|e| panic!("fsck after reindex: {e}"));
+        h.close().unwrap();
+    }
+    (frames, done.0, done.1)
+}
+
+/// A replay commits again as soon as no frame of its batch waits: once the object a moved
+/// seal waits for comes, the rest of the batch commits every chunk (8 frames here), so no row
+/// of it is held for the seal.
+#[test]
+fn a_replay_holds_its_commit_only_while_a_frame_waits() {
+    let _clock = rdy_engine::pin_clock(AT);
+    let d = tempfile::tempdir().unwrap();
+    let (repo, head) = source_of(&d.path().join("p"), true, 8);
+    let base = pages(&d.path().join("p"), head, 4, d.path());
+    // the pages in order, with one page moved to the front: its seals wait for a landing of a
+    // later file; the first such page from the end
+    let mut tried = 0;
+    for k in (1..base.len()).rev() {
+        let mut p = base.clone();
+        let moved = p.remove(k);
+        p.insert(0, moved);
+        let root = d.path().join(format!("hub{k}"));
+        let h = StoreHandle::create_holder(&root, repo).unwrap();
+        seed(&h, &p, head);
+        h.close().unwrap();
+        let mut s = Store::open_with_policy(&store_dir(&root), OpenPolicy::RequireCurrent).unwrap();
+        let (peak, after, commits) = {
+            let _limits = rdy_store::replay_limits_for_tests(8, u64::MAX);
+            s.reindex().unwrap();
+            rdy_store::replay_counts_for_tests()
+        };
+        tried += 1;
+        if peak == 0 {
+            continue;
+        }
+        assert!(after > 16, "frames after the wait: {after}");
+        assert!(
+            commits >= after / 8 - 1,
+            "{commits} commits for the {after} frames after the wait"
+        );
+        s.check_holder().unwrap();
+        drop(s);
+        let h = StoreHandle::open_holder(&root).unwrap();
+        h.fsck().unwrap();
+        h.close().unwrap();
+        return;
+    }
+    panic!("no moved page waits ({tried} tried)");
+}
+
+/// A record that waits for an object past the replay's wait cap fails the replay, which names
+/// its batch; the index stays as it was.
+#[test]
+fn a_replay_past_the_wait_cap_fails_and_names_the_batch() {
+    let _clock = rdy_engine::pin_clock(AT);
+    let dir = tempfile::tempdir().unwrap();
+    let (_, peak, done) = reindexed(dir.path(), 12, 8, reversed);
+    assert!(peak > 8, "{peak}");
+    let e = done.expect_err("the replay refuses a wait past its cap");
+    assert!(
+        e.contains("the batch at segment ")
+            && e.contains("waits for an object more than 8 frames later"),
+        "{e}"
+    );
+    let h = StoreHandle::open_holder(&dir.path().join("hub")).unwrap();
+    h.fsck().unwrap();
     h.close().unwrap();
 }
