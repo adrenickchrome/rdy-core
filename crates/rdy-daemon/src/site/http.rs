@@ -16,13 +16,14 @@ const _: () = assert!(rdy_engine::MAX_VERSION_BYTES * 3 * 4 <= MAX_HEAD_BYTES / 
 pub const MAX_HEADERS: usize = 64;
 
 /// The site's Content-Security-Policy: the page, its assets and its event stream, all from the
-/// site itself, and no framing, no base change and no form posts.
-pub const CSP: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+/// site itself, and no framing, no base change and no form posts. The one inline script is the
+/// fixed theme script (`rdy_render`'s `INIT_JS`), authorized by the SHA-256 hash of its bytes.
+pub const CSP: &str = "default-src 'self'; script-src 'self' 'sha256-90BYgo4A4/gt9VblfrwQVG7Os2rvPOdQMI3BNdRfPx8='; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 
 /// The Content-Security-Policy of a local approval page ([`ui_response`]): [`CSP`] with
 /// `form-action 'self'` in place of `form-action 'none'`, so its answer form posts to the site
 /// itself. Every other directive is the same.
-pub const UI_CSP: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+pub const UI_CSP: &str = "default-src 'self'; script-src 'self' 'sha256-90BYgo4A4/gt9VblfrwQVG7Os2rvPOdQMI3BNdRfPx8='; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
 /// The headers every response sends, in this order, after `Date`. With `Content-Type`,
 /// `Content-Length`, `Date` and the `Allow` of a 405, they are the only headers the site sends.
