@@ -313,6 +313,10 @@ const SITE_DIGESTS: [(&str, &str, &str); 4] = [
 /// Re-taken when the stored assessment's Base fact lost its current/moved word (D-P4ZQ7): the
 /// landings hash differently, so the version's hash in `proposal:<id>` moves the proposal scope's
 /// five digests. The other three scopes and every site digest kept their bytes.
+/// Re-taken when every proposal's assessment gained the frozen `Instruction coverage` fact after
+/// `Change plan` (D-DAXES): the landings hash differently, so the version's hash in
+/// `proposal:<id>` moves the proposal scope's five digests. Only that text changed in the model,
+/// the HTML and the Markdown; the other three scopes and every site digest kept their bytes.
 const PRINT_DIGESTS: [(&str, [&str; 5]); 4] = [
     (
         "canon",
@@ -347,11 +351,11 @@ const PRINT_DIGESTS: [(&str, [&str; 5]); 4] = [
     (
         "proposal",
         [
-            "b54e2131989e845e4bf08632da9eba3ab91375735ba3dda238caf5e44253f0d3",
-            "c3484cf5f2ba9ed332da2d3bf1f8bcd56523157290bf8765b35c820e1d58d96a",
-            "44314d220fef82f0b0b8a0d6b07367f5b612c68d808f6715b8a843abe4f2bc73",
-            "bb727757184836f0ed0ac13be46d5c0f5aa2ffce28e6e221c469c26261fda83e",
-            "e22b0a8abb108dcc998ec97c90b439bdf2a7bbccef57ce8c7144d9d35d7ae296",
+            "f3dd599d759f3557f0ce4fffb80bd77db7ff895092b13d787b598d3fce87f061",
+            "6d7f4e856c834ffcd67770b99ca1d36f76d644c8e8caff8c1027ac07268ab6a1",
+            "42dd57e8b50af99aebfc10643a473ad243dd6cfd813c5254efeee3afb9b9cbd1",
+            "6aa8be0007118d1b7a7c96aef9080f0a12390b9ead50a7cce6391b58eb3e75ea",
+            "0113ee57b17456d586de7d4eaf64cdd95285a2669c0479e956b792bcbfe570a6",
         ],
     ),
 ];
