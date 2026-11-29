@@ -49,10 +49,14 @@ impl AsyncRead for Stalled {
 }
 
 /// A host with one doc, and an open stream of its page held by a stalled connection that
-/// `deadline` bounds. Runs `ends`, which takes the stop sender, once the write is pending, then
+/// `deadline` bounds. Runs `ends`, which takes the stop sender, once the write is pending (when
+/// `wait_pending`; a ready deadline may end the stream before the writer is polled), then
 /// joins the stream and checks that its slot and its hold went.
-fn stalled_stream<F>(deadline: fn() -> F, ends: impl FnOnce(&tokio::sync::watch::Sender<bool>))
-where
+fn stalled_stream<F>(
+    deadline: fn() -> F,
+    wait_pending: bool,
+    ends: impl FnOnce(&tokio::sync::watch::Sender<bool>),
+) where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
     let (dir, mut r) = tiny();
@@ -92,7 +96,9 @@ where
         0,
         deadline,
     ));
-    pending.recv().expect("the write is pending");
+    if wait_pending {
+        pending.recv().expect("the write is pending");
+    }
     ends(&stop_tx);
     rt.block_on(task).expect("the stream ends");
     assert_eq!(sh.site.streams(), 0, "the stream's slot went");
@@ -101,7 +107,7 @@ where
 
 #[test]
 fn r6209_sse_stop_releases_a_blocked_writer() {
-    stalled_stream(std::future::pending::<()>, |stop| {
+    stalled_stream(std::future::pending::<()>, true, |stop| {
         stop.send_replace(true);
     });
 }
@@ -109,5 +115,5 @@ fn r6209_sse_stop_releases_a_blocked_writer() {
 #[test]
 fn r6209_sse_deadline_uses_send_timeout() {
     // the deadline future is ready: the injected one stands in for the elapsed send timeout
-    stalled_stream(|| std::future::ready(()), |_| {});
+    stalled_stream(|| std::future::ready(()), false, |_| {});
 }
