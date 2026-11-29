@@ -20,10 +20,11 @@ const HUB_PORTS_V1_SHA: &str = "1ca4ac7975b5518125d3ff65dc119f7e3d46e8305fc018a5
 const CURRENT: &str = "m5a-v1.json";
 
 /// The successor of [`CURRENT`], which every selector names now; [`CURRENT`] is frozen since.
-const SUCCESSOR: &str = "rdy-0610-v1.json";
+const SUCCESSOR: &str = "rdy-0620-v1.json";
 
-/// The fixture [`SUCCESSOR`] succeeded, frozen since: every selector named it before.
-const FORMER: &str = "rdy-0590-v1.json";
+/// The fixtures before [`SUCCESSOR`], in order, each frozen since its own successor: every
+/// selector named them before.
+const FORMER: [&str; 2] = ["rdy-0590-v1.json", "rdy-0610-v1.json"];
 
 /// The contract fixtures in the order each succeeded the one before, ending in [`CURRENT`].
 const LINEAGE: [&str; 14] = [
@@ -160,7 +161,12 @@ fn vxs1_successor_starts_from_the_integrated_fixture() {
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     names.sort();
-    let mut want: Vec<&str> = LINEAGE.iter().copied().chain([FORMER, SUCCESSOR]).collect();
+    let mut want: Vec<&str> = LINEAGE
+        .iter()
+        .copied()
+        .chain(FORMER)
+        .chain([SUCCESSOR])
+        .collect();
     want.sort();
     assert_eq!(
         names, want,
@@ -174,7 +180,7 @@ fn vxs1_successor_starts_from_the_integrated_fixture() {
             text.contains(&format!("fixtures/contracts/{SUCCESSOR}\"")),
             "{file} selects {SUCCESSOR}"
         );
-        for earlier in [PREDECESSOR, CURRENT, FORMER] {
+        for earlier in [PREDECESSOR, CURRENT].into_iter().chain(FORMER) {
             assert!(
                 !text.contains(&format!("contracts/{earlier}\"")),
                 "{file} no longer selects {earlier}"

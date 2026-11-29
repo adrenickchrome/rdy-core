@@ -1,6 +1,7 @@
 //! r5901 (D-TXFHR, D-E30RA, D-KQ4CA, D-8QV9G): the contract fixture of release 0.59.0.
 //!
-//! `rdy-0590-v1.json` was the current fixture until its successor `rdy-0610-v1.json`. It started as a
+//! `rdy-0590-v1.json` was the current fixture until its successor `rdy-0610-v1.json`, itself
+//! succeeded by `rdy-0620-v1.json`. It started as a
 //! byte copy of the frozen `hub-ports-v1.json`, and every selector named it. The first capture, taken with the integrated
 //! agent text, wrote no leaf: the fixture holds shapes, codes and probes, and the changed tool
 //! descriptions and refusal fixes sit outside them. Later tasks of the release add their own
@@ -32,8 +33,15 @@ const SELECTED: &str = "rdy-0590-v1.json";
 /// The sha256 of [`SELECTED`], its final bytes: 0.60.0 shipped with it, and it is frozen since.
 const SELECTED_SHA: &str = "ed6911a05fe9a48491a9273a14f5fe2bb4c18d53aa2125493e731448ea4472cb";
 
-/// The successor of [`SELECTED`], which every selector names now.
+/// The successor of [`SELECTED`], which every selector named until its own successor
+/// [`CURRENT`]: 0.61.0 shipped with it, and it is frozen since.
 const SUCCESSOR: &str = "rdy-0610-v1.json";
+
+/// The sha256 of [`SUCCESSOR`], its final bytes.
+const SUCCESSOR_SHA: &str = "0d8e7c8b0d314269964cb313bed88d80a82f37e20e5f46219e26a9779cf2f1ea";
+
+/// The latest successor, which every selector names now.
+const CURRENT: &str = "rdy-0620-v1.json";
 
 /// The source file of each current-fixture selector, from the workspace root.
 const SELECTORS: [&str; 3] = [
@@ -301,17 +309,24 @@ fn r5901_m5a_is_the_successor_predecessor() {
         "{SELECTED} is a successor"
     );
     assert_eq!(sha(&bytes(SELECTED)), SELECTED_SHA, "{SELECTED} is frozen");
+    assert_eq!(
+        sha(&bytes(SUCCESSOR)),
+        SUCCESSOR_SHA,
+        "{SUCCESSOR} is frozen"
+    );
     for file in SELECTORS {
         let text =
             std::fs::read_to_string(root().join(file)).unwrap_or_else(|e| panic!("{file}: {e}"));
         assert!(
-            text.contains(&format!("fixtures/contracts/{SUCCESSOR}\"")),
-            "{file} selects {SUCCESSOR}"
+            text.contains(&format!("fixtures/contracts/{CURRENT}\"")),
+            "{file} selects {CURRENT}"
         );
-        assert!(
-            !text.contains(&format!("contracts/{SELECTED}\"")),
-            "{file} no longer selects {SELECTED}"
-        );
+        for former in [SELECTED, SUCCESSOR] {
+            assert!(
+                !text.contains(&format!("contracts/{former}\"")),
+                "{file} no longer selects {former}"
+            );
+        }
         assert!(
             !text.contains(&format!("contracts/{PREDECESSOR}\"")),
             "{file} no longer selects {PREDECESSOR}"
@@ -365,13 +380,15 @@ fn r5901_successor_keeps_every_frozen_fixture() {
         let text =
             std::fs::read_to_string(root().join(file)).unwrap_or_else(|e| panic!("{file}: {e}"));
         assert!(
-            text.contains(&format!("fixtures/contracts/{SUCCESSOR}\"")),
-            "{file} selects {SUCCESSOR}"
+            text.contains(&format!("fixtures/contracts/{CURRENT}\"")),
+            "{file} selects {CURRENT}"
         );
-        assert!(
-            !text.contains(&format!("contracts/{SELECTED}\"")),
-            "{file} no longer selects {SELECTED}"
-        );
+        for former in [SELECTED, SUCCESSOR] {
+            assert!(
+                !text.contains(&format!("contracts/{former}\"")),
+                "{file} no longer selects {former}"
+            );
+        }
         for earlier in PREVIOUSLY_SELECTED {
             assert!(
                 !text.contains(&format!("contracts/{earlier}\"")),
@@ -390,12 +407,12 @@ fn r5901_successor_keeps_every_frozen_fixture() {
     let mut want: Vec<&str> = FROZEN
         .iter()
         .map(|(n, _)| *n)
-        .chain([SELECTED, SUCCESSOR])
+        .chain([SELECTED, SUCCESSOR, CURRENT])
         .collect();
     want.sort();
     assert_eq!(
         names, want,
-        "the folder holds every frozen fixture, {SELECTED} and {SUCCESSOR}"
+        "the folder holds every frozen fixture, {SELECTED}, {SUCCESSOR} and {CURRENT}"
     );
 }
 
