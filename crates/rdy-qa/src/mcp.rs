@@ -1476,9 +1476,13 @@ impl McpClient {
         self.kungfu.get(key)
     }
 
-    /// The value this session learned for `tool` under its connection's claim.
+    /// The value this session learned for `tool` under its connection's claim; for a
+    /// [`McpClient::derived`] session, the value derived for the claim.
     pub fn kungfu_value(&self, tool: &str) -> Option<String> {
         let key = self.claim.as_ref()?;
+        if let Some(dir) = &self.derived {
+            return owned(tool).then(|| derived_value(dir, &key.0, key.1.as_deref(), tool));
+        }
         self.kungfu.get(key)?.value(tool).map(str::to_string)
     }
 

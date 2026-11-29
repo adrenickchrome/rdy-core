@@ -4522,7 +4522,7 @@ fn elicitation_probes(seen: &mut Seen) {
     let mut mixed = ask.clone();
     mixed["option"] = json!("later");
     mcp_probe(seen, &mut c, "rdy_answer", "rdy_answer elicit mixed", mixed);
-    // the session's value, which the probes above loaded with a real instructions call
+    // the session's current value (this client derives it from the project's secret)
     let value = c
         .kungfu_value("rdy_answer")
         .expect("the session's rdy_answer value");
