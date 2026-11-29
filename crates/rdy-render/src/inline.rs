@@ -81,6 +81,26 @@ pub fn label_html(text: &str, ctx: &Ctx) -> String {
     out
 }
 
+/// Sets a thread-local flag and puts its previous value back when dropped, on return and on
+/// unwind alike.
+struct FlagGuard {
+    flag: &'static std::thread::LocalKey<std::cell::Cell<bool>>,
+    before: bool,
+}
+
+impl FlagGuard {
+    fn set(flag: &'static std::thread::LocalKey<std::cell::Cell<bool>>) -> Self {
+        let before = flag.with(|m| m.replace(true));
+        FlagGuard { flag, before }
+    }
+}
+
+impl Drop for FlagGuard {
+    fn drop(&mut self) {
+        self.flag.with(|m| m.set(self.before));
+    }
+}
+
 thread_local! {
     /// Whether the HTML being written is the print model's source ([`with_image_markup`]): a
     /// remote image is then an `img` element the print reader reads, never written to a page.
@@ -92,10 +112,8 @@ thread_local! {
 /// write the image from the selected blocks alone. A page never holds this HTML: the site shows
 /// the alt text and loads nothing.
 pub(crate) fn with_image_markup<T>(f: impl FnOnce() -> T) -> T {
-    let before = IMAGE_MARKUP.with(|m| m.replace(true));
-    let out = f();
-    IMAGE_MARKUP.with(|m| m.set(before));
-    out
+    let _restore = FlagGuard::set(&IMAGE_MARKUP);
+    f()
 }
 
 thread_local! {
@@ -108,10 +126,8 @@ thread_local! {
 /// `f`, with each reference in the print model's source ([`with_image_markup`]) marked with the
 /// token it names (`data-rdy-ref`). A page never holds this markup.
 pub(crate) fn with_ref_markup<T>(f: impl FnOnce() -> T) -> T {
-    let before = REF_MARKUP.with(|m| m.replace(true));
-    let out = f();
-    REF_MARKUP.with(|m| m.set(before));
-    out
+    let _restore = FlagGuard::set(&REF_MARKUP);
+    f()
 }
 
 /// Whether references are being marked ([`with_ref_markup`]): every block's print source is then
@@ -336,4 +352,48 @@ fn list_html(l: &List, ctx: &Ctx, out: &mut String) {
         out.push_str("</li>");
     }
     out.push_str(&format!("</{tag}>"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    fn page(text: &str) -> String {
+        let link = |_: &BlockId| None;
+        let ctx = Ctx {
+            link: &link,
+            doc_page: "",
+            unavailable: "unavailable",
+            local_link: None,
+        };
+        body_html(text, &ctx)
+    }
+
+    #[test]
+    fn r62011_markup_flags_restore_after_unwind() {
+        let src = "![alt](https://example.com/a.png) and [[b-1]]";
+        let plain = page(src);
+        assert!(!plain.contains("remote-image") && !plain.contains("data-rdy-ref"));
+        let caught = catch_unwind(AssertUnwindSafe(|| {
+            with_image_markup(|| {
+                with_ref_markup(|| {
+                    assert!(page(src).contains("remote-image"));
+                    with_image_markup(|| panic!("deliberate"));
+                })
+            })
+        }));
+        assert!(caught.is_err());
+        assert!(!IMAGE_MARKUP.with(std::cell::Cell::get));
+        assert!(!ref_markup());
+        let next = page(src);
+        assert_eq!(next, plain);
+        assert!(!next.contains("remote-image") && !next.contains("data-rdy-ref"));
+        // a nested scope restores its own previous value
+        with_image_markup(|| {
+            with_image_markup(|| {});
+            assert!(IMAGE_MARKUP.with(std::cell::Cell::get));
+        });
+        assert!(!IMAGE_MARKUP.with(std::cell::Cell::get));
+    }
 }

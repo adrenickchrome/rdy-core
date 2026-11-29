@@ -617,7 +617,11 @@ fn check_active(doc: &Doc<'_>) -> Result<(), Fault> {
             return Err(ACTIVE);
         }
     }
-    let on = |n: &str| n.len() >= 2 && n[..2].eq_ignore_ascii_case("on");
+    let on = |n: &str| {
+        n.as_bytes()
+            .get(..2)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"on"))
+    };
     for a in &doc.attrs {
         let local = a.name.rsplit(':').next().unwrap_or(a.name);
         if on(a.name) || on(local) {
@@ -635,14 +639,24 @@ fn check_resources(doc: &Doc<'_>) -> Result<(), Fault> {
             AttrKind::Link => {}
             AttrKind::Plain if a.name == "xml:base" => return Err(EXTERNAL),
             AttrKind::Plain => {
-                css_scan(&css_unescape(&a.value))?;
+                scan_both(&a.value)?;
             }
         }
     }
     for css in &doc.css {
-        css_scan(&css_unescape(&css.text))?;
+        scan_both(&css.text)?;
     }
     Ok(())
+}
+
+/// Scans `t` as written, then with its CSS escapes decoded, so that neither form hides a
+/// resource. The decoded form is bounded by [`MAX_BYTES`].
+fn scan_both(t: &str) -> Result<usize, Fault> {
+    let raw = css_scan(t)?;
+    match css_unescape(t, MAX_BYTES)? {
+        Cow::Borrowed(_) => Ok(raw),
+        Cow::Owned(d) => css_scan(&d),
+    }
 }
 
 /// Whether a reference names a local element: `#` and an id.
@@ -1125,20 +1139,21 @@ fn valid_prelude(p: &str) -> bool {
     })
 }
 
-/// Decodes CSS escapes, so that an escaped name reads as the name.
-fn css_unescape(t: &str) -> Cow<'_, str> {
+/// Decodes CSS escapes, so that an escaped name reads as the name. The result never passes
+/// `cap` bytes: past it, the text is over the bound.
+fn css_unescape(t: &str, cap: usize) -> Result<Cow<'_, str>, Fault> {
     if !t.contains('\\') {
-        return Cow::Borrowed(t);
+        return Ok(Cow::Borrowed(t));
     }
-    let mut out = String::with_capacity(t.len());
+    let mut out = String::with_capacity(t.len().min(cap));
     let mut chars = t.chars().peekable();
     while let Some(c) = chars.next() {
         if c != '\\' {
-            out.push(c);
+            push(&mut out, c, cap)?;
             continue;
         }
         match chars.peek().copied() {
-            None => out.push('\u{FFFD}'),
+            None => push(&mut out, '\u{FFFD}', cap)?,
             Some('\n' | '\r' | '\x0C') => {
                 chars.next();
             }
@@ -1157,15 +1172,24 @@ fn css_unescape(t: &str) -> Cow<'_, str> {
                     chars.next();
                 }
                 let c = char::from_u32(n).filter(|&c| c != '\0');
-                out.push(c.unwrap_or('\u{FFFD}'));
+                push(&mut out, c.unwrap_or('\u{FFFD}'), cap)?;
             }
             Some(other) => {
-                out.push(other);
+                push(&mut out, other, cap)?;
                 chars.next();
             }
         }
     }
-    Cow::Owned(out)
+    Ok(Cow::Owned(out))
+}
+
+/// Adds `c` to `out` unless that passes `cap` bytes.
+fn push(out: &mut String, c: char, cap: usize) -> Result<(), Fault> {
+    if out.len() + c.len_utf8() > cap {
+        return Err(OVER);
+    }
+    out.push(c);
+    Ok(())
 }
 
 /// The target of the `url(` argument that starts at `from`, and where the function ends.
@@ -1599,7 +1623,7 @@ fn write_css_value(
     }
     out.put(esc, &t[last..]);
     // an escape can hide a `url()` that the rewrite above does not see
-    if css_scan(&css_unescape(t)).map_err(|_| BAD_IDS)? != locals {
+    if scan_both(t).map_err(|_| BAD_IDS)? != locals {
         return Err(BAD_IDS);
     }
     Ok(())
@@ -1840,6 +1864,75 @@ mod tests {
         ("#124;", "|"),
         ("#96;", "`"),
     ];
+
+    fn svg_with(attrs: &str) -> String {
+        format!(r#"<svg {NS} viewBox="0 0 10 10"><rect width="5" height="5" {attrs}/></svg>"#)
+    }
+
+    #[test]
+    fn r62011_svg_checks_raw_and_unescaped_css() {
+        for bad in [
+            r#"style="fill:url(https://e.test/x)""#,
+            r#"style="fill:\75rl(https://e.test/x)""#,
+            r#"style="fill:u\72l(https://e.test/x)""#,
+            r#"fill="url(//e.test/x)""#,
+            r#"fill="\75 rl(//e.test/x)""#,
+        ] {
+            assert_eq!(standalone(&svg_with(bad)), Err(EXTERNAL), "{bad}");
+        }
+        let good = standalone(&svg_with(r##"id="a" fill="url(#a)""##));
+        assert!(good.is_ok(), "{good:?}");
+        let style = standalone(&svg_with(r##"id="a" style="fill:url(#a)""##));
+        assert!(style.is_ok(), "{style:?}");
+        // the decoded form is bounded
+        let big = "\\0".repeat(MAX_BYTES / 2);
+        assert_eq!(css_unescape(&big, MAX_BYTES), Err(OVER));
+        assert!(css_unescape("\\75rl", MAX_BYTES).is_ok());
+    }
+
+    #[test]
+    fn r62011_non_ascii_attribute_names_never_panic() {
+        for name in ["é", "éa", "€", "a€", "😀", "a😀", "\u{10348}x"] {
+            let r = standalone(&svg_with(&format!(r#"{name}="1""#)));
+            assert!(r.is_ok() || r.is_err());
+            let r = standalone(&svg_with(&format!(r#"x:{name}="1""#)));
+            assert!(r.is_ok() || r.is_err());
+        }
+        assert_eq!(standalone(&svg_with(r#"ONclick="x""#)), Err(ACTIVE));
+    }
+
+    #[test]
+    fn r62011_svg_bound_and_fault_order_stay_fixed() {
+        let head = format!(r#"<svg {NS}>"#);
+        let fill = |n: usize, mid: &str| {
+            let mut s = format!("{head}{mid}<!--");
+            let pad = n - s.len() - "--></svg>".len();
+            s.push_str(&" ".repeat(pad));
+            s.push_str("--></svg>");
+            assert_eq!(s.len(), n);
+            s
+        };
+        assert_eq!(standalone(&fill(MAX_BYTES + 1, "")), Err(OVER));
+        assert_ne!(standalone(&fill(MAX_BYTES, "")), Err(OVER));
+        // size beats structure and content
+        assert_eq!(
+            standalone(&fill(MAX_BYTES + 1, "<script/><unclosed")),
+            Err(OVER)
+        );
+        // structure beats active content
+        assert_eq!(
+            standalone("<svg><script></svg>"),
+            Err("the drawn diagram is not valid SVG")
+        );
+        // active content beats external resources
+        let both = format!(r#"{head}<script/><rect fill="url(https://e.test/x)"/></svg>"#);
+        assert_eq!(standalone(&both), Err(ACTIVE));
+        // external resources beat ids
+        let ext_ids = format!(r#"{head}<rect id="1 2" fill="url(https://e.test/x)"/></svg>"#);
+        assert_eq!(standalone(&ext_ids), Err(EXTERNAL));
+        let ids = format!(r#"{head}<rect id="1 2"/></svg>"#);
+        assert_eq!(standalone(&ids), Err(BAD_IDS));
+    }
 
     fn fixtures(kind: &str) -> Vec<(String, String)> {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
