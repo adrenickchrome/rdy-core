@@ -604,6 +604,12 @@ impl DaemonHandle {
         self.check.check()
     }
 
+    /// [`Self::check_project`] for async callers: the check, which may wait at the start lock,
+    /// runs on the blocking pool, so a runtime worker never sleeps in it.
+    pub async fn check_project_async(&self) -> bool {
+        self.check.check_async().await
+    }
+
     /// The host's word that the daemon's last write has ended. A daemon that the project check
     /// stops leaves some run state in place when `run` returns, because a host may still finish
     /// writes on the blocking pool (D-122E5): `daemon.pid` (p-3MJBQ), and the project's start lock
@@ -675,6 +681,7 @@ impl Daemon {
             stop: Arc::clone(&info.stop),
             start_timeout: config.start_timeout,
             leaving: Mutex::new(false),
+            entered: Mutex::new(None),
         });
         Daemon {
             config,
@@ -780,11 +787,11 @@ impl Daemon {
             tokio::select! {
                 _ = stop.changed() => {}
                 _ = project_tick.tick(), if idle_now => {
-                    ctx.check_project();
+                    ctx.check_project().await;
                 }
                 _ = tick.notified() => {
                     if self.info.connections.load(Ordering::SeqCst) == 0 {
-                        ctx.check_project();
+                        ctx.check_project().await;
                     }
                 }
                 // the sender lives in `self`, so this never errors
@@ -1131,9 +1138,24 @@ struct ProjectCheck {
     /// Set once the project is found gone. Every other caller waits here while the first one
     /// takes the start lock, and then has the same answer.
     leaving: Mutex<bool>,
+    /// Test hook: told each time the check starts to wait for a start lock another holder keeps.
+    entered: Mutex<Option<tokio::sync::mpsc::UnboundedSender<()>>>,
 }
 
 impl ProjectCheck {
+    /// [`Self::check`] on the blocking pool: its wait at the start lock never holds a runtime
+    /// worker. A panic in the check goes on to the caller.
+    async fn check_async(self: &Arc<Self>) -> bool {
+        let this = Arc::clone(self);
+        match tokio::task::spawn_blocking(move || this.check()).await {
+            Ok(gone) => gone,
+            Err(e) => match e.try_into_panic() {
+                Ok(panic) => std::panic::resume_unwind(panic),
+                Err(_) => false,
+            },
+        }
+    }
+
     /// Whether `<root>/.rdy` (from `lstat`) is no longer `project`, the `.rdy` this daemon bound
     /// with: gone, or another directory (a restore, a copy moved into place). The same for each of
     /// the project's other parts.
@@ -1216,7 +1238,12 @@ impl ProjectCheck {
             };
             match taken {
                 Ok(Some(start)) => return Ok(start),
-                Ok(None) if Instant::now() < until => std::thread::sleep(START_LOCK_RETRY),
+                Ok(None) if Instant::now() < until => {
+                    if let Some(tx) = self.entered.lock().unwrap().as_ref() {
+                        let _ = tx.send(());
+                    }
+                    std::thread::sleep(START_LOCK_RETRY)
+                }
                 Ok(None) => {
                     return Err(format!(
                         "held for {} s by another process",
@@ -1333,8 +1360,8 @@ async fn close_after_reply(mut stream: sys::Stream, reply: &HelloReply) {
 impl Conn {
     /// The project check (final ruling, [`ProjectCheck::check`]). Run at each hello and on the
     /// idle tick.
-    fn check_project(&self) -> bool {
-        self.check.check()
+    async fn check_project(&self) -> bool {
+        self.check.check_async().await
     }
 
     /// The build step, under the lock that changes the active client count. Another build alone
@@ -1440,7 +1467,7 @@ impl Conn {
         // socket is removed, so the client's retry starts the project's own daemon. A client of
         // another project (a copy's stale record) never gets a session, and never makes this
         // daemon exit to be replaced.
-        if self.check_project() {
+        if self.check_project().await {
             let error = another_project(
                 &self.files.socket(&self.run),
                 &self.root,
@@ -2226,6 +2253,77 @@ mod tests {
         assert_eq!(serving.await.unwrap().unwrap(), ExitReason::ProjectGone);
         handle.drained();
         load(&dump, d.path()).await.unwrap();
+    }
+
+    /// The project check waits at the start lock on the blocking pool: while another holder keeps
+    /// the lock, a task on the same single-thread executor still runs, and the check ends only
+    /// after the holder lets go. The events are the order.
+    #[tokio::test(flavor = "current_thread")]
+    async fn r6209_project_check_does_not_block_the_worker() {
+        let (d, run) = project();
+        let store = fake_store(d.path());
+        let (handle, serving) = serving(&run, Arc::new(Quiet), Duration::from_secs(120)).await;
+        // an open connection: the daemon runs no idle project check of its own
+        let Attempt::Ready(held_open) = connect(&run, &hello(run.project_id().unwrap())).await
+        else {
+            panic!("a session");
+        };
+        let lock = StartGuard::try_take(run.rdy_dir()).unwrap().unwrap();
+        fs::rename(&store, d.path().join("store-aside")).unwrap();
+        let (entered_tx, mut entered) = tokio::sync::mpsc::unbounded_channel();
+        *handle.check.entered.lock().unwrap() = Some(entered_tx);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let check = {
+            let (handle, events) = (handle.clone(), Arc::clone(&events));
+            tokio::spawn(async move {
+                let gone = handle.check_project_async().await;
+                events.lock().unwrap().push("check ended");
+                gone
+            })
+        };
+        entered.recv().await.expect("the check waits at the lock");
+        let other = Arc::clone(&events);
+        tokio::spawn(async move { other.lock().unwrap().push("other task ran") })
+            .await
+            .unwrap();
+        drop(lock);
+        assert!(check.await.unwrap(), "the project is gone");
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["other task ran", "check ended"]
+        );
+        drop(held_open);
+        assert_eq!(serving.await.unwrap().unwrap(), ExitReason::ProjectGone);
+        handle.drained();
+    }
+
+    /// The refusal of a hello that finds the project gone goes out after the check removed the
+    /// endpoint: the client that reads it finds no record and no live socket.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r6209_project_gone_reply_follows_endpoint_cleanup() {
+        let (d, run) = project();
+        let store = fake_store(d.path());
+        let (handle, serving) = serving(&run, Arc::new(Quiet), Duration::from_secs(60)).await;
+        let socket = handle.socket();
+        let project = run.project_id().unwrap();
+        // an open connection: the daemon runs no idle project check before the hello's
+        let Attempt::Ready(held_open) = connect(&run, &hello(project)).await else {
+            panic!("a session");
+        };
+        fs::rename(&store, d.path().join("store-aside")).unwrap();
+        let Attempt::Refused(e) = connect(&run, &hello(project)).await else {
+            panic!("a hello after the move is refused");
+        };
+        assert_eq!(e.extra.get("stopping"), Some(&Value::Bool(true)));
+        drop(held_open);
+        assert_eq!(
+            run.recorded_socket(),
+            None,
+            "the record went before the reply"
+        );
+        assert_eq!(sys::endpoint_liveness(&socket).await, sys::Liveness::Gone);
+        assert_eq!(serving.await.unwrap().unwrap(), ExitReason::ProjectGone);
+        handle.drained();
     }
 
     /// The child of [`s3_a_killed_draining_daemon_frees_the_lock`]: the project it drains.

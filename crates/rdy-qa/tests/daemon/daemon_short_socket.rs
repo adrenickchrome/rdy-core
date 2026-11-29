@@ -313,6 +313,29 @@ fn df3_a_restored_project_replaces_its_old_daemon() {
         .unwrap());
 }
 
+/// A foreground daemon that is stopped and joined when this drops, so a failed assertion before
+/// the explicit [`Self::join`] leaves no serving thread behind. `join` disarms it.
+struct RunGuard(Option<rdy_daemon::ServeRun>);
+
+impl RunGuard {
+    fn handle(&self) -> rdy_daemon::DaemonHandle {
+        self.0.as_ref().expect("not joined").handle()
+    }
+
+    fn join(&mut self) -> rdy_daemon::ExitReason {
+        self.0.take().expect("not joined").wait().unwrap()
+    }
+}
+
+impl Drop for RunGuard {
+    fn drop(&mut self) {
+        if let Some(run) = self.0.take() {
+            run.handle().stop();
+            let _ = run.wait();
+        }
+    }
+}
+
 /// The Windows order of a restore: the old daemon runs in the foreground, the project is copied
 /// away with its stale endpoint record and removed, the old daemon is joined on its project-gone
 /// exit, and only then is the project copied back to its own path. The release CLI starts and
@@ -324,15 +347,17 @@ fn restore_after_join(base: &Path) {
             .output()
             .unwrap(),
     );
-    let run = rdy_daemon::start(rdy_daemon::ServeOptions {
-        project: project.clone(),
-        version: env!("CARGO_PKG_VERSION").into(),
-        detach: false,
-        idle_timeout: None,
-        human_actor: None,
-        site_lan_override: None,
-    })
-    .unwrap();
+    let mut run = RunGuard(Some(
+        rdy_daemon::start(rdy_daemon::ServeOptions {
+            project: project.clone(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            detach: false,
+            idle_timeout: None,
+            human_actor: None,
+            site_lan_override: None,
+        })
+        .unwrap(),
+    ));
     let endpoint = RunDir::of_project(&project);
     assert!(endpoint_live(&endpoint), "the old daemon answers");
     let away = base.join("away");
@@ -343,7 +368,7 @@ fn restore_after_join(base: &Path) {
     );
     std::fs::remove_dir_all(&project).unwrap();
     assert!(run.handle().check_project(), "the project is gone");
-    assert_eq!(run.wait().unwrap(), rdy_daemon::ExitReason::ProjectGone);
+    assert_eq!(run.join(), rdy_daemon::ExitReason::ProjectGone);
     assert!(
         !endpoint_live(&endpoint),
         "the old endpoint answers after the join"
@@ -507,4 +532,34 @@ fn served_long(base: &Path) -> (rdy_daemon::ServeRun, PathBuf, RunDir) {
     let endpoint = RunDir::of_project(&project);
     assert!(endpoint_live(&endpoint));
     (run, project, endpoint)
+}
+
+/// A failure before the explicit join still stops and joins the foreground daemon: the guard's
+/// drop runs the stop and the join, so the endpoint is gone once the failure has unwound.
+#[test]
+fn r6209_short_socket_cleanup_precedes_join() {
+    let base = short_tempdir();
+    let project = long_project(base.path());
+    let endpoint = RunDir::of_project(&project);
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let run = RunGuard(Some(
+            rdy_daemon::start(rdy_daemon::ServeOptions {
+                project: project.clone(),
+                version: "t".into(),
+                detach: false,
+                idle_timeout: None,
+                human_actor: None,
+                site_lan_override: None,
+            })
+            .unwrap(),
+        ));
+        assert!(endpoint_live(&endpoint), "the daemon answers");
+        let _ = &run;
+        panic!("a failure before the join");
+    }));
+    assert!(failed.is_err());
+    assert!(
+        !endpoint_live(&endpoint),
+        "the daemon was joined by its guard"
+    );
 }

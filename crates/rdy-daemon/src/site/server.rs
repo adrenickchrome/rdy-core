@@ -446,13 +446,10 @@ async fn accept_loop(listener: TcpListener, ctx: Arc<Ctx>) {
     }
 }
 
-/// One accepted connection: the project check, then a task while fewer than
-/// [`MAX_CONNECTIONS`] run, else `Busy`.
+/// One accepted connection: a task while fewer than [`MAX_CONNECTIONS`] run, else `Busy`. The
+/// project check waits inside that task, after admission, so it never holds the accept loop or
+/// a worker.
 fn accept(stream: TcpStream, ctx: &Arc<Ctx>) {
-    // D-A6ZZA: the old daemon of a gone or replaced project never serves its pages
-    if ctx.handle.check_project() {
-        return;
-    }
     let Some(sh) = ctx.shared.upgrade() else {
         return;
     };
@@ -461,6 +458,10 @@ fn accept(stream: TcpStream, ctx: &Arc<Ctx>) {
             let ctx = Arc::clone(ctx);
             tokio::spawn(async move {
                 let _permit = permit;
+                // D-A6ZZA: the old daemon of a gone or replaced project never serves its pages
+                if ctx.handle.check_project_async().await {
+                    return;
+                }
                 serve_conn(stream, ctx, sh).await;
             });
         }
@@ -474,7 +475,7 @@ fn accept(stream: TcpStream, ctx: &Arc<Ctx>) {
                     let _permit = permit;
                     let head =
                         tokio::time::timeout(BUSY_HEAD_TIMEOUT, read_head(&mut stream)).await;
-                    if matches!(head, Ok(Head::Closed)) || gone(&ctx) {
+                    if matches!(head, Ok(Head::Closed)) || gone(&ctx).await {
                         return;
                     }
                     send(stream, &refusal(Refusal::Busy), false).await;
@@ -483,6 +484,10 @@ fn accept(stream: TcpStream, ctx: &Arc<Ctx>) {
             // no task: what the reader sent so far is read off, the answer goes out if the
             // socket takes it at once, and the connection closes
             Err(_) => {
+                // no task and no wait: only a stopping daemon says nothing
+                if *ctx.handle.stopped().borrow() {
+                    return;
+                }
                 drain_now(&stream);
                 let _ = stream.try_write(&to_bytes(&refusal(Refusal::Busy), false, now_secs()));
             }
@@ -505,8 +510,8 @@ fn drain_now(stream: &TcpStream) {
 /// D-A6ZZA again, once a request is here: true when the daemon is stopping, or its project is
 /// gone or replaced (and the daemon then stops). A connection accepted before the project was
 /// replaced, such as a browser's spare socket, then gets no reply either.
-fn gone(ctx: &Ctx) -> bool {
-    *ctx.handle.stopped().borrow() || ctx.handle.check_project()
+async fn gone(ctx: &Ctx) -> bool {
+    *ctx.handle.stopped().borrow() || ctx.handle.check_project_async().await
 }
 
 /// A request head as read off a connection.
@@ -609,7 +614,7 @@ async fn serve_conn(mut stream: TcpStream, ctx: Arc<Ctx>, sh: Arc<Shared>) {
         // no head in time: close with no reply
         Err(_) => return,
     };
-    if gone(&ctx) {
+    if gone(&ctx).await {
         return;
     }
     let (bytes, rest) = match head {
@@ -790,7 +795,7 @@ async fn serve_ui(
                 Some(Ok(body)) => body,
                 Some(Err(f)) => return send(stream, &refusal(f), false).await,
             };
-            if gone(ctx) {
+            if gone(ctx).await {
                 return;
             }
             let form = match ui_request::parse_form(&body) {

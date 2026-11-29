@@ -1006,9 +1006,22 @@ unsafe fn errno_location() -> *mut libc::c_int {
     unsafe { libc::__errno_location() }
 }
 
+/// Counts each read of `read` once, until it ends: an end or any error but an interrupted read
+/// stops the count. A read that a signal interrupts is tried again.
+fn count_interrupts(read: &mut impl std::io::Read, counter: &tokio::sync::watch::Sender<u64>) {
+    let mut buf = [0u8; 64];
+    loop {
+        match read.read(&mut buf) {
+            Ok(0) => break,
+            Ok(_) => counter.send_modify(|c| *c = c.wrapping_add(1)),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+}
+
 /// Makes the pipe, and the thread that counts what the handler writes to it.
 fn interrupt_count() -> io::Result<tokio::sync::watch::Sender<u64>> {
-    use std::io::Read;
     use std::os::fd::IntoRawFd;
     let (mut read, write) = std::os::unix::net::UnixStream::pair()?;
     write.set_nonblocking(true)?;
@@ -1017,13 +1030,7 @@ fn interrupt_count() -> io::Result<tokio::sync::watch::Sender<u64>> {
     std::thread::Builder::new()
         .name("rdy-sigint".into())
         .spawn(move || {
-            let mut buf = [0u8; 64];
-            while let Ok(n) = read.read(&mut buf) {
-                if n == 0 {
-                    break;
-                }
-                counter.send_modify(|c| *c = c.wrapping_add(1));
-            }
+            count_interrupts(&mut read, &counter);
         })?;
     INTERRUPT_FD.store(write.into_raw_fd(), std::sync::atomic::Ordering::Relaxed);
     Ok(count)
@@ -1174,6 +1181,35 @@ mod tests {
     use std::path::Path;
     use std::process::{Command, ExitStatus};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A reader that returns its scripted results in order.
+    struct Script(std::collections::VecDeque<io::Result<usize>>);
+
+    impl io::Read for Script {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            self.0
+                .pop_front()
+                .expect("the reader is not read past its end")
+        }
+    }
+
+    fn counted(script: Vec<io::Result<usize>>) -> u64 {
+        let (count, _) = tokio::sync::watch::channel(0u64);
+        super::count_interrupts(&mut Script(script.into()), &count);
+        *count.borrow()
+    }
+
+    #[test]
+    fn r6209_interrupt_pipe_retries_interrupted() {
+        let interrupted = || Err(io::Error::from(io::ErrorKind::Interrupted));
+        assert_eq!(counted(vec![interrupted(), Ok(1), Ok(0)]), 1);
+        // an end stops it, and so does any other error
+        assert_eq!(counted(vec![Ok(0)]), 0);
+        assert_eq!(
+            counted(vec![Ok(1), Err(io::Error::other("broken")), Ok(1)]),
+            1
+        );
+    }
 
     fn rt() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_current_thread()

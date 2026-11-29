@@ -10,6 +10,7 @@ mod daemon_crash;
 mod daemon_crash_m2;
 mod daemon_followups;
 mod daemon_instructions;
+mod daemon_liveness_0620;
 mod daemon_mcp_activity;
 mod daemon_mcp_http;
 mod daemon_mcp_http_native;

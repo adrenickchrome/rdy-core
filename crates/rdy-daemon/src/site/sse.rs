@@ -15,9 +15,11 @@ use crate::daemon::IdleHold;
 use crate::shared::Shared;
 use crate::site::http::{BASE_HEADERS, http_date};
 use crate::site::live::{LiveEvent, Subscription};
+use crate::site::server::SEND_TIMEOUT;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 
@@ -87,20 +89,57 @@ pub fn frame_in(sub: &Subscription, event: &LiveEvent, now: Option<u64>) -> Opti
 
 /// Writes the stream of `sub` to `conn` until it ends (see the module docs). `hold` keeps the
 /// daemon up meanwhile; `stopped` turns true when the daemon stops; `epoch` is read before each
-/// event ([`frame_in`]).
+/// event ([`frame_in`]). Each write ends the stream when the daemon stops or the write takes
+/// longer than `SEND_TIMEOUT`.
 pub async fn serve(
-    mut conn: TcpStream,
+    conn: TcpStream,
+    sub: Subscription,
+    hold: IdleHold,
+    stopped: watch::Receiver<bool>,
+    epoch: EpochNow,
+    now_secs: i64,
+) {
+    serve_with(conn, sub, hold, stopped, epoch, now_secs, || {
+        tokio::time::sleep(SEND_TIMEOUT)
+    })
+    .await;
+}
+
+/// Writes `bytes`; false when the write fails, the daemon stops (`stopped` turns true or its
+/// sender goes) or `deadline` ends first. The caller then closes the stream.
+async fn write_bounded<W: AsyncWrite + Unpin>(
+    write: &mut W,
+    bytes: &[u8],
+    stopped: &mut watch::Receiver<bool>,
+    deadline: impl Future<Output = ()>,
+) -> bool {
+    tokio::select! {
+        done = write.write_all(bytes) => done.is_ok(),
+        _ = stopped.wait_for(|stop| *stop) => false,
+        () = deadline => false,
+    }
+}
+
+/// [`serve`] over any connection, with `deadline` making the future that ends one write.
+#[doc(hidden)]
+pub async fn serve_with<C, D, F>(
+    conn: C,
     mut sub: Subscription,
     hold: IdleHold,
     mut stopped: watch::Receiver<bool>,
     epoch: EpochNow,
     now_secs: i64,
-) {
+    deadline: D,
+) where
+    C: AsyncRead + AsyncWrite + Unpin,
+    D: Fn() -> F,
+    F: Future<Output = ()>,
+{
     let _hold = hold;
     let mut first = head(now_secs);
     first.extend_from_slice(RETRY);
-    let (mut read, mut write) = conn.split();
-    if write.write_all(&first).await.is_err() {
+    let (mut read, mut write) = tokio::io::split(conn);
+    if !write_bounded(&mut write, &first, &mut stopped, deadline()).await {
         return;
     }
     let quiet = tokio::time::sleep(KEEP_ALIVE_EVERY);
@@ -131,7 +170,7 @@ pub async fn serve(
                 Ok(_) => continue,
             },
         };
-        if write.write_all(&out).await.is_err() {
+        if !write_bounded(&mut write, &out, &mut stopped, deadline()).await {
             return;
         }
         quiet
