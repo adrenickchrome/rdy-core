@@ -419,7 +419,10 @@ impl ReadState {
             // propose showed them, except Base and Exceptions, read from the version (D-P4ZQ7);
             // a ready version with no stored assessment is not ready (O10, C2)
             match stored_facts(self, &v)? {
-                Some(facts) => card.facts = facts,
+                Some((assessment, facts)) => {
+                    card.facts = facts;
+                    card.assessment_binding = Some(assessment);
+                }
                 None => {
                     not_ready.push(NotReady {
                         issues: vec![crate::gate::no_stored_assessment(pref)],
@@ -761,13 +764,14 @@ pub(crate) fn approval_holds(
     })
 }
 
-/// The facts of the approve card version `v` stored in its assessment (O16): each line
+/// The stored assessment of version `v` that its approve card is drawn from (D-SDSV2: the
+/// approval binds it, `Item::assessment_binding`) and the facts stored in it (O16): each line
 /// `<name>: <value>` split at its first `: `, in the card's order; none when the version has no
-/// stored assessment. Base and Exceptions are read from the version (D-P4ZQ7): neither reads
-/// canon's head or an answer, so a landing after propose leaves them, and a card an earlier
-/// release stored (Base with `current` or `moved`, Exceptions a count) shows their new text: its
-/// hash changes once.
-fn stored_facts(st: &ReadState, v: &Version) -> Result<Option<Vec<Fact>>, RdyError> {
+/// stored assessment. It selects the record the landing's freshness check reads. Base and
+/// Exceptions are read from the version (D-P4ZQ7): neither reads canon's head or an answer, so
+/// a landing after propose leaves them, and a card an earlier release stored (Base with
+/// `current` or `moved`, Exceptions a count) shows their new text: its hash changes once.
+fn stored_facts(st: &ReadState, v: &Version) -> Result<Option<(Hash, Vec<Fact>)>, RdyError> {
     let reader = st.reader();
     let Some(h) = reader.assessment_of_proposal(&v.pref.version, st.seq())? else {
         return Ok(None);
@@ -792,7 +796,7 @@ fn stored_facts(st: &ReadState, v: &Version) -> Result<Option<Vec<Fact>>, RdyErr
             },
         })
         .collect();
-    Ok(Some(facts))
+    Ok(Some((h, facts)))
 }
 
 /// D-Y9DNZ, TASK-982 C1: the `Imported` fact of the version whose record is `p`, computed from
@@ -899,10 +903,11 @@ pub(crate) fn shown_approve_item(
     let Some(mut card) = v.readiness_with_card(st, now_ms())?.card else {
         return Ok(None);
     };
-    let Some(facts) = stored_facts(st, &v)? else {
+    let Some((assessment, facts)) = stored_facts(st, &v)? else {
         return Ok(None);
     };
     card.facts = facts;
+    card.assessment_binding = Some(assessment);
     card.facts.extend(v.recommendation(st));
     card.facts.extend(imported_fact(st, &v.p, &v.next)?);
     let open = crate::check::verdicts::open_hold(st, pref, &verdicts)?;
@@ -1191,8 +1196,9 @@ pub(crate) fn removal_item(
     let mut item = v.batch_item(st, now_ms(), None);
     // the item the queue builds draws its facts from the stored assessment (O16); a version with
     // none (O10) shows the facts as read now
-    if let Some(facts) = stored_facts(st, &v)? {
+    if let Some((assessment, facts)) = stored_facts(st, &v)? {
         item.facts = facts;
+        item.assessment_binding = Some(assessment);
     }
     item.facts.extend(v.recommendation(st));
     item.facts.extend(imported_fact(st, &v.p, &v.next)?);
@@ -3266,6 +3272,7 @@ pub(super) fn item(kind: ItemKind, r#ref: &str, title: &str) -> Item {
         exceptions: None,
         base_status: None,
         answered: None,
+        assessment_binding: None,
     }
 }
 
@@ -3318,8 +3325,8 @@ pub const RULE_CHECK_FACT: &str = "Rule check";
 /// The fact of the rule rows a propose left out, before Policy.
 pub const RULE_CHECKS_OMITTED_FACT: &str = "Rule checks omitted";
 use crate::check::options::{ALTERNATIVE_SET_FACT, CONSIDERED_OPTIONS_FACT, KEYS_FACT};
-/// The name of the batch fact that gives the canon the version was proposed on; it is the one
-/// fact the approve card reads live, not from the stored assessment (I-d).
+/// The name of the batch fact that gives the canon the version was proposed on. The approve card
+/// reads it, and Exceptions, from the version, not from the stored assessment (D-P4ZQ7).
 const BASE_FACT: &str = "Base";
 /// The name of the approve card's Exceptions fact (D-P4ZQ7).
 const EXCEPTIONS_FACT: &str = "Exceptions";

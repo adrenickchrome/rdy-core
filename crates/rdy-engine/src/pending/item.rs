@@ -234,6 +234,12 @@ pub struct Item {
     /// question and every other item; omitted from JSON then.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub answered: Option<AnsweredPending>,
+    /// D-SDSV2: the object hash of the stored assessment a presented approve card was drawn
+    /// from. Never serialized or stored: [`crate::pending::card_hash`] binds it outside the card
+    /// text, so a fresh assessment gives a new hash though the prose is the same, and a landing
+    /// that assesses nothing again keeps it. None for every other item.
+    #[serde(skip)]
+    pub assessment_binding: Option<Hash>,
 }
 
 /// Whether canon moved since a version was proposed (D-P4ZQ7): `current` or `moved`.
@@ -244,16 +250,6 @@ pub enum BaseStatus {
     Current,
     /// Canon landed since the version was proposed.
     Moved,
-}
-
-impl BaseStatus {
-    /// The word on the wire.
-    pub fn word(self) -> &'static str {
-        match self {
-            BaseStatus::Current => "current",
-            BaseStatus::Moved => "moved",
-        }
-    }
 }
 
 /// The open view that holds the person's answer to a question, and the decision it wrote

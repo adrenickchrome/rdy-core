@@ -231,6 +231,7 @@ fn item(kind: ItemKind, options: &[(&str, &str)]) -> Item {
         exceptions: None,
         base_status: None,
         answered: None,
+        assessment_binding: None,
     }
 }
 

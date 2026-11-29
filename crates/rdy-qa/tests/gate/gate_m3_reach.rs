@@ -466,10 +466,14 @@ fn ab10_a_key_that_lands_as_written_adds_no_keys_fact() {
             .assessment_of_proposal(&p2.id.parse().unwrap(), st.seq())
             .unwrap()
             .unwrap();
+        // D-SDSV2: the shown hash wraps the stored card hash and the selected assessment
+        let mut bound = b"rdy-approve-assessment-1\0".to_vec();
+        bound.extend_from_slice(&st.reader().assessment(&h).unwrap().card.hash.0);
+        bound.extend_from_slice(&h.0);
         assert_eq!(
-            st.reader().assessment(&h).unwrap().card.hash.to_string(),
+            rdy_model::Hash::of(&bound).to_string(),
             hash,
-            "{rules}: the shown hash is the stored one"
+            "{rules}: the shown hash binds the stored one"
         );
         let l = approve(&mut r, &p2).unwrap_or_else(|e| panic!("{rules}: k2 lands: {e:#?}"));
         assert!(l.keys.is_empty(), "{rules}: lands as written: {:?}", l.keys);

@@ -9,6 +9,7 @@ mod common;
 #[path = "../support/plan_frames.rs"]
 mod plan_frames;
 
+mod approval_freshness;
 mod brief_refines;
 mod briefing_record;
 mod check_cases;

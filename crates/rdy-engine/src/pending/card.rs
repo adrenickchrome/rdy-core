@@ -58,6 +58,12 @@
 //! [`CHECK_CARD_DOMAIN`], the digest above (32 bytes), then the digest of the sorted-key JSON
 //! `{facts, options, check_verdicts}` (32 bytes), so every fact, option and verdict row is bound
 //! where the rendered text cuts one. A card with no check metadata keeps its hash exactly.
+//!
+//! A presented approve card (`Item::assessment_binding`, D-SDSV2) wraps the digest above, its
+//! inner hash ([`inner_card_hash`]): it hashes [`APPROVE_ASSESSMENT_DOMAIN`], the inner hash (32
+//! bytes), then the object hash of the stored assessment it was drawn from (32 bytes). A fresh
+//! assessment gives a new hash though the text is the same; an unrelated landing gives none.
+//! The stored assessment holds the inner hash (`AssessmentCard.hash`), never this one.
 
 use super::item::{ExceptionKind, Item, RemovalCard};
 use super::queue::{REAFFIRMS_FACT, REAFFIRMS_SEPARATOR};
@@ -81,6 +87,8 @@ pub const REMOVAL_CARD_DOMAIN: &[u8] = b"rdy-redaction-card-v1\0";
 pub const PLAN_CARD_DOMAIN: &[u8] = b"rdy-plan-card-v1\0";
 /// The domain prefix of the hash of a card with check verdicts (D-JQD5X, O13).
 pub const CHECK_CARD_DOMAIN: &[u8] = b"rdy-check-card-1\0";
+/// The domain prefix of the hash of a presented approve card bound to its assessment (D-SDSV2).
+pub const APPROVE_ASSESSMENT_DOMAIN: &[u8] = b"rdy-approve-assessment-1\0";
 /// The most decisions the text of the Re-affirms fact shows; JSON carries every one.
 pub const REAFFIRMS_SHOWN: usize = 20;
 /// The first line of each removal request's section.
@@ -159,9 +167,24 @@ pub(crate) fn removal_stale(item: &Item) -> bool {
         .any(|c| !reports.contains_key(&c.report))
 }
 
-/// The hash of the card at [`CARD_MAX_TOKENS`]; with removal requests, the removal digest; with
-/// check verdicts, the check digest around it (see the module docs).
+/// The hash of the card as it is presented: its [`inner_card_hash`], wrapped with the stored
+/// assessment of a presented approve card (`Item::assessment_binding`, see the module docs).
 pub fn card_hash(item: &Item) -> Hash {
+    let inner = inner_card_hash(item);
+    let Some(assessment) = item.assessment_binding else {
+        return inner;
+    };
+    let mut bytes = Vec::with_capacity(APPROVE_ASSESSMENT_DOMAIN.len() + 64);
+    bytes.extend_from_slice(APPROVE_ASSESSMENT_DOMAIN);
+    bytes.extend_from_slice(&inner.0);
+    bytes.extend_from_slice(&assessment.0);
+    Hash::of(&bytes)
+}
+
+/// The hash of the card at [`CARD_MAX_TOKENS`] with no assessment binding; with removal
+/// requests, the removal digest; with check verdicts, the check digest around it (see the module
+/// docs). A stored assessment's card hash is this one.
+pub fn inner_card_hash(item: &Item) -> Hash {
     let base = base_hash(item);
     if item.check_verdicts.is_empty() {
         return base;
@@ -498,6 +521,7 @@ mod tests {
             exceptions: None,
             base_status: None,
             answered: None,
+            assessment_binding: None,
         }
     }
 
@@ -525,7 +549,7 @@ mod tests {
             ),
             fact("Coverage", "81% \u{2192} 84%"),
             fact("Confidence", "high"),
-            fact("Base", "canon at L-2210, current"),
+            fact("Base", "canon at L-2210"),
             fact("Exceptions", "none"),
         ];
         i.options = vec![
@@ -612,7 +636,7 @@ Facts (computed)
   Tensions        0 blocking, 1 advisory, answers not recorded yet
   Coverage        81% \u{2192} 84%
   Confidence      high
-  Base            canon at L-2210, current
+  Base            canon at L-2210
   Exceptions      none
 
 Options

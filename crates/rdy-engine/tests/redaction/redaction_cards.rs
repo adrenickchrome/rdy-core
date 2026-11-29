@@ -6,6 +6,7 @@
 //! whole. These tests bind and inspect cards and refusals; none lands a removal.
 use rdy_engine::answer::AnswerRequest;
 use rdy_engine::answer::relay::RelayInput;
+use rdy_engine::pending::card::inner_card_hash;
 use rdy_engine::pending::{
     APPROVE_REASON, CARD_MAX_TOKENS, Item, ItemKind, ItemOption, PendingQuery, Recommended,
     RemovalCard, card_hash, render, render_checked,
@@ -191,6 +192,18 @@ fn digest(item: &Item) -> Hash {
     Hash::of(&bytes)
 }
 
+/// The hash the queue presents for its approve card `item` (D-SDSV2): `inner`, the card's own
+/// digest, bound to the stored assessment the card was drawn from.
+fn presented(item: &Item, inner: Hash) -> Hash {
+    let a = item
+        .assessment_binding
+        .expect("a presented approve card binds its assessment");
+    let mut bytes = b"rdy-approve-assessment-1\0".to_vec();
+    bytes.extend_from_slice(&inner.0);
+    bytes.extend_from_slice(&a.0);
+    Hash::of(&bytes)
+}
+
 fn answer(
     r: &mut Rdy,
     s: &Session,
@@ -273,9 +286,10 @@ fn rdx8_local_and_relayed_cards_bind_the_complete_report() {
             "{}",
             item.card
         );
-        // the card hash is the removal digest, never the plain card hash
-        assert_eq!(item.card_hash, digest(&item).to_string());
-        assert_eq!(card_hash(&item), digest(&item));
+        // the card hash is the removal digest, never the plain card hash, bound to its assessment
+        assert_eq!(inner_card_hash(&item), digest(&item));
+        assert_eq!(item.card_hash, presented(&item, digest(&item)).to_string());
+        assert_eq!(card_hash(&item), presented(&item, digest(&item)));
         let plain = Hash::of(render(&item, CARD_MAX_TOKENS).as_bytes());
         assert_ne!(card_hash(&item), plain);
         // the digest binds the request, the version, the report and each count
@@ -636,13 +650,12 @@ fn rdx8_ordinary_cards_keep_their_bytes() {
     let prop = propose(&mut p, "work", "Doc");
     let item = item_of(&p.r, &prop.r#ref);
     assert_eq!(item.removal, None);
-    // no removal key on the wire, and the plain card hash
+    // no removal key on the wire, and the plain card hash, bound to its assessment
     let v = serde_json::to_value(&item).unwrap();
     assert!(v.as_object().unwrap().get("removal").is_none(), "{v}");
-    assert_eq!(
-        card_hash(&item),
-        Hash::of(render(&item, CARD_MAX_TOKENS).as_bytes())
-    );
+    let plain = Hash::of(render(&item, CARD_MAX_TOKENS).as_bytes());
+    assert_eq!(inner_card_hash(&item), plain);
+    assert_eq!(card_hash(&item), presented(&item, plain));
     assert_eq!(item.card_hash, card_hash(&item).to_string());
     assert!(!item.card.contains("Content removal"));
     let approve = item.options.iter().find(|o| o.id == "approve").unwrap();
@@ -661,7 +674,7 @@ fn rdx8_ordinary_cards_keep_their_bytes() {
     stripped.removal = None;
     assert!(!render(&stripped, CARD_MAX_TOKENS).contains("Content removal"));
     assert_eq!(
-        card_hash(&stripped),
+        inner_card_hash(&stripped),
         Hash::of(render(&stripped, CARD_MAX_TOKENS).as_bytes())
     );
     let v = serde_json::to_value(&removal).unwrap();
@@ -754,7 +767,7 @@ fn rdx8_each_request_has_its_own_sorted_facts() {
     // deterministic: the same state gives the same card and digest, and so does a reopen
     let again = item_of(&p.r, &prop.r#ref);
     assert_eq!(again, item);
-    assert_eq!(item.card_hash, digest(&item).to_string());
+    assert_eq!(item.card_hash, presented(&item, digest(&item)).to_string());
     let P { dir, r, .. } = p;
     r.close().unwrap();
     let r = Rdy::open(dir.path()).unwrap();
@@ -822,6 +835,7 @@ fn fixed_item() -> Item {
         exceptions: None,
         base_status: None,
         answered: None,
+        assessment_binding: None,
     }
 }
 

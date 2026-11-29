@@ -671,6 +671,7 @@ pi-00000000000000bb confirm c-CCCCC: open (c-AAAAA)"
             exceptions: None,
             base_status: None,
             answered: None,
+            assessment_binding: None,
         };
         item.card = render_checked(&item, CARD_MAX_TOKENS).unwrap();
         item.card_hash = card_hash(&item).to_string();

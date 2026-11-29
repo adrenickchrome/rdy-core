@@ -218,14 +218,18 @@ fn rg10_the_stored_card_hash_is_the_queue_cards_hash() {
     cite(&mut r, &w, "a", &w.x, "Z follows");
     answer_open_items(&mut r, &writer(), "a");
     let info = propose(&mut r, "a", Some(TEST_SUMMARY));
-    let (_, record) = stored_assessment(&r, &info.id).expect("an assessment");
+    let (a, record) = stored_assessment(&r, &info.id).expect("an assessment");
     let q = pending(&r);
     let item = q
         .items
         .iter()
         .find(|i| i.r#ref == info.r#ref)
         .unwrap_or_else(|| panic!("no approve item: {q:#?}"));
-    assert_eq!(item.card_hash, record.card.hash.to_string(), "{item:#?}");
+    // D-SDSV2: the presented hash wraps the stored card hash and the selected assessment
+    let mut bound = b"rdy-approve-assessment-1\0".to_vec();
+    bound.extend_from_slice(&record.card.hash.0);
+    bound.extend_from_slice(&a.0);
+    assert_eq!(item.card_hash, Hash::of(&bound).to_string(), "{item:#?}");
     let facts: Vec<String> = item
         .facts
         .iter()

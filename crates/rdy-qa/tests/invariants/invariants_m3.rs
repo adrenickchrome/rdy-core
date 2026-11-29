@@ -269,8 +269,13 @@ fn mg1_landing_binds_the_assessed_version_and_shown_card() {
         (ev.kind, ev.card_hash),
         (EvidenceKind::Card, shown.card_hash)
     );
+    // D-SDSV2: no verdict, so the shown hash wraps the assessment's card hash and the
+    // assessment the landing binds
+    let mut bound = b"rdy-approve-assessment-1\0".to_vec();
+    bound.extend_from_slice(&a.card.hash.0);
+    bound.extend_from_slice(&l.bound_assessment.expect("a bound assessment").0);
     assert_eq!(
-        Some(a.card.hash),
+        Some(Hash::of(&bound)),
         shown.card_hash,
         "no verdict: the card is the assessment's"
     );

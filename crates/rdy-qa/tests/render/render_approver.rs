@@ -90,6 +90,7 @@ fn item(kind: ItemKind, r#ref: &str, title: &str) -> Item {
         exceptions: None,
         base_status: None,
         answered: None,
+        assessment_binding: None,
     };
     seal(&mut i);
     i

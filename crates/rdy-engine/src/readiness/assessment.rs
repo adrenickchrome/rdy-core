@@ -9,7 +9,8 @@
 
 use crate::coverage::{Confidence, CoverageIssue, Dimension, Level, Rollup};
 use crate::error::E_VALIDATION;
-use crate::pending::{Item, card_hash};
+use crate::pending::Item;
+use crate::pending::card::inner_card_hash;
 use crate::plan::lifecycle::PlanSummary;
 use crate::tensions::{TensionInfo, TensionSeverity, TensionStatus};
 use crate::{CoverageGate, ProposalRef};
@@ -461,7 +462,7 @@ pub fn build(i: Inputs<'_>) -> Result<Assessment, Issue> {
         pages.entry(p.doc.clone()).or_insert(p);
     }
     let card = AssessmentCard {
-        hash: card_hash(i.card),
+        hash: inner_card_hash(i.card),
         facts: i
             .card
             .facts
@@ -652,7 +653,7 @@ mod tests {
             facts: vec![
                 fact("Changes", "3 changes in 2 docs"),
                 fact("Tensions", "0 blocking, 1 advisory"),
-                fact("Base", "canon at 0123456789ab, current"),
+                fact("Base", "canon at 0123456789ab"),
             ],
             members: vec![],
             options: vec![],
@@ -670,6 +671,7 @@ mod tests {
             exceptions: None,
             base_status: None,
             answered: None,
+            assessment_binding: None,
         }
     }
 
@@ -1083,7 +1085,7 @@ mod tests {
             vec![
                 "Changes: 3 changes in 2 docs",
                 "Tensions: 0 blocking, 1 advisory",
-                "Base: canon at 0123456789ab, current",
+                "Base: canon at 0123456789ab",
             ]
         );
         assert_eq!(a.card.hash, card_hash(&f.card));

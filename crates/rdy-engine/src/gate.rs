@@ -3591,8 +3591,11 @@ impl Rdy {
     /// neighbours, so a new or removed neighbour changes its input. The record keeps one reach,
     /// so in such a pack the check covers the filter rules' reach too; a move it adds there is
     /// one more retry, the safe direction. A pack with no module rule keeps the earlier check.
-    /// A landing since the base that carries a removal request naming a block of the `reach`
-    /// counts as one that wrote it.
+    /// In every pack, a written decision whose `supersedes`, `revokes` or `refines` relation to
+    /// a block of the `reach` is new, gone or changed ([`reverses_reach`]) changes that block's
+    /// standing without writing it: the landing counts as one that wrote the block.
+    /// A landing since the base that carries a removal request erasing content the assessment
+    /// holds ([`HeldReach`]) counts as one that wrote the blocks that hold it.
     /// Then a pack, then a gate config other than the assessment's, refuses with
     /// `E_PROPOSAL_MOVED` and a fresh card ([`Rdy::moved_fresh`], RULING F1). M3c O16 adds, for every lander: (1) a live policy other than the assessment's;
     /// (2) under `coverage.gate: no_lower`, a landing since the base that wrote a block of one of
@@ -3629,6 +3632,8 @@ impl Rdy {
                 .iter()
                 .any(|r| matches!(r.test, rdy_schema::RuleTestSpec::Module(_)));
         let since = Self::landings_since(st, a.base)?;
+        // what the assessment holds of its reach, read once, when a removal first needs it
+        let mut held: Option<HeldReach> = None;
         for (l, rec) in since.iter().rev() {
             let mut hit = BTreeSet::new();
             for c in &rec.changes {
@@ -3638,17 +3643,25 @@ impl Rdy {
                     {
                         hit.insert(op.block_id().to_string());
                     }
+                    // a reversal or refinement of a reached decision, written outside the reach
+                    hit.extend(
+                        reverses_reach(st, op, &reach)?
+                            .iter()
+                            .map(ToString::to_string),
+                    );
                 }
             }
             // a removal the landing approved erases content of its targets with no op on them:
-            // a target block of the reach moves the version too, so the person sees it again
-            for request in crate::redaction::requests_carried(st, &rec.changes)? {
-                for t in &st.reader().redaction_request(&request)?.targets {
-                    if let rdy_model::redaction::RedactTarget::AllVersions(id)
-                    | rdy_model::redaction::RedactTarget::Version { id, .. } = t
-                        && reach.contains(id)
-                    {
-                        hit.insert(id.to_string());
+            // one that erases content the assessment holds moves the version too, so the
+            // person sees it again
+            let requests = crate::redaction::requests_carried(st, &rec.changes)?;
+            if !requests.is_empty() {
+                if held.is_none() {
+                    held = Some(HeldReach::read(st, p, &wire)?);
+                }
+                if let Some(held) = &held {
+                    for request in requests {
+                        held.removed(&st.reader().redaction_request(&request)?, &mut hit);
                     }
                 }
             }
@@ -3717,10 +3730,14 @@ impl Rdy {
             .extend(crate::pending::queue::imported_fact(st, p, &prospective)?);
         crate::pending::queue::show_verdicts(st, pref, p, &mut card)?;
         card.card = crate::pending::render_checked(&card, crate::pending::CARD_DEFAULT_TOKENS)?;
-        card.card_hash = crate::pending::card_hash(&card).to_string();
-        self.store
+        // D-SDSV2: the record first, then the card bound to it: its hash is the wrapper of the
+        // card's digest and the record's object hash, which the record never holds
+        let stored = self
+            .store
             .put_assessment_wire(&a)
             .map_err(crate::answer::internal)?;
+        card.assessment_binding = Some(stored);
+        card.card_hash = crate::pending::card_hash(&card).to_string();
         self.publish(Delta::Seq)?;
         Ok(RdyError::new(
             E_PROPOSAL_MOVED,
@@ -4946,6 +4963,171 @@ fn moves_reach_edges(
     Ok(new
         .symmetric_difference(&old)
         .any(|end| reach.contains(end)))
+}
+
+/// The blocks of `reach` whose standing `op` changes without writing them: each target of a
+/// `supersedes`, `revokes` or `refines` relation of a decision `op` writes that is new, gone or
+/// changed against the version it replaces. A relation is its link, target and part, and the
+/// writing decision's `status`, so a reversal that is accepted later counts again. It reads the
+/// replaced version only of a decision's update and of a delete, and runs no check.
+fn reverses_reach(
+    st: &ReadState,
+    op: &Op,
+    reach: &BTreeSet<&BlockId>,
+) -> Result<BTreeSet<BlockId>, RdyError> {
+    type Relation = (&'static str, BlockId, Option<String>, Option<String>);
+    let relations = |b: &Block| -> BTreeSet<Relation> {
+        if b.block_type != decision::DECISION {
+            return BTreeSet::new();
+        }
+        let status = b.field_str("status").map(str::to_string);
+        [decision::SUPERSEDES, decision::REVOKES, decision::REFINES]
+            .into_iter()
+            .flat_map(|name| {
+                b.links
+                    .get(name)
+                    .into_iter()
+                    .flatten()
+                    .map(move |l| (name, l))
+            })
+            .filter(|(_, l)| reach.contains(&l.target))
+            .map(|(name, l)| (name, l.target.clone(), l.part.clone(), status.clone()))
+            .collect()
+    };
+    let (new, old) = match op {
+        Op::Create { block } => (relations(block), BTreeSet::new()),
+        Op::Update { base, block } if block.block_type == decision::DECISION => {
+            (relations(block), relations(&st.reader().get_block(base)?))
+        }
+        Op::Update { .. } => return Ok(BTreeSet::new()),
+        Op::Delete { base, .. } => (BTreeSet::new(), relations(&st.reader().get_block(base)?)),
+    };
+    Ok(new
+        .symmetric_difference(&old)
+        .map(|(_, target, ..)| target.clone())
+        .collect())
+}
+
+/// The blob hashes block `b` references: a figure's light and dark images each name one
+/// (D-3DAX4 rule 5), as the redaction report reads them.
+fn blob_refs(b: &Block) -> impl Iterator<Item = Hash> + '_ {
+    rdy_schema::ASSET_BLOB_FIELDS.iter().filter_map(|field| {
+        b.fields
+            .get(*field)
+            .and_then(FieldValue::as_str)
+            .and_then(|s| s.parse::<Hash>().ok())
+    })
+}
+
+/// What a stored assessment holds of its reach, which a removal matches (D-6B1W1, D-ME2HD):
+/// the local ids of the reach; the assessed versions of each, its version on the assessment's
+/// base and every version the proposal's changes write or replace; the blobs those versions and
+/// the held cited versions reference, each with the blocks that reference it; and the held
+/// version of each cited block of the foreign reach, with its qualified name.
+struct HeldReach {
+    ids: BTreeSet<BlockId>,
+    versions: BTreeMap<BlockId, BTreeSet<Hash>>,
+    blobs: BTreeMap<Hash, BTreeSet<String>>,
+    foreign: BTreeMap<(rdy_model::RepoId, BlockId, Hash), String>,
+}
+
+impl HeldReach {
+    /// What assessment `w` of the proposal record `p` holds. It reads the base's block map, the
+    /// proposal's changes, the assessed versions and the held cited versions, and no other
+    /// history.
+    fn read(
+        st: &ReadState,
+        p: &Proposal,
+        w: &rdy_model::assessment::AssessmentV2,
+    ) -> Result<HeldReach, RdyError> {
+        let reader = st.reader();
+        let ids: BTreeSet<BlockId> = w.reach.iter().cloned().collect();
+        let mut versions: BTreeMap<BlockId, BTreeSet<Hash>> = BTreeMap::new();
+        if let Some(base) = w.base {
+            let snap = reader.snapshot_at(&base)?;
+            for id in &ids {
+                if let Some(v) = snap.blocks.get(id) {
+                    versions.entry(id.clone()).or_default().insert(*v);
+                }
+            }
+        }
+        for c in &p.changes {
+            for op in &reader.change(c)?.ops {
+                if !ids.contains(op.block_id()) {
+                    continue;
+                }
+                let held = versions.entry(op.block_id().clone()).or_default();
+                if let Op::Create { block } | Op::Update { block, .. } = op {
+                    held.insert(block.version_hash());
+                }
+                held.extend(op.base());
+            }
+        }
+        let mut blobs: BTreeMap<Hash, BTreeSet<String>> = BTreeMap::new();
+        for (id, held) in &versions {
+            for v in held {
+                for h in blob_refs(&reader.get_block(v)?) {
+                    blobs.entry(h).or_default().insert(id.to_string());
+                }
+            }
+        }
+        let mut foreign = BTreeMap::new();
+        if !w.foreign.reach.is_empty() {
+            let canon = st.materialized(&Scope::Canon)?;
+            let links = crate::foreign_refs::RepoLinks::of_view(&canon);
+            for r in &w.foreign.reach {
+                let shown = format!("{}:{}", links.shown(&r.target.repo), r.target.id);
+                if let Some(b) = st.foreign_held(&r.target, &r.version)? {
+                    for h in blob_refs(&b) {
+                        blobs.entry(h).or_default().insert(shown.clone());
+                    }
+                }
+                foreign.insert((r.target.repo, r.target.id.clone(), r.version), shown);
+            }
+        }
+        Ok(HeldReach {
+            ids,
+            versions,
+            blobs,
+            foreign,
+        })
+    }
+
+    /// Adds to `hit` each block whose held content removal request `req` erases: a reached id
+    /// of an all-versions target, a reached block of its assessed version, the blocks that
+    /// reference a removed blob or a blob that shares a removed chunk (the request's resolved
+    /// shared blobs), and a cited block of its held version.
+    fn removed(&self, req: &rdy_model::Redaction, hit: &mut BTreeSet<String>) {
+        use rdy_model::redaction::RedactTarget;
+        let blob = |h: &Hash, hit: &mut BTreeSet<String>| {
+            if let Some(by) = self.blobs.get(h) {
+                hit.extend(by.iter().cloned());
+            }
+        };
+        for t in &req.targets {
+            match t {
+                RedactTarget::AllVersions(id) => {
+                    if self.ids.contains(id) {
+                        hit.insert(id.to_string());
+                    }
+                }
+                RedactTarget::Version { id, version } => {
+                    if self.versions.get(id).is_some_and(|v| v.contains(version)) {
+                        hit.insert(id.to_string());
+                    }
+                }
+                RedactTarget::Blob(h) => blob(h, hit),
+                RedactTarget::ForeignVersion { repo, id, version } => {
+                    if let Some(shown) = self.foreign.get(&(*repo, id.clone(), *version)) {
+                        hit.insert(shown.clone());
+                    }
+                }
+            }
+        }
+        for h in &req.manifest.shared_blobs {
+            blob(h, hit);
+        }
+    }
 }
 
 /// A point of a landing (`Rdy::commit_landing`) where a test hook runs

@@ -1113,6 +1113,7 @@ mod tests {
                 exceptions: None,
                 base_status: None,
                 answered: None,
+                assessment_binding: None,
             },
             option: card_option(option),
             card_hash: None,
