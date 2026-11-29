@@ -331,6 +331,34 @@ pub fn supply_kungfu(tool: &str, args: &mut Value) {
     }
 }
 
+/// D-6XAC2: `rdy mcp --describe <name>` of the binary under test, parsed: one tool's full help.
+/// The binary's help is fixed, so each name is read once per process. A refusal fails the test.
+pub fn tool_help(name: &str) -> Value {
+    static HELP: std::sync::OnceLock<Mutex<std::collections::BTreeMap<String, Value>>> =
+        std::sync::OnceLock::new();
+    let cache = HELP.get_or_init(Default::default);
+    let key = format!("{}\n{name}", crate::fixtures::rdy_bin().display());
+    if let Some(v) = cache.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
+        return v.clone();
+    }
+    let mut cmd = crate::fixtures::rdy_command();
+    cmd.args(["mcp", "--describe", name]);
+    let out = crate::fixtures::output_within(&mut cmd, DEADLINE)
+        .unwrap_or_else(|e| panic!("rdy mcp --describe {name}: {e}"));
+    assert!(
+        out.status.success(),
+        "rdy mcp --describe {name}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("rdy mcp --describe {name} printed no JSON: {e}"));
+    cache
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(key, v.clone());
+    v
+}
+
 impl Drop for McpClient {
     fn drop(&mut self) {
         if let (Some(group), false) = (&self.group, self.stopped) {
@@ -1637,6 +1665,35 @@ impl McpClient {
             .as_array()
             .cloned()
             .unwrap_or_default()
+    }
+
+    /// The complete `tools/list` result object, outside the JSON-RPC envelope.
+    pub fn tools_result(&mut self) -> Value {
+        let id = self.next_id();
+        self.send(&json!({"jsonrpc": "2.0", "id": id, "method": "tools/list", "params": {}}));
+        self.recv(id, DEADLINE)["result"].clone()
+    }
+
+    /// D-6XAC2: one tool's full help: its whole description and input schema from the untrimmed
+    /// registry, as `{tool, description, inputSchema}`. The listing ([`McpClient::tools`]) shows
+    /// a short caption and a compact schema instead. It is read with `rdy mcp --describe`, the
+    /// same JSON `rdy_schema {tool}` returns (r6202 pins the two equal), so it needs no session
+    /// and claims nothing on this connection.
+    pub fn tool_help(&mut self, name: &str) -> Value {
+        tool_help(name)
+    }
+
+    /// Every listed tool with its full help, in the listing's order and shape:
+    /// `{name, description, inputSchema}`.
+    pub fn full_tools(&mut self) -> Vec<Value> {
+        self.tools()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .map(|name| {
+                let h = tool_help(name);
+                json!({"name": h["tool"], "description": h["description"], "inputSchema": h["inputSchema"]})
+            })
+            .collect()
     }
 
     /// The server still answers a normal read within the deadline.

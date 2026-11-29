@@ -371,8 +371,9 @@ fn plb1_schema_explains_the_decision_parent() {
     let mut c = McpClient::start(dir.path());
     session(&mut c, "agent:s");
     let sch = c.call("rdy_schema", json!({})).ok();
-    let tools = c.tools();
-    // the four tools' parameter schemas, as digests of their JSON
+    // the four tools' full, untrimmed parameter schemas (full help, D-6XAC2: the listing is a
+    // compact copy), as digests of their JSON
+    let tools = c.full_tools();
     let digests: Vec<(String, String)> = ["rdy_write", "rdy_decide", "rdy_supersede", "rdy_revoke"]
         .iter()
         .map(|name| {

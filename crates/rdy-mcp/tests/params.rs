@@ -2056,6 +2056,17 @@ fn kfu3_schemas_and_parameter_lists_do_not_disclose_it() {
             "{name}"
         );
     }
+    // nor does full help (D-6XAC2): every tool's whole description and input schema
+    for t in rdy_mcp::tool_listing::full_tools() {
+        let help = rdy_mcp::tool_listing::help(&t.name).unwrap();
+        assert!(!help.to_string().contains("kungfu"), "{} full help", t.name);
+        assert!(
+            help["inputSchema"]["properties"].get("kungfu").is_none()
+                && help["inputSchema"]["additionalProperties"] != json!(true),
+            "{}",
+            t.name
+        );
+    }
     // the unknown-key fixes list the declared parameters only
     let (_, _, fix) = refusal::<SiteParams>("rdy_site", json!({"zzz": 1}));
     assert!(!fix.contains("kungfu"), "{fix}");

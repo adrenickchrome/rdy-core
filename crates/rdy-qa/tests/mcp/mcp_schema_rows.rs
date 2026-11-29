@@ -183,7 +183,8 @@ fn msw14_the_write_tool_says_a_bare_key_is_stored_with_the_key_mark() {
     let dir = tempfile::tempdir().unwrap();
     drop(rdy_engine::Rdy::init(dir.path(), "rdy-standard").unwrap());
     let mut c = McpClient::start(dir.path());
-    let tools = c.tools();
+    // the description is full help's (D-6XAC2: the listing shows a caption)
+    let tools = c.full_tools();
     let d = tools.iter().find(|t| t["name"] == "rdy_write").unwrap()["description"]
         .as_str()
         .unwrap()

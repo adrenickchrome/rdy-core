@@ -33,7 +33,6 @@ fn ui6_import_tool_has_the_exact_closed_schema() {
         .iter()
         .find(|t| t["name"] == "rdy_import")
         .expect("rdy_import is listed");
-    assert_eq!(tool["description"], DESCRIPTION);
     let schema = &tool["inputSchema"];
     let props = schema["properties"].as_object().unwrap();
     let mut keys: Vec<&str> = props.keys().map(String::as_str).collect();
@@ -43,11 +42,15 @@ fn ui6_import_tool_has_the_exact_closed_schema() {
         ["dir", "dry_run", "expected_source", "md", "view"],
         "no hidden relay key"
     );
-    assert_eq!(props["dir"]["description"], DIR_HELP);
-    assert_eq!(props["view"]["description"], VIEW_HELP);
-    assert_eq!(props["md"]["description"], MD_HELP);
-    assert_eq!(props["dry_run"]["description"], DRY_RUN_HELP);
-    assert_eq!(props["expected_source"]["description"], EXPECTED_HELP);
+    // the description and the notes are full help's (D-6XAC2: the listing shows a caption)
+    let help = c.tool_help("rdy_import");
+    assert_eq!(help["description"], DESCRIPTION);
+    let help_props = &help["inputSchema"]["properties"];
+    assert_eq!(help_props["dir"]["description"], DIR_HELP);
+    assert_eq!(help_props["view"]["description"], VIEW_HELP);
+    assert_eq!(help_props["md"]["description"], MD_HELP);
+    assert_eq!(help_props["dry_run"]["description"], DRY_RUN_HELP);
+    assert_eq!(help_props["expected_source"]["description"], EXPECTED_HELP);
     let mut required: Vec<&str> = schema["required"]
         .as_array()
         .unwrap()

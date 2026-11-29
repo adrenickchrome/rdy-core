@@ -94,7 +94,8 @@ fn sinst1_instructions_name_reading_before_editing_and_partial_supersession() {
     let (dir, r) = project();
     drop(r);
     let mut c = McpClient::start(dir.path());
-    let tools = c.tools();
+    // the description is full help's (D-6XAC2: the listing shows a caption)
+    let tools = c.full_tools();
     let d = tools.iter().find(|t| t["name"] == "rdy_supersede").unwrap()["description"]
         .as_str()
         .unwrap()

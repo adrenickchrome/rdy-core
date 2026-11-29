@@ -436,8 +436,9 @@ fn cp14_schema_names_every_new_input_and_refuses_typos() {
         ]
     );
 
-    // every write op is published, in the schema and in the tool's ops text
-    let ops_text = tool("rdy_write")["inputSchema"]["properties"]["ops"]["description"]
+    // every write op is published, in the schema and in the tool's ops text (in full help,
+    // D-6XAC2: the listing omits long notes)
+    let ops_text = c.tool_help("rdy_write")["inputSchema"]["properties"]["ops"]["description"]
         .as_str()
         .unwrap()
         .to_string();
@@ -600,7 +601,8 @@ fn cp14_queue_cards_need_the_persons_choice_in_every_published_text() {
     let (dir, r) = project();
     drop(r);
     let mut c = McpClient::start(dir.path());
-    let tools = c.tools();
+    // the descriptions are full help's (D-6XAC2: the listing shows a caption)
+    let tools = c.full_tools();
     let desc = |n: &str| {
         tools
             .iter()
@@ -866,10 +868,10 @@ fn cp14_guidance_matches_the_engine_in_a_live_project() {
     let hint = "For a suspect accepted decision that still holds, re-affirm it with a reaffirm op instead.";
     assert!(e.fix.ends_with(hint) && row.2.ends_with(hint), "{e}");
 
-    // the published descriptions
+    // the published descriptions, in full help (D-6XAC2: the listing shows a caption)
     drop((st, engine));
     let mut c = McpClient::start(dir.path());
-    let tools = c.tools();
+    let tools = c.full_tools();
     let d = |n: &str| {
         tools.iter().find(|t| t["name"] == n).unwrap()["description"]
             .as_str()

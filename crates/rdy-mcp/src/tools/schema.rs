@@ -13,9 +13,18 @@ use serde_json::{Value, json};
 pub struct SchemaParams {
     /// Describe one block type; omit to list all types.
     pub block_type: Option<String>,
+    /// One tool's full help: its whole description and input schema, as `rdy mcp --describe`
+    /// prints them. Not with block_type.
+    pub tool: Option<String>,
 }
 
 pub fn rdy_schema(st: &mut McpState, p: SchemaParams) -> Result<Value, RdyError> {
+    // D-6XAC2: full help reads the untrimmed registry, the same JSON as `rdy mcp --describe`
+    match (&p.tool, &p.block_type) {
+        (Some(_), Some(_)) => return Err(crate::tool_listing::tool_and_block_type()),
+        (Some(tool), None) => return crate::tool_listing::help(tool),
+        _ => {}
+    }
     let st_ = st.engine.read();
     let pack = st_.pack();
     let traits = |ts: &std::collections::BTreeSet<Trait>| {

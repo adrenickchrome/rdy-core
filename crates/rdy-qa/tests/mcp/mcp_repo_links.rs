@@ -259,7 +259,9 @@ fn rpl30_links_schema_and_lists_agree() {
         .collect();
     keys.sort();
     assert_eq!(keys, ["alias", "op"]);
-    let desc = links["description"].as_str().unwrap();
+    // the descriptions and long notes are full help's (D-6XAC2: the listing shows a caption)
+    let links_help = c.tool_help("rdy_links");
+    let desc = links_help["description"].as_str().unwrap();
     for word in ["list", "show", "refs"] {
         assert!(desc.contains(word), "{desc}");
     }
@@ -296,7 +298,8 @@ fn rpl30_links_schema_and_lists_agree() {
     // neither branch is required alone: the call names one of them
     assert_eq!(supersede["inputSchema"]["required"], json!(["old"]));
     // the redaction targets name the cited form
-    let redact = by("rdy_redact")["inputSchema"]["properties"]["targets"]["description"]
+    assert!(by("rdy_redact")["inputSchema"]["properties"]["targets"].is_object());
+    let redact = c.tool_help("rdy_redact")["inputSchema"]["properties"]["targets"]["description"]
         .as_str()
         .unwrap()
         .to_string();

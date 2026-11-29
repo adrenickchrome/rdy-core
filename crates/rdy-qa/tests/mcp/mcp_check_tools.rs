@@ -399,7 +399,8 @@ fn ck8_mcp_run_request_list_and_submit() {
 fn ck8_tool_and_error_texts_are_exact() {
     let w = world();
     let mut rd = client(&w.s, "agent:rd", "rd", "reader");
-    let tools = rd.tools();
+    // the descriptions are full help's (D-6XAC2: the listing shows a caption)
+    let tools = rd.full_tools();
     let description = |name: &str| {
         tools
             .iter()

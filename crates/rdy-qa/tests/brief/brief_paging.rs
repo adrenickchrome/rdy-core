@@ -287,7 +287,8 @@ fn bpag1_rdy_brief_pages_over_mcp_and_page_stands_alone() {
     assert_eq!(p["base"]["token"], b["base"]["token"]);
     let e = c.call("rdy_brief", json!({"page": cursor, "ids": [h.to_string()]}));
     assert_eq!(e.code(), Some("E_BAD_INPUT"));
-    let tools = c.tools();
+    // the description is full help's (D-6XAC2: the listing shows a caption)
+    let tools = c.full_tools();
     let d = tools.iter().find(|t| t["name"] == "rdy_brief").unwrap()["description"]
         .as_str()
         .unwrap()

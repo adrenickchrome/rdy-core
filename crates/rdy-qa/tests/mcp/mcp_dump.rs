@@ -159,7 +159,8 @@ fn one_line(text: &str) -> String {
 fn dl7_rdy_load_describes_the_in_place_move_in_order() {
     let s = Served::new();
     let mut c = McpClient::start_proxy(&s);
-    let tools = c.tools();
+    // the description is full help's (D-6XAC2: the listing shows a caption)
+    let tools = c.full_tools();
     let load = tools
         .iter()
         .find(|t| t["name"] == "rdy_load")

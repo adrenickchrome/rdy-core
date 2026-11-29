@@ -119,7 +119,8 @@ fn ndh2_mcp_decide_supersede_and_revoke_without_home_record_at_the_root() {
             "With no home configured, a decision with no parent sits at the project root."
         )
     );
-    let tools = c.tools();
+    // the descriptions are full help's (D-6XAC2: the listing shows a caption)
+    let tools = c.full_tools();
     for name in ["rdy_decide", "rdy_revoke"] {
         let t = tools.iter().find(|t| t["name"] == name).unwrap();
         assert!(

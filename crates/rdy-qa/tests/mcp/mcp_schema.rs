@@ -76,7 +76,9 @@ fn doc1_the_rdy_write_tool_lists_every_op_and_the_link_shape() {
     drop(r);
     let mut c = McpClient::start(dir.path());
     let tools = c.tools();
-    let w = tools.iter().find(|t| t["name"] == "rdy_write").unwrap();
+    assert!(tools.iter().any(|t| t["name"] == "rdy_write"));
+    // the ops note and the description are full help's (D-6XAC2: the listing shows a caption)
+    let w = c.tool_help("rdy_write");
     let ops = w["inputSchema"]["properties"]["ops"]["description"]
         .as_str()
         .unwrap();

@@ -86,13 +86,16 @@ fn pub9_check_inputs_are_strict_and_policy_is_not_authorization() {
     seed(d.path());
     let mut c = McpClient::start(d.path());
 
-    // the tool and its description, exactly
+    // the tool and its description, exactly (in full help, D-6XAC2: the listing shows a caption)
     let tools = c.tools();
     let t = tools
         .iter()
         .find(|t| t["name"] == "rdy_publication_check")
         .expect("the tool is listed");
-    assert_eq!(t["description"], DESCRIPTION);
+    assert_eq!(
+        c.tool_help("rdy_publication_check")["description"],
+        DESCRIPTION
+    );
     let props: Vec<&str> = {
         let mut p: Vec<&str> = t["inputSchema"]["properties"]
             .as_object()
@@ -378,12 +381,14 @@ fn drv6_tool_description_names_the_readable_review() {
         .iter()
         .find(|t| t["name"] == "rdy_publication_check")
         .expect("the tool is listed");
-    assert_eq!(t["description"], DESCRIPTION);
+    // the description is full help's (D-6XAC2: the listing shows a caption)
+    let help = c.tool_help("rdy_publication_check");
+    assert_eq!(help["description"], DESCRIPTION);
     assert!(
-        t["description"]
+        help["description"]
             .as_str()
             .is_some_and(|s| s.ends_with(REVIEW_WORDS)),
-        "{t}"
+        "{help}"
     );
     let mut props: Vec<&str> = t["inputSchema"]["properties"]
         .as_object()

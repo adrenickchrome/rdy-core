@@ -654,12 +654,17 @@ async fn ui10_elicit_schema_keeps_every_relay_key() {
     .unwrap_err();
     assert_eq!((e.code, e.message.as_str(), e.fix.as_str()), MIXED);
 
-    // tools/list shows the new key's help and the description's new sentences
+    // full help shows the new key's help and the description's new sentences (D-6XAC2: the
+    // listing shows a caption); the listing keeps the key and requires none
     let (listed, r) = rdy_qa::fixtures::project();
     drop(r);
     let mut l = McpClient::start(listed.path());
     let tools = l.tools();
-    let tool = tools.iter().find(|t| t["name"] == "rdy_answer").unwrap();
+    let listed_answer = tools.iter().find(|t| t["name"] == "rdy_answer").unwrap();
+    assert!(listed_answer["inputSchema"]["properties"]["elicit"].is_object());
+    assert_eq!(listed_answer["inputSchema"].get("required"), None);
+    let full = l.full_tools();
+    let tool = full.iter().find(|t| t["name"] == "rdy_answer").unwrap();
     let d = tool["description"].as_str().unwrap();
     assert!(
         d.ends_with("With elicit: true, pass ref and card_hash, and brief for a question under stable content. The client shows rdy's card and returns the person's choice straight to rdy. If elicitation is unavailable, show the card in chat and relay the answer with option and evidence."),

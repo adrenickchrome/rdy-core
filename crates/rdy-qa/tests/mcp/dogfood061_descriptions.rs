@@ -21,7 +21,8 @@ fn r6111_decide_schema_explains_reversibility_and_application() {
     let (d, r) = project();
     drop(r);
     let mut c = McpClient::start(d.path());
-    let tools = c.tools();
+    // the parameter notes are full help's (D-6XAC2: the listing omits long notes)
+    let tools = c.full_tools();
     let decide = tool(&tools, "rdy_decide");
     let props = &decide["inputSchema"]["properties"];
     assert_eq!(
@@ -90,7 +91,8 @@ fn r6111_pending_and_answer_descriptions_match_the_reply() {
 
     drop(st);
     let mut c = McpClient::start(d.path());
-    let tools = c.tools();
+    // the descriptions are full help's (D-6XAC2: the listing shows a caption)
+    let tools = c.full_tools();
     let pending = tool(&tools, "rdy_pending")["description"]
         .as_str()
         .unwrap()

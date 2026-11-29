@@ -274,7 +274,8 @@ fn rfr3_mcp_single_matches_cli_on_both_transports() {
                 .contains("did you mean \"assets\""),
         "{v}"
     );
-    // the tool's schema lists the layout and the folder
+    // the tool's schema lists the layout and the folder; the layout's note is full help's
+    // (D-6XAC2: the listing omits long notes)
     let tools = c.tools();
     let export = tools
         .iter()
@@ -282,5 +283,8 @@ fn rfr3_mcp_single_matches_cli_on_both_transports() {
         .expect("rdy_export is listed");
     let props = &export["inputSchema"]["properties"];
     assert!(props["assets"].is_object(), "{props}");
+    assert!(props["layout"].is_object(), "{props}");
+    let help = c.tool_help("rdy_export");
+    let props = &help["inputSchema"]["properties"];
     assert!(props["layout"].to_string().contains("single"), "{props}");
 }

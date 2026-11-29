@@ -80,12 +80,11 @@ fn scc7_baseline_ruleset_is_publish_warn_and_clone_stays_project_ops() {
     props.sort();
     assert_eq!(props, ["out", "profile", "scope"]);
     assert_eq!(schema["required"], json!(["profile", "scope"]));
-    let desc = t["description"].as_str().unwrap();
+    // the description and the long note are full help's (D-6XAC2: the listing shows a caption)
+    let help = c.tool_help("rdy_publication_baseline");
+    let desc = help["description"].as_str().unwrap();
     assert!(desc.contains("complete path"), "{desc}");
-    let check = tools
-        .iter()
-        .find(|t| t["name"] == "rdy_publication_check")
-        .unwrap();
+    let check = c.tool_help("rdy_publication_check");
     let against = &check["inputSchema"]["properties"]["against_baseline"];
     assert!(
         against["description"]

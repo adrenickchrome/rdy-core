@@ -49,7 +49,7 @@ use rmcp::{
     handler::server::router::tool::ToolRouter,
     model::{
         CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-        ListResourceTemplatesResult, ListResourcesResult, PaginatedRequestParams,
+        ListResourceTemplatesResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
         ReadResourceRequestParams, ReadResourceResponse, ServerCapabilities, ServerConfig,
         SubscribeRequestMethod, SubscribeRequestParams, SubscriptionFilter,
         UnsubscribeRequestMethod, UnsubscribeRequestParams,
@@ -183,9 +183,7 @@ impl RdyServer {
             hub_sid,
             engine,
             state: Arc::new(Mutex::new(st)),
-            tool_router: Self::family_routers()
-                .into_iter()
-                .fold(ToolRouter::new(), |a, b| a + b),
+            tool_router: Self::router(),
             slot: None,
             listen_gate: None,
         }
@@ -267,6 +265,19 @@ impl RdyServer {
     /// The session's signer.
     pub fn agent(&self) -> Arc<dyn SigningAgent> {
         Arc::clone(&self.state.lock().unwrap_or_else(|p| p.into_inner()).agent)
+    }
+
+    /// The sum of every family router, the server's one tool registry.
+    fn router() -> ToolRouter<Self> {
+        Self::family_routers()
+            .into_iter()
+            .fold(ToolRouter::new(), |a, b| a + b)
+    }
+
+    /// Every registered tool's full metadata, in name order: what full help reads
+    /// ([`crate::tool_listing::full_tools`]) and the listing projects (D-6XAC2).
+    pub(crate) fn registered_tools() -> Vec<rmcp::model::Tool> {
+        Self::router().list_all()
     }
 
     /// The tool router of each family (`server/<family>.rs`), once. `new` registers their sum;
@@ -595,6 +606,16 @@ impl ServerHandler for RdyServer {
         }
     }
 
+    /// D-6XAC2: the compact listing, the same bytes on every call; full help is
+    /// `rdy_schema {tool}`. A call still reaches the full router and its parser.
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        context: RequestContext<rmcp::RoleServer>,
+    ) -> Result<ListToolsResult, rmcp::ErrorData> {
+        Ok(listing_result(context.protocol_version()))
+    }
+
     async fn list_resources(
         &self,
         _request: Option<PaginatedRequestParams>,
@@ -690,6 +711,16 @@ impl ServerHandler for RdyServer {
         .with_server_info(Implementation::new("rdy", env!("CARGO_PKG_VERSION")))
         .with_instructions(INSTRUCTIONS)
     }
+}
+
+/// The `tools/list` result of the project server: the compact listing, with the cache hints a
+/// client of `version` understands, as rmcp's own listing gives them.
+fn listing_result(version: Option<rmcp::model::ProtocolVersion>) -> ListToolsResult {
+    let hints = version.is_some_and(|v| v >= rmcp::model::ProtocolVersion::V_2026_07_28);
+    let mut out = ListToolsResult::with_all_items(crate::tool_listing::listing().to_vec());
+    out.ttl_ms = hints.then_some(0);
+    out.cache_scope = hints.then_some(rmcp::model::CacheScope::Public);
+    out
 }
 
 /// The longest id value [`IdScanner`] will capture; a longer one counts as no id.

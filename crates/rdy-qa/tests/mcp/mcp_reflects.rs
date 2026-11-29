@@ -55,15 +55,17 @@ fn rf8_mcp_cli_and_recovered_commit_record_one_justification() {
         json!({"actor": "agent:qa", "run": "qa", "role": "writer"}),
     );
     assert!(ok.code().is_none(), "{ok:?}");
-    // the guidance names the third justification
+    // the guidance names the third justification, in full help (D-6XAC2: the listing shows a
+    // caption)
     let tools = cl.tools();
     let w = tools.iter().find(|t| t["name"] == "rdy_write").unwrap();
+    let help = cl.tool_help("rdy_write");
     assert!(
-        w["description"]
+        help["description"]
             .as_str()
             .unwrap()
             .contains(JUSTIFICATION_GUIDE),
-        "{w}"
+        "{help}"
     );
     assert!(
         w["inputSchema"]["properties"]["reflects"].is_object(),

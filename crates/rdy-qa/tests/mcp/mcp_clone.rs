@@ -349,8 +349,8 @@ fn ec12_rdy_clone_params_are_strict() {
     );
     assert!(!s.dir.path().join("copy").exists());
 
-    // the tool says what it does, exactly
-    let tools = c.tools();
+    // the tool says what it does, exactly, in full help (D-6XAC2: the listing shows a caption)
+    let tools = c.full_tools();
     let t = tools
         .iter()
         .find(|t| t["name"] == "rdy_clone")

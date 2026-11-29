@@ -438,6 +438,25 @@ fn main() -> ExitCode {
     if let Cmd::Stream { cmd } = cli.cmd {
         return stream_cmd::run(cmd, as_json);
     }
+    // D-6XAC2: full tool help opens no project, store, config or daemon, so it runs first too
+    if let Cmd::Mcp(a) = &cli.cmd
+        && let Some(tool) = &a.describe
+    {
+        return match serve_cmd::mcp_describe(tool, a.http_config) {
+            Ok((v, text)) => {
+                if as_json {
+                    println!("{v}");
+                } else {
+                    println!("{text}");
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                print_error(&e, as_json);
+                ExitCode::FAILURE
+            }
+        };
+    }
     let cwd = match std::env::current_dir() {
         Ok(d) => d,
         Err(e) => {

@@ -1,0 +1,2185 @@
+{
+ "version": "0.60.0",
+ "source": "rdy 0.60.0 from the signed release archive rdy-0.60.0-aarch64-apple-darwin.tar.gz (sha256 8204c50e78ed66a1663278cbfc1d00b4e9f86bd23f6985e777b12cd681c35d7f), tag commit cee251d185c28958dd2ae232ad9ce61bdb7488d6. SHA256SUMS signature checked (key SHA256:Tj8hfra0U07asaeSZkt1b5e1HGJ+w8vMzLrn+G6/+/M).",
+ "tools": [
+  {
+   "name": "rdy_accept",
+   "description": "Accept suggestions in bulk: pass suggestion objects from a write or search response unchanged (an entity suggestion may add name, type, entity_kind, value, unit, body (a term needs one), parent; a link's target must be an entity). Links are added, never replaced; a link already there is skipped. New entities go under parent. One write: cite brief: <token> from rdy_brief for stable content; the response lists the write's consequences and suggestions. Pass the objects in suggestions, never bare ids. Example: {\"suggestions\": [<a suggestion object, as the write gave it>], \"brief\": \"<token>\"}.",
+   "parameters": [
+    {
+     "at": "/properties/brief",
+     "description": "The briefing token, for stable content."
+    },
+    {
+     "at": "/properties/max_tokens",
+     "description": "The budget for the consequences."
+    },
+    {
+     "at": "/properties/message",
+     "description": "The change message."
+    },
+    {
+     "at": "/properties/parent",
+     "description": "Where new entities go (a doc or section: id, key or path), unless a suggestion names its own."
+    },
+    {
+     "at": "/properties/suggestions",
+     "description": "Suggestions to accept, unchanged from a write or search response (each an object with kind \"link\" or \"entity\"). An entity suggestion may add name, type (any entity type; default entity), entity_kind, value, unit, body (a term needs one) and parent. A link suggestion's target must be an entity."
+    },
+    {
+     "at": "/properties/view",
+     "description": "The view to write (default: your session's)."
+    }
+   ]
+  },
+  {
+   "name": "rdy_alternatives",
+   "description": "Create, change, list, compare or abandon an alternative set: member views that answer one question. A proposal from a member view names its set and its own member.",
+   "parameters": [
+    {
+     "at": "/$defs/AltMemberParams",
+     "description": "One member of a set: a label and the open view that holds the alternative."
+    },
+    {
+     "at": "/$defs/AltMemberParams/properties/label",
+     "description": "A short name for the alternative (x, y, \"fixed fee\")."
+    },
+    {
+     "at": "/$defs/AltMemberParams/properties/view",
+     "description": "The open view that holds it."
+    },
+    {
+     "at": "/properties/all",
+     "description": "list: every set, not only the open ones (default false)."
+    },
+    {
+     "at": "/properties/label",
+     "description": "add: the new member's label."
+    },
+    {
+     "at": "/properties/max_tokens",
+     "description": "list and compare: cut the answer to about this many tokens."
+    },
+    {
+     "at": "/properties/member",
+     "description": "remove: the member's label (else its view)."
+    },
+    {
+     "at": "/properties/members",
+     "description": "create: two or more members, each a label and an open view."
+    },
+    {
+     "at": "/properties/op",
+     "description": "create, add, remove, list, compare or abandon."
+    },
+    {
+     "at": "/properties/question",
+     "description": "create: the question block the members answer (id, key or path)."
+    },
+    {
+     "at": "/properties/reason",
+     "description": "abandon: why no member is chosen."
+    },
+    {
+     "at": "/properties/set",
+     "description": "add, remove, compare and abandon: the set id (as-<12 hex>; a unique prefix works)."
+    },
+    {
+     "at": "/properties/title",
+     "description": "create: the set's title (the question the members answer, in a few words)."
+    },
+    {
+     "at": "/properties/view",
+     "description": "add: the new member's view."
+    }
+   ]
+  },
+  {
+   "name": "rdy_answer",
+   "description": "Relay the person's answer to one card: ref, option (an option id of the card), card_hash (of the card you showed) and the person's words as evidence. It records the person as the one who answered and you as the relay. A card or version that changed is refused with the fresh card in corrected; show it and ask again. An approval waits until every exception beside the batch has a confirm answer. An adopt card (ref adopt:<repo>@<entry>) asks whether to take what a linked project's delivery changed: its options are adopt, keep and later, and keep needs its reason in note. An approving answer to a version that is not ready is refused with E_PROPOSAL_NOT_READY, and issues lists why. Pass all_recommended: [{ref, card_hash}] to answer each item with its recommended option. A defer card, a reaffirm card, and an approve card showing a concern or fail check verdict that no person accepted have no recommended option. all_recommended refuses them with E_BAD_INPUT (<ref> has no recommended option); answer each of them on its own. Each card takes its own options: an approve card (P-x@n) takes approve, reject or later; a confirm card takes confirm, reject or later; a question card takes o1, o2, ... or later; a defer card takes o1, o2 or later; a reaffirm card takes o1 or o2; a tension card takes dismiss or later; an advice card takes accept, dismiss or later; an adopt card takes adopt, keep or later. dismiss, keep and a reaffirm card's o2 take the person's reason in note. ref names the card, and evidence is a string that holds the person's words. There is no text, answer or proposal parameter. Read the current card before answering. Copy its option id into option. Put the person's exact words in evidence as one string, and the card ref in ref. Reaffirm and adopt cards take kind card, or no kind. Proposal and question cards may take kind text. Do not use a question's o-id on a proposal card. Example: {\"ref\": \"P-1a2b3c@2\", \"option\": \"approve\", \"card_hash\": \"<card_hash>\", \"evidence\": \"<the person's words>\"}. kind is card (default) or text. brief is for a question under stable content. With signing on, the act and its signatures share one batch. The result adds signatures. Under signing.sign auto, a signing failure saves the act unsigned and adds W_SIGNING_FAILED. Under always, the act is refused. With elicit: true, pass ref and card_hash, and brief for a question under stable content. The client shows rdy's card and returns the person's choice straight to rdy. If elicitation is unavailable, show the card in chat and relay the answer with option and evidence.",
+   "parameters": [
+    {
+     "at": "/$defs/RecommendedParams",
+     "description": "One answer of `all_recommended`: the card's ref and the hash of the card the person was shown."
+    },
+    {
+     "at": "/$defs/RecommendedParams/properties/card_hash",
+     "description": "The card_hash rdy_pending gave with the card."
+    },
+    {
+     "at": "/$defs/RecommendedParams/properties/ref",
+     "description": "The item ref, as rdy_pending gives it."
+    },
+    {
+     "at": "/properties/all_recommended",
+     "description": "Answers each entry with its recommended option instead of one item; leave out ref, option\nand card_hash. Each entry is its own answer, in the order given; it stops at the first\nrefusal."
+    },
+    {
+     "at": "/properties/brief",
+     "description": "A briefing token from rdy_brief. Only the answer to a question whose decision goes under\nstable content takes one."
+    },
+    {
+     "at": "/properties/card_hash",
+     "description": "The card_hash rdy_pending gave with the card the person was shown. A card that changed\nsince is refused, with the fresh card in corrected."
+    },
+    {
+     "at": "/properties/elicit",
+     "description": "Ask the client to show rdy's card. Pass ref and card_hash, and brief when needed, without option or evidence."
+    },
+    {
+     "at": "/properties/evidence",
+     "description": "The person's words, quoted (1 to 2000 characters). A relayed answer requires them; without them nothing is recorded."
+    },
+    {
+     "at": "/properties/kind",
+     "description": "How you got the answer: `card` (the person saw the card; default) or `text` (their own\nwords)."
+    },
+    {
+     "at": "/properties/note",
+     "description": "The person's note, quoted if they gave one (at most 2000 characters)."
+    },
+    {
+     "at": "/properties/option",
+     "description": "The id of the option the person chose, as the card lists it (`approve`, `reject`,\n`confirm`, `adopt`, `keep`, `later`, `o1`, ...). Leave out with all_recommended."
+    },
+    {
+     "at": "/properties/question",
+     "description": "The question you asked the person."
+    },
+    {
+     "at": "/properties/ref",
+     "description": "The item ref, as rdy_pending gives it. Leave out with all_recommended."
+    },
+    {
+     "at": "/properties/session_ref",
+     "description": "The chat session the person spoke in (default: mcp)."
+    }
+   ]
+  },
+  {
+   "name": "rdy_asset",
+   "description": "Upload a binary asset (base64); returns the hash to put in a figure block's blob field.",
+   "parameters": []
+  },
+  {
+   "name": "rdy_auth",
+   "description": "Start hub sign-in, show its state, list saved sign-ins, or sign out. Start returns a confirmation card; machine_name defaults to the host name. Show the card to the person, then send its card_hash, their answer and their words as evidence. Show the returned user code and code-free verification link. Once the person confirms there, state or the next hub call finishes the sign-in. Relay warnings. Never ask for a token.",
+   "parameters": [
+    {
+     "at": "/$defs/AuthAnswerParam",
+     "description": "The person's answer to the sign-in card."
+    },
+    {
+     "at": "/$defs/AuthOp",
+     "description": "What `rdy_auth` does."
+    },
+    {
+     "at": "/properties/answer",
+     "description": "The person's answer to the card: confirm or cancel. start only, with card_hash."
+    },
+    {
+     "at": "/properties/card_hash",
+     "description": "The card_hash of the card the person answered. start only, with answer."
+    },
+    {
+     "at": "/properties/evidence",
+     "description": "The person's words, quoted (1 to 2000 characters). start only."
+    },
+    {
+     "at": "/properties/install",
+     "description": "The install's HTTPS origin. start, state and sign_out only."
+    },
+    {
+     "at": "/properties/machine_name",
+     "description": "This machine's name on the hub: 1 to 64 characters; the host name by default. start only."
+    },
+    {
+     "at": "/properties/op",
+     "description": "start, state, sign_out or installs."
+    },
+    {
+     "at": "/properties/question",
+     "description": "The question you asked the person. start only, with evidence."
+    },
+    {
+     "at": "/properties/session_ref",
+     "description": "The chat session the person spoke in (default: mcp). start only, with evidence."
+    }
+   ]
+  },
+  {
+   "name": "rdy_brief",
+   "description": "Brief before editing: for blocks (ids) or a doc or folder (path), the decisions that govern them, what depends on them, their lineage (the decisions they refine, supersede or revoke, and the ones that do so to them), what will go stale if they change, their open suspects, the sources they reflect, work in flight (other views and open proposals that change them), and their current versions with the briefing token. Cite the token as brief on your next write; writes to stable content need it. To create a block, brief its parent. The token is at base.token in the reply, and at briefing.base.token in an E_BRIEF_REQUIRED or E_BRIEF_STALE refusal. Pass it as the top-level brief parameter (for rdy_supersede, inside decision). A token covers only the blocks it names, and a write that changes one of them makes it stale: brief again before the next write. ids is a list. A cut briefing carries next: pass page: <next> alone (same scope) to continue it. For a code file, pass code_path alone: the blocks its commits implement (Implements: trailers) and the blocks whose reflects globs match it, plus a code section (provisional when a cited decision is still proposed, rework when it was rejected). A briefing also gives coverage (score, dimensions, pages, issues, confidence and reasons) for what it covers (coverage is for the current state only: at a past landing it leaves coverage out, and so in a proposal version), for a new doc the blocks that mention it, and for a decision its related decisions and the findings it depends on directly (at most 20; findings_omitted counts the rest). Governs includes proposed decisions and decisions that affect a described entity; through names that entity. Sources follow suspects. Findings follow related_decisions.",
+   "parameters": [
+    {
+     "at": "/properties/code_path",
+     "description": "A file in a linked code repo (relative to its top folder): brief on the design blocks its commits implement (Implements: trailers) and the blocks whose reflects globs match it. Not with ids or path."
+    },
+    {
+     "at": "/properties/ids",
+     "description": "Block ids, keys or paths; <doc>#<heading-slug> covers that section and every block under it."
+    },
+    {
+     "at": "/properties/max_tokens",
+     "description": "The budget for the briefing; the longest lists are cut to fit."
+    },
+    {
+     "at": "/properties/page",
+     "description": "Continue a cut briefing: its next cursor. Alone (scope and max_tokens allowed); the scope must be the first page's."
+    },
+    {
+     "at": "/properties/path",
+     "description": "A doc or folder path, or <doc>#<heading-slug>: brief on every block under it."
+    },
+    {
+     "at": "/properties/scope",
+     "description": "The view to brief in; defaults to the session's view."
+    }
+   ]
+  },
+  {
+   "name": "rdy_clone",
+   "description": "Clone this project, the dump file named by file, or the hub repo at an https url, into dir, a directory with no rdy store. The clone keeps every hash, landing, tag and view, keeps the repo id and records its origin; fork gives it a new repo id. A url clone takes hub canon and its tags, the hub's settings and one share remote named hub; it never forks. To clone another local project, call rdy_dump on its own server, then pass the file here.",
+   "parameters": [
+    {
+     "at": "/properties/at",
+     "description": "A version of this project, such as v1.2.0: the fork keeps only the history up to that tag. Needs fork true; not with file or url."
+    },
+    {
+     "at": "/properties/dir",
+     "description": "The directory to clone into: absolute, or relative to the project directory. It must have no rdy store."
+    },
+    {
+     "at": "/properties/file",
+     "description": "A dump file to clone, absolute or relative to the project directory. Leave it out to clone this project."
+    },
+    {
+     "at": "/properties/fork",
+     "description": "true: the clone gets a new repo id and records forked_from."
+    },
+    {
+     "at": "/properties/url",
+     "description": "An https hub repo URL to clone instead, with the hub's settings and a share remote named hub. Not with file or fork."
+    }
+   ]
+  },
+  {
+   "name": "rdy_compact",
+   "description": "Free disk space used by removed payloads and repeated byte runs. Set dry_run to true to report bytes without changing the store. Requires a writer session.",
+   "parameters": [
+    {
+     "at": "/properties/dry_run",
+     "description": "true: report bytes without punching holes. Default false."
+    }
+   ]
+  },
+  {
+   "name": "rdy_context",
+   "description": "By id or path: everything about one block: fields, body, version (use as base for updates), doc, links in and out, decision status, governing decisions, suspects. Also the block's history (newest 20 versions: change, author, the importer of an imported change, justification, landing and approver) and the justification of the change that last wrote it. history_more says the block has older versions than those 20; truncated and omitted say max_tokens cut entries from the reply. `id` may be `id@version` or a ref line `[id@version] …`, read under that version. Governing decisions include live decisions that affect an entity the block describes.",
+   "parameters": [
+    {
+     "at": "/properties/depth",
+     "description": "rdy_impact only: traversal depth (default 3)."
+    },
+    {
+     "at": "/properties/id",
+     "description": "A block id or a path. rdy_context also takes `id@version` or a whole ref line `[id@version] …`, and reads under that version; it also takes `<alias>:<id>`, a block cited from a linked project, which it reads without history."
+    },
+    {
+     "at": "/properties/scope",
+     "description": "\"canon\", a view name (an existing view, or your session's), \"tag:<version>\", \"landing:<id>\", \"proposal:P-<id>@<n>\" or \"view:<name>\". Defaults to the session view."
+    }
+   ]
+  },
+  {
+   "name": "rdy_coverage",
+   "description": "The coverage report for a scope (default your view) or a path: the score and its six dimensions, the lowest pages, the areas, and each coverage issue with its fix.",
+   "parameters": [
+    {
+     "at": "/properties/max_tokens",
+     "description": "Cut the answer to about this many tokens (the issues list is shortened)."
+    },
+    {
+     "at": "/properties/path",
+     "description": "Only the blocks at or under this path (a doc, a folder or a block's path). A block in a doc takes the doc's path; a block in a folder takes the folder's."
+    },
+    {
+     "at": "/properties/scope",
+     "description": "\"canon\", a view name (an existing view, or your session's), \"tag:<version>\", \"landing:<id>\" or \"view:<name>\". Defaults to the session view."
+    }
+   ]
+  },
+  {
+   "name": "rdy_decide",
+   "description": "Propose a decision (status proposed; accepted when its proposal lands). Omit parent to record it in the decision home, or at the project root when the project names none. Cite brief: <token> from rdy_brief for stable content; the response lists the write's consequences. Brief the parent the decision goes under, not a sibling. The parameters are flat: statement is required, and title, why, body, affects, refines, depends_on, conditional_on, attested_by and authority_basis are top-level; affects and refines are lists. Pack fields such as key and disposition go in fields. rdy sets status, decided_at and recorded_at: do not copy them from a landed decision. Example: {\"statement\": \"Guests read shared docs without an account.\", \"title\": \"Guest readers need no account\", \"why\": \"Sharing a doc needs it.\", \"fields\": {\"key\": \"GUEST-1\"}, \"brief\": \"<token>\"}.",
+   "parameters": [
+    {
+     "at": "/properties/brief",
+     "description": "The briefing token from rdy_brief. Required when the write touches stable content."
+    },
+    {
+     "at": "/properties/deviates_from",
+     "description": "The cited decisions, cited instructions or external decisions this decision departs from (`<alias>:<id>`, `<alias>:<KEY>` or the stored `<repo>:<id>`). A person confirms a deviation, and it covers the local blocks that cite its target until it is revoked. A target that is not cited or external is refused (E_VALIDATION)."
+    },
+    {
+     "at": "/properties/effective_from",
+     "description": "When the decision takes effect (RFC 3339); defaults to when it is recorded."
+    },
+    {
+     "at": "/properties/fields",
+     "description": "Pack-defined decision fields, e.g. {\"key\": \"FW-E3\", \"disposition\": \"built in M2c3\"}: rdy_schema decision lists them; validated against the pack as rdy_write validates fields. Not statement, title, why, recommend, recommend_reason, options or the other fields with their own parameter, nor status, decided_at or recorded_at."
+    },
+    {
+     "at": "/properties/intent",
+     "description": "The intent (rdy_intent, in-<hex>) this change is made under: recorded on the change."
+    },
+    {
+     "at": "/properties/max_tokens",
+     "description": "The budget for the response's consequences."
+    },
+    {
+     "at": "/properties/parent",
+     "description": "The doc, section or folder to record the decision in (id, key or path). Omit parent to record it in the decision home, or at the project root when the project names none."
+    },
+    {
+     "at": "/properties/recommend",
+     "description": "What you recommend the person does with this decision: confirm or reject. Give recommend_reason with it."
+    },
+    {
+     "at": "/properties/recommend_reason",
+     "description": "The reason for the recommendation, in one line of 200 characters or fewer."
+    },
+    {
+     "at": "/properties/title",
+     "description": "The card's plain-words title: what a person is asked to confirm, in 80 characters or fewer. A decision with no title gets a W_CARD_WORDS warning."
+    },
+    {
+     "at": "/properties/why",
+     "description": "The card's one line on why a person must answer, in 160 characters or fewer."
+    }
+   ]
+  },
+  {
+   "name": "rdy_diff",
+   "description": "Compare two scopes block by block, older to newer. With only from, rdy supplies the other side: a view diffs from its base landing, tag: or landing: diffs to canon, canon diffs from its previous landing, and proposal:P-x@n diffs from the version's base. inflight needs both sides. doc limits both sides to one doc or folder; a block that moved in or out shows as added or removed, with moved naming the other side; the blocks under it show as added or removed without moved. Compact by default: ids, paths, change kinds, summaries and changed field names. detail: true adds field values and word-level body diffs. max_tokens defaults to 4000. A cut drops body pieces first, then field values, then entries from the end; counts are never cut, omitted counts what left, and next, passed as page, reads the rest. rdy_schema's diff documents the shape.",
+   "parameters": [
+    {
+     "at": "/properties/detail",
+     "description": "Add field values and word-level body diffs (default false)."
+    },
+    {
+     "at": "/properties/doc",
+     "description": "Limit both sides to one doc or folder: an id, a key or a path."
+    },
+    {
+     "at": "/properties/from",
+     "description": "The older scope: canon, a view name, view:<name>, tag:<version>, landing:<id>, proposal:P-<id>@<n> or inflight. Alone, rdy supplies the other side."
+    },
+    {
+     "at": "/properties/max_tokens",
+     "description": "The budget of the reply, at most 100000 (default 4000)."
+    },
+    {
+     "at": "/properties/page",
+     "description": "next from the previous page, with the same request."
+    },
+    {
+     "at": "/properties/to",
+     "description": "The newer scope, in the same forms."
+    }
+   ]
+  },
+  {
+   "name": "rdy_dispute",
+   "description": "Open, resolve and list disputes of landings. {op: \"open\", landing, reason, evidence?, question?, session_ref?} opens a dispute on a landing; the reason holds 1 to 2000 characters. {op: \"resolve\", dispute, outcome, correction?, evidence?, question?, session_ref?} resolves one: outcome is upheld, dismissed or withdrawn, only the person who opened it withdraws it, and only upheld may name a correcting landing. {op: \"list\", landing?, open?} lists the disputes with their state, oldest first. Open and resolve are a person's acts: relay the person's words with evidence, or an agent session gets E_PERMISSION. The act runs as the person, and the reply names relayed_by and the answer record. Open and resolve return the record and its id. A landing may hold more than one open dispute. A dispute shows on the landing and never blocks one.",
+   "parameters": [
+    {
+     "at": "/properties/correction",
+     "description": "resolve, upheld only: the landing that corrects the disputed one."
+    },
+    {
+     "at": "/properties/dispute",
+     "description": "resolve: the dispute (its id or a prefix of 6 or more)."
+    },
+    {
+     "at": "/properties/evidence",
+     "description": "open and resolve: the person's words, quoted. Without them an agent session is refused (E_PERMISSION)."
+    },
+    {
+     "at": "/properties/landing",
+     "description": "open: the landing to dispute; list: only this landing's disputes (a hash or a prefix of 6 or more)."
+    },
+    {
+     "at": "/properties/op",
+     "description": "open, resolve or list. open and resolve are a person's acts: relay their words with evidence."
+    },
+    {
+     "at": "/properties/open",
+     "description": "list: only the open disputes (default false)."
+    },
+    {
+     "at": "/properties/outcome",
+     "description": "resolve: upheld, dismissed or withdrawn. Only the person who opened the dispute withdraws it."
+    },
+    {
+     "at": "/properties/question",
+     "description": "open and resolve: the question the person answered."
+    },
+    {
+     "at": "/properties/reason",
+     "description": "open: why the landing is wrong, 1 to 2000 characters."
+    },
+    {
+     "at": "/properties/session_ref",
+     "description": "open and resolve: the chat session the person spoke in (default mcp)."
+    }
+   ]
+  },
+  {
+   "name": "rdy_dump",
+   "description": "Write this whole project to one dump file: every object with its hash, the landings, tags, views, proposals, reviews and inboxes. rdy_load rebuilds the project from it. It never overwrites a file. Give after, an earlier dump of this project, to write only the batches since its end; when nothing is newer, no file is written and out is null.",
+   "parameters": [
+    {
+     "at": "/properties/after",
+     "description": "An earlier dump or increment of this project: absolute, or relative to the project directory. Give it to write only the batches after its end (an increment). When nothing is newer, no file is written and out is null."
+    },
+    {
+     "at": "/properties/out",
+     "description": "The dump file to write: absolute, or relative to the project directory. It must not exist."
+    }
+   ]
+  },
+  {
+   "name": "rdy_export",
+   "description": "Print the docs for a person to read: one PDF file, one HTML file, or a Markdown tree (layout mkdocs for MkDocs, or techdocs for Backstage TechDocs), or with layout single the one selected doc as one Markdown file (assets names a folder for its images). Pass profile to use its selected view and reference check. This creates local files; it does not publish them or control who can read them. It never overwrites. Relay each entry of warnings to the person. Read and write through the tools yourself, not the export.",
+   "parameters": [
+    {
+     "at": "/$defs/ExportFormat",
+     "description": "The print formats, in lower case."
+    },
+    {
+     "at": "/$defs/ExportLayout",
+     "description": "The Markdown layouts, in lower case: the tree's two, and the single file."
+    },
+    {
+     "at": "/properties/assets",
+     "description": "With layout single only: a folder below the folder of out, absent or empty, for the figures' images, such as assets. Needed when the doc has a figure."
+    },
+    {
+     "at": "/properties/format",
+     "description": "pdf, html or md."
+    },
+    {
+     "at": "/properties/layout",
+     "description": "mkdocs: a docs/ folder and mkdocs.yml whose nav follows the folders. techdocs: the same for Backstage TechDocs, with the techdocs-core plugin and a generated-by header in each Markdown and YAML file. single: the one doc the selection holds as one Markdown file. Only with md."
+    },
+    {
+     "at": "/properties/out",
+     "description": "The file (pdf, html, md with layout single) or directory (md) to write: absolute, or relative to the project directory. It must not exist; a directory may be empty."
+    },
+    {
+     "at": "/properties/profile",
+     "description": "A publication profile id or key in the selected scope, or implicit:org for every doc. Selects whole docs and folders for local output."
+    },
+    {
+     "at": "/properties/scope",
+     "description": "canon (the default), a view, tag:<version>, landing:<id> or proposal:P-<id>@<n>. With a profile: canon, tag:<version> or landing:<id>."
+    }
+   ]
+  },
+  {
+   "name": "rdy_hook",
+   "description": "Check, install or remove one of rdy's two local warning hooks. op check, kind code: pass repo, checkout, head, paths and message of a commit; it warns when the staged code paths are anchored to a decision and the message has no Implements value. op check, kind edit: pass paths (native absolute); it warns when an agent edited rdy working-copy files directly. op install or remove, kind code: pass repo, a linked code repo. op install or remove, kind edit: pass harness claude-code and optionally worktree. A reply is {kind, checked, warnings} for a check, and {kind, files, warnings} for an install or remove; checked false means the check was incomplete, never clean. A hook warns and changes nothing in the project: it never approves, proposes or lands. Any session may check; install and remove need a writer session on a host that holds the checkout.",
+   "parameters": [
+    {
+     "at": "/properties/checkout",
+     "description": "Check, kind code: the native absolute root of your Git worktree, at most 4096 bytes."
+    },
+    {
+     "at": "/properties/harness",
+     "description": "Install and remove, kind edit: the agent harness, claude-code."
+    },
+    {
+     "at": "/properties/head",
+     "description": "Check, kind code: the worktree's full HEAD commit hash (40 or 64 lowercase hexadecimal characters), or null for an unborn HEAD."
+    },
+    {
+     "at": "/properties/kind",
+     "description": "Which hook: code (the Git commit-msg hook) or edit (the agent's direct-edit hook)."
+    },
+    {
+     "at": "/properties/message",
+     "description": "Check, kind code: the commit message, at most 65536 bytes."
+    },
+    {
+     "at": "/properties/op",
+     "description": "The action: check, install or remove."
+    },
+    {
+     "at": "/properties/paths",
+     "description": "Check: at most 256 paths of at most 4096 bytes each. Kind code: repo-relative logical paths, deleted paths and both sides of renames included. Kind edit: native absolute paths."
+    },
+    {
+     "at": "/properties/repo",
+     "description": "A code_repos name with a local code_paths checkout; not a repo link alias. Kind code only."
+    },
+    {
+     "at": "/properties/worktree",
+     "description": "Install and remove, kind edit: a registered rdy worktree. Without it the main project root is the target."
+    }
+   ]
+  },
+  {
+   "name": "rdy_impact",
+   "description": "By id or path: blast radius: blocks that depend on the given block through references or dependency links (depends_on, conditional_on, implements, decided_by, describes, affects, reflects), by depth. Decisions that refine or supersede it are listed at depth 1 and not followed. Each item's via says which edge reached it: via.kind (references or a link name) to via.from.",
+   "parameters": [
+    {
+     "at": "/properties/depth",
+     "description": "rdy_impact only: traversal depth (default 3)."
+    },
+    {
+     "at": "/properties/id",
+     "description": "A block id or a path. rdy_context also takes `id@version` or a whole ref line `[id@version] …`, and reads under that version; it also takes `<alias>:<id>`, a block cited from a linked project, which it reads without history."
+    },
+    {
+     "at": "/properties/scope",
+     "description": "\"canon\", a view name (an existing view, or your session's), \"tag:<version>\", \"landing:<id>\", \"proposal:P-<id>@<n>\" or \"view:<name>\". Defaults to the session view."
+    }
+   ]
+  },
+  {
+   "name": "rdy_import",
+   "description": "Import a format-3 tree from dir into view. Needs a writer session. The tree's authors stay recorded, and imported_by names this session. Imported accepted or rejected decisions need a person's approval before they land. With md: true, dir is a Markdown source: dry_run previews it and writes nothing, and expected_source (the source_digest of a preview) refuses the import when the source changed.",
+   "parameters": [
+    {
+     "at": "/properties/dir",
+     "description": "The import directory, absolute or relative to the project directory."
+    },
+    {
+     "at": "/properties/dry_run",
+     "description": "Preview the Markdown import and write nothing. Needs md: true. Default false."
+    },
+    {
+     "at": "/properties/expected_source",
+     "description": "The source_digest of a preview. The import refuses when the source changed. Needs md: true."
+    },
+    {
+     "at": "/properties/md",
+     "description": "Read dir as a Markdown source, not a format-3 tree. Default false."
+    },
+    {
+     "at": "/properties/view",
+     "description": "The view to import into. Import never writes canon."
+    }
+   ]
+  },
+  {
+   "name": "rdy_inbox",
+   "description": "Read your inbox: the events that concern this session since your cursor, at most 200 compact entries {event, ids, line}, then the new cursor. Pass ack: true to move the cursor past them. Read it at session start and after an rdy://inbox notification. Pass person: true to read the person's inbox and show it to them in chat.",
+   "parameters": [
+    {
+     "at": "/properties/ack",
+     "description": "true moves the saved cursor past the entries returned."
+    },
+    {
+     "at": "/properties/max_tokens",
+     "description": "The reply's token budget (default 4000)."
+    },
+    {
+     "at": "/properties/person",
+     "description": "true reads the person's inbox (the human actor, run cli) so you can show it in chat; ack only when they say they have seen it."
+    },
+    {
+     "at": "/properties/since",
+     "description": "A cursor from an earlier rdy_inbox reply; default: the saved cursor."
+    }
+   ]
+  },
+  {
+   "name": "rdy_instructions",
+   "description": "Your rules for this task: call at the start of every task. Returns every required instruction in full, with its reasons, and the menu of rulesets (id, name, when, layer, required, estimated tokens, hints) from this project and your person layer (the meta project). Pass full: true to get every built-in ruleset in full. Pass load with menu ids to get those rulesets in full as well. Hints never select rules: you choose what to load. Reads canon only.",
+   "parameters": [
+    {
+     "at": "/properties/full",
+     "description": "Set true to get every built-in ruleset in full. Your project's and person layer's required rules arrive either way; pass load for their optional rulesets. Default false."
+    },
+    {
+     "at": "/properties/load",
+     "description": "Rulesets to load, by their menu ids (project:<doc-id> or person:<doc-id>); a bare doc id loads when only one layer holds it. Required rules arrive without asking."
+    }
+   ]
+  },
+  {
+   "name": "rdy_intent",
+   "description": "Post, renew, withdraw or list intents: advisory notes on the blocks or area you are about to change, with an expiry (default 2h, at most 7d). An intent never locks anything.",
+   "parameters": [
+    {
+     "at": "/properties/actor",
+     "description": "list: only this actor's intents."
+    },
+    {
+     "at": "/properties/angle",
+     "description": "post: what you mean to do, in a few words (at most 500 characters)."
+    },
+    {
+     "at": "/properties/area",
+     "description": "post: an area from rdy_schema's areas; list: only intents on that area."
+    },
+    {
+     "at": "/properties/block",
+     "description": "list: only intents that cover this block (id, key or path)."
+    },
+    {
+     "at": "/properties/blocks",
+     "description": "post: block ids, keys or paths."
+    },
+    {
+     "at": "/properties/include_expired",
+     "description": "list: also expired and withdrawn intents (default false)."
+    },
+    {
+     "at": "/properties/intent",
+     "description": "renew and withdraw: the intent id (in-<12 hex>; a unique prefix works)."
+    },
+    {
+     "at": "/properties/max_tokens",
+     "description": "list: cut the answer to about this many tokens."
+    },
+    {
+     "at": "/properties/op",
+     "description": "post, renew, withdraw or list."
+    },
+    {
+     "at": "/properties/ttl",
+     "description": "post and renew: how long, like 30m, 2h or 7d (default 2h, at most 7d)."
+    },
+    {
+     "at": "/properties/view",
+     "description": "post: the view the intent is about (default: your own); list: only that view's intents."
+    }
+   ]
+  },
+  {
+   "name": "rdy_key_bind",
+   "description": "Prove possession of the configured person or agent key to the selected hub. Return the hub's confirmation link. Show that link to the person; binding waits for their confirmation on the hub. Relay warnings.",
+   "parameters": [
+    {
+     "at": "/$defs/KeyKindParam",
+     "description": "Whose configured key a bind proves."
+    },
+    {
+     "at": "/properties/kind",
+     "description": "person (signing.key) or agent (signing.agent_key): which configured key to bind."
+    },
+    {
+     "at": "/properties/label",
+     "description": "The key's label on the hub: 1 to 64 characters. Default: \"person key\" or \"agent key\"."
+    },
+    {
+     "at": "/properties/remote",
+     "description": "The remote whose hub binds the key. Default: the share remote, else the only remote."
+    }
+   ]
+  },
+  {
+   "name": "rdy_key_retire",
+   "description": "Ask the selected hub to retire a public key. Return the hub's key state. Local signatures and signing settings stay unchanged. Relay warnings.",
+   "parameters": [
+    {
+     "at": "/properties/key",
+     "description": "The key: a public key line or its SHA256 fingerprint."
+    },
+    {
+     "at": "/properties/remote",
+     "description": "The remote whose hub holds the key. Default: the share remote, else the only remote."
+    }
+   ]
+  },
+  {
+   "name": "rdy_key_revoke",
+   "description": "Ask the selected hub to revoke a public key. compromised_since is an optional RFC3339 time; without it the hub chooses its request time. Return the hub's key state. Relay warnings.",
+   "parameters": [
+    {
+     "at": "/properties/compromised_since",
+     "description": "When the key may first have been compromised, as an RFC3339 time in any offset. Default: the hub's request time."
+    },
+    {
+     "at": "/properties/key",
+     "description": "The key: a public key line or its SHA256 fingerprint."
+    },
+    {
+     "at": "/properties/remote",
+     "description": "The remote whose hub holds the key. Default: the share remote, else the only remote."
+    }
+   ]
+  },
+  {
+   "name": "rdy_key_show",
+   "description": "Show the configured person and machine agent keys, their types and whether the caller's SSH agent holds them. The result is {key, agent_key, sign}. Unset or ignored keys are null. This call needs no hub.",
+   "parameters": []
+  },
+  {
+   "name": "rdy_land",
+   "description": "Land a ready version that the authority policy accepts, as an agent session of role writer or reviewer. {proposal} names the version: P-x@n as rdy_propose reports it. Call it when rdy_propose reports policy.verdict accepts. It runs the approval's checks in their order, then reads the verdict stored at propose and never computes one. A version the policy does not accept, or a session actor that matches none of the accepting rule's actors, is E_POLICY_HUMAN: show the card to the person and relay their answer with rdy_answer. A person's session gets E_BAD_INPUT (a person approves) and a reader session E_PERMISSION. A policy, a page under coverage.gate no_lower or a draft that changed after the assessment refuses with E_PROPOSAL_MOVED and a fresh card in corrected. The landing records assurance policy, the policy version and the assessment, and it is never signed. Reply: the landing report rdy approve gives. A version that carries an imported decision status always needs a person. Its card shows Imported after Policy and before the live check verdicts.",
+   "parameters": [
+    {
+     "at": "/properties/proposal",
+     "description": "The proposal version to land: P-<id>@<n> as rdy_propose reports it, P-<id> (its latest version) or a version hash."
+    }
+   ]
+  },
+  {
+   "name": "rdy_links",
+   "description": "Read the repo links of this project. op list (default): every link with its alias, repo, state (none, delivered or revoked), last delivery and the pins that are behind, and the delivered repos no link names. op show with alias: what that link delivers, each block with its pin state, and the instructions it has not adopted. op refs, with or without alias: the pins of canon to cited content, by repo. A cited block reads as rdy_read {id: \"<alias>:<id>\"}. It writes nothing; a delivery moves no pin, and an adopt card in rdy_pending asks the person. rdy_links manages links between projects. It does not read a block's relations. For a block use rdy_context, rdy_trace or rdy_impact. Example: {\"op\": \"show\", \"alias\": \"<alias>\"}.",
+   "parameters": [
+    {
+     "at": "/properties/alias",
+     "description": "The alias of a repo link. Required by show; optional with refs; refused with list."
+    },
+    {
+     "at": "/properties/op",
+     "description": "list (default): every repo link with its state, and the delivered repos no link names. show: what the link `alias` delivers and the instructions it has not adopted; needs alias. refs: the pins of canon to cited content, by repo; alias limits it to that link's repo."
+    }
+   ]
+  },
+  {
+   "name": "rdy_load",
+   "description": "Rebuild a project from a dump file in dir, a directory with no rdy store. Give then, the increments of the dump in chain order, to load the whole chain, and stop_at (landing:<hash>, tag:<name> or pos:<segment>.<offset>) to stop at the end of one batch; a stop before a content removal returns W_STOP_BEFORE_REDACTION warnings. Every hash, landing, tag and view is kept; the load builds the index and runs fsck. To move this project across a store format change, give the person these steps, in this order: close every session on this project; with rdy 0.3.0 or a later rdy that reads store format <n>, run rdy dump --out <file>, then rdy serve --stop; move .rdy/store aside; then run rdy load <file> . with this rdy.",
+   "parameters": [
+    {
+     "at": "/properties/dir",
+     "description": "The directory to load into: absolute, or relative to the project directory. It must have no rdy store."
+    },
+    {
+     "at": "/properties/file",
+     "description": "The dump file: absolute, or relative to the project directory."
+    },
+    {
+     "at": "/properties/stop_at",
+     "description": "Stop the load at the end of one batch of the chain: landing:<hash or prefix>, tag:<name> or pos:<segment>.<offset>. Leave it out to load the whole chain."
+    },
+    {
+     "at": "/properties/then",
+     "description": "Increments of the dump in file, in chain order: each absolute, or relative to the project directory. Leave it out, or pass [], to load file alone."
+    }
+   ]
+  },
+  {
+   "name": "rdy_log",
+   "description": "Canon's landings, newest first: who approved which proposal version, how (assurance, relay, evidence), and the tags on each. Each row names the proposer (proposed_by) and the approver. limit and since page it. Pass verify: true to check signatures offline. Each row adds signatures and tag_signatures with validity, coverage, local trust, key type and presence. Empty lists mean unsigned. Verification needs no SSH agent or hub. Pass landing (a landing id of at least 6 hex characters, landing:<id> or tag:<version>) to read one landing: its row and its change list, a compact diff from its previous landing. max_tokens cuts the change list, and page continues it.",
+   "parameters": [
+    {
+     "at": "/properties/landing",
+     "description": "A landing id, landing:<id> or tag:<version>: read that landing's row and its change list."
+    },
+    {
+     "at": "/properties/limit",
+     "description": "At most this many landings, newest first."
+    },
+    {
+     "at": "/properties/page",
+     "description": "With landing: next from the previous page."
+    },
+    {
+     "at": "/properties/since",
+     "description": "Only landings after this one: a landing id, landing:<id> or tag:<version>."
+    },
+    {
+     "at": "/properties/verify",
+     "description": "true: check every signature offline; each row adds signatures and tag_signatures (default false)."
+    }
+   ]
+  },
+  {
+   "name": "rdy_overview",
+   "description": "Project overview: pack, the folder and doc tree, views, canon history and the version position. Also coverage (the current score, its dimensions and the issue count) and the entity kinds. Coverage is for the current state only: at a past landing the overview leaves coverage out. The same holds for a proposal version.",
+   "parameters": [
+    {
+     "at": "/properties/scope",
+     "description": "\"canon\", a view name (an existing view, or your session's), \"tag:<version>\", \"landing:<id>\", \"proposal:P-<id>@<n>\" or \"view:<name>\". Defaults to the session view."
+    }
+   ]
+  },
+  {
+   "name": "rdy_pending",
+   "description": "Read what waits for the person: {items, not_ready, snoozed, omitted}. Each item has a ref, kind (approve, confirm, answer, resolve, defer, reaffirm), options, card and card_hash. Each option has an id, a label and its consequences. The recommended option carries recommended: true and a reason of at most 200 characters; no other option carries either. A question block's own recommended field is different: it is the exact text of one option.\n\nShow the card to the person word for word. Keep its options, recommendation and consequences unchanged. A batch (approve) stands first, its exceptions (confirm) beside it. Pass session_ref (the chat session) so Later hides a card only there; max_tokens cuts each card. A defer card and a reaffirm card need the person's own choice and carry no recommended option; show both options and wait for the person. not_ready lists the versions that need work from you first.",
+   "parameters": [
+    {
+     "at": "/properties/max_tokens",
+     "description": "The token budget of each card (default 2000); a longer card loses its last facts. The\ncard_hash does not change with the budget."
+    },
+    {
+     "at": "/properties/session_ref",
+     "description": "The chat session you speak with the person in. Later hides a card only in the session\nthat said it, so pass the same session_ref you pass to rdy_answer."
+    }
+   ]
+  },
+  {
+   "name": "rdy_plan",
+   "description": "Read a change plan, or record answers in the session's view. Read a proposal, landing or decision with its selector. Page with next. answers is [{item, act, reason?}] or [{group: {kind?, follow_up?, doc?, edge?}, act, reason?}]; act is confirm, defer, done or dismiss. Update, rejustify and reaffirm items take defer; confirm items take confirm or defer; update_implementation items take done or defer; tension items take confirm or dismiss. Confirm, defer and dismiss need a reason. An update item also closes when you edit its block, and a reaffirm item with an rdy_write reaffirm op. One answer that matches no open item refuses the whole call. A write can close items: read the plan again after a write, check counts.open, and read every page before you build groups. rdy_propose plan_answers take item, not group.",
+   "parameters": [
+    {
+     "at": "/$defs/EditorialParams/properties/class",
+     "description": "typo, restructure or clarify."
+    },
+    {
+     "at": "/$defs/OneOrMany",
+     "description": "llst1: one text, or a list of them."
+    },
+    {
+     "at": "/$defs/PlanActParam",
+     "description": "What a plan item was done with. The schema mirror of the model's `PlanAct`, which keeps\n`schemars` out of the model crate."
+    },
+    {
+     "at": "/$defs/PlanActParam/oneOf/0",
+     "description": "The subject still holds as it is."
+    },
+    {
+     "at": "/$defs/PlanActParam/oneOf/1",
+     "description": "Leave the item for later, with a reason."
+    },
+    {
+     "at": "/$defs/PlanActParam/oneOf/2",
+     "description": "The work the item names is done."
+    },
+    {
+     "at": "/$defs/PlanActParam/oneOf/3",
+     "description": "A tension item does not apply. Only a tension item takes it."
+    },
+    {
+     "at": "/$defs/PlanAnswerSpecParams",
+     "description": "One answer in `rdy_plan`: to one item, or to a group of the open items."
+    },
+    {
+     "at": "/$defs/PlanAnswerSpecParams/properties/act",
+     "description": "confirm, defer, done or dismiss. Which acts an item takes depends on its kind."
+    },
+    {
+     "at": "/$defs/PlanAnswerSpecParams/properties/editorial",
+     "description": "With repin: the repin change is editorial, as rdy_write takes it."
+    },
+    {
+     "at": "/$defs/PlanAnswerSpecParams/properties/group",
+     "description": "Every open item that matches each field the group gives: {kind?, follow_up?, doc?, edge?}. The act answers all of them. Give item or group, not both."
+    },
+    {
+     "at": "/$defs/PlanAnswerSpecParams/properties/implements",
+     "description": "With repin: the decisions the repin change carries out, as rdy_write takes them: an id, key or path, or a list of them."
+    },
+    {
+     "at": "/$defs/PlanAnswerSpecParams/properties/item",
+     "description": "One item: a pi- id (a unique prefix of one is enough), a tn- id of a tension item or a cq- consequence id. Give item or group, not both."
+    },
+    {
+     "at": "/$defs/PlanAnswerSpecParams/properties/reason",
+     "description": "Why (1 to 2000 characters). Required for confirm, defer and dismiss; done keeps none."
+    },
+    {
+     "at": "/$defs/PlanAnswerSpecParams/properties/reflects",
+     "description": "With repin: the sources the repin change follows, as rdy_write takes them. On stable content the repin needs one of implements, editorial or reflects."
+    },
+    {
+     "at": "/$defs/PlanAnswerSpecParams/properties/repin",
+     "description": "true with a confirm group: also repin each matched item's subject to its cause, in one change before the answers."
+    },
+    {
+     "at": "/$defs/PlanGroupParams",
+     "description": "A group of open plan items: every field it gives must match, and it gives at least one."
+    },
+    {
+     "at": "/$defs/PlanGroupParams/properties/doc",
+     "description": "The id of the doc that holds the item's subject in the version."
+    },
+    {
+     "at": "/$defs/PlanGroupParams/properties/edge",
+     "description": "The item's edge."
+    },
+    {
+     "at": "/$defs/PlanGroupParams/properties/follow_up",
+     "description": "update, reaffirm or confirm (a confirm item and a rejustify item)."
+    },
+    {
+     "at": "/$defs/PlanGroupParams/properties/kind",
+     "description": "The item's kind: update, rejustify, reaffirm, confirm, update_implementation or tension."
+    },
+    {
+     "at": "/$defs/PlanKindParam",
+     "description": "The kind of a plan item, as a group names it. The schema mirror of the model's `PlanKind`."
+    },
+    {
+     "at": "/$defs/ReflectsParams",
+     "description": "rf8 (D-4WC6R, D-XC9B9): a write's `reflects` justification."
+    },
+    {
+     "at": "/$defs/ReflectsParams/properties/code",
+     "description": "true records the code state of each written block with reflects globs. Missing: false;\nfalse is refused."
+    },
+    {
+     "at": "/$defs/ReflectsParams/properties/sources",
+     "description": "The sources (S-…) the change follows: an id, key or path each, or the $name of a source\ncreated in this write. Missing: none."
+    },
+    {
+     "at": "/properties/answers",
+     "description": "Answer items of the view's plan: each answer names an item, or a group of the open items. All the answers are checked first, and either all are recorded or none. The reply is the plan after them. Empty: a read."
+    },
+    {
+     "at": "/properties/decision",
+     "description": "Read every seal that names this decision."
+    },
+    {
+     "at": "/properties/landing",
+     "description": "Read the plan a landing sealed: its full hash."
+    },
+    {
+     "at": "/properties/max_tokens",
+     "description": "The budget for the reply; the items are cut to fit."
+    },
+    {
+     "at": "/properties/page",
+     "description": "Continue a cut plan: its next cursor. Alone (max_tokens allowed)."
+    },
+    {
+     "at": "/properties/proposal",
+     "description": "Read the plan of this proposal version, P-<id>@<n>."
+    },
+    {
+     "at": "/properties/view",
+     "description": "Read the plan of this view (default: the session's view). The only selector that goes with answers."
+    }
+   ]
+  },
+  {
+   "name": "rdy_policy",
+   "description": "Start the authority policy. {op: \"init\", doc, view?} writes, in the view, one proposed decision, \"Adopt the <pack> authority policy\", and the policy block from the engine's template, the only block under doc, which implements the decision. It then proposes the view with a summary, and a person approves it like any proposal. The template accepts nothing by itself: a person adds rules with rdy_write, with implements a decision. doc is required: a doc (path, key or id), not a folder. The project must have no authority policy, in canon or in the view, else E_BAD_INPUT. Reply: {decision, policy, proposal}, with proposal the rdy_propose reply.",
+   "parameters": [
+    {
+     "at": "/properties/doc",
+     "description": "init: the doc that holds the policy block (path, key or id). Required: a folder or no doc is refused."
+    },
+    {
+     "at": "/properties/op",
+     "description": "init: starts the authority policy. It is the only op."
+    },
+    {
+     "at": "/properties/view",
+     "description": "init: the view to write in and propose (default: the session's own view)."
+    }
+   ]
+  },
+  {
+   "name": "rdy_propose",
+   "description": "Propose your view's changes for canon. A human approves it with rdy approve. The result lists the consequences for canon: what landing it would make suspect, with follow-ups (advice). plan_answers records answers in the same batch as the proposal. The reply includes the change plan. Open non-code items warn; deferred non-code items need the person's answer before landing. title is required; summary is optional, and the person who approves reads it. Example: {\"title\": \"Guest mode\", \"summary\": \"Lets a visitor read a shared doc without an account.\"}.",
+   "parameters": [
+    {
+     "at": "/$defs/AltPickParams",
+     "description": "`rdy_propose`'s `alternatives`: the set, and the proposing view's own member."
+    },
+    {
+     "at": "/$defs/AltPickParams/properties/chosen",
+     "description": "The member (label or view) of the view you propose from."
+    },
+    {
+     "at": "/$defs/AltPickParams/properties/set",
+     "description": "The set id (as-<12 hex>)."
+    },
+    {
+     "at": "/$defs/PlanActParam",
+     "description": "What a plan item was done with. The schema mirror of the model's `PlanAct`, which keeps\n`schemars` out of the model crate."
+    },
+    {
+     "at": "/$defs/PlanActParam/oneOf/0",
+     "description": "The subject still holds as it is."
+    },
+    {
+     "at": "/$defs/PlanActParam/oneOf/1",
+     "description": "Leave the item for later, with a reason."
+    },
+    {
+     "at": "/$defs/PlanActParam/oneOf/2",
+     "description": "The work the item names is done."
+    },
+    {
+     "at": "/$defs/PlanActParam/oneOf/3",
+     "description": "A tension item does not apply. Only a tension item takes it."
+    },
+    {
+     "at": "/$defs/PlanAnswerParams",
+     "description": "One answer to a plan item."
+    },
+    {
+     "at": "/$defs/PlanAnswerParams/properties/act",
+     "description": "confirm, defer, done or dismiss. Which acts an item takes depends on its kind."
+    },
+    {
+     "at": "/$defs/PlanAnswerParams/properties/item",
+     "description": "One item: a pi- id (a unique prefix of one is enough), a tn- id of a tension item or a cq- consequence id from the last write or proposal."
+    },
+    {
+     "at": "/$defs/PlanAnswerParams/properties/reason",
+     "description": "Why (1 to 2000 characters). Required for confirm, defer and dismiss; done keeps none."
+    },
+    {
+     "at": "/$defs/RelayParams",
+     "description": "The person's words that ask for a proposal of their view."
+    },
+    {
+     "at": "/$defs/RelayParams/properties/evidence",
+     "description": "The person's words, quoted (1 to 2000 characters)."
+    },
+    {
+     "at": "/$defs/RelayParams/properties/question",
+     "description": "The question you asked the person."
+    },
+    {
+     "at": "/$defs/RelayParams/properties/session_ref",
+     "description": "The chat session the person spoke in (default: mcp)."
+    },
+    {
+     "at": "/properties/alternatives",
+     "description": "A proposal from a member view of an alternative set (rdy_alternatives) names the set and the view's own member: {set, chosen}. Landing it chooses that member and closes the others."
+    },
+    {
+     "at": "/properties/changes",
+     "description": "Propose only these changes (ids from rdy_view show). The set must be closed under dependencies, or it is E_DEPS_MISSING. Omit to propose all the view's changes. A new version of an open proposal replaces the old one."
+    },
+    {
+     "at": "/properties/max_tokens",
+     "description": "The budget for the consequences in the result."
+    },
+    {
+     "at": "/properties/plan_answers",
+     "description": "Answers to the items of the change plan, recorded in the same batch as the proposal: [{item, act, reason?}], as rdy_plan takes them. All of them are checked against the version first, and either the proposal and every answer are recorded or nothing is. The reply carries the plan's counts and items."
+    },
+    {
+     "at": "/properties/relay",
+     "description": "Propose the person's own view (one they own, or \"work\") on their word: {evidence, question?, session_ref?}. The proposal records the person, and an answer records your relay."
+    },
+    {
+     "at": "/properties/summary",
+     "description": "Your plain-words summary of the proposal, for the person who approves it. Stored with the version; a new version without it keeps the last one."
+    }
+   ]
+  },
+  {
+   "name": "rdy_publication_baseline",
+   "description": "Make the portable baseline of a publication profile at a tag, the input that rdy_publication_check takes as against_baseline. Scope must be tag:<name>. It holds labels, counts and hashes, with no reader text. Pass out, a new file, to write it, and give the person its complete path; leave out to get the baseline in the reply. Any session may make one. It writes no project data, and it does not publish or authorize anything.",
+   "parameters": [
+    {
+     "at": "/properties/out",
+     "description": "A new file to write the baseline to: absolute, or relative to the project directory. It must not exist, and it must be outside .rdy. Leave it out to get the baseline in the reply."
+    },
+    {
+     "at": "/properties/profile",
+     "description": "A publication profile id or key in the tag's scope, or implicit:org for every doc."
+    },
+    {
+     "at": "/properties/scope",
+     "description": "The tag to make the baseline of: tag:<name>. A baseline needs a tag."
+    }
+   ]
+  },
+  {
+   "name": "rdy_publication_check",
+   "description": "Check a publication profile's selected docs and references. Scope may be canon, a tag, a landing, a view or a proposal. Pass implicit:org for every doc. Against accepts canon, a tag or a landing with the same profile id and audience. Against_baseline takes the complete path of a baseline file from rdy_publication_baseline instead, for a previous publication of another project that shares this project's lineage; pass against or against_baseline, not both. Release is the candidate's product version: it checks shown content and decisions that ship in a later version, and against never supplies it. Inspect the aggregate status and relay warnings to the person. A blocked result is a successful read and authorizes nothing. This check does not authorize publication or find the last publication. The review names docs and decisions by title, counts the changes a reader sees and gives short excerpts. A first check lists the included docs.",
+   "parameters": [
+    {
+     "at": "/properties/against",
+     "description": "A baseline to compare with: canon, tag:<name> or landing:<hash>. It must hold the same profile id and audience. Omit it for no comparison."
+    },
+    {
+     "at": "/properties/against_baseline",
+     "description": "The complete path of a publication baseline file, made by rdy_publication_baseline in the project that published the previous version. It stands in for against: pass one or the other. It must hold the same profile id and audience, and share this project's lineage. A path that is not absolute is under the project directory."
+    },
+    {
+     "at": "/properties/profile",
+     "description": "A publication profile id or key, or implicit:org for every doc."
+    },
+    {
+     "at": "/properties/release",
+     "description": "The product version this candidate ships as, such as 1.2.0 or 2.0.0-rc.1 (one leading v is allowed; no +build). Omit it for no release check. Content that is since a later version, and decisions built in one, block the result. Against never supplies it."
+    },
+    {
+     "at": "/properties/scope",
+     "description": "canon (default), tag:<name>, landing:<hash>, a view name, view:<name>, or proposal:P-x@n."
+    }
+   ]
+  },
+  {
+   "name": "rdy_publish",
+   "description": "Upload a tagged publication to a publish remote and create a hub candidate. The site selects the profile. Relay warnings, the candidate link and the disclosure review to the person. The hub authorizes publication.",
+   "parameters": [
+    {
+     "at": "/properties/keep_latest",
+     "description": "Optional: true or false. rdy sends it to the hub beside the record. Omit it to use the hub's default."
+    },
+    {
+     "at": "/properties/site",
+     "description": "The hub site that receives the candidate. The site selects the publication profile."
+    },
+    {
+     "at": "/properties/tag",
+     "description": "The tag to publish: a version such as v1.2.0."
+    },
+    {
+     "at": "/properties/to",
+     "description": "The publish remote to upload to, by its name."
+    }
+   ]
+  },
+  {
+   "name": "rdy_pull",
+   "description": "Pull canon, and the views you name, from a share remote's hub repo. Without take, local landings replay on hub canon in a pull view; with strict, none replay: canon takes the hub tip and the unpushed landings go into a new view pull-<n>. With take and no views, local canon moves to hub canon with no replay: a card comes first (status confirmation_required, with card_hash, the tips before and after and each landing that leaves canon); show it to the person, then call again with the same inputs plus card_hash, their answer and their words as evidence. With take and views, only those views are taken and canon pulls as usual, with no card. A view the hub lacks is refused. A pull that may have reached the hub with no reply is not repeated: run it again, and rdy finds the outcome first. Relay the result in full: views taken or refused, tags taken and kept, conflicts, the held request, warnings and each hub refusal with its fix. Needs the writer role. With dump (the id the hub's dump job gave) and out, the call instead fetches that hub dump to the new file out, from remote or from url (an https hub repo URL), and takes no other input and no role: it changes no store, ref or sync state. The reply names out, its size, dump format, kind, repo id and trailer digest: ask the person to compare the digest with the one the hub's dump job shows, then give next.",
+   "parameters": [
+    {
+     "at": "/$defs/AuthAnswerParam",
+     "description": "The person's answer to the sign-in card."
+    },
+    {
+     "at": "/properties/answer",
+     "description": "The person's answer to the card: confirm or cancel. With card_hash."
+    },
+    {
+     "at": "/properties/card_hash",
+     "description": "The card_hash of the card the person answered. With answer."
+    },
+    {
+     "at": "/properties/dump",
+     "description": "The id of a dump that the hub's dump job gave (1 to 256 printable ASCII bytes): fetch that dump to out instead of pulling. Takes only out and one of remote or url."
+    },
+    {
+     "at": "/properties/evidence",
+     "description": "The person's words, quoted (1 to 2000 characters). With card_hash and answer."
+    },
+    {
+     "at": "/properties/out",
+     "description": "The new file a dump fetch writes (relative to the project root). Only with dump."
+    },
+    {
+     "at": "/properties/question",
+     "description": "The question you asked the person. With evidence."
+    },
+    {
+     "at": "/properties/remote",
+     "description": "The share remote to pull from, by its name. Default: the share remote, else the only remote."
+    },
+    {
+     "at": "/properties/session_ref",
+     "description": "The chat session the person spoke in (default: mcp). With evidence."
+    },
+    {
+     "at": "/properties/strict",
+     "description": "true replays none of the unpushed landings: canon takes the hub tip and they go into a new view pull-<n>. Not with take and no views."
+    },
+    {
+     "at": "/properties/take",
+     "description": "true takes hub canon with no replay (a card first); with views it takes only those views and canon pulls as usual."
+    },
+    {
+     "at": "/properties/url",
+     "description": "The HTTPS URL of the hub repo a dump fetch reads, in place of remote. Only with dump."
+    },
+    {
+     "at": "/properties/views",
+     "description": "Views to pull after canon: at most 256 names, each once. No view is pulled unless named."
+    }
+   ]
+  },
+  {
+   "name": "rdy_push",
+   "description": "Push canon, and the views you name, to a share remote's hub repo, or restore a dump into it (restore takes no views and no force). A push that sends the force move, and a restore into a hub repo that holds canon, return a card first (status confirmation_required, with card_hash, the remote, the tips before and after and each landing that leaves canon) and write nothing. Show the card to the person, then call again with the same inputs plus card_hash, their answer and their words as evidence. A card that changed since is refused: show the new one. force sends the force move only when local canon does not hold the hub tip; else the reply says force not needed and no card is returned. A push that may have reached the hub with no reply is not repeated: run rdy_push or rdy_pull again, and rdy finds its outcome first. Relay each hub refusal with its fix, the held request, the warnings, and for a restore the tags sent without render inputs and the hub views left as they are. Needs the writer role.",
+   "parameters": [
+    {
+     "at": "/$defs/AuthAnswerParam",
+     "description": "The person's answer to the sign-in card."
+    },
+    {
+     "at": "/properties/answer",
+     "description": "The person's answer to the card: confirm or cancel. With card_hash."
+    },
+    {
+     "at": "/properties/card_hash",
+     "description": "The card_hash of the card the person answered. With answer."
+    },
+    {
+     "at": "/properties/evidence",
+     "description": "The person's words, quoted (1 to 2000 characters). With card_hash and answer."
+    },
+    {
+     "at": "/properties/force",
+     "description": "true forces hub canon to this project's head when local canon does not hold the hub tip. Canon only. Returns a card first."
+    },
+    {
+     "at": "/properties/question",
+     "description": "The question you asked the person. With evidence."
+    },
+    {
+     "at": "/properties/remote",
+     "description": "The share remote to push to, by its name. Default: the share remote, else the only remote."
+    },
+    {
+     "at": "/properties/restore",
+     "description": "The path of a dump to restore into the hub repo. Takes no views and no force. Returns a card first when the hub repo holds canon."
+    },
+    {
+     "at": "/properties/session_ref",
+     "description": "The chat session the person spoke in (default: mcp). With evidence."
+    },
+    {
+     "at": "/properties/views",
+     "description": "Views to push after canon: at most 256 names, each once. No view travels unless named."
+    }
+   ]
+  },
+  {
+   "name": "rdy_query",
+   "description": "Filter blocks with an expression, such as type = decision and status = live. Returns matches {id, block_type, path, summary} in reading order, and total. scope defaults to your session's view. max_tokens defaults to 4000; a cut result carries next: pass it as page with the same filter and scope. rdy_schema's filter gives the grammar. A parse error names the column. rdy_search finds text; rdy_query selects by fields and links.",
+   "parameters": [
+    {
+     "at": "/properties/filter",
+     "description": "The filter expression; rdy_schema's filter gives the grammar."
+    },
+    {
+     "at": "/properties/max_tokens",
+     "description": "The budget of the reply, at most 100000 (default 4000)."
+    },
+    {
+     "at": "/properties/page",
+     "description": "next from the previous page, with the same filter and scope."
+    },
+    {
+     "at": "/properties/scope",
+     "description": "\"canon\", a view name, \"view:<name>\", \"tag:<version>\", \"landing:<id>\", \"proposal:P-<id>@<n>\" or \"inflight\". Defaults to the session view."
+    }
+   ]
+  },
+  {
+   "name": "rdy_read",
+   "description": "Read a document, folder or subtree by id or path (e.g. wallets/transactions) as compact lines (default: each block's id, type and its whole statement, prompt, name or title, else its body's first sentence; references as bare ids), markdown or yaml. max_tokens pages long output by whole blocks: a cut read returns truncated, omitted (the blocks left) and next; pass next as page to continue. A block larger than max_tokens is shown alone and cut, and cut: {id, omitted_bytes} names it. scope is 'canon', an existing view's name (or your session's), 'tag:<version>', 'landing:<id>' or 'proposal:P-<id>@<n>' (a proposal version, read-only); an unknown view is E_NOT_FOUND. A compact line ends with [implements <decision>] or [editorial <class>] when the change that last wrote the block carried one; when the store cannot say which change that was, the markers are left out and warnings says why. `id` may be `id@version` or a ref line `[id@version] …`, read under that version. id may also be <alias>:<id>, a block cited from a linked project: its provenance, the version delivered now and the versions your pins hold, read-only; rdy_links lists the aliases. id may also be a proposal version, P-<id>@<n> or P-<id> (its latest): its title, proposer, changes with block counts, the conflicts and other reasons that block approving it, and its version chain. pattern keeps only matching blocks (a substring, or /regex/); <doc>#<heading-slug> reads one section. id takes one id, key or path. format is compact, markdown or yaml. max_tokens is at most 100000.",
+   "parameters": [
+    {
+     "at": "/properties/format",
+     "description": "compact (default), markdown or yaml."
+    },
+    {
+     "at": "/properties/id",
+     "description": "A block id, key or path (wallets/transactions); <alias>:<id> reads a block cited from a linked project, read-only (rdy_links lists the aliases); <doc>#<heading-slug> reads one section of a doc; id@version or a ref line [id@version] … reads under that version; P-<id>@<n> reads a proposal version. Required unless page is given."
+    },
+    {
+     "at": "/properties/page",
+     "description": "Continue a cut read: its next cursor. Alone (scope and max_tokens allowed)."
+    },
+    {
+     "at": "/properties/pattern",
+     "description": "Only the blocks whose text matches: a substring (any case), or /regex/. A code block shows only its matching lines; in compact format, a block matched only past its compact line (a prose body, table rows, diagram source) shows that line alone. The result's matched counts the blocks kept."
+    },
+    {
+     "at": "/properties/scope",
+     "description": "\"canon\", a view name (an existing view, or your session's), \"tag:<version>\", \"landing:<id>\", \"proposal:P-<id>@<n>\" or \"view:<name>\". Defaults to the session view."
+    }
+   ]
+  },
+  {
+   "name": "rdy_redact",
+   "description": "Content removal (redaction). With dry_run true (any role) it reports the blast radius and records nothing: the targets, every version, blob and payload the removal drops, each record that embeds, references or quotes the content, the copies outside the store, and warnings. Show that report and its warnings to the person. Without dry_run it records the request in your view (default: your session's) and erases nothing; propose the view with rdy_propose, and only a person can approve it (rdy_pending shows the card). targets: a block id (every stored version), id@<full version hash>, or blob:<full manifest hash>. reason_class: secret, personal, legal or retraction. max_tokens (256 to 20000, default 4000) budgets text; the structured report stays complete.",
+   "parameters": [
+    {
+     "at": "/properties/dry_run",
+     "description": "true reports the blast radius and records nothing (any role may run it). Default false: record the request in the view."
+    },
+    {
+     "at": "/properties/max_tokens",
+     "description": "The text report's budget, 256 to 20000 (default 4000). A smaller budget omits the row list, never a count or a warning; the structured report stays complete."
+    },
+    {
+     "at": "/properties/reason",
+     "description": "The reason in plain words, 1 to 4096 UTF-8 bytes. It is kept as audit text."
+    },
+    {
+     "at": "/properties/reason_class",
+     "description": "Why the content goes: secret, personal, legal or retraction."
+    },
+    {
+     "at": "/properties/targets",
+     "description": "Selectors: a block id (every stored version), id@<64-hex version hash> (one version), <alias>:<id>@<64-hex version hash> or <repo>:<id>@<64-hex version hash> (one version that a linked project delivered), or blob:<64-hex manifest hash>. 1 to 256, each at most 256 bytes."
+    },
+    {
+     "at": "/properties/view",
+     "description": "The view the request is recorded in (default: your session's). It changes where the request lives, not what the report scans."
+    }
+   ]
+  },
+  {
+   "name": "rdy_remote",
+   "description": "List, add or remove a remote, or change its mode. A remote has a name, URL and mode, share or publish. Remote edits are offline. Credentials stay in a private file at the user level. Relay warnings.",
+   "parameters": [
+    {
+     "at": "/$defs/RemoteLevelParam",
+     "description": "The settings level a remote edit writes."
+    },
+    {
+     "at": "/$defs/RemoteModeParam",
+     "description": "How a remote is used."
+    },
+    {
+     "at": "/$defs/RemoteOp",
+     "description": "What `rdy_remote` does."
+    },
+    {
+     "at": "/properties/level",
+     "description": "The config level to change: project (.rdy.yaml, the default), local (.rdy/local.yaml) or user. add, rm and set_mode."
+    },
+    {
+     "at": "/properties/mode",
+     "description": "share (the project's shared line; at most one) or publish. add and set_mode."
+    },
+    {
+     "at": "/properties/name",
+     "description": "The remote's name: 1 to 64 letters, digits, '.', '_' or '-', a letter or digit first. add, rm and set_mode."
+    },
+    {
+     "at": "/properties/op",
+     "description": "list, add, rm or set_mode."
+    },
+    {
+     "at": "/properties/url",
+     "description": "The remote's HTTPS URL. add only."
+    }
+   ]
+  },
+  {
+   "name": "rdy_render",
+   "description": "Build a local static docs site at out. Pass profile to select whole docs and folders. A profile uses canon, a tag, or a landing. This creates local files; it does not publish them or control who can read them. Relay each entry of warnings to the person. Read and write through the tools yourself, not the rendered site.",
+   "parameters": [
+    {
+     "at": "/properties/out",
+     "description": "The directory to write: absolute, or relative to the project directory. It must be new, empty, or a site rdy rendered before (replaced as a whole)."
+    },
+    {
+     "at": "/properties/profile",
+     "description": "A publication profile id or key in the selected scope, or implicit:org for every doc. Selects whole docs and folders for local output."
+    },
+    {
+     "at": "/properties/scope",
+     "description": "canon (the default), a view, tag:<version>, landing:<id> or proposal:P-<id>@<n>. With a profile: canon, tag:<version> or landing:<id>."
+    }
+   ]
+  },
+  {
+   "name": "rdy_resolve",
+   "description": "Dismiss a tension with a reason (tension, dismiss), dismiss or restore a passing entity mention (mention: {block, entity}, dismiss or restore), or relay a person's acceptance of the reviewers' advice to block on a proposal's semantic tensions (accept: {proposal: P-x@n, advised_digest, evidence, question?, session_ref?, tensions?}; advised_digest is the one rdy_propose or rdy_read P-x@n gave with the tensions the person was shown). The tension form is {tension, dismiss: {reason, evidence?, question?, session_ref?}}, with no scope, view, id or act. The mention form is {mention, dismiss or restore: {reason}, scope?}. Example: {\"tension\": \"tn-0123456789ab\", \"dismiss\": {\"reason\": \"<why it needs no action>\"}}. A writer cannot dismiss a blocking tension: relay the person's dismissal with their words in dismiss.evidence. A tension is otherwise resolved by a change.",
+   "parameters": [
+    {
+     "at": "/$defs/AcceptAdviceParams/properties/advised_digest",
+     "description": "The advised_digest rdy_propose or rdy_read P-x@n gave with the advised tensions the person was shown."
+    },
+    {
+     "at": "/$defs/AcceptAdviceParams/properties/evidence",
+     "description": "The person's words, quoted (needed: your session relays them)."
+    },
+    {
+     "at": "/$defs/AcceptAdviceParams/properties/proposal",
+     "description": "The exact proposal version the person was shown: P-x@n."
+    },
+    {
+     "at": "/$defs/AcceptAdviceParams/properties/question",
+     "description": "The question the person was asked."
+    },
+    {
+     "at": "/$defs/AcceptAdviceParams/properties/session_ref",
+     "description": "Where the person said it, e.g. the chat session (default: mcp)."
+    },
+    {
+     "at": "/$defs/AcceptAdviceParams/properties/tensions",
+     "description": "Only these advised tensions (tn-…); leave out to accept every advised one of the version."
+    },
+    {
+     "at": "/$defs/DismissParams/properties/evidence",
+     "description": "The person's words, quoted, when you relay their dismissal of a tension: it then runs as\nthe person. Leave out to dismiss as yourself."
+    },
+    {
+     "at": "/$defs/DismissParams/properties/question",
+     "description": "The question the person was asked (needs evidence)."
+    },
+    {
+     "at": "/$defs/DismissParams/properties/reason",
+     "description": "Why the tension needs no action, in a few words (at most 2000 characters)."
+    },
+    {
+     "at": "/$defs/DismissParams/properties/session_ref",
+     "description": "Where the person said it, e.g. the chat session (needs evidence; default: mcp)."
+    },
+    {
+     "at": "/$defs/MentionParams/properties/block",
+     "description": "The block that names the entity (c-… from a suggestion's block)."
+    },
+    {
+     "at": "/$defs/MentionParams/properties/entity",
+     "description": "The entity it names (from a suggestion's target)."
+    },
+    {
+     "at": "/properties/accept",
+     "description": "A person's answer to the advice on a proposal's semantic tensions: accept it, relayed with their words. Pass this alone."
+    },
+    {
+     "at": "/properties/dismiss",
+     "description": "Dismiss the tension or the mention, with a reason. A tension is otherwise resolved by a\nchange."
+    },
+    {
+     "at": "/properties/mention",
+     "description": "A passing mention to dismiss or restore: the block and the entity a suggestion names.\nPass this or tension."
+    },
+    {
+     "at": "/properties/restore",
+     "description": "Restore a dismissed mention, with a reason. A tension is not restored."
+    },
+    {
+     "at": "/properties/scope",
+     "description": "Where the mention is checked: canon or a view. Defaults to your view."
+    },
+    {
+     "at": "/properties/tension",
+     "description": "The tension to dismiss: tn-<12 hex> from rdy_tensions (a unique prefix works). Pass this\nor mention."
+    }
+   ]
+  },
+  {
+   "name": "rdy_review",
+   "description": "List the checks, run one on your work, request an independent review, or list requests and verdicts. A run records an author-run request and returns its case. When you request a review for a person, pass their evidence. Checks inform the approval card; only a person's acceptance can make a check verdict block a version.",
+   "parameters": [
+    {
+     "at": "/properties/check",
+     "description": "run and request: the check's name, as checks lists it."
+    },
+    {
+     "at": "/properties/evidence",
+     "description": "request: the person's words, quoted. Pass them when you request a review for a person."
+    },
+    {
+     "at": "/properties/op",
+     "description": "checks, run, request or list. checks lists the catalogue; run writes an author-run request and returns its case; request asks for an independent review; list shows requests and verdicts."
+    },
+    {
+     "at": "/properties/open",
+     "description": "list: only the open requests (default false)."
+    },
+    {
+     "at": "/properties/question",
+     "description": "request: the question the person answered."
+    },
+    {
+     "at": "/properties/reason",
+     "description": "request: why the review is wanted, 1 to 2000 characters."
+    },
+    {
+     "at": "/properties/session_ref",
+     "description": "request: the chat session the person spoke in (default mcp)."
+    },
+    {
+     "at": "/properties/subject",
+     "description": "run and request need it; list filters by it. One block id, key or path, a change hash or P-x@n; a pair of two block ids; or {decision, code} for diff_contradicts, with code <repo>@<from>..<to>."
+    }
+   ]
+  },
+  {
+   "name": "rdy_review_next",
+   "description": "Take the next independent review request of kind tension, a named check, or any. The reply gives its case and case_hash. The request is leased to this session under reviews.lease_ttl. Needs the reviewer role. Answer with rdy_review_submit.",
+   "parameters": [
+    {
+     "at": "/properties/kind",
+     "description": "The review kind: tension, a check's name (rdy_review {op: \"checks\"} lists them), or any."
+    }
+   ]
+  },
+  {
+   "name": "rdy_review_submit",
+   "description": "Answer the case you read. A contradiction takes tension or no_tension. Other checks take pass, concern or fail. Concern and fail need citations and a reason. Independent reviews need another actor with the reviewer role. Only the requesting actor answers an author-run check.",
+   "parameters": [
+    {
+     "at": "/$defs/CitationParams/properties/block",
+     "description": "One of the block ids of the case."
+    },
+    {
+     "at": "/$defs/CitationParams/properties/note",
+     "description": "What in the block disagrees, 1 to 2000 characters."
+    },
+    {
+     "at": "/properties/case_hash",
+     "description": "case_hash from rdy_review_next: the case you read."
+    },
+    {
+     "at": "/properties/citations",
+     "description": "What disagrees: {block, note} per block that takes part; a tension, a concern and a fail need 1 to 20."
+    },
+    {
+     "at": "/properties/reason",
+     "description": "With severity blocking: why the tension should block. A concern or fail: what the check found. 1 to 2000 characters."
+    },
+    {
+     "at": "/properties/request",
+     "description": "The request from rdy_review_next: rq-<12 hex>."
+    },
+    {
+     "at": "/properties/severity",
+     "description": "advisory (default) or blocking: on a tension, advise a person to make it block. Advice gates nothing until a person accepts it."
+    },
+    {
+     "at": "/properties/verdict",
+     "description": "tension or no_tension for a contradiction; pass, concern or fail for another check."
+    }
+   ]
+  },
+  {
+   "name": "rdy_revoke",
+   "description": "Propose revoking an existing decision. Omit parent to record it in the decision home, or at the project root when the project names none. Cite brief: <token> from rdy_brief for stable content; the response lists the write's consequences.",
+   "parameters": [
+    {
+     "at": "/properties/brief",
+     "description": "The briefing token from rdy_brief. Required when the write touches stable content."
+    },
+    {
+     "at": "/properties/intent",
+     "description": "The intent (rdy_intent, in-<hex>) this change is made under: recorded on the change."
+    },
+    {
+     "at": "/properties/max_tokens",
+     "description": "The budget for the response's consequences."
+    },
+    {
+     "at": "/properties/parent",
+     "description": "The doc, section or folder to record the revoking decision in (id, key or path). Omit parent to record it in the decision home, or at the project root when the project names none."
+    }
+   ]
+  },
+  {
+   "name": "rdy_rule",
+   "description": "Change one rule from the person's own words, in one call: add, edit or remove an instruction (op), or answer a card this tool returned (answer). scope person writes to the person's meta project, from any project or none; scope project writes to this project. Save a rule the person already stated, on their words as evidence and never your own. Ask first only for a rule you inferred or when you are unsure of the scope. Show the wording first when it goes beyond their words. A subagent never relays. The reply is the landed rule, or a card for the person (state card) or a list of issues (state not_ready). Show a card to the person as it is, then call again with answer: ref, option, card_hash and the person's words as evidence. Content that is stable is refused: use the normal write, propose and answer path. Only a writer or reviewer session can call it.",
+   "parameters": [
+    {
+     "at": "/$defs/RuleAnswerArgs",
+     "description": "The answer to a card of this tool."
+    },
+    {
+     "at": "/$defs/RuleAnswerArgs/properties/card_hash",
+     "description": "The card_hash of the card the person saw: 64 lowercase hexadecimal characters."
+    },
+    {
+     "at": "/$defs/RuleAnswerArgs/properties/evidence",
+     "description": "The person's own words, at most 2000 characters."
+    },
+    {
+     "at": "/$defs/RuleAnswerArgs/properties/option",
+     "description": "An option id of that card, at most 144 bytes."
+    },
+    {
+     "at": "/$defs/RuleAnswerArgs/properties/question",
+     "description": "The question you asked the person, at most 2000 characters."
+    },
+    {
+     "at": "/$defs/RuleAnswerArgs/properties/ref",
+     "description": "The item the card named: its ref, at most 128 bytes."
+    },
+    {
+     "at": "/properties/answer",
+     "description": "The person's answer to a card this tool returned. Pass it alone with scope."
+    },
+    {
+     "at": "/properties/applies_to",
+     "description": "When the rule applies, 1 to 1024 selectors of at most 256 bytes each (add and edit). Default for add: all."
+    },
+    {
+     "at": "/properties/evidence",
+     "description": "The person's own words that ask for this change, at most 2000 characters. Required for add, edit and remove."
+    },
+    {
+     "at": "/properties/id",
+     "description": "The id of the instruction to change (edit and remove), at most 96 bytes."
+    },
+    {
+     "at": "/properties/op",
+     "description": "The change: add, edit or remove. Leave it out only to answer a card."
+    },
+    {
+     "at": "/properties/question",
+     "description": "The question you asked the person, at most 2000 characters."
+    },
+    {
+     "at": "/properties/ruleset",
+     "description": "The ruleset that holds the rule: a doc id or path in the selected scope, or its person: or project: handle (add and edit). Default: the scope's default ruleset."
+    },
+    {
+     "at": "/properties/scope",
+     "description": "Where the rule lives: person (the person's meta project) or project (this project). No default."
+    },
+    {
+     "at": "/properties/session_ref",
+     "description": "A short id for the conversation, at most 256 characters. A repeat of the same request in the same session reads the same receipt; use a new one for a new request."
+    },
+    {
+     "at": "/properties/text",
+     "description": "The rule in full, at most 65536 bytes (add and edit). It is stored as given."
+    },
+    {
+     "at": "/properties/why",
+     "description": "Why, in one line of at most 2000 characters. It is stored as the reason of the rule's decision."
+    }
+   ]
+  },
+  {
+   "name": "rdy_schema",
+   "description": "How to write block types: fields, required values, allowed children and an example op. Omit block_type to list all types and document skeletons.",
+   "parameters": [
+    {
+     "at": "/properties/block_type",
+     "description": "Describe one block type; omit to list all types."
+    }
+   ]
+  },
+  {
+   "name": "rdy_search",
+   "description": "Find text in blocks: a literal (or, with regex: true, a pattern) in every block's body and string fields, code included, within scope (default: your session's view). The result starts with totals (hits per doc path and per block type). Each entry gives the block's id, type, path and matching lines (field, line number, text); blocks with identical matching lines collapse into one entry whose also lists the others. A literal of several words finds the exact phrase first, then blocks holding all the words (all_words: true), each in reading order. Filters combine with AND: types, traits, path, lifecycle, changed_since, exclude_history, governed_by, describes, linked_to, suspect, tension. A match inside a superseded, rejected or revoked decision carries history: true. brief: true adds a registered briefing over the page's hits: cite its base.token to write them. Deterministic, no model. A cut result carries next: pass it as page with the same query and filters to continue. References are stored as ids, so search a block's id to find text that references it. A literal query that names an entity (its key, name or alias, any case) also returns its fact sheet in entities on the first page: definition, value, facts, governing decisions, dependents. Such a literal matches text in any case and spacing (the result says ignore_case: true), so every unlinked mention comes back. A match drops out only when a returned sheet lists it and it is tied to that entity (a filtered search keeps every match); each other match that names the entity carries a suggestion to link it. Each hit carries its coverage, its open coverage issues and a confidence level; coverage_below keeps hits under a score; sort: coverage lists the lowest first. Coverage is for the current state only: at a past landing hits carry no coverage, and coverage_below or sort is refused. The same holds for a proposal version. sort: relevance ranks the hits inside each tier by their score against the query's words, and each hit carries score; sort: reading names the default order. Instead of query, like (a block id) or like_text (a text of at most 16384 bytes) ranks the blocks of every type the filters keep by their similarity, shared words and links, from a score of 0.10 up and highest first; each hit carries score, words and links, and its lines are those that hold the shown words. Give exactly one of query, like and like_text; regex and sort apply to query only. Relevance, like and like_text rank the current state only: at a past landing or a proposal version they are refused.",
+   "parameters": [
+    {
+     "at": "/properties/brief",
+     "description": "Add a briefing over this page's hits and over the blocks of the entity sheets; cite its base.token to write those blocks."
+    },
+    {
+     "at": "/properties/changed_since",
+     "description": "Keep blocks whose version changed since a version (e.g. 1.2.0), tag:<version> or landing:<id>."
+    },
+    {
+     "at": "/properties/coverage_below",
+     "description": "Keep hits whose block coverage score is under this (0 to 100)."
+    },
+    {
+     "at": "/properties/describes",
+     "description": "Keep blocks with a describes link to this block."
+    },
+    {
+     "at": "/properties/exclude_history",
+     "description": "Leave out matches inside a superseded, rejected or revoked decision (they carry history: true)."
+    },
+    {
+     "at": "/properties/governed_by",
+     "description": "Keep blocks this decision governs: through decided_by, implements, or the decision's affects."
+    },
+    {
+     "at": "/properties/ignore_case",
+     "description": "Match regardless of case (default false)."
+    },
+    {
+     "at": "/properties/lifecycle",
+     "description": "Keep blocks whose lifecycle, as inherited, is draft, stable or deprecated."
+    },
+    {
+     "at": "/properties/like",
+     "description": "A block id: rank the blocks of the scope, of every type the filters keep, by their similarity to it (shared words and links), from a score of 0.10 up. Each hit carries score, words and links. Takes no regex or sort."
+    },
+    {
+     "at": "/properties/like_text",
+     "description": "A text of at most 16384 bytes, such as a draft paragraph: rank the blocks of the scope by their similarity to its words and to the entities it names. Each hit carries score, words and links. Takes no regex or sort."
+    },
+    {
+     "at": "/properties/linked_to",
+     "description": "Keep blocks with any link or reference to or from this block."
+    },
+    {
+     "at": "/properties/max_tokens",
+     "description": "The budget for this page of matches (default 4000)."
+    },
+    {
+     "at": "/properties/mentions",
+     "description": "Keep blocks that name an entity by name or alias: linked (tied to it) or unlinked (not linked yet)."
+    },
+    {
+     "at": "/properties/page",
+     "description": "Continue a cut search: its next cursor, with the same query, flags and scope."
+    },
+    {
+     "at": "/properties/path",
+     "description": "Keep blocks under this doc or folder path (whole segments), e.g. \"guides\"."
+    },
+    {
+     "at": "/properties/query",
+     "description": "The text to find; with regex: true, a pattern (Rust regex syntax, at most 1024 bytes). Give exactly one of query, like and like_text."
+    },
+    {
+     "at": "/properties/regex",
+     "description": "Treat query as a regular expression (default false: literal text)."
+    },
+    {
+     "at": "/properties/scope",
+     "description": "\"canon\", a view name, \"tag:<version>\", \"landing:<id>\", \"proposal:P-<id>@<n>\" or \"view:<name>\". Defaults to the session view."
+    },
+    {
+     "at": "/properties/sort",
+     "description": "With query only. \"relevance\": inside the phrase tier and the all-words tier, the hits that score highest against the query's words first, each with its score. \"coverage\": the hits with the lowest coverage first. \"reading\": the default order, reading order."
+    },
+    {
+     "at": "/properties/suspect",
+     "description": "Keep only blocks with an open suspect."
+    },
+    {
+     "at": "/properties/tension",
+     "description": "Keep only blocks involved in an open tension."
+    },
+    {
+     "at": "/properties/traits",
+     "description": "Keep blocks whose type has one of these traits: normative, informative, defines, describes, asset, structural."
+    },
+    {
+     "at": "/properties/types",
+     "description": "Keep these block types (any of them), e.g. [\"code\"]."
+    }
+   ]
+  },
+  {
+   "name": "rdy_session",
+   "description": "Start a session: who you are (actor), your run, and role (reader, writer, reviewer). State rdy/actor and rdy/run in _meta instead, or call this first. Your writes go to a view named after your run, or work-<actor> without one; a reader may pass view \"canon\" to read canon by default. areas: the pack areas whose landings reach your inbox (rdy_inbox); [] clears them.",
+   "parameters": [
+    {
+     "at": "/properties/actor",
+     "description": "Who is acting: this agent's own actor, e.g. \"agent:designer\" (a human actor is refused)."
+    },
+    {
+     "at": "/properties/areas",
+     "description": "Areas this session watches for landings, persisted with its inbox cursor; [] clears them (the areas of the blocks you change apply)."
+    },
+    {
+     "at": "/properties/role",
+     "description": "reader, writer or reviewer."
+    },
+    {
+     "at": "/properties/run",
+     "description": "The run this agent belongs to; also the default view name."
+    },
+    {
+     "at": "/properties/view",
+     "description": "Override the default view for writes. A reader may pass \"canon\" to read canon by default."
+    }
+   ]
+  },
+  {
+   "name": "rdy_sign",
+   "description": "Sign an existing landing or tag through the caller's SSH agent. Pass target and optional kind: approval, relay or tag. A human signs their own act; an agent signs a relay or the person's relayed act. The result reports validity, coverage, local trust, key type and presence. Presence is a signature flag, not proof that the person read the act. Explicit signing works when signing.sign is never.",
+   "parameters": [
+    {
+     "at": "/$defs/SignKind",
+     "description": "The statement kind a later signature makes."
+    },
+    {
+     "at": "/properties/kind",
+     "description": "approval, relay or tag. Default: your own kind for a person (approval or tag), relay for an agent."
+    },
+    {
+     "at": "/properties/target",
+     "description": "The landing or tag to sign: a landing id (a hash or a unique prefix of 6 or more), or tag:<version>."
+    }
+   ]
+  },
+  {
+   "name": "rdy_site",
+   "description": "Get the live docs link for the person. Pass profile to show its selection in canon, a tag, a view or a proposal. Pass only with profile to serve canon on a separate port. This changes presentation, not source access. Relay warning and every entry of warnings. Use the tools to read and write.",
+   "parameters": [
+    {
+     "at": "/properties/only",
+     "description": "Serve canon through this profile on a separate port. Requires profile and scope canon. This changes presentation, not source access."
+    },
+    {
+     "at": "/properties/profile",
+     "description": "A publication profile id or key in this scope, or implicit:org. Omit it for all docs."
+    },
+    {
+     "at": "/properties/scope",
+     "description": "canon (default), a version as tag:<version>, a view name or view:<name>, or proposal:P-x@n (P-x follows its latest version). A view or proposal renders in review mode and updates as it changes."
+    }
+   ]
+  },
+  {
+   "name": "rdy_stream_check",
+   "description": "Check one upload batch without opening a store. Return its record keys in order. Complete upload checks run when all batches are taken.",
+   "parameters": [
+    {
+     "at": "/properties/file",
+     "description": "The batch file: absolute, or relative to the project directory. A name of - is an ordinary file name."
+    },
+    {
+     "at": "/properties/repo_id",
+     "description": "Refuse a batch of another repo: 32 hex digits."
+    }
+   ]
+  },
+  {
+   "name": "rdy_supersede",
+   "description": "Propose a decision that supersedes an existing one. When the change retires only some of the old decision's rules, pass part (the words of the rules it retires) and the rest stays in force; omit part to supersede all of it. It inherits the old decision's affects, depends_on, conditional_on and refines links unless you give that kind (an empty list drops it); the result's inherited lists what was copied. Cite brief: <token> from rdy_brief for stable content; the response lists the write's consequences. decision takes what rdy_decide takes, with view and brief inside it. rdy_supersede creates the new decision, so do not call rdy_decide first. Brief the parent the new decision goes under; a briefing of the old decision does not cover it. The new decision does not take the old one's key: give it its own key in decision.fields, or none. Example: {\"old\": \"D-12345\", \"decision\": {\"statement\": \"<the new rule>\", \"title\": \"<card title>\", \"brief\": \"<token>\"}}.",
+   "parameters": [
+    {
+     "at": "/$defs/DecideParams/properties/brief",
+     "description": "The briefing token from rdy_brief. Required when the write touches stable content."
+    },
+    {
+     "at": "/$defs/DecideParams/properties/deviates_from",
+     "description": "The cited decisions, cited instructions or external decisions this decision departs from (`<alias>:<id>`, `<alias>:<KEY>` or the stored `<repo>:<id>`). A person confirms a deviation, and it covers the local blocks that cite its target until it is revoked. A target that is not cited or external is refused (E_VALIDATION)."
+    },
+    {
+     "at": "/$defs/DecideParams/properties/effective_from",
+     "description": "When the decision takes effect (RFC 3339); defaults to when it is recorded."
+    },
+    {
+     "at": "/$defs/DecideParams/properties/fields",
+     "description": "Pack-defined decision fields, e.g. {\"key\": \"FW-E3\", \"disposition\": \"built in M2c3\"}: rdy_schema decision lists them; validated against the pack as rdy_write validates fields. Not statement, title, why, recommend, recommend_reason, options or the other fields with their own parameter, nor status, decided_at or recorded_at."
+    },
+    {
+     "at": "/$defs/DecideParams/properties/intent",
+     "description": "The intent (rdy_intent, in-<hex>) this change is made under: recorded on the change."
+    },
+    {
+     "at": "/$defs/DecideParams/properties/max_tokens",
+     "description": "The budget for the response's consequences."
+    },
+    {
+     "at": "/$defs/DecideParams/properties/parent",
+     "description": "The doc, section or folder to record the decision in (id, key or path). Omit parent to record it in the decision home, or at the project root when the project names none."
+    },
+    {
+     "at": "/$defs/DecideParams/properties/recommend",
+     "description": "What you recommend the person does with this decision: confirm or reject. Give recommend_reason with it."
+    },
+    {
+     "at": "/$defs/DecideParams/properties/recommend_reason",
+     "description": "The reason for the recommendation, in one line of 200 characters or fewer."
+    },
+    {
+     "at": "/$defs/DecideParams/properties/title",
+     "description": "The card's plain-words title: what a person is asked to confirm, in 80 characters or fewer. A decision with no title gets a W_CARD_WORDS warning."
+    },
+    {
+     "at": "/$defs/DecideParams/properties/why",
+     "description": "The card's one line on why a person must answer, in 160 characters or fewer."
+    },
+    {
+     "at": "/properties/adopted_as",
+     "description": "A cited decision (`<alias>:<id>` or `<alias>:<KEY>`) that is the upstream copy of the old decision: the old decision is superseded by it, and nothing is copied. The old decision must be accepted and local. A person approves it at landing. Give decision or adopted_as, not both."
+    },
+    {
+     "at": "/properties/brief",
+     "description": "With adopted_as only: the briefing token from rdy_brief. With decision, give brief inside decision."
+    },
+    {
+     "at": "/properties/decision",
+     "description": "The new decision. It inherits the old decision's affects, depends_on, conditional_on and refines unless you give that kind; an empty list drops it. Give decision or adopted_as, not both."
+    },
+    {
+     "at": "/properties/intent",
+     "description": "The intent (rdy_intent, in-<hex>) this change is made under; used when decision has none."
+    },
+    {
+     "at": "/properties/part",
+     "description": "The words of the old decision that this one retires; omit to supersede all of it. Goes with decision, not with adopted_as."
+    },
+    {
+     "at": "/properties/view",
+     "description": "With adopted_as only: the view to write in (default: your session's). With decision, give view inside decision."
+    }
+   ]
+  },
+  {
+   "name": "rdy_suspects",
+   "description": "References and premises (depends_on, conditional_on, implements, decided_by, reflects) whose target changed or was deleted since the block pinned it, or links of any kind to a decision that was superseded or revoked. After checking a \"changed\" suspect, clear it with a repin op in rdy_write. Returns items and total. max_tokens defaults to 4000; a cut result drops items from the end and carries next: pass it as page with the same scope until next is absent.",
+   "parameters": [
+    {
+     "at": "/properties/max_tokens",
+     "description": "The budget of the reply, at most 100000 (default 4000)."
+    },
+    {
+     "at": "/properties/page",
+     "description": "next from the previous page, with the same scope."
+    },
+    {
+     "at": "/properties/scope",
+     "description": "\"canon\", a view name (an existing view, or your session's), \"tag:<version>\", \"landing:<id>\", \"proposal:P-<id>@<n>\" or \"view:<name>\". Defaults to the session view."
+    }
+   ]
+  },
+  {
+   "name": "rdy_tag",
+   "description": "Name a landing (default: canon's head) as a version, e.g. v1.2.0, on the person's word. A tag is the person's act: ask them, then pass their words as evidence and your question. The tag records the person, and an answer records your relay. Every tag rule holds: the version is new and above the current one. With signing on, the act and its signatures share one batch. The result adds signatures. Under signing.sign auto, a signing failure saves the act unsigned and adds W_SIGNING_FAILED. Under always, the act is refused. Example: {\"version\": \"v1.2.0\", \"evidence\": \"<the person's words>\", \"question\": \"<what you asked>\"}.",
+   "parameters": [
+    {
+     "at": "/properties/evidence",
+     "description": "The person's words that ask for the tag, quoted (1 to 2000 characters)."
+    },
+    {
+     "at": "/properties/landing",
+     "description": "The landing to name (a hash or a prefix of 6 or more); default: canon's head."
+    },
+    {
+     "at": "/properties/message",
+     "description": "The version's message."
+    },
+    {
+     "at": "/properties/question",
+     "description": "The question you asked the person."
+    },
+    {
+     "at": "/properties/session_ref",
+     "description": "The chat session the person spoke in (default: mcp)."
+    },
+    {
+     "at": "/properties/version",
+     "description": "The new version, e.g. \"v1.2.0\": above every version, on the current version's landing or a later one."
+    }
+   ]
+  },
+  {
+   "name": "rdy_tags",
+   "description": "Versions (frozen snapshots of canon, e.g. v1.2.0), oldest first, and the current version. Read one with scope \"tag:<version>\".",
+   "parameters": []
+  },
+  {
+   "name": "rdy_tensions",
+   "description": "Tensions between in-flight changes, between a change and canon, or inside canon: kind, severity, sides and status (open or dismissed). Filter by scope (inflight, canon or a view), kind, severity, status, view, area or involving (a block or a change). A blocking tension refuses a landing only when a side is in it and every side would be in canon.",
+   "parameters": [
+    {
+     "at": "/properties/area",
+     "description": "Only tensions that involve a block in this area (one of rdy_schema's areas)."
+    },
+    {
+     "at": "/properties/involving",
+     "description": "Only tensions that involve this block (id, key or path) or this change (a hex prefix of\nat least 6 digits)."
+    },
+    {
+     "at": "/properties/kind",
+     "description": "Only this kind: edit_collision, fork, premise_shift, area_overlap, duplicate_definition,\nunjustified_change, deprecated_reference, value_disagreement, restatement_drift or\nsemantic."
+    },
+    {
+     "at": "/properties/max_tokens",
+     "description": "Cut the answer to about this many tokens (blocking tensions come first)."
+    },
+    {
+     "at": "/properties/reviews",
+     "description": "Also list every dismissal review: who dismissed which tension, why, and whether the\ndismissal still holds."
+    },
+    {
+     "at": "/properties/scope",
+     "description": "inflight (default: every tension), canon (only tensions whose sides are all canon) or a\nview name (tensions with a change side in that view)."
+    },
+    {
+     "at": "/properties/severity",
+     "description": "Only this severity: blocking or advisory."
+    },
+    {
+     "at": "/properties/status",
+     "description": "open (default) or dismissed."
+    },
+    {
+     "at": "/properties/view",
+     "description": "Only tensions with a change side in this view (the same as a scope that is a view)."
+    }
+   ]
+  },
+  {
+   "name": "rdy_trace",
+   "description": "Why a block says what it says: governing decisions, sources, lineage, one-step premises, questions, introduction and acceptance landings, and sealed plans. depth is 1 to 8, default 3. detail adds recorded evidence. max_tokens defaults to 1000. Continue at an id in frontier.",
+   "parameters": [
+    {
+     "at": "/properties/depth",
+     "description": "How many steps of lineage to walk, 1 to 8 (default 3). A value outside that range is refused, a negative one too."
+    },
+    {
+     "at": "/properties/detail",
+     "description": "Add the recorded evidence: authored options, sealed plans, landing evidence and the whole re-affirmation record."
+    },
+    {
+     "at": "/properties/id",
+     "description": "A block id or a path. Also `id@version` or a whole ref line `[id@version] …`, read under that version."
+    },
+    {
+     "at": "/properties/max_tokens",
+     "description": "The budget of the reply, at most 100000 (default 1000). A cut drops whole decision rows, deepest first, and names each in frontier."
+    },
+    {
+     "at": "/properties/scope",
+     "description": "\"canon\", a view name (an existing view, or your session's), \"tag:<version>\", \"landing:<id>\", \"proposal:P-<id>@<n>\" or \"view:<name>\". Defaults to the session view."
+    }
+   ]
+  },
+  {
+   "name": "rdy_upgrade",
+   "description": "Inspect this project's store upgrade and show the last upgrade receipt. Set dry_run to true to inspect without writes.",
+   "parameters": [
+    {
+     "at": "/properties/dry_run",
+     "description": "true: inspect the upgrade without writes. Default false."
+    }
+   ]
+  },
+  {
+   "name": "rdy_view",
+   "description": "Create, fork, include, exclude, replay, compare, list, show, close, own, resolve or undo views. op is required: create {name, base?, pin?}; fork {from, name}; include {changes, view?}; exclude {changes, cascade?, view?}; undo {view?, target?, cascade?}; close {name, reason?}; resolve {block, landed: true, view?}; list {all?, stale?}; show {view?}; compare {a?, b?}; rdy_schema \"views\" gives own and replay. To drop one change, exclude it or undo its op. A closed view comes back with an undo of its close op, or a fork. Include, exclude, replay, close and undo need ownership of the target view: the actor and run that made it. Include, exclude, replay and undo return the op's consequences, with conflict entries to resolve. Replay with from_file ports landed changes from a dump of another project, with brief as the target briefing.",
+   "parameters": [
+    {
+     "at": "/$defs/OwnerParams",
+     "description": "own: the new owner, its actor and run apart (D-PWB82)."
+    },
+    {
+     "at": "/$defs/OwnerParams/properties/actor",
+     "description": "The new owner's actor: human:<name>, agent:<name>[/<name>], or ci:<repo_id>/<name>."
+    },
+    {
+     "at": "/$defs/OwnerParams/properties/run",
+     "description": "The owner's run. Omit it for an owner with no run."
+    },
+    {
+     "at": "/properties/a",
+     "description": "compare: the first scope (default: your view)."
+    },
+    {
+     "at": "/properties/all",
+     "description": "list: include closed views (default false)."
+    },
+    {
+     "at": "/properties/b",
+     "description": "compare: the second scope (default: canon)."
+    },
+    {
+     "at": "/properties/base",
+     "description": "create: the landing or version to start from (default: canon's head)."
+    },
+    {
+     "at": "/properties/block",
+     "description": "resolve: the block whose conflict to resolve (id, key or path)."
+    },
+    {
+     "at": "/properties/brief",
+     "description": "replay with from_file: the briefing token of the target blocks (rdy_brief); every ported change records it."
+    },
+    {
+     "at": "/properties/cascade",
+     "description": "exclude and undo: also exclude the changes that depend on these (default false)."
+    },
+    {
+     "at": "/properties/changes",
+     "description": "include, exclude and replay: the change ids. Include brings the changes' dependencies with them; exclude refuses while others depend on them unless cascade is true; replay (at least one) brings none."
+    },
+    {
+     "at": "/properties/evidence",
+     "description": "own and close with stale: the person's words, quoted. Without them an agent session is refused (E_PERMISSION)."
+    },
+    {
+     "at": "/properties/from",
+     "description": "fork: the view to fork."
+    },
+    {
+     "at": "/properties/from_file",
+     "description": "replay: port landed changes from a dump of another project, a file on this server (rdy_dump makes it there). changes then names landings or changes on that project's canon."
+    },
+    {
+     "at": "/properties/landed",
+     "description": "resolve: true takes the landed side of a conflict on an accepted or rejected decision: the view then reads canon's frozen version (required)."
+    },
+    {
+     "at": "/properties/max_tokens",
+     "description": "compare, list and show: cut the answer to about this many tokens; include, exclude, replay and undo: the budget of the consequences."
+    },
+    {
+     "at": "/properties/name",
+     "description": "create and fork: the new view's name; close, own and show: the view."
+    },
+    {
+     "at": "/properties/none",
+     "description": "own: leave the view unowned."
+    },
+    {
+     "at": "/properties/op",
+     "description": "create, fork, include, exclude, replay, compare, list, show, close, own, resolve, undo. own and close with stale are a person's acts: relay their words with evidence."
+    },
+    {
+     "at": "/properties/owner",
+     "description": "own: the new owner as {actor, run?}."
+    },
+    {
+     "at": "/properties/pin",
+     "description": "create: pin the view to its base, so landings do not rebase it (default false)."
+    },
+    {
+     "at": "/properties/question",
+     "description": "own and close with stale: the question the person answered."
+    },
+    {
+     "at": "/properties/reason",
+     "description": "close: why, recorded on the view."
+    },
+    {
+     "at": "/properties/session_ref",
+     "description": "own and close with stale: the chat session the person spoke in (default mcp)."
+    },
+    {
+     "at": "/properties/stale",
+     "description": "list: mark views idle after this many days; close: close the views idle that long."
+    },
+    {
+     "at": "/properties/target",
+     "description": "undo: the op to undo (default: your newest undoable op on the view)."
+    },
+    {
+     "at": "/properties/view",
+     "description": "include, exclude, replay, resolve, undo, show: the view to act on (default: your own). You need to own it for include, exclude, replay, resolve, close and undo."
+    },
+    {
+     "at": "/properties/views",
+     "description": "close: several views at once."
+    }
+   ]
+  },
+  {
+   "name": "rdy_write",
+   "description": "Atomic batch write of ops (create, update, move, delete, rebalance, repin, reaffirm; rdy_schema lists them under \"ops\"). Place a block with after or before a sibling, or neither to append. Use id \"$name\" placeholders to refer to blocks created earlier in the same batch, including {{$name}} inside text. Reference blocks in text as {{id}}, or {{id|your words}} to choose the link text; a block's key (fields.key, e.g. REQ-12) works wherever an id does; a bare {{KEY}} is stored as {{id|@key}} and {{KEY|words}} as {{id|words}}. Bodies take a small Markdown subset (rdy_schema \"text\"). links: {\"<kind>\": [{\"target\": \"<id or path>\"}]}. An update replaces only the link kinds it names; \"<kind>\": [] removes that kind. Cite brief: <token> from rdy_brief for stable content; the response lists the write's consequences. Use reaffirm for a suspect accepted decision that still holds. Use repin with code: true after checking a reflects block against its code. Pass one of implements, editorial or reflects. reflects is {sources?: [source id, key or path], code?: true}. A source created in this write counts if the final state holds it. code: true records the code state of each written block with reflects globs. editorial is {class, reason}, and class is typo, restructure or clarify. An edit of a tracking field (rdy_schema lists them) of an accepted or rejected decision needs editorial, for example {class: clarify, reason: release tracking}. A create takes type, id \"$name\"?, parent, fields (title and key go in fields), body and links. An update takes id, base, fields, unset, body (the whole new body, not a patch) and links. To clear an optional or override field, put its name in unset. Null is not a field value. A move without parent goes to the project root, so a move with after or before names parent too. repin and reaffirm take targets as a list. There is no unlink, edit or find-and-replace op: change links with update. A block changes once per write: put each repin or reaffirm of a block you also edit in a later write. A $name placeholder belongs to this write. Create it before an op uses it. Across writes, use the returned block id. Give a new key before a later op uses it. A create and an update of that same block do not belong in one write.",
+   "parameters": [
+    {
+     "at": "/$defs/EditorialParams/properties/class",
+     "description": "typo, restructure or clarify."
+    },
+    {
+     "at": "/$defs/OneOrMany",
+     "description": "llst1: one text, or a list of them."
+    },
+    {
+     "at": "/$defs/ReflectsParams",
+     "description": "rf8 (D-4WC6R, D-XC9B9): a write's `reflects` justification."
+    },
+    {
+     "at": "/$defs/ReflectsParams/properties/code",
+     "description": "true records the code state of each written block with reflects globs. Missing: false;\nfalse is refused."
+    },
+    {
+     "at": "/$defs/ReflectsParams/properties/sources",
+     "description": "The sources (S-…) the change follows: an id, key or path each, or the $name of a source\ncreated in this write. Missing: none."
+    },
+    {
+     "at": "/properties/brief",
+     "description": "The briefing token from rdy_brief. Required when the write touches stable content."
+    },
+    {
+     "at": "/properties/implements",
+     "description": "The decisions this change carries out: an id, key or path, or a list of them."
+    },
+    {
+     "at": "/properties/intent",
+     "description": "The intent (rdy_intent, in-<hex>) this change is made under: recorded on the change."
+    },
+    {
+     "at": "/properties/max_tokens",
+     "description": "The budget for the response's consequences."
+    },
+    {
+     "at": "/properties/ops",
+     "description": "Ops, each a JSON object (rdy_schema lists them under \"ops\"):\n{\"op\":\"create\",\"type\":<type>,\"id\":\"$name\"?,\"parent\":<id or path>?,\"after\":<sibling>?,\"before\":<sibling>?,\"fields\":{..}?,\"body\":\"..\"?,\"links\":{..}?}\n{\"op\":\"update\",\"id\":<id or path>,\"base\":<version>?,\"fields\":{..}?,\"unset\":[<field>]?,\"body\":\"..\"?,\"links\":{..}?,\"type\":<new type>?,\"move_to\":{\"parent\":<id or path>?,\"after\":<sibling>?,\"before\":<sibling>?}?} type changes a content block's type in place (same id); move_to moves it in the same op.\n{\"op\":\"move\",\"id\":<id or path>,\"base\":<version>?,\"parent\":<id or path>?,\"after\":<sibling>?,\"before\":<sibling>?}\n{\"op\":\"delete\",\"id\":<id or path>,\"base\":<version>?}\n{\"op\":\"rebalance\",\"parent\":<id or path>?}\n{\"op\":\"repin\",\"id\":<id or path>,\"base\":<version>?,\"targets\":[<id or path>]?,\"code\":<true>?} code: true also records the code state the block's reflects globs match now, and clears its code suspect; the block must declare reflects.\n{\"op\":\"reaffirm\",\"id\":<decision id>?,\"because\":<id or path>?,\"base\":<version>?,\"targets\":[<id or path>]?,\"reason\":<1 to 2000 characters>} Give id or because, not both: id re-affirms one suspect accepted decision, and because re-affirms every decision in the view that is suspect on that block. reason is required. targets limits the op to the suspects on those blocks (default: every current suspect). base goes with id only: it is the version of the decision you read, and the op is refused if the decision has moved. The decision keeps its ruling, body and links.\nlinks: {\"<kind>\": <target> | [<target>, …] | [{\"target\": \"<id, key or path>\", \"part\": \"<optional words>\"}]}, e.g. {\"decided_by\": [{\"target\": \"D-W2HXR\"}]}. An update replaces only the link kinds it names; \"<kind>\": [] removes that kind.\nafter puts a block behind a sibling and before ahead of one (before the first child makes it first); give one, or neither to append.\nrepin re-pins a block's references and links (all, or the targets named) to their current versions, after you've checked them: it clears \"changed\" suspects.\nIds, parents, afters, befores and link targets also take paths (wallets/transactions); a move without parent goes to the top level (docs, folders, decisions, questions, findings and sources); rebalance re-keys a parent's children (frozen decisions stay put; in one write it must come before any other op on those children, and a child it re-keys can't be edited again in the same write)."
+    },
+    {
+     "at": "/properties/reflects",
+     "description": "Pass one of implements, editorial or reflects. reflects is {sources?: [source id, key or path], code?: true}. A source created in this write counts if the final state holds it. code: true records the code state of each written block with reflects globs."
+    }
+   ]
+  }
+ ]
+}

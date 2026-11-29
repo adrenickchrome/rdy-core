@@ -55,7 +55,11 @@ fn dq7_the_tool_list_names_rdy_diff_and_rdy_query() {
     let (dir, r) = project();
     drop::<Rdy>(r);
     let mut c = McpClient::start(dir.path());
-    let tools = c.tools();
+    // the descriptions are full help's (D-6XAC2: the listing shows a caption); the listing
+    // still names every tool and parameter
+    let listed = c.tools();
+    let tools = c.full_tools();
+    assert_eq!(tools.len(), listed.len());
     let find = |name: &str| {
         tools
             .iter()
@@ -70,6 +74,7 @@ fn dq7_the_tool_list_names_rdy_diff_and_rdy_query() {
         log["description"].as_str().unwrap().ends_with(" Pass landing (a landing id of at least 6 hex characters, landing:<id> or tag:<version>) to read one landing: its row and its change list, a compact diff from its previous landing. max_tokens cuts the change list, and page continues it."),
         "{log}"
     );
+    let log = listed.iter().find(|t| t["name"] == "rdy_log").unwrap();
     let props = log["inputSchema"]["properties"].as_object().unwrap();
     assert!(
         props.contains_key("landing") && props.contains_key("page"),

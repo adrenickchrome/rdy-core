@@ -13,5 +13,6 @@ pub mod params;
 pub mod read_page;
 pub mod search_tools;
 pub mod server;
+pub mod tool_listing;
 pub mod tools;
 pub mod view_tools;

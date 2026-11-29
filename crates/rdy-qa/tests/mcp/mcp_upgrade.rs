@@ -267,7 +267,8 @@ fn ok11_upgrade_mcp_cli_json_and_errors_match() {
         .iter()
         .find(|t| t["name"] == "rdy_upgrade")
         .expect("rdy_upgrade is listed");
-    assert_eq!(t["description"], DESCRIPTION);
+    // the description is full help's (D-6XAC2: the listing shows a caption)
+    assert_eq!(c.tool_help("rdy_upgrade")["description"], DESCRIPTION);
     let schema = &t["inputSchema"];
     assert_eq!(schema["additionalProperties"], json!(false), "{schema}");
     let props: Vec<&String> = schema["properties"].as_object().unwrap().keys().collect();

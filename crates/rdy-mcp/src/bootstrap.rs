@@ -108,12 +108,14 @@ impl ProjectlessServer {
     }
 
     /// The tools this server lists now: `rdy_rule` is among them while a meta project exists.
+    /// Each is the project server's compact listing entry (D-6XAC2); its full help is the
+    /// project server's `rdy_schema {tool}` and `rdy mcp --describe <tool>`.
     pub fn tools(&self) -> Vec<Tool> {
         let mut tools = self.tools.as_ref().clone();
         if self.meta_exists() {
             tools.push(self.rule.as_ref().clone());
         }
-        tools
+        tools.iter().map(crate::tool_listing::compact).collect()
     }
 
     /// Whether the person's meta project exists now: the host's place for it holds a project.

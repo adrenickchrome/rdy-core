@@ -101,13 +101,15 @@ fn ab6_chat_release_check_is_strict_and_needs_no_daemon() {
         "{}",
         t["inputSchema"]["properties"]["release"]
     );
+    // the description is full help's (D-6XAC2: the listing shows a caption)
+    let help = c.tool_help("rdy_publication_check");
     assert!(
-        t["description"]
+        help["description"]
             .as_str()
             .unwrap()
             .contains("Inspect the aggregate status and relay warnings to the person. A blocked result is a successful read and authorizes nothing."),
         "{}",
-        t["description"]
+        help["description"]
     );
     assert!(
         !tools.iter().any(|t| t["name"]

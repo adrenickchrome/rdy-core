@@ -533,7 +533,8 @@ fn sdc3_pending_describes_the_recommended_flag_and_reason() {
     let (d, r) = rdy_qa::fixtures::project();
     drop(r);
     let mut c = McpClient::start(d.path());
-    let tools = c.tools();
+    // the description is full help's (D-6XAC2: the listing shows a caption)
+    let tools = c.full_tools();
     let tool = tools
         .iter()
         .find(|t| t["name"] == "rdy_pending")

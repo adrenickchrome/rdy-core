@@ -467,7 +467,8 @@ fn r5909_mcp_descriptions_carry_the_recovery_sentences() {
     let (dir, r) = project();
     drop(r);
     let mut c = McpClient::start(dir.path());
-    let tools = c.tools();
+    // the descriptions are full help's (D-6XAC2: the listing shows a caption)
+    let tools = c.full_tools();
     let text = |name: &str| -> String {
         tools
             .iter()

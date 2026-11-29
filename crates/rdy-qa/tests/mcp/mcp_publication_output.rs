@@ -241,8 +241,14 @@ fn pub10_output_parameters_are_strict_and_scope_defaults_to_canon() {
         files_of(&own).keys()
     );
 
-    // the tool list: the exact descriptions, and `profile` documented on both tools
-    let tools = c.tools();
+    // the exact descriptions, and `profile` documented on both tools, in full help (D-6XAC2:
+    // the listing shows a caption); the listing still names each tool and parameter
+    let listed = c.tools();
+    for name in ["rdy_render", "rdy_export", "rdy_site"] {
+        let t = listed.iter().find(|t| t["name"] == name).unwrap();
+        assert!(t["inputSchema"]["properties"]["profile"].is_object(), "{t}");
+    }
+    let tools = c.full_tools();
     let find = |name: &str| -> &Value {
         tools
             .iter()

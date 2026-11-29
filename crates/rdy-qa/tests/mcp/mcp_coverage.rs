@@ -152,7 +152,8 @@ fn cc6_the_tool_descriptions_state_the_past_landing_rule() {
     let (dir, r) = rdy_qa::fixtures::project();
     drop(r);
     let mut c = McpClient::start(dir.path());
-    let tools = c.tools();
+    // the descriptions are full help's (D-6XAC2: the listing shows a caption)
+    let tools = c.full_tools();
     let description = |name: &str| -> String {
         tools
             .iter()

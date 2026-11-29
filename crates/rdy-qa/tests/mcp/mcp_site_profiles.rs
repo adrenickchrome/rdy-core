@@ -469,13 +469,25 @@ fn spv9_mcp_schema_and_error_rows_describe_the_same_contract() {
     }
     assert!(!names.iter().any(|n| n.contains("profile")), "{names:?}");
     let find = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap();
+    // the descriptions and long notes are full help's (D-6XAC2: the listing shows a caption)
+    let full = c.full_tools();
+    let help = |name: &str| full.iter().find(|t| t["name"] == name).unwrap();
 
     let site = find("rdy_site");
-    assert_eq!(site["description"], SITE_DESCRIPTION);
-    let props = site["inputSchema"]["properties"].as_object().unwrap();
-    let mut keys: Vec<&str> = props.keys().map(String::as_str).collect();
-    keys.sort_unstable();
-    assert_eq!(keys, ["only", "profile", "scope"]);
+    assert_eq!(help("rdy_site")["description"], SITE_DESCRIPTION);
+    let keys_of = |props: &serde_json::Map<String, Value>| {
+        let mut keys: Vec<String> = props.keys().cloned().collect();
+        keys.sort_unstable();
+        keys
+    };
+    assert_eq!(
+        keys_of(site["inputSchema"]["properties"].as_object().unwrap()),
+        ["only", "profile", "scope"]
+    );
+    let props = help("rdy_site")["inputSchema"]["properties"]
+        .as_object()
+        .unwrap();
+    assert_eq!(keys_of(props), ["only", "profile", "scope"]);
     assert_eq!(props["profile"]["description"], PROFILE_HELP);
     assert_eq!(props["only"]["description"], ONLY_HELP);
     assert!(
@@ -493,7 +505,7 @@ fn spv9_mcp_schema_and_error_rows_describe_the_same_contract() {
         "nothing is required"
     );
 
-    let check = find("rdy_publication_check");
+    let check = help("rdy_publication_check");
     assert_eq!(check["description"], CHECK_DESCRIPTION);
     let props = &check["inputSchema"]["properties"];
     assert_eq!(props["scope"]["description"], CHECK_SCOPE_HELP);
@@ -502,7 +514,7 @@ fn spv9_mcp_schema_and_error_rows_describe_the_same_contract() {
         "A baseline to compare with: canon, tag:<name> or landing:<hash>. It must hold the same profile id and audience. Omit it for no comparison."
     );
     // render keeps its static scope rule; export reads the selected scope for a profile too
-    let scope = find("rdy_render")["inputSchema"]["properties"]["scope"]["description"]
+    let scope = help("rdy_render")["inputSchema"]["properties"]["scope"]["description"]
         .as_str()
         .unwrap();
     assert!(
@@ -510,7 +522,7 @@ fn spv9_mcp_schema_and_error_rows_describe_the_same_contract() {
         "rdy_render: {scope}"
     );
     assert_eq!(
-        find("rdy_export")["inputSchema"]["properties"]["scope"]["description"],
+        help("rdy_export")["inputSchema"]["properties"]["scope"]["description"],
         "canon (the default), a view, tag:<version>, landing:<id> or proposal:P-<id>@<n>. A profile uses the selected scope too."
     );
 

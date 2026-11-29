@@ -254,7 +254,9 @@ fn rf12_trace_is_registered_as_an_epoch_guarded_read() {
             .unwrap_or_else(|| panic!("no tool {n}"))
     };
     let trace = &tools[at("rdy_trace")];
-    assert_eq!(trace["description"], TRACE_DESCRIPTION);
+    // the descriptions are full help's (D-6XAC2: the listing shows a caption)
+    let full = c.full_tools();
+    assert_eq!(full[at("rdy_trace")]["description"], TRACE_DESCRIPTION);
     let props = trace["inputSchema"]["properties"].as_object().unwrap();
     let mut keys: Vec<&str> = props.keys().map(String::as_str).collect();
     keys.sort();
@@ -273,7 +275,7 @@ fn rf12_trace_is_registered_as_an_epoch_guarded_read() {
         assert!(!props.contains_key(banned), "{banned}");
     }
     // the neighbours' descriptions gained exactly the decided words
-    let desc = |n: &str| tools[at(n)]["description"].as_str().unwrap().to_string();
+    let desc = |n: &str| full[at(n)]["description"].as_str().unwrap().to_string();
     assert!(desc("rdy_context").ends_with(
         " Governing decisions include live decisions that affect an entity the block describes."
     ));

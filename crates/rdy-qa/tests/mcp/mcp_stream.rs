@@ -307,8 +307,8 @@ fn ha15_stream_params_are_strict_with_nearest_key() {
     std::fs::write(src.s.dir.path().join("-"), &src.full).unwrap();
     c.call("rdy_stream_check", json!({"file": "-"})).ok();
 
-    // the tool says what it does, exactly
-    let tools = c.tools();
+    // the tool says what it does, exactly, in full help (D-6XAC2: the listing shows a caption)
+    let tools = c.full_tools();
     let t = tools
         .iter()
         .find(|t| t["name"] == "rdy_stream_check")

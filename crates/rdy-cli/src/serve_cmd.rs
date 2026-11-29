@@ -51,6 +51,29 @@ pub(crate) struct McpArgs {
         help = "Print the project's MCP over HTTP endpoint and its bearer for a client's configuration, then exit. The bearer is a secret. Needs the project daemon and serve.mcp_http set to true."
     )]
     pub(crate) http_config: bool,
+    // the help is given in full: a doc comment would lose its closing period
+    #[arg(
+        long,
+        value_name = "TOOL",
+        help = "Print one tool's full help as JSON: its whole description and input schema, as rdy_schema {tool} gives them. Starts no server and needs no project."
+    )]
+    pub(crate) describe: Option<String>,
+}
+
+/// `rdy mcp --describe <tool>` (D-6XAC2): the tool's full help from the untrimmed registry, the
+/// same JSON `rdy_schema {tool}` returns, printed as is. It starts no server and opens no
+/// project, store, config or daemon, so `main` runs it before the project lookup.
+pub(crate) fn mcp_describe(tool: &str, http_config: bool) -> Result<(Value, String), ErrorReply> {
+    if http_config {
+        return Err(ErrorReply::new(
+            E_BAD_INPUT,
+            "--describe cannot be combined with --http-config or --tools",
+            "run rdy mcp --describe <tool> on its own",
+        ));
+    }
+    let help = rdy_mcp::tool_listing::help(tool)?;
+    let text = help.to_string();
+    Ok((help, text))
 }
 
 /// `rdy mcp --http-config` (D-6M0AF): the live endpoint and the project's bearer, the one place

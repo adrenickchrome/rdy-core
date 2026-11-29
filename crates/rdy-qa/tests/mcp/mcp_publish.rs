@@ -24,9 +24,15 @@ fn hpb15_the_publish_tool_is_listed_with_its_description() {
     drop(r);
     let mut c = McpClient::start(dir.path());
     let t = publish_tool(&mut c);
-    assert_eq!(t["description"], DESCRIPTION);
+    assert!(
+        t["inputSchema"]["properties"]["keep_latest"].is_object(),
+        "{t}"
+    );
+    // the description and the note are full help's (D-6XAC2: the listing shows a caption)
+    let help = c.tool_help("rdy_publish");
+    assert_eq!(help["description"], DESCRIPTION);
     assert_eq!(
-        t["inputSchema"]["properties"]["keep_latest"]["description"],
+        help["inputSchema"]["properties"]["keep_latest"]["description"],
         KEEP_LATEST
     );
     c.alive();

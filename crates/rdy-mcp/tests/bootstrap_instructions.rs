@@ -311,14 +311,22 @@ async fn rtc5_projectless_list_gains_rule_after_setup() {
         ["rdy_session", "rdy_instructions", "rdy_rule"]
     );
     let entry = &tools[2];
-    assert_eq!(entry["description"], rdy_mcp::tools::RULE_DOC);
     assert_eq!(entry["inputSchema"]["additionalProperties"], false);
-    // the schema the project server lists, less the title and description the listing drops
+    // the project server's own compact listing entry (D-6XAC2)
+    let listed = rdy_mcp::tool_listing::listing()
+        .iter()
+        .find(|t| t.name == "rdy_rule")
+        .unwrap();
+    assert_eq!(entry, &serde_json::to_value(listed).unwrap());
+    // full help: the schema the project server registers, less the title and description the
+    // router drops, and the whole description
+    let help = rdy_mcp::tool_listing::help("rdy_rule").unwrap();
+    assert_eq!(help["description"], rdy_mcp::tools::RULE_DOC);
     let mut want = serde_json::to_value(schemars::schema_for!(rdy_mcp::tools::RuleParams)).unwrap();
     let want_object = want.as_object_mut().unwrap();
     want_object.remove("title");
     want_object.remove("description");
-    assert_eq!(entry["inputSchema"], want);
+    assert_eq!(help["inputSchema"], want);
     // other project tools stay unavailable on this connection
     let (err, e) = c.call("rdy_overview", json!({}), None).await;
     assert!(err);
