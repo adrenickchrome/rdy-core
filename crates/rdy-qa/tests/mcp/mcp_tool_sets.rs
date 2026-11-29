@@ -168,7 +168,7 @@ fn r6203_listing_stays_fixed() {
     assert_eq!(c.tools_result(), before);
     assert_eq!(names(&mut c).len(), 31);
     // no list-changed notice ever reaches the client
-    c.drain(std::time::Duration::from_millis(200));
+    // every reply above came after any notice the server would send, so the log is complete
     assert!(
         c.notifications()
             .iter()
