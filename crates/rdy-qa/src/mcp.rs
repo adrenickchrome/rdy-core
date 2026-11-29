@@ -700,6 +700,15 @@ impl McpClient {
         McpClient::launch_with(cmd, false)
     }
 
+    /// `rdy mcp --no-daemon --project <project> <args>` with the person's places in `home` (the
+    /// user config lives at `<home>/.config/rdy/config.yaml`): the in-process stdio server, with
+    /// extra flags such as `--tools core`.
+    pub fn start_with_args(project: &Path, home: &Path, args: &[&str]) -> McpClient {
+        let mut cmd = McpClient::isolated_command(project, home);
+        cmd.args(args);
+        McpClient::launch_with(cmd, false)
+    }
+
     /// `start` with the person's places in `home`: `HOME`, `USERPROFILE`, `XDG_CONFIG_HOME` and
     /// `APPDATA` all point there, so a tool that reads the person layer (`<home>/.rdy/meta`) or
     /// the user config never reads the real ones.
@@ -737,6 +746,13 @@ impl McpClient {
     /// starts if none runs (`Served` stops it at drop). Its stderr is kept for `wait_exit`.
     pub fn start_proxy(s: &Served) -> McpClient {
         McpClient::start_proxy_at(s.dir.path(), &s.env_pairs())
+    }
+
+    /// `start_proxy` with extra flags such as `--tools core`.
+    pub fn start_proxy_with_args(s: &Served, args: &[&str]) -> McpClient {
+        let mut cmd = McpClient::proxy_command(s.dir.path(), &s.env_pairs());
+        cmd.args(args);
+        McpClient::launch_with(cmd, false)
     }
 
     /// `start_proxy` for a caller that cannot hold the `Served` (a worker thread that outlives

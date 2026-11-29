@@ -451,7 +451,12 @@ const GONE_READ: &str = "rdy mcp: the daemon closed the connection (E_DAEMON_GON
 /// (exit code 1, with the reason on stderr). The caller runs it on a current-thread runtime and
 /// should not wait for that runtime's blocking pool at exit: a stdin read may still be pending.
 /// The session's signing callbacks are answered with this process's own SSH agent.
-pub async fn run_stdio(project: PathBuf, version: String, start_timeout: Duration) -> i32 {
+pub async fn run_stdio(
+    project: PathBuf,
+    version: String,
+    start_timeout: Duration,
+    mcp_tools: Option<String>,
+) -> i32 {
     let spawn_project = project.clone();
     let opts = StartOptions {
         version,
@@ -459,6 +464,7 @@ pub async fn run_stdio(project: PathBuf, version: String, start_timeout: Duratio
         proto: Proto::Mcp,
         cwd: project.clone(),
         start_timeout,
+        mcp_tools,
         spawn: Box::new(move |run| {
             spawn_serve(&mut serve_command(
                 &std::env::current_exe()?,

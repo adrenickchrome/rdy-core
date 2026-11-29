@@ -302,6 +302,7 @@ fn rebasing_landing() -> (Served, Landing) {
 /// The person's ctl connection to the served daemon, its `session` op answered.
 async fn person(s: &Served) -> Client {
     let hello = Hello {
+        mcp_tools: None,
         rdy: PROTO_VERSION,
         version: env!("CARGO_PKG_VERSION").into(),
         build: rdy_daemon::BUILD.to_string(),

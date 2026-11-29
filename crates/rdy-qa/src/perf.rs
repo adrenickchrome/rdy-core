@@ -8369,6 +8369,7 @@ fn site_daemon_start(proj: &std::path::Path, idle: Duration) -> (ServeRun, IdleH
 /// A `ctl` connection to the daemon at `proj`, past `ready` (waits for it while it is `starting`).
 async fn daemon_ready(proj: &std::path::Path) -> Client {
     let hello = Hello {
+        mcp_tools: None,
         rdy: PROTO_VERSION,
         version: "perf".into(),
         build: rdy_daemon::BUILD.to_string(),
@@ -8669,6 +8670,7 @@ async fn mcp_reply(
 async fn daemon_mcp_ops(proj: &std::path::Path, c: &mut Client) -> Vec<Measure> {
     use tokio::io::AsyncWriteExt;
     let hello = Hello {
+        mcp_tools: None,
         rdy: PROTO_VERSION,
         version: "perf".into(),
         build: rdy_daemon::BUILD.to_string(),

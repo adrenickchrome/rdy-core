@@ -407,6 +407,7 @@ fn vw5_a_ctl_connect_waits_while_the_daemon_is_starting() {
     let _child = spawn.spawn(&run).unwrap();
     wait_endpoint_live(&run);
     let hello = Hello {
+        mcp_tools: None,
         rdy: PROTO_VERSION,
         version: "1".into(),
         build: rdy_daemon::BUILD.to_string(),

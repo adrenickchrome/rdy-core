@@ -428,6 +428,14 @@ pub const KEY_LEVELS: &[KeyRule] = &[
         ty: Ty::Any,
         default: None,
     },
+    // mcp.tools (D-PJE1F): the fixed MCP tool listing; a value `mcp_tools::ToolSet` does not
+    // accept warns and reads as full (`mcp_tools_warnings`)
+    KeyRule {
+        key: crate::mcp_tools::KEY,
+        levels: PERSON,
+        ty: Ty::Any,
+        default: Some("full"),
+    },
     // where the person's instructions live (AIN): an absolute path, used as written
     KeyRule {
         key: crate::instructions_config::PERSON_KEY,
@@ -1156,6 +1164,23 @@ fn range_warnings(map: &mut Mapping) -> Vec<Issue> {
     out
 }
 
+/// The warning for an `mcp.tools` that is not a string or that names no tool set. The key's value
+/// at the level that holds it becomes `full`, so no lower level answers instead.
+fn mcp_tools_warnings(map: &mut Mapping) -> Vec<Issue> {
+    let bad = get_path(map, crate::mcp_tools::KEY).is_some_and(|v| match v {
+        Value::String(s) => crate::mcp_tools::ToolSet::parse(s).is_err(),
+        _ => true,
+    });
+    if !bad {
+        return Vec::new();
+    }
+    set_path(map, crate::mcp_tools::KEY, Value::String("full".into()));
+    vec![config_warning(
+        crate::mcp_tools::invalid_warning_message(),
+        crate::mcp_tools::FIX.to_string(),
+    )]
+}
+
 /// The warning for a user-config `signing.allowed_signers` that is a relative path, the value
 /// removed from `map` so that no level answers instead. The path is used as written: no tilde,
 /// environment variable or glob is expanded. An empty string stays for the signing path's own
@@ -1357,6 +1382,7 @@ fn build(
     }
     for (level, map) in &mut files {
         warnings.extend(range_warnings(map));
+        warnings.extend(mcp_tools_warnings(map));
         if *level == Level::User {
             warnings.extend(user_path_warnings(map, user_file));
             warnings.extend(person_warnings(map, user_file));

@@ -28,6 +28,7 @@ fn project_of(cwd: &Path) -> ProjectId {
 /// A hello of this version and `build`, from the project at `cwd`.
 fn typed(version: &str, build: &str, cwd: &Path) -> Hello {
     Hello {
+        mcp_tools: None,
         rdy: PROTO_VERSION,
         version: version.into(),
         build: build.into(),

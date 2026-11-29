@@ -99,6 +99,7 @@ fn server_refusal(theirs: Account) -> String {
 
 fn hello_line() -> Vec<u8> {
     let hello = Hello {
+        mcp_tools: None,
         rdy: PROTO_VERSION,
         version: "t".into(),
         build: rdy_daemon::BUILD.into(),

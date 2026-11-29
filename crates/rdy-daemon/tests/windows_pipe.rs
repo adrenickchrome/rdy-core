@@ -116,6 +116,7 @@ impl Handler for Echo {
 
 fn hello_line(proto: Proto) -> Vec<u8> {
     let hello = Hello {
+        mcp_tools: None,
         rdy: PROTO_VERSION,
         version: "t".into(),
         build: rdy_daemon::BUILD.into(),

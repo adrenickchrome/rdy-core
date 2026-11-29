@@ -1842,6 +1842,7 @@ fn no_wildcard(rec: &Recorder, root: &Path, port: u16) {
 /// The hello of a foreground daemon of version `t`.
 fn hello(dir: &Path) -> Hello {
     Hello {
+        mcp_tools: None,
         rdy: PROTO_VERSION,
         version: "t".into(),
         build: rdy_daemon::BUILD.to_string(),

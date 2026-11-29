@@ -381,6 +381,7 @@ fn daemon_path() {
 
 async fn hold(run: &RunDir, dir: &Path) -> Client {
     let hello = Hello {
+        mcp_tools: None,
         rdy: PROTO_VERSION,
         version: VERSION.into(),
         build: OTHER.into(),

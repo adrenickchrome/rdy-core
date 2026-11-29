@@ -75,6 +75,7 @@ fn busy(dir: &Path, rename: Option<(&'static str, &'static str)>) -> Busy {
     d.readiness().ready();
     let task = rt.spawn(d.run());
     let hello = Hello {
+        mcp_tools: None,
         rdy: PROTO_VERSION,
         version: VERSION.into(),
         build: OTHER.into(),

@@ -106,6 +106,7 @@ mod mcp_sync;
 mod mcp_sync_baseline;
 mod mcp_tag_relay;
 mod mcp_tensions;
+mod mcp_tool_sets;
 mod mcp_trace;
 mod mcp_upgrade;
 mod mcp_vector_search;

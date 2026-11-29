@@ -323,6 +323,7 @@ async fn daemon(handler: Arc<dyn Handler>) -> Up {
 /// A ctl client of `up`, with no agent.
 async fn bare_client(up: &Up) -> Client {
     let hello = Hello {
+        mcp_tools: None,
         rdy: PROTO_VERSION,
         version: "1".into(),
         build: rdy_daemon::BUILD.to_string(),
@@ -826,6 +827,7 @@ async fn interrupt_cancels_a_waiting_request(
     let up = daemon(signer.clone()).await;
     let (fake, mut ready) = Fake::gated(vec![key(1)]);
     let hello = Hello {
+        mcp_tools: None,
         rdy: PROTO_VERSION,
         version: "1".into(),
         build: rdy_daemon::BUILD.to_string(),

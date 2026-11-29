@@ -576,6 +576,7 @@ async fn serve_until(role: impl AsyncFnOnce(sys::StopSignals)) {
 /// A client's hello, of the version that is refused.
 fn hello(run: &RunDir) -> Hello {
     Hello {
+        mcp_tools: None,
         rdy: PROTO_VERSION,
         version: "0.2.0".into(),
         build: rdy_daemon::BUILD.into(),

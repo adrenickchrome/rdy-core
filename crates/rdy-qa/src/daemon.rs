@@ -68,6 +68,7 @@ impl HeldConnection {
     pub fn open(dir: &Path, version: &str) -> HeldConnection {
         let run = RunDir::of_project(dir);
         let hello = Hello {
+            mcp_tools: None,
             rdy: PROTO_VERSION,
             version: version.into(),
             build: rdy_daemon::BUILD.to_string(),
@@ -444,6 +445,7 @@ impl Hosted {
     /// The hello of a `proto` connection to this host.
     pub fn hello(&self, proto: Proto) -> Hello {
         Hello {
+            mcp_tools: None,
             rdy: PROTO_VERSION,
             version: "t".into(),
             build: rdy_daemon::BUILD.to_string(),

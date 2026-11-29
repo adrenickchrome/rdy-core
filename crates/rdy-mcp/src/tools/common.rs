@@ -86,6 +86,9 @@ pub struct McpState {
     /// mht3: this state serves MCP over HTTP: one actor and run's state, or one claimless
     /// request's. An HTTP request binds no connection, so a claim disagreement has its own words.
     pub http: bool,
+    /// The fixed tool listing this connection started with (D-PJE1F). It changes discovery only;
+    /// `rdy_instructions` reads it to say which delivered tools are unlisted.
+    pub tool_set: rdy_engine::mcp_tools::ToolSet,
 }
 
 /// What W_DAEMON_BUILD names; the daemon gives it to the session it serves.
@@ -135,6 +138,7 @@ impl McpState {
             build_warning_due: None,
             kungfu_counts: None,
             http: false,
+            tool_set: rdy_engine::mcp_tools::ToolSet::full(),
         }
     }
 

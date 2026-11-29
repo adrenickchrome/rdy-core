@@ -203,6 +203,7 @@ mod native {
 
         fn hello(&self, version: &str) -> Hello {
             Hello {
+                mcp_tools: None,
                 rdy: PROTO_VERSION,
                 version: version.to_string(),
                 build: rdy_daemon::BUILD.to_string(),

@@ -130,6 +130,7 @@ fn proxy1_stdin_eof_ends_the_proxy_cleanly_and_frees_the_daemon_session() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
         let hello = Hello {
+            mcp_tools: None,
             rdy: PROTO_VERSION,
             version: env!("CARGO_PKG_VERSION").into(),
             build: rdy_daemon::BUILD.to_string(),

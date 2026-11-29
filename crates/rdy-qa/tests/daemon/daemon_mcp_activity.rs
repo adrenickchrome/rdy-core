@@ -56,6 +56,7 @@ async fn fixture(idle: Option<Duration>, store: bool) -> Fixture {
 /// A ctl hello of this test's version and `build`, from the project at `cwd`.
 fn hello(run: &RunDir, cwd: &Path, build: &str) -> Hello {
     Hello {
+        mcp_tools: None,
         rdy: PROTO_VERSION,
         version: VERSION.into(),
         build: build.into(),

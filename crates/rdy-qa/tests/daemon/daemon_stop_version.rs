@@ -42,6 +42,7 @@ fn pid_record(pid: u32) -> Vec<u8> {
 
 fn hello(run: &RunDir, version: &str, cwd: &std::path::Path) -> Hello {
     Hello {
+        mcp_tools: None,
         rdy: PROTO_VERSION,
         version: version.into(),
         build: rdy_daemon::BUILD.to_string(),

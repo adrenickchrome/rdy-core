@@ -607,6 +607,7 @@ fn wx25b_a_pipe_nobody_serves_is_no_daemon() {
     drop(Rdy::init(dir.path(), "rdy-standard").unwrap());
     let run = RunDir::of_project(dir.path());
     let hello = rdy_daemon::Hello {
+        mcp_tools: None,
         rdy: PROTO_VERSION,
         version: "1".into(),
         build: rdy_daemon::BUILD.to_string(),

@@ -59,6 +59,19 @@ pub trait Handler: Send + Sync + 'static {
         Box::pin(async {})
     }
 
+    /// [`Handler::mcp`] with the tool set the hello asked for (`mcp_tools`), `None` when it asked
+    /// for none. The default ignores it.
+    fn mcp_with_tools(
+        &self,
+        session: SessionInfo,
+        stream: McpStream,
+        agent: Arc<dyn SigningAgent>,
+        tools: Option<rdy_engine::mcp_tools::ToolSet>,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        let _ = tools;
+        self.mcp(session, stream, agent)
+    }
+
     /// A session was opened (its hello passed, it is in the table); its `ready` reply waits for
     /// this future. The default does nothing (the host reloads a changed pack here).
     fn session_started(&self, _session: &SessionInfo) -> Pin<Box<dyn Future<Output = ()> + Send>> {

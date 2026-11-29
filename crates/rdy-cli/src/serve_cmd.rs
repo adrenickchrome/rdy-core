@@ -58,13 +58,24 @@ pub(crate) struct McpArgs {
         help = "Print one tool's full help as JSON: its whole description and input schema, as rdy_schema {tool} gives them. Starts no server and needs no project."
     )]
     pub(crate) describe: Option<String>,
+    // the help is given in full: a doc comment would lose its closing period
+    #[arg(
+        long,
+        value_name = "SET",
+        help = "List this tool set: full, core, read, or comma-separated rdy: ruleset ids. A listing never limits calls. Wins over mcp.tools. Applies to a stdio server."
+    )]
+    pub(crate) tools: Option<String>,
 }
 
 /// `rdy mcp --describe <tool>` (D-6XAC2): the tool's full help from the untrimmed registry, the
 /// same JSON `rdy_schema {tool}` returns, printed as is. It starts no server and opens no
 /// project, store, config or daemon, so `main` runs it before the project lookup.
-pub(crate) fn mcp_describe(tool: &str, http_config: bool) -> Result<(Value, String), ErrorReply> {
-    if http_config {
+pub(crate) fn mcp_describe(
+    tool: &str,
+    http_config: bool,
+    tools: bool,
+) -> Result<(Value, String), ErrorReply> {
+    if http_config || tools {
         return Err(ErrorReply::new(
             E_BAD_INPUT,
             "--describe cannot be combined with --http-config or --tools",
@@ -161,9 +172,21 @@ pub(crate) fn mcp(
     env: &Env,
     projectless: bool,
     http_config: bool,
+    tools: Option<&str>,
     as_json: bool,
 ) -> Result<(Value, String), ErrorReply> {
+    // an invalid flag refuses before anything connects or starts (D-PJE1F)
+    let tools = tools
+        .map(rdy_engine::mcp_tools::ToolSet::parse)
+        .transpose()?;
     if http_config {
+        if tools.is_some() {
+            return Err(ErrorReply::new(
+                E_BAD_INPUT,
+                "--tools applies to a stdio server",
+                "set mcp.tools, then restart the HTTP server",
+            ));
+        }
         return mcp_http_config(env, as_json);
     }
     if projectless {
@@ -182,6 +205,7 @@ pub(crate) fn mcp(
             env.project.clone(),
             VERSION.into(),
             start_timeout,
+            tools.map(|t| t.text().to_string()),
         ));
         rt.shutdown_background();
         std::process::exit(code);
@@ -191,10 +215,11 @@ pub(crate) fn mcp(
     let agent = rdy_daemon::signing_transport::direct_agent();
     // ain5: the person layer is read in this process too: meta's unused store, or its daemon
     let person = Arc::new(crate::instructions_cmd::person_reader(true));
-    let served = rt.block_on(rdy_mcp::server::serve_stdio_with_person(
+    let served = rt.block_on(rdy_mcp::server::serve_stdio_tools(
         env.project.clone(),
         agent,
-        person,
+        Some(person),
+        tools,
     ));
     rt.shutdown_background();
     served.map_err(|e| ErrorReply::new(E_IO, e.to_string(), "check the project path"))?;
@@ -326,6 +351,7 @@ fn progress(p: &str) {
 fn ctl_hello(env: &Env, run: &RunDir) -> Option<Hello> {
     let project = run.project_id().ok()?;
     Some(Hello {
+        mcp_tools: None,
         rdy: PROTO_VERSION,
         version: VERSION.to_string(),
         build: rdy_daemon::BUILD.to_string(),
@@ -572,6 +598,7 @@ fn stop_daemon(env: &Env) -> Result<&'static str, ErrorReply> {
         return Ok("no daemon running");
     };
     let hello = Hello {
+        mcp_tools: None,
         rdy: PROTO_VERSION,
         version: VERSION.to_string(),
         build: rdy_daemon::BUILD.to_string(),

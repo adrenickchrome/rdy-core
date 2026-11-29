@@ -22,6 +22,7 @@ mod kungfu;
 mod kungfu_counts;
 mod kungfu_session;
 mod lint;
+mod mcp_tools;
 mod policy_model;
 mod policy_signing;
 mod rule_types;

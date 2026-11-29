@@ -181,6 +181,7 @@ pub(crate) fn rdy_error(e: ErrorReply) -> RdyError {
 fn hello(root: &Path, run: &RunDir) -> Option<Hello> {
     let project = run.project_id().ok()?;
     Some(Hello {
+        mcp_tools: None,
         rdy: PROTO_VERSION,
         version: env!("CARGO_PKG_VERSION").to_string(),
         build: crate::BUILD.to_string(),

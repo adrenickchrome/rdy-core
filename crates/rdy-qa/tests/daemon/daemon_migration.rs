@@ -529,6 +529,7 @@ fn view_changes(s: &Served, view: &str) -> Option<u64> {
 
 fn hello_for(s: &Served) -> Hello {
     Hello {
+        mcp_tools: None,
         rdy: PROTO_VERSION,
         version: env!("CARGO_PKG_VERSION").into(),
         build: rdy_daemon::BUILD.to_string(),

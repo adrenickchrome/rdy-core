@@ -97,6 +97,7 @@ pub mod load_chain;
 pub mod maintenance;
 pub mod markdown_import;
 mod materialize;
+pub mod mcp_tools;
 pub mod mention_review;
 pub mod neighbors;
 mod pack_load;

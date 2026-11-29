@@ -82,6 +82,9 @@ pub struct RdyServer {
     /// mht3: an HTTP listen refused before the SDK acknowledges it. The filter check ends the
     /// request there, and the admission layer answers with the refusal.
     listen_gate: Option<Arc<crate::http::ListenGate>>,
+    /// The fixed tool listing chosen at start (D-PJE1F). `tools/list` shows its members; the
+    /// router keeps every tool, so a call to an unlisted tool still runs.
+    tools: Arc<rdy_engine::mcp_tools::ToolSet>,
 }
 
 tokio::task_local! {
@@ -186,7 +189,24 @@ impl RdyServer {
             tool_router: Self::router(),
             slot: None,
             listen_gate: None,
+            tools: Arc::new(rdy_engine::mcp_tools::ToolSet::full()),
         }
+    }
+
+    /// This server listing the tools of `set` (D-PJE1F). The choice is made once, before the
+    /// session serves: nothing a session does changes it.
+    pub fn with_tool_set(mut self, set: rdy_engine::mcp_tools::ToolSet) -> Self {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .tool_set = set.clone();
+        self.tools = Arc::new(set);
+        self
+    }
+
+    /// The tool set this server lists.
+    pub fn tool_set(&self) -> &rdy_engine::mcp_tools::ToolSet {
+        &self.tools
     }
 
     /// mht3: this server for one HTTP request: the same engine, hub and tools, over `state`, the
@@ -207,6 +227,7 @@ impl RdyServer {
             engine: Arc::clone(&self.engine),
             slot,
             listen_gate: gate,
+            tools: Arc::clone(&self.tools),
         }
     }
 
@@ -613,7 +634,7 @@ impl ServerHandler for RdyServer {
         _request: Option<PaginatedRequestParams>,
         context: RequestContext<rmcp::RoleServer>,
     ) -> Result<ListToolsResult, rmcp::ErrorData> {
-        Ok(listing_result(context.protocol_version()))
+        Ok(listing_result(context.protocol_version(), &self.tools))
     }
 
     async fn list_resources(
@@ -715,9 +736,12 @@ impl ServerHandler for RdyServer {
 
 /// The `tools/list` result of the project server: the compact listing, with the cache hints a
 /// client of `version` understands, as rmcp's own listing gives them.
-fn listing_result(version: Option<rmcp::model::ProtocolVersion>) -> ListToolsResult {
+fn listing_result(
+    version: Option<rmcp::model::ProtocolVersion>,
+    set: &rdy_engine::mcp_tools::ToolSet,
+) -> ListToolsResult {
     let hints = version.is_some_and(|v| v >= rmcp::model::ProtocolVersion::V_2026_07_28);
-    let mut out = ListToolsResult::with_all_items(crate::tool_listing::listing().to_vec());
+    let mut out = ListToolsResult::with_all_items(crate::tool_listing::listing_for(set));
     out.ttl_ms = hints.then_some(0);
     out.cache_scope = hints.then_some(rmcp::model::CacheScope::Public);
     out
@@ -1117,6 +1141,26 @@ pub async fn serve_stdio(project: PathBuf, agent: Arc<dyn SigningAgent>) -> anyh
     serve_stdio_with(project, agent, |_| {}).await
 }
 
+/// [`serve_stdio_with_person`] listing `tools` (D-PJE1F), or the set the user and local configs
+/// choose when `None`. `person` is `None` for the engine's own reader.
+pub async fn serve_stdio_tools(
+    project: PathBuf,
+    agent: Arc<dyn SigningAgent>,
+    person: Option<Arc<dyn rdy_engine::instructions::PersonHost>>,
+    tools: Option<rdy_engine::mcp_tools::ToolSet>,
+) -> anyhow::Result<()> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    tokio::task::spawn_blocking(move || {
+        let result = rt.block_on(serve_stdio_inner(project, agent, person, tools, |_| {}));
+        // a stdin read may still be pending; the runtime is not waited on
+        rt.shutdown_background();
+        result
+    })
+    .await?
+}
+
 /// [`serve_stdio`] with `person` as the engine's reader of the person layer (ain5): the host
 /// that runs `rdy mcp --no-daemon` gives its direct reader, so `rdy_instructions` reads a meta
 /// project that is another project.
@@ -1129,7 +1173,13 @@ pub async fn serve_stdio_with_person(
         .enable_all()
         .build()?;
     tokio::task::spawn_blocking(move || {
-        let result = rt.block_on(serve_stdio_inner(project, agent, Some(person), |_| {}));
+        let result = rt.block_on(serve_stdio_inner(
+            project,
+            agent,
+            Some(person),
+            None,
+            |_| {},
+        ));
         // a stdin read may still be pending; the runtime is not waited on
         rt.shutdown_background();
         result
@@ -1149,7 +1199,7 @@ pub async fn serve_stdio_with(
         .enable_all()
         .build()?;
     tokio::task::spawn_blocking(move || {
-        let result = rt.block_on(serve_stdio_inner(project, agent, None, inspect));
+        let result = rt.block_on(serve_stdio_inner(project, agent, None, None, inspect));
         // a stdin read may still be pending; the runtime is not waited on
         rt.shutdown_background();
         result
@@ -1161,8 +1211,11 @@ async fn serve_stdio_inner(
     project: PathBuf,
     agent: Arc<dyn SigningAgent>,
     person: Option<Arc<dyn rdy_engine::instructions::PersonHost>>,
+    tools: Option<rdy_engine::mcp_tools::ToolSet>,
     inspect: impl FnOnce(&RdyServer),
 ) -> anyhow::Result<()> {
+    // chosen once, here: nothing a session does later changes the listing
+    let tools = tools.unwrap_or_else(|| rdy_engine::mcp_tools::configured(Some(&project)));
     let local = Local::open(&project)?;
     let local = Arc::new(match person {
         Some(host) => local.with_person_host(host),
@@ -1183,7 +1236,8 @@ async fn serve_stdio_inner(
         None,
         NotifyHub::new(),
     )
-    .with_agent(agent);
+    .with_agent(agent)
+    .with_tool_set(tools);
     inspect(&server);
     let ticker = {
         let local = Arc::clone(&local);
@@ -1284,6 +1338,26 @@ where
     R: AsyncRead + Send + Unpin + 'static,
     W: AsyncWrite + Send + Unpin + 'static,
 {
+    serve_on_tools(engine, sid, hub, agent, build_warning, None, r, w).await
+}
+
+/// [`serve_on`] listing `tools` (D-PJE1F), or the set the project's configs choose when `None`.
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_on_tools<R, W>(
+    engine: Arc<dyn Engine>,
+    sid: u64,
+    hub: Arc<NotifyHub>,
+    agent: Arc<dyn SigningAgent>,
+    build_warning: Option<DaemonBuildWarning>,
+    tools: Option<rdy_engine::mcp_tools::ToolSet>,
+    r: R,
+    w: W,
+) -> anyhow::Result<()>
+where
+    R: AsyncRead + Send + Unpin + 'static,
+    W: AsyncWrite + Send + Unpin + 'static,
+{
+    let tools = tools.unwrap_or_else(|| rdy_engine::mcp_tools::configured(Some(&engine.root())));
     let (to_server, from_pump) = tokio::io::duplex(1 << 16);
     // a daemon log line (`<unix ms> rdy serve: <text>`); a failed write loses the line, never
     // the session
@@ -1302,7 +1376,8 @@ where
     let served = serve(
         RdyServer::new(engine, Some(sid), hub)
             .with_agent(agent)
-            .with_build_warning(build_warning),
+            .with_build_warning(build_warning)
+            .with_tool_set(tools),
         from_pump,
         w,
     );

@@ -39,6 +39,10 @@ pub(crate) struct SetupArgs {
     /// Also install the edit warning for this harness in the project root.
     #[arg(long, value_name = "HARNESS", value_parser = ["claude-code"])]
     edit_hook: Option<String>,
+    /// Also choose the MCP tool listing: full, core, read, or comma-separated rdy: ruleset ids.
+    /// It is written to .rdy/local.yaml inside a project, else to the user config.
+    #[arg(long, value_name = "SET")]
+    mcp_tools: Option<String>,
 }
 
 /// The stub, with its final newline.
@@ -353,6 +357,12 @@ pub(crate) fn setup(
     chosen: Option<Chosen>,
     args: &SetupArgs,
 ) -> Result<(Value, String), ErrorReply> {
+    // parsed before anything is written
+    let tools = args
+        .mcp_tools
+        .as_deref()
+        .map(rdy_engine::mcp_tools::ToolSet::parse)
+        .transpose()?;
     let (meta, warnings, meta_path) = meta_step();
     // the project a hook goes in: only one whose stubs were processed
     let mut target: Option<&Path> = None;
@@ -391,6 +401,11 @@ pub(crate) fn setup(
         ));
     }
     let mut v = json!({"files": files, "meta": meta.json(), "stub": stub, "warnings": warnings});
+    if let Some(set) = &tools {
+        let file = mcp_tools_step(chosen.as_ref().map(|c| c.project.as_path()), set)?;
+        lines.push(format!("mcp.tools is {} in {}", set.text(), shown(&file)));
+        v["mcp_tools"] = json!({"tools": set.text(), "file": file.to_string_lossy()});
+    }
     let hooks = hooks(target, args);
     if !hooks.is_empty() {
         for h in &hooks {
@@ -402,6 +417,33 @@ pub(crate) fn setup(
         v["hooks"] = Value::Array(hooks);
     }
     Ok((v, lines.join("\n")))
+}
+
+/// Writes `set` as `mcp.tools`: into `.rdy/local.yaml` of `project`, or, outside a project, into
+/// the user config. Other values stay. A link at the file is refused; a failure is the setup I/O
+/// refusal of the file. Returns the file written.
+fn mcp_tools_step(
+    project: Option<&Path>,
+    set: &rdy_engine::mcp_tools::ToolSet,
+) -> Result<PathBuf, ErrorReply> {
+    match project {
+        Some(p) => {
+            let rel = rdy_engine::config_levels::local_rel();
+            rdy_engine::mcp_tools::write_setting(p, &rel, set)?;
+            Ok(p.join(rel))
+        }
+        None => {
+            let file = rdy_engine::config_levels::user_file_from_env().ok_or_else(|| {
+                RdyError::new(
+                    E_IO,
+                    "no user config directory is available for mcp.tools",
+                    "run rdy setup --mcp-tools inside a project",
+                )
+            })?;
+            rdy_engine::mcp_tools::write_user_setting(&file, set)?;
+            Ok(file)
+        }
+    }
 }
 
 /// The hooks asked for, each installed in `project` through the local hook host, the code hook

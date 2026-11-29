@@ -201,6 +201,7 @@ fn cbrf1_the_brief_op_answers_for_a_path_and_edit_block_cites_its_token() {
     let rt = rdy_qa::daemon::Hosted::rt();
     rt.block_on(async {
         let hello = rdy_daemon::Hello {
+            mcp_tools: None,
             rdy: rdy_daemon::PROTO_VERSION,
             version: env!("CARGO_PKG_VERSION").into(),
             build: rdy_daemon::BUILD.to_string(),

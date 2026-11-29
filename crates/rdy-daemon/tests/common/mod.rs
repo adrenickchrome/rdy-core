@@ -314,6 +314,7 @@ pub fn in_process_spawn(
 
 pub fn hello_for(cwd: &std::path::Path) -> Hello {
     Hello {
+        mcp_tools: None,
         rdy: PROTO_VERSION,
         version: "1".into(),
         build: rdy_daemon::BUILD.to_string(),

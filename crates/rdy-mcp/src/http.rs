@@ -425,7 +425,10 @@ impl HttpMcp {
     /// The HTTP side of the project `engine`, sharing `hub` (its claim registry too) with the
     /// project's other MCP sessions.
     pub fn new(engine: Arc<dyn Engine>, hub: Arc<NotifyHub>) -> HttpMcp {
-        let proto = RdyServer::new(Arc::clone(&engine), None, Arc::clone(&hub));
+        // the listing is chosen here, once: a restart picks up a changed `mcp.tools`
+        let tools = rdy_engine::mcp_tools::configured(Some(&engine.root()));
+        let proto =
+            RdyServer::new(Arc::clone(&engine), None, Arc::clone(&hub)).with_tool_set(tools);
         let listens = Arc::new(AtomicUsize::new(0));
         let open = Arc::clone(&listens);
         HttpMcp {
@@ -503,6 +506,7 @@ impl HttpMcp {
         st.kungfu_counts = self.kungfu_counts.clone();
         st.bound = key;
         st.http = true;
+        st.tool_set = self.proto.tool_set().clone();
         st.build_warning = self.build_warning.as_ref().and_then(|w| w());
         st
     }

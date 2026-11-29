@@ -31,6 +31,31 @@ pub struct Hello {
     /// The client's project: its `.rdy` identity (`RunDir::project_id`). A daemon refuses a
     /// hello from another project.
     pub project: ProjectId,
+    /// The fixed tool listing an MCP connection asks for (`rdy mcp --tools`), as the text
+    /// `ToolSet::text` gives. Absent by default: the connection uses the startup config. Legal
+    /// only for `proto: "mcp"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_tools: Option<String>,
+}
+
+impl Hello {
+    /// The tool set the hello asks for: `None` when it asks for none. A set on a ctl hello, or
+    /// one that does not parse, is `E_BAD_INPUT`; the text is bounded before it is read.
+    pub fn tool_set(&self) -> Result<Option<rdy_engine::mcp_tools::ToolSet>, ErrorReply> {
+        let Some(text) = &self.mcp_tools else {
+            return Ok(None);
+        };
+        if self.proto != Proto::Mcp {
+            return Err(ErrorReply::new(
+                E_BAD_INPUT,
+                "mcp_tools requires an MCP connection",
+                "omit mcp_tools",
+            ));
+        }
+        rdy_engine::mcp_tools::ToolSet::parse(text)
+            .map(Some)
+            .map_err(|e| ErrorReply::new(&e.code, e.message, e.fix))
+    }
 }
 
 /// The daemon's answer to a hello, one JSON line each. Zero or more `starting`, then exactly one

@@ -112,6 +112,7 @@ fn seeded_dir(local: Option<&str>) -> (tempfile::TempDir, BTreeMap<String, Strin
 /// The hello of a ctl client of this build at `dir`.
 fn hello(dir: &Path) -> Hello {
     Hello {
+        mcp_tools: None,
         rdy: PROTO_VERSION,
         version: VERSION.into(),
         build: rdy_daemon::BUILD.to_string(),

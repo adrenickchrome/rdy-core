@@ -161,6 +161,7 @@ pub(crate) fn start_options(project: &Path, cwd: &Path, proto: Proto) -> StartOp
         proto,
         cwd: cwd.to_path_buf(),
         start_timeout: serve_config(project).start_timeout,
+        mcp_tools: None,
         spawn: Box::new(move |run| {
             spawn_serve(&mut serve_command(
                 &std::env::current_exe()?,

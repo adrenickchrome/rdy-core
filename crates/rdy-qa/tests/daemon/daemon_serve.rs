@@ -226,6 +226,7 @@ fn serve1_hellos_during_warm_up_see_starting_then_ready() {
     let rt = Hosted::rt();
     let saw_ready = rt.block_on(async {
         let hello = Hello {
+            mcp_tools: None,
             rdy: PROTO_VERSION,
             version: "t".into(),
             build: rdy_daemon::BUILD.to_string(),
@@ -290,6 +291,7 @@ fn start_successor(project: &std::path::Path, version: &str) -> rdy_daemon::Serv
 fn assert_ready(rt: &tokio::runtime::Runtime, project: &std::path::Path, version: &str) {
     rt.block_on(async {
         let hello = Hello {
+            mcp_tools: None,
             rdy: PROTO_VERSION,
             version: version.into(),
             build: rdy_daemon::BUILD.to_string(),
@@ -327,6 +329,7 @@ fn serve1_a_successor_started_as_a_version_replaced_daemon_exits_comes_up_ready(
     let rt = Hosted::rt();
     rt.block_on(async {
         let hello = Hello {
+            mcp_tools: None,
             rdy: PROTO_VERSION,
             version: "u".into(),
             build: rdy_daemon::BUILD.to_string(),

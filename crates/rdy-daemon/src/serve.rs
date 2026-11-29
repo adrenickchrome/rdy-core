@@ -1104,6 +1104,16 @@ impl Handler for ServeHandler {
         stream: crate::handler::McpStream,
         agent: Arc<dyn SigningAgent>,
     ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        self.mcp_with_tools(session, stream, agent, None)
+    }
+
+    fn mcp_with_tools(
+        &self,
+        session: SessionInfo,
+        stream: crate::handler::McpStream,
+        agent: Arc<dyn SigningAgent>,
+        tools: Option<rdy_engine::mcp_tools::ToolSet>,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
         let engine = self.shared.engine();
         let hub = Arc::clone(&self.shared.hub);
         // the version already matched at the hello; the same version and another build warns
@@ -1116,8 +1126,17 @@ impl Handler for ServeHandler {
         });
         Box::pin(async move {
             let (r, w) = tokio::io::split(stream);
-            if let Err(e) =
-                rdy_mcp::server::serve_on(engine, session.id.0, hub, agent, warning, r, w).await
+            if let Err(e) = rdy_mcp::server::serve_on_tools(
+                engine,
+                session.id.0,
+                hub,
+                agent,
+                warning,
+                tools,
+                r,
+                w,
+            )
+            .await
             {
                 log(&format!(
                     "mcp session {} ended with an error: {e}",
@@ -1216,6 +1235,7 @@ mod tests {
             .build()
             .unwrap();
         let hello = |project| Hello {
+            mcp_tools: None,
             rdy: PROTO_VERSION,
             version: "1.0.0".into(),
             build: crate::BUILD.into(),

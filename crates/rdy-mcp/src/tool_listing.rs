@@ -144,6 +144,16 @@ pub fn listing() -> &'static [Tool] {
     LISTED.get_or_init(|| full_tools().iter().map(compact).collect())
 }
 
+/// The tools `set` lists, in name order: the compact copies of the members of [`listing`]. The
+/// full set is [`listing`] itself.
+pub fn listing_for(set: &rdy_engine::mcp_tools::ToolSet) -> Vec<Tool> {
+    listing()
+        .iter()
+        .filter(|t| set.lists(&t.name))
+        .cloned()
+        .collect()
+}
+
 /// The listed copy of `tool`: its caption for its description (a tool outside the table keeps
 /// none) and its input schema projected by [`compact_schema`]. Everything else is unchanged.
 pub fn compact(tool: &Tool) -> Tool {

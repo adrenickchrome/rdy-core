@@ -915,6 +915,9 @@ pub struct StartOptions {
     pub proto: Proto,
     pub cwd: PathBuf,
     pub start_timeout: Duration,
+    /// The fixed tool listing an MCP connection asks for, as `ToolSet::text` gives it: sent in
+    /// the hello when set. Legal only for `Proto::Mcp`.
+    pub mcp_tools: Option<String>,
     /// Starts a daemon for the run dir and returns at once (`spawn::spawn_serve` in rdy).
     pub spawn: SpawnFn,
     /// Called with each `starting` progress text.
@@ -930,6 +933,7 @@ impl StartOptions {
             proto,
             cwd,
             start_timeout: DEFAULT_START_TIMEOUT,
+            mcp_tools: None,
             spawn,
             progress: Box::new(|_| {}),
         }
@@ -1024,6 +1028,7 @@ pub async fn connect_or_start(run: &RunDir, opts: StartOptions) -> Result<Client
         proto,
         cwd,
         start_timeout,
+        mcp_tools,
         mut spawn,
         mut progress,
     } = opts;
@@ -1036,6 +1041,7 @@ pub async fn connect_or_start(run: &RunDir, opts: StartOptions) -> Result<Client
         cwd: &cwd,
         start_timeout,
         deadline,
+        mcp_tools: mcp_tools.as_deref(),
         spawn: &mut spawn,
         progress,
     };
@@ -1053,6 +1059,7 @@ struct Start<'a> {
     cwd: &'a Path,
     start_timeout: Duration,
     deadline: Instant,
+    mcp_tools: Option<&'a str>,
     spawn: &'a mut SpawnFn,
     progress: &'a mut (dyn FnMut(&str) + Send),
 }
@@ -1067,10 +1074,12 @@ impl Start<'_> {
             self.start_timeout,
             self.deadline,
         );
+        let opts_mcp_tools = self.mcp_tools.map(str::to_string);
         let spawn = &mut *self.spawn;
         let progress: &mut (dyn FnMut(&str) + Send) = &mut *self.progress;
         // the hello names this project's `.rdy` (`RunDir::project_id`)
         let hello_of = |project| Hello {
+            mcp_tools: opts_mcp_tools.clone(),
             rdy: PROTO_VERSION,
             version: version.to_string(),
             build: build.to_string(),
@@ -1454,6 +1463,7 @@ mod tests {
             (request, connected_again)
         });
         let hello = Hello {
+            mcp_tools: None,
             rdy: PROTO_VERSION,
             version: "1.0.0".into(),
             build: crate::BUILD.into(),
@@ -1859,6 +1869,7 @@ mod tests {
             (rest, connected_again)
         });
         let hello = Hello {
+            mcp_tools: None,
             rdy: PROTO_VERSION,
             version: "1.0.0".into(),
             build: crate::BUILD.into(),

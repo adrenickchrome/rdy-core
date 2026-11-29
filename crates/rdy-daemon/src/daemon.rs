@@ -1532,6 +1532,14 @@ impl Conn {
             close_after_reply(stream, &reply).await;
             return;
         }
+        // (d3) the optional tool set, bounded and parsed before anything is served
+        let mcp_tools = match hello.tool_set() {
+            Ok(set) => set,
+            Err(error) => {
+                close_after_reply(stream, &HelloReply::Refused { error }).await;
+                return;
+            }
+        };
         // (e) starting, then ready
         if !self.wait_ready(&mut stream).await {
             return;
@@ -1583,7 +1591,10 @@ impl Conn {
                 } = crate::signing_transport::host_mcp(stream);
                 let mut pump = AbortOnDrop(tokio::spawn(pump));
                 // spawned so a panic in the handler's future surfaces as a JoinError here
-                let mut task = AbortOnDrop(tokio::spawn(self.handler.mcp(session, stream, agent)));
+                let mut task = AbortOnDrop(tokio::spawn(
+                    self.handler
+                        .mcp_with_tools(session, stream, agent, mcp_tools),
+                ));
                 // on a stop the session's future and the pump are dropped (their drops abort
                 // them), which closes the stream under them
                 tokio::select! {
@@ -1728,6 +1739,7 @@ mod tests {
 
     fn hello(project: ProjectId) -> Hello {
         Hello {
+            mcp_tools: None,
             rdy: PROTO_VERSION,
             version: VERSION.to_string(),
             build: crate::BUILD.to_string(),

@@ -264,6 +264,7 @@ fn ctl_sessions(project: &Path) -> Vec<Value> {
     rt.block_on(async {
         let run = RunDir::of_project(project);
         let hello = Hello {
+            mcp_tools: None,
             rdy: PROTO_VERSION,
             version: env!("CARGO_PKG_VERSION").into(),
             build: rdy_daemon::BUILD.into(),

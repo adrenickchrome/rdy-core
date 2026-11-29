@@ -318,7 +318,7 @@ fn run(cli: Cli, env: &Env, projectless: bool) -> Result<(Value, String), ErrorR
         }
         Cmd::Wc(c) => wc::run(c, env),
         Cmd::Init(a) => project_cmd::init(env, a, cli.project),
-        Cmd::Mcp(a) => serve_cmd::mcp(env, projectless, a.http_config, as_json),
+        Cmd::Mcp(a) => serve_cmd::mcp(env, projectless, a.http_config, a.tools.as_deref(), as_json),
         Cmd::Instructions(a) => instructions_cmd::run(env, a, projectless),
         Cmd::Pack { cmd } => project_cmd::pack(env, cmd),
         Cmd::Keys { cmd } => project_cmd::keys(env, cmd),
@@ -442,7 +442,7 @@ fn main() -> ExitCode {
     if let Cmd::Mcp(a) = &cli.cmd
         && let Some(tool) = &a.describe
     {
-        return match serve_cmd::mcp_describe(tool, a.http_config) {
+        return match serve_cmd::mcp_describe(tool, a.http_config, a.tools.is_some()) {
             Ok((v, text)) => {
                 if as_json {
                     println!("{v}");

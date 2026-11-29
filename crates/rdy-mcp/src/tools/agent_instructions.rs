@@ -65,6 +65,30 @@ pub(crate) fn instructions_reply(
     reply_value(&reply)
 }
 
+/// The one line a reply carries when a built-in ruleset it delivers owns tools outside the
+/// session's fixed set (D-PJE1F). A menu entry delivers nothing, and a ruleset with no tools
+/// leaves nothing out.
+pub(crate) const UNLISTED_NOTE: &str = "Some tools in these rulesets are unlisted, not forbidden. Calls still work. Use rdy_schema {tool} for parameters. Change mcp.tools to list them.";
+
+/// Adds [`UNLISTED_NOTE`] to `out`'s warnings, once, when it delivers a built-in ruleset that
+/// owns a tool `set` leaves out.
+pub(crate) fn add_unlisted_note(set: &rdy_engine::mcp_tools::ToolSet, out: &mut Value) {
+    if set.is_full() {
+        return;
+    }
+    let delivered = out["instructions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| r["layer"] == "rdy")
+        .filter_map(|r| r["ruleset"].as_str())
+        .filter_map(|h| h.strip_prefix("rdy:"))
+        .any(|name| set.leaves_out_tools_of(name));
+    if delivered {
+        crate::claims::append_warning(out, Value::String(UNLISTED_NOTE.into()));
+    }
+}
+
 pub fn rdy_instructions(st: &mut McpState, p: InstructionsParams) -> Result<Value, RdyError> {
     let s = session(st)?;
     let caller = Caller {
@@ -81,6 +105,8 @@ pub fn rdy_instructions(st: &mut McpState, p: InstructionsParams) -> Result<Valu
         p.load,
         p.full,
     )?;
+    let mut out = out;
+    add_unlisted_note(&st.tool_set, &mut out);
     // only a complete reply clears the reminder and marks what it holds; a refusal leaves both
     crate::kungfu::note_delivered(st.hub.claims(), &(s.actor, s.run), &out);
     Ok(out)

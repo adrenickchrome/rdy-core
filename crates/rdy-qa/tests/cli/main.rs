@@ -40,6 +40,7 @@ mod cli_kungfu;
 mod cli_log;
 mod cli_markdown_import;
 mod cli_mcp_http;
+mod cli_mcp_tools;
 mod cli_name_case;
 mod cli_neighbors_plan;
 mod cli_output;

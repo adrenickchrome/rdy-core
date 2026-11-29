@@ -125,6 +125,7 @@ fn kill2_an_in_flight_request_is_daemon_gone_with_the_may_have_committed_fix() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
         let hello = Hello {
+            mcp_tools: None,
             rdy: PROTO_VERSION,
             version: env!("CARGO_PKG_VERSION").into(),
             build: rdy_daemon::BUILD.to_string(),
@@ -314,6 +315,7 @@ fn kill2_a_kill_in_the_checkpoint_window_is_catch_up_not_reindex() {
     s.json(&["--json", "status"]);
     let acked = rt.block_on(async {
         let hello = Hello {
+            mcp_tools: None,
             rdy: PROTO_VERSION,
             version: env!("CARGO_PKG_VERSION").into(),
             build: rdy_daemon::BUILD.to_string(),
