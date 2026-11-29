@@ -8999,8 +8999,9 @@ fn kfu6_release_surface_keeps_argument_undisclosed() {
             "Call rdy_instructions and load the ruleset named by the warning."
         ])
     );
-    // the refusal when the private secret cannot be read names the secret's file, and no
-    // parameter, no way to send a value and no value: its two texts are pinned here and left
+    // the refusal when the private secret cannot be read names the secret's file, and the fix
+    // of a reload's warning names the value the reply below it states (D-FPHWP); neither names a
+    // parameter, a way to send a value or a value: their three texts are pinned here and left
     // out of the count
     let mut surface = fixture["errors_warnings"].clone();
     let templates = surface["templates"].as_object_mut().expect("the templates");
@@ -9010,11 +9011,15 @@ fn kfu6_release_surface_keeps_argument_undisclosed() {
             "SECRET_FIX",
             "repair .rdy/run/kungfu-secret, then load the ruleset again",
         ),
+        (
+            "RELOAD_FIX",
+            "Read the ruleset below and keep its kungfu value.",
+        ),
     ] {
         assert_eq!(
             templates.remove(name),
             Some(json!(format!("\"{text}\""))),
-            "{name} is the secret refusal's text"
+            "{name} is a pinned text"
         );
     }
     let errors = surface.to_string();

@@ -26,6 +26,19 @@ pub fn unvalued(v: &Value) -> Value {
     serde_json::from_str(&re.replace_all(&v.to_string(), "kf-VALUE")).expect("JSON")
 }
 
+/// Every kungfu value `v` states, in order, each once: what a careful agent passes when it loads
+/// again.
+pub fn values_in(v: &Value) -> Vec<String> {
+    let re = regex::Regex::new(r"kf-[0-9a-f]{8}").expect("the value pattern");
+    let mut out: Vec<String> = vec![];
+    for m in re.find_iter(&v.to_string()) {
+        if !out.iter().any(|x| x == m.as_str()) {
+            out.push(m.as_str().to_string());
+        }
+    }
+    out
+}
+
 /// `text` without the value line a stored ruleset's final row ends with, when it has one.
 pub fn plain(text: &str) -> String {
     let re = regex::Regex::new(

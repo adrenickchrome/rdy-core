@@ -9,7 +9,7 @@
 use rdy_engine::instructions::create_hint;
 use rdy_qa::daemon::short_tempdir;
 use rdy_qa::fixtures::output_within;
-use rdy_qa::instructions::{REMINDER, Set, World, author, unvalued};
+use rdy_qa::instructions::{REMINDER, Set, World, author, plain, unvalued, values_in};
 use rdy_qa::mcp::{McpClient, Reply};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -233,7 +233,8 @@ fn ain5_mcp_outside_a_project_uses_meta_for_all_tools() {
             "This session is on your own rules project. Use it for your rules. For other work, run rdy init in a folder and reconnect.",
             "{v}"
         );
-        // the CLI from the same directory gives the same reply
+        // the CLI from the same directory gives the same reply, apart from the values each
+        // caller gets (D-FPHWP)
         let mut args = vec!["--json"];
         args.extend_from_slice(&extra);
         args.push("instructions");
@@ -245,7 +246,7 @@ fn ain5_mcp_outside_a_project_uses_meta_for_all_tools() {
                 "{}",
                 String::from_utf8_lossy(&cli.stderr)
             );
-            assert_eq!(json_of(&cli), v, "{cwd:?}");
+            assert_eq!(unvalued(&json_of(&cli)), unvalued(&v), "{cwd:?}");
         }
         let stderr = protocol_only(c);
         assert!(!stderr.contains("panicked"), "{stderr}");
@@ -256,7 +257,7 @@ fn ain5_mcp_outside_a_project_uses_meta_for_all_tools() {
                 "{}",
                 String::from_utf8_lossy(&cli.stderr)
             );
-            assert_eq!(json_of(&cli), v, "{cwd:?}");
+            assert_eq!(unvalued(&json_of(&cli)), unvalued(&v), "{cwd:?}");
         }
     }
     assert!(
@@ -621,16 +622,12 @@ fn ain5_full_chat_authoring_and_loading_survive_restart() {
             ["project", "project", "person", "person"]
         );
         assert!(
-            authored(&v, "instructions")[1]["text"]
-                .as_str()
-                .unwrap()
+            plain(authored(&v, "instructions")[1]["text"].as_str().unwrap())
                 .ends_with("proj sentinel: the last paragraph arrives."),
             "{v}"
         );
         assert!(
-            authored(&v, "instructions")[3]["text"]
-                .as_str()
-                .unwrap()
+            plain(authored(&v, "instructions")[3]["text"].as_str().unwrap())
                 .ends_with("meta sentinel: the last paragraph arrives."),
             "{v}"
         );
@@ -655,11 +652,11 @@ fn ain5_full_chat_authoring_and_loading_survive_restart() {
             authored_col(&v, "menu", "when")[1],
             "Load this for test work."
         );
-        // load the optional sets
+        // load the optional sets, passing the values of the rulesets delivered again
         let loaded = ok(
             &mut c,
             "rdy_instructions",
-            json!({"load": [pid(&pdocs[1]), qid(&mdocs[1])]}),
+            json!({"load": [pid(&pdocs[1]), qid(&mdocs[1])], "kungfu": values_in(&v)}),
         );
         assert_eq!(authored(&loaded, "instructions").len(), 6);
         assert_builtins_first(&loaded);
@@ -669,7 +666,8 @@ fn ain5_full_chat_authoring_and_loading_survive_restart() {
                 .is_none()
         );
         drop(c);
-        // the CLI, from the nested directory, gives the same replies
+        // the CLI, from the nested directory, gives the same replies, apart from the values
+        // each caller gets (D-FPHWP)
         let mut args = vec!["--json"];
         args.extend_from_slice(&extra);
         args.push("instructions");
@@ -679,11 +677,11 @@ fn ain5_full_chat_authoring_and_loading_survive_restart() {
             "{}",
             String::from_utf8_lossy(&cli.stderr)
         );
-        assert_eq!(json_of(&cli), v);
+        assert_eq!(unvalued(&json_of(&cli)), unvalued(&v));
         let (l1, l2) = (pid(&pdocs[1]), qid(&mdocs[1]));
         args.extend(["--load", l1.as_str(), "--load", l2.as_str()]);
         let cli = rdy_at(&w, &nested, &args);
-        assert_eq!(json_of(&cli), loaded);
+        assert_eq!(unvalued(&json_of(&cli)), unvalued(&loaded));
         if extra.is_empty() {
             w.stop(pd.path());
             w.stop(&meta);
