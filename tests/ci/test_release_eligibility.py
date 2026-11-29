@@ -1466,14 +1466,6 @@ class Eligibility(Base):
             with self.subTest(message=message):
                 self.refuses(w, message)
 
-
-def releases_of(*published, drafts=()):
-    """Release facts: each version in `published` published, each in `drafts` an unpublished draft."""
-    return [GITHUB.ReleaseFact(release_id=100 + i, tag_name='v' + v, target_commitish=digest(200 + i)[:40],
-                               draft=v in drafts, prerelease=True, assets=())
-            for i, v in enumerate(published + tuple(drafts))]
-
-
     def test_r6201_reused_receipt_remains_eligible(self):
         # A rerun of the failed jobs assembles the candidate in attempt 2 from builds whose artifacts carry
         # attempt 1. The record, the request and the candidate name attempt 2; the per-build artifact names keep
@@ -1509,6 +1501,14 @@ def releases_of(*published, drafts=()):
         w.seal()
         self.refuses(w, 'evidence mismatch: the ' + MAC + ' build job is not its native candidate job',
                      request=w.request(candidate_run_attempt=2))
+
+
+def releases_of(*published, drafts=()):
+    """Release facts: each version in `published` published, each in `drafts` an unpublished draft."""
+    return [GITHUB.ReleaseFact(release_id=100 + i, tag_name='v' + v, target_commitish=digest(200 + i)[:40],
+                               draft=v in drafts, prerelease=True, assets=())
+            for i, v in enumerate(published + tuple(drafts))]
+
 
 class ReleaseKind(Base):
     """The cards a release needs come from authenticated facts: S's PREVIEW declaration, the shipped key
