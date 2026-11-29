@@ -1750,7 +1750,7 @@ fn r6208_open_refuses_damage_before_a_takes_versioned_hole() {
     );
     assert!(log_bytes(&holder) == before, "no acknowledged byte changes");
     assert_eq!(torn_files(&holder), Vec::<String>::new(), "no quarantine");
-    let e = opened.err().expect("damage a take's batch follows");
+    let e = opened.expect_err("damage a take's batch follows");
     let stop = kept.loc.offset;
     let want = format!(
         "corruption at offset {stop} in {} damages acknowledged data; refusing to truncate. Frames before offset {stop} are intact: move the damaged segment aside or restore it from backup, then reopen",
@@ -1760,7 +1760,7 @@ fn r6208_open_refuses_damage_before_a_takes_versioned_hole() {
     assert!(e.to_string().contains(&want), "{e}");
     // the read-only open refuses it the same way, and writes nothing
     let ro = Store::open_source_read_only(&holder).map(drop);
-    let e = ro.err().expect("the read-only open refuses too");
+    let e = ro.expect_err("the read-only open refuses too");
     assert!(e.to_string().contains(&want), "{e}");
     assert!(
         log_bytes(&holder) == before,
