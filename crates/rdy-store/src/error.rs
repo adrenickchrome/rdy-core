@@ -237,9 +237,18 @@ impl UpgradeFailure {
     }
 }
 
+/// The most bytes of a failed check's own error text that an upgrade failure's message holds
+/// ([`upgrade_message`]); fsck gives the whole text.
+pub const MAX_UPGRADE_DETAIL: usize = 4096;
+
+/// What an upgrade failure's message says after a check's text that it cut.
+pub const UPGRADE_DETAIL_CUT: &str = " ... (cut; run rdy fsck for the full list)";
+
 /// The message of an upgrade failure: the failure's text, then `: {detail}` when the failed
 /// check gave its own error text, then `; backup: {name}` when a backup was kept, where
-/// `{name}` is the backup's file name (the receipt's `backup`), never a path.
+/// `{name}` is the backup's file name (the receipt's `backup`), never a path. A detail longer
+/// than [`MAX_UPGRADE_DETAIL`] bytes is cut at a character boundary at or before that length,
+/// and [`UPGRADE_DETAIL_CUT`] follows it.
 pub fn upgrade_message(
     failure: UpgradeFailure,
     backup: Option<&std::path::Path>,
@@ -248,7 +257,16 @@ pub fn upgrade_message(
     let mut out = failure.message().to_string();
     if let Some(d) = detail {
         out.push_str(": ");
-        out.push_str(d);
+        if d.len() > MAX_UPGRADE_DETAIL {
+            let mut end = MAX_UPGRADE_DETAIL;
+            while !d.is_char_boundary(end) {
+                end -= 1;
+            }
+            out.push_str(&d[..end]);
+            out.push_str(UPGRADE_DETAIL_CUT);
+        } else {
+            out.push_str(d);
+        }
     }
     if let Some(name) = backup.and_then(|b| b.file_name()) {
         out.push_str("; backup: ");
@@ -281,4 +299,40 @@ impl StoreError {
 
 pub(crate) fn db<E: std::fmt::Display>(e: E) -> StoreError {
     StoreError::Db(e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A check's text longer than the cap is cut at a character boundary, with the note to run
+    /// fsck; a short one stands whole.
+    #[test]
+    fn an_upgrade_message_caps_the_check_detail() {
+        let backup = std::path::Path::new("/x/store.backup");
+        // a two-byte character across the cap
+        let long = format!(
+            "{}é{}",
+            "a".repeat(MAX_UPGRADE_DETAIL - 1),
+            "b".repeat(70_000)
+        );
+        let m = upgrade_message(UpgradeFailure::CheckFailed, Some(backup), Some(&long));
+        let head = format!("{}: ", UpgradeFailure::CheckFailed.message());
+        let tail = "; backup: store.backup";
+        assert!(m.starts_with(&head), "{m}");
+        assert!(m.ends_with(&format!("{UPGRADE_DETAIL_CUT}{tail}")), "{m}");
+        let kept = &m[head.len()..m.len() - UPGRADE_DETAIL_CUT.len() - tail.len()];
+        assert_eq!(kept, "a".repeat(MAX_UPGRADE_DETAIL - 1));
+        let short = upgrade_message(UpgradeFailure::CheckFailed, None, Some("plan x: bad"));
+        assert_eq!(
+            short,
+            format!("{}: plan x: bad", UpgradeFailure::CheckFailed.message())
+        );
+        let exact = "c".repeat(MAX_UPGRADE_DETAIL);
+        let m = upgrade_message(UpgradeFailure::CheckFailed, None, Some(&exact));
+        assert!(
+            m.ends_with(&exact) && !m.contains(UPGRADE_DETAIL_CUT),
+            "{m}"
+        );
+    }
 }

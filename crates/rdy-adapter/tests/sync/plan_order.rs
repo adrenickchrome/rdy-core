@@ -31,6 +31,12 @@ fn session(role: Role) -> Session {
 /// A project at `dir` with three landings of view `work`, each with its bound and sealed plan
 /// (a chain of two). Returns its repo and the last landing.
 fn source(dir: &Path) -> (RepoId, Hash) {
+    source_with(dir, false)
+}
+
+/// [`source`], each later landing with a decision block too when `decisions` is set, so its
+/// seal names a decision.
+fn source_with(dir: &Path, decisions: bool) -> (RepoId, Hash) {
     std::fs::create_dir_all(dir).unwrap();
     drop(Rdy::init(dir, "rdy-standard").unwrap());
     let mut r = Rdy::open(dir).unwrap();
@@ -46,6 +52,12 @@ fn source(dir: &Path) -> (RepoId, Hash) {
                  "fields": {"name": "guide", "title": "Guide", "doc_type": "page"}},
                 {"op": "create", "type": "prose", "id": "$p", "parent": "$d",
                  "body": "The first step."}
+            ]),
+            Some(d) if decisions => json!([
+                {"op": "create", "type": "prose", "id": "$p", "parent": d,
+                 "body": format!("Step {i} of the chain.")},
+                {"op": "create", "type": "decision", "id": "$x", "parent": d,
+                 "fields": {"statement": format!("Take step {i}."), "status": "proposed"}}
             ]),
             Some(d) => json!([
                 {"op": "create", "type": "prose", "id": "$p", "parent": d,
@@ -200,6 +212,45 @@ fn plans_before_prev(root: &Path) -> usize {
         .count()
 }
 
+/// How many sealed PLAN records of the holder at `root` that name a decision stand in its log
+/// before their seal's landing.
+fn decision_seals_before_landing(root: &Path) -> usize {
+    let s = Store::open_with_policy(&store_dir(root), OpenPolicy::RequireCurrent).unwrap();
+    let mut landings: HashMap<Hash, usize> = HashMap::new();
+    let mut seals: Vec<(usize, Hash)> = vec![];
+    let mut n = 0;
+    s.reader()
+        .for_each_record_from(
+            Location {
+                segment: 0,
+                offset: 0,
+            },
+            s.log_end(),
+            |_, f, _| {
+                if let StoredFrame::Present { kind, payload, .. } = f {
+                    let k = rdy_store::codec::logical_kind(kind);
+                    if k == kinds::LANDING {
+                        landings.insert(Hash::of(payload), n);
+                    } else if k == kinds::PLAN {
+                        let (p, _) = rdy_store::plan_record::decode(kind, payload).unwrap();
+                        if let Some(seal) = p.seal()
+                            && !seal.decisions.is_empty()
+                        {
+                            seals.push((n, seal.landing));
+                        }
+                    }
+                }
+                n += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+    seals
+        .iter()
+        .filter(|(i, l)| landings.get(l).is_some_and(|j| j > i))
+        .count()
+}
+
 /// A seed move of a push whose files come in reverse page order writes a plan before its
 /// predecessor in the holder's one batch; the holder check and the engine's fsck pass.
 #[test]
@@ -319,4 +370,39 @@ fn a_move_of_a_plan_that_breaks_its_chain_is_refused() {
         "{e}"
     );
     assert_eq!(h.log_end(), before, "nothing is written");
+}
+
+/// A seed move that writes a sealed plan naming a decision before its seal's landing indexes
+/// the decision at the landing's position as a take does: the holder passes fsck, and a
+/// reindex gives the same tables.
+#[test]
+fn a_moved_decision_seal_before_its_landing_passes_fsck_and_reindex() {
+    let _clock = rdy_engine::pin_clock(AT);
+    let dir = tempfile::tempdir().unwrap();
+    let (repo, head) = source_with(&dir.path().join("p"), true);
+    let paths = reversed_pages(&dir.path().join("p"), head, 4, dir.path());
+    let root = dir.path().join("hub");
+    let h = StoreHandle::create_holder(&root, repo).unwrap();
+    seed(&h, &paths, head);
+    h.close().unwrap();
+    assert!(
+        decision_seals_before_landing(&root) > 0,
+        "the fixture writes a decision seal before its landing"
+    );
+    let s = Store::open_with_policy(&store_dir(&root), OpenPolicy::RequireCurrent).unwrap();
+    s.check_holder()
+        .unwrap_or_else(|e| panic!("holder check: {e}"));
+    drop(s);
+    let h = StoreHandle::open_holder(&root).unwrap();
+    h.fsck().unwrap_or_else(|e| panic!("fsck: {e}"));
+    h.close().unwrap();
+    let mut s = Store::open_with_policy(&store_dir(&root), OpenPolicy::RequireCurrent).unwrap();
+    s.reindex().unwrap();
+    s.check_holder()
+        .unwrap_or_else(|e| panic!("holder check after reindex: {e}"));
+    drop(s);
+    let h = StoreHandle::open_holder(&root).unwrap();
+    h.fsck()
+        .unwrap_or_else(|e| panic!("fsck after reindex: {e}"));
+    h.close().unwrap();
 }

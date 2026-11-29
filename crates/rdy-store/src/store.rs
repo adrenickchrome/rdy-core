@@ -6,7 +6,7 @@ use crate::holder::{Creation, FirstBatch, RefRules, RefWrite, StoreMode, Walk};
 use crate::index::{Checked, Index, IndexEntry};
 use crate::kinds::{self, BlobManifest, RefUpdate};
 use crate::merge::Conflict;
-use crate::plan::{Held, NoneHeld, Resolver};
+use crate::plan::{BatchRedo, Held, NoneHeld, Resolver};
 use crate::redaction_io::{RedactionCounts, VerifyReport};
 use crate::segment::{
     CrashPoint, HEADER, Location, SegmentLog, SegmentReader, find_gap, find_unsealed, seg_path,
@@ -1328,6 +1328,7 @@ fn replay_into(
         auth: auth.as_ref(),
     };
     let mut r = Resolver::new(&held);
+    let mut redo = BatchRedo::default();
     log.for_each_view(from, |loc, v, next| {
         if fail_after == Some(done.frames) {
             return Err(StoreError::Db("injected replay failure".into()));
@@ -1371,7 +1372,12 @@ fn replay_into(
                     .frame_entries(v.kind, v.hash, loc)
                     .unwrap_or_default()
             }
-            Some(payload) => entries_for_frame(v.kind, v.hash, loc, payload, &mut r)?,
+            Some(payload) => {
+                let es = entries_for_frame(v.kind, v.hash, loc, payload, &mut r)?;
+                let n = entries.len();
+                redo.note_if_missed(&r, n, es.len(), v.kind, v.hash, loc, payload, None)?;
+                es
+            }
             None => {
                 r.note(crate::codec::logical_kind(v.kind), v.hash, loc)?;
                 auth.entries_for_hole(v.kind, v.hash, loc)?
@@ -1379,7 +1385,14 @@ fn replay_into(
         });
         done.frames += 1;
         in_chunk += 1;
-        if in_chunk == CATCH_UP_CHUNK {
+        // a batch's frames whose rows missed an earlier BLOCK or LANDING are derived again at
+        // its marker, with the whole batch noted; the chunk waits for it
+        if v.kind == kinds::BATCH_COMMIT {
+            redo.finish(&mut entries, |f| {
+                frame_entries(f.kind, f.hash, f.loc, f.payload, &r, f.checked)
+            })?;
+        }
+        if in_chunk >= CATCH_UP_CHUNK && redo.is_empty() {
             index.apply(&entries, next)?;
             done.commits += 1;
             entries.clear();
@@ -1387,6 +1400,10 @@ fn replay_into(
             in_chunk = 0;
         }
         Ok::<(), StoreError>(())
+    })?;
+    // a batch past the log's last marker
+    redo.finish(&mut entries, |f| {
+        frame_entries(f.kind, f.hash, f.loc, f.payload, &r, f.checked)
     })?;
     if in_chunk > 0 || done.commits == 0 {
         index.apply(&entries, end)?;
@@ -2967,6 +2984,7 @@ impl Store {
     ) -> Result<Vec<IndexEntry>, StoreError> {
         let reader = self.reader();
         let mut r = Resolver::new(&reader);
+        let mut redo = BatchRedo::default();
         let mut out = vec![];
         for ((kind, payload), (at, hash)) in frames.iter().zip(placed) {
             if crate::codec::logical_kind(*kind) == kinds::REDACTION_APPLY
@@ -2991,9 +3009,14 @@ impl Store {
                 out.extend(links_entry(*kind, *hash, payload));
                 out.push(auth.request_entry(*kind, *hash, payload)?);
             } else {
-                out.extend(entries_for_frame(*kind, *hash, *at, payload, &mut r)?);
+                let es = entries_for_frame(*kind, *hash, *at, payload, &mut r)?;
+                redo.note_if_missed(&r, out.len(), es.len(), *kind, *hash, *at, payload, None)?;
+                out.extend(es);
             }
         }
+        redo.finish(&mut out, |f| {
+            frame_entries(f.kind, f.hash, f.loc, f.payload, &r, f.checked)
+        })?;
         Ok(out)
     }
 
@@ -3006,16 +3029,20 @@ impl Store {
     ) -> Result<Vec<IndexEntry>, StoreError> {
         let reader = self.reader();
         let mut r = Resolver::new(&reader);
+        let mut redo = BatchRedo::default();
         let mut out = vec![];
         for ((kind, payload), (at, hash)) in frames.iter().zip(placed) {
             let checked = self
                 .checked_links
                 .as_ref()
                 .and_then(|c| c.get(&(*kind, *hash)).copied());
-            out.extend(entries_for_checked_frame(
-                *kind, *hash, *at, payload, &mut r, checked,
-            )?);
+            let es = entries_for_checked_frame(*kind, *hash, *at, payload, &mut r, checked)?;
+            redo.note_if_missed(&r, out.len(), es.len(), *kind, *hash, *at, payload, checked)?;
+            out.extend(es);
         }
+        redo.finish(&mut out, |f| {
+            frame_entries(f.kind, f.hash, f.loc, f.payload, &r, f.checked)
+        })?;
         Ok(out)
     }
 
@@ -6542,6 +6569,7 @@ impl Store {
         let mut buf = Vec::new();
         let reader = self.reader();
         let mut r = Resolver::new(&reader);
+        let mut redo = BatchRedo::default();
         for (i, w) in plan.writes.iter().enumerate() {
             if let Some(hook) = self.faults.take_append.as_mut() {
                 hook(i as u64);
@@ -6556,9 +6584,11 @@ impl Store {
                     if !plan.redaction {
                         // the count a batch check of these exact bytes found, by the frame's key
                         let checked = plan.index_links.get(&(at.kind, hash)).copied();
-                        entries.extend(entries_for_checked_frame(
-                            at.kind, hash, loc, &buf, &mut r, checked,
-                        )?);
+                        let es =
+                            entries_for_checked_frame(at.kind, hash, loc, &buf, &mut r, checked)?;
+                        let n = entries.len();
+                        redo.note_if_missed(&r, n, es.len(), at.kind, hash, loc, &buf, checked)?;
+                        entries.extend(es);
                     }
                     frames.push((at.kind, hash));
                 }
@@ -6581,7 +6611,10 @@ impl Store {
                     })?;
                     let (loc, hash) = self.log.append_unrolled(*raw, payload)?;
                     if !plan.redaction {
-                        entries.extend(entries_for_frame(*raw, hash, loc, payload, &mut r)?);
+                        let es = entries_for_frame(*raw, hash, loc, payload, &mut r)?;
+                        let n = entries.len();
+                        redo.note_if_missed(&r, n, es.len(), *raw, hash, loc, payload, None)?;
+                        entries.extend(es);
                     }
                     frames.push((*raw, hash));
                 }
@@ -6589,9 +6622,17 @@ impl Store {
         }
         for (kind, payload) in refs {
             let (loc, hash) = self.log.append_unrolled(*kind, payload)?;
-            entries.extend(entries_for_frame(*kind, hash, loc, payload, &mut r)?);
+            let es = entries_for_frame(*kind, hash, loc, payload, &mut r)?;
+            let n = entries.len();
+            redo.note_if_missed(&r, n, es.len(), *kind, hash, loc, payload, None)?;
+            entries.extend(es);
             frames.push((*kind, hash));
         }
+        // a take writes in dependency order, so this finds nothing to derive again; it keeps
+        // the rows the same as a replay's whatever the order
+        redo.finish(&mut entries, |f| {
+            frame_entries(f.kind, f.hash, f.loc, f.payload, &r, f.checked)
+        })?;
         self.log.crash_point(CrashPoint::BeforeMarker);
         self.log
             .append_marker(start, frames.iter().map(|(_, h)| h))?;
