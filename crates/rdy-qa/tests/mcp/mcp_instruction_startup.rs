@@ -9,7 +9,7 @@
 use rdy_engine::instructions::create_hint;
 use rdy_qa::daemon::short_tempdir;
 use rdy_qa::fixtures::output_within;
-use rdy_qa::instructions::{REMINDER, Set, World, author};
+use rdy_qa::instructions::{REMINDER, Set, World, author, unvalued};
 use rdy_qa::mcp::{McpClient, Reply};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -195,7 +195,8 @@ fn ain5_mcp_outside_a_project_uses_meta_for_all_tools() {
     .into_iter()
     .enumerate()
     {
-        let mut c = mcp_at(&w, &cwd, &extra);
+        // raw: the test client's own load of the values would clear the reminder it checks
+        let mut c = mcp_at(&w, &cwd, &extra).raw();
         // the ordinary project server: every tool, acting on meta
         let names: Vec<String> = c
             .tools()
@@ -311,7 +312,11 @@ fn ain5_missing_meta_startup_returns_the_creation_hint() {
         let mut args = vec!["--json"];
         args.extend_from_slice(&extra);
         args.push("instructions");
-        assert_eq!(json_of(&rdy_at(&w, outside.path(), &args)), v);
+        // (each process has its own value: the replies match with the values masked)
+        assert_eq!(
+            unvalued(&json_of(&rdy_at(&w, outside.path(), &args))),
+            unvalued(&v)
+        );
         let text = rdy_at(&w, outside.path(), &["instructions"]);
         assert!(text.status.success());
         assert!(
@@ -596,7 +601,8 @@ fn ain5_full_chat_authoring_and_loading_survive_restart() {
     let pid = |d: &str| format!("project:{d}");
     let qid = |d: &str| format!("person:{d}");
     for extra in [vec![], vec!["--no-daemon"]] {
-        let mut c = mcp_at(&w, &nested, &extra);
+        // raw: the test client's own load of the values would clear the reminder it checks
+        let mut c = mcp_at(&w, &nested, &extra).raw();
         session(&mut c, "reader");
         assert_eq!(ok(&mut c, "rdy_overview", json!({}))["reminder"], REMINDER);
         let v = ok(&mut c, "rdy_instructions", json!({}));
@@ -716,9 +722,5 @@ fn ain5_full_chat_authoring_and_loading_survive_restart() {
     );
     // the human's values and the agent's differ (D-FPHWP); the rest is the same reply
     let cli = rdy_at(&w, &meta, &["--json", "instructions"]);
-    let unvalued = |v: &Value| -> Value {
-        let re = regex::Regex::new(r"kf-[0-9a-f]{8}").unwrap();
-        serde_json::from_str(&re.replace_all(&v.to_string(), "kf-VALUE")).unwrap()
-    };
     assert_eq!(unvalued(&json_of(&cli)), unvalued(&v));
 }

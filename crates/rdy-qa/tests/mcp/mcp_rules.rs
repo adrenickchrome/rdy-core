@@ -6,7 +6,7 @@
 //! once per request, and never changes what the call does. Every person lives in an isolated home.
 use rdy_qa::daemon::short_tempdir;
 use rdy_qa::fixtures::output_within;
-use rdy_qa::instructions::World;
+use rdy_qa::instructions::{World, plain};
 use rdy_qa::mcp::{McpClient, Reply};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -116,10 +116,11 @@ fn rows(v: &Value, layer: &str) -> Vec<Value> {
         .collect()
 }
 
+/// The texts of those rows, each without the value line a ruleset's final row ends with.
 fn texts(v: &Value, layer: &str) -> Vec<String> {
     rows(v, layer)
         .iter()
-        .map(|r| r["text"].as_str().unwrap_or_default().to_string())
+        .map(|r| plain(r["text"].as_str().unwrap_or_default()))
         .collect()
 }
 

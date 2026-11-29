@@ -9,7 +9,10 @@ delivers with the bundle: a comparison of source files alone would not prove wha
 
 A delivered reply is the bundle plus one generated line on the final row of each ruleset that owns
 tools. `check-binary` derives those lines from the verified bundle and the checked-in tool table, and
-compares whole rows: it strips nothing before the comparison.
+compares whole rows: it strips nothing before the comparison. Only the value in each line is the
+binary's own: it is the caller's session value, which outside a project comes from a secret of the
+one process, so no file names it. Each must be well formed, differ from every other owner's, and
+differ from every value the source rows hash to (a binary that falls back to those differs).
 
 Subcommands (each failure is one `embedded guide: ...` or `kungfu catalogue: ...` line on stderr and
 exit 1; invalid arguments exit 2):
@@ -83,6 +86,8 @@ LINE_PREFIX_RE = re.compile(r'(?:> ?| {4}|-   |[0-9]+\. +)*')
 FENCE_RE = re.compile(r'(`{3,})[^`]*')
 HTML_RE = re.compile(r'<[A-Za-z/!?]')
 TOOL_RE = re.compile(r'[a-z0-9_]+')
+VALUE_RE = re.compile(r'kf-[0-9a-f]{8}')
+LINE_START = 'On every call to a tool in this ruleset, pass kungfu: "'
 TABLE_RULESET_RE = re.compile(r'[!-~]*')
 
 
@@ -677,12 +682,12 @@ def kungfu_value(texts):
 
 def kungfu_line(value, tools):
     """The line added to an owner's final row. It ends with LF, and its tools are in ascending order."""
-    return 'On every call to a tool in this ruleset, pass kungfu: "%s". Tools: %s.\n' % (value, ', '.join(sorted(tools)))
+    return '%s%s". Tools: %s.\n' % (LINE_START, value, ', '.join(sorted(tools)))
 
 
-def expected_reply(value, table):
-    """The rows and menu a binary built from bundle `value` and tool `table` delivers with --full and
-    no other rule. Each value hashes source rows only; the line is added to a copy of the final row."""
+def source_values(value, table):
+    """Each owner's value of the source rows of bundle `value`, by ruleset name. Each hashes source rows
+    only; two equal values refuse."""
     values = {}
     for ruleset in value['rulesets']:
         if ruleset['name'] in table:
@@ -691,6 +696,14 @@ def expected_reply(value, table):
                 if other == named:
                     raise CatalogueError('value collision rdy:%s rdy:%s' % (owner, ruleset['name']))
             values[ruleset['name']] = named
+    return values
+
+
+def expected_reply(value, table):
+    """The rows and menu a binary built from bundle `value` and tool `table` delivers with --full and
+    no other rule, each line with the source value ([`source_values`]) where the binary states its
+    session value. The line is added to a copy of the final row."""
+    values = source_values(value, table)
     rows = []
     menu = []
     for ruleset in value['rulesets']:
@@ -746,13 +759,44 @@ def binary_output(binary, root, deadline):
     return None if status != 0 or len(data) > REPLY_MAX else data
 
 
+def with_source_values(delivered, rows, values):
+    """`delivered` (a reply's rows) with the session value in each line put back to the source value
+    that `rows` (the expectation) states there, or None when a line's value is not well formed, is a
+    source value, or is another owner's too. A row that no line is expected on is left as it is, and
+    so is a reply of another shape: the whole comparison refuses those."""
+    if not isinstance(delivered, list) or len(delivered) != len(rows):
+        return delivered
+    sources = set(values.values())
+    seen = set()
+    out = []
+    for want, got in zip(rows, delivered):
+        source = values.get(want['ruleset'][len('rdy:'):])
+        marker = None if source is None else LINE_START + source + '"'
+        if marker is None or marker not in want['text'] or not isinstance(got, dict) or not isinstance(
+                got.get('text'), str):
+            out.append(got)
+            continue
+        at = want['text'].rindex(marker) + len(LINE_START)
+        end = at + len(source)
+        text = got['text']
+        value = text[at:end]
+        if (len(text) != len(want['text']) or text[:at] != want['text'][:at] or text[end:] != want['text'][end:]
+                or not VALUE_RE.fullmatch(value) or value in sources or value in seen):
+            return None
+        seen.add(value)
+        out.append(dict(got, text=want['text']))
+    return out
+
+
 def check_binary(binary, bundle_path, sidecar, table_path, deadline=BINARY_DEADLINE):
     """Checks the bundle, then the tool table and the values, then runs the packaged binary and
     compares every delivered built-in row and menu field with them, order included. A row of any other
     source is an extra row: the home is empty."""
     digest = check(bundle_path, sidecar, None, None, None)
     value = strict_json(read_bounded(bundle_path, BUNDLE_MAX, BUNDLE_PATH), BUNDLE_PATH)
-    rows, menu = expected_reply(value, read_table(table_path))
+    table = read_table(table_path)
+    rows, menu = expected_reply(value, table)
+    values = source_values(value, table)
     root = tempfile.mkdtemp(prefix='rdyguide')
     try:
         data = binary_output(binary, root, deadline)
@@ -764,9 +808,12 @@ def check_binary(binary, bundle_path, sidecar, table_path, deadline=BINARY_DEADL
         reply = strict_json(data, 'reply')
     except GuideError:
         raise GuideError(BINARY_DIFFERS) from None
+    if not isinstance(reply, dict):
+        raise GuideError(BINARY_DIFFERS)
+    delivered = with_source_values(reply.get('instructions'), rows, values)
     # Compared as JSON text, where 1 is not true and 1.0 is not 1.
-    if not isinstance(reply, dict) or (json.dumps([reply.get('instructions'), reply.get('menu')], sort_keys=True)
-                                       != json.dumps([rows, menu], sort_keys=True)):
+    if delivered is None or (json.dumps([delivered, reply.get('menu')], sort_keys=True)
+                             != json.dumps([rows, menu], sort_keys=True)):
         raise GuideError(BINARY_DIFFERS)
     return digest
 

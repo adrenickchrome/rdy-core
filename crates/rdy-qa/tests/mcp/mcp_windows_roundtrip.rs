@@ -9,9 +9,10 @@ use rdy_model::signature::StatementSource;
 use rdy_model::{Provenance, RepoId, Role};
 use rdy_qa::daemon::Served;
 use rdy_qa::golden;
+use rdy_qa::instructions::unvalued;
 use rdy_qa::mcp::McpClient;
 use rdy_qa::signing::{TestKey, sign_record, vector};
-use serde_json::{Value, json};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
@@ -172,10 +173,6 @@ fn wx26a_chat_first_tutorial_matches_cli_parity() {
     let chat = c.call("rdy_instructions", json!({})).ok();
     let (ok, cli) = s.json(&["--json", "instructions"]);
     assert!(ok, "{cli}");
-    let unvalued = |v: &Value| -> Value {
-        let re = regex::Regex::new(r"kf-[0-9a-f]{8}").unwrap();
-        serde_json::from_str(&re.replace_all(&v.to_string(), "kf-VALUE")).unwrap()
-    };
     assert_eq!(unvalued(&chat), unvalued(&cli));
 
     // the exported Markdown tree: the same files, byte for byte, from the tool and from the command

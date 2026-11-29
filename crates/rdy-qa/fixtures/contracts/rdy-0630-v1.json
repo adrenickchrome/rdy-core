@@ -21676,6 +21676,7 @@
       "RELAY_FIX": "\"relay the person's words with evidence\"",
       "RELAY_PAIR_FIX": "\"pass both (--relayed-by and --evidence) or neither\"",
       "RELEASE_FIX": "\"Use a version such as 1.2.0 or 2.0.0-rc.1; one leading v is allowed, and +build metadata is not.\"",
+      "RELOAD_FIX": "\"Read the ruleset below and keep its kungfu value.\"",
       "REMOTE_EXISTS_FIX": "\"change its mode before adding another share remote\"",
       "REMOTE_EXISTS_MESSAGE": "\"a share remote already exists\"",
       "REMOTE_REQUIRED_FIX": "\"pass --remote, or configure one share remote or one remote\"",

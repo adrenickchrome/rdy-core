@@ -557,6 +557,9 @@ impl Script {
             }
             Mode::Correct => {}
             Mode::Absent => {}
+            // an instructions call takes a list, whose cases r6205 pins: a scalar there is an
+            // invalid list, which makes every ruleset it delivers wrong
+            Mode::Wrong if tool == "rdy_instructions" => {}
             Mode::Wrong => args["kungfu"] = json!(STALE),
         }
         self.called.insert(tool.to_string());

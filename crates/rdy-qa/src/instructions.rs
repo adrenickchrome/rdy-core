@@ -18,6 +18,23 @@ use std::sync::Mutex;
 /// The reminder line, as the plan gives it.
 pub const REMINDER: &str = "Call rdy_instructions at the start of every task.";
 
+/// `v` with every delivered kungfu value replaced by `kf-VALUE`. Each caller (the CLI's
+/// person, each agent run, each projectless process) gets its own value, so a comparison of
+/// two callers' replies compares them masked.
+pub fn unvalued(v: &Value) -> Value {
+    let re = regex::Regex::new(r"kf-[0-9a-f]{8}").expect("the value pattern");
+    serde_json::from_str(&re.replace_all(&v.to_string(), "kf-VALUE")).expect("JSON")
+}
+
+/// `text` without the value line a stored ruleset's final row ends with, when it has one.
+pub fn plain(text: &str) -> String {
+    let re = regex::Regex::new(
+        r"\nKungfu: kf-[0-9a-f]{8}\. Pass this value when you load this ruleset again\.\n\z",
+    )
+    .expect("the value line pattern");
+    re.replace(text, "").into_owned()
+}
+
 /// One ruleset to author: a doc with an optional lead and its instructions, each a list of
 /// selectors and a body.
 pub struct Set<'a> {

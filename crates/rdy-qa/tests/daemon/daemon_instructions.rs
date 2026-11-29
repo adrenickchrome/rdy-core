@@ -10,7 +10,7 @@ use rdy_daemon::{Proto, RunDir, StartOptions, connect_or_start, serve_command, s
 use rdy_engine::engine::{Engine, Local};
 use rdy_engine::instructions::{self, Caller, LoadRequest};
 use rdy_qa::fixtures::rdy_bin;
-use rdy_qa::instructions::{REMINDER, Set, World, author};
+use rdy_qa::instructions::{REMINDER, Set, World, author, unvalued};
 use rdy_qa::mcp::{McpClient, Reply};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -190,7 +190,11 @@ fn ain4_meta_reads_share_its_daemon_and_never_reopen_its_writer() {
             .cloned()
             .unwrap()
     };
-    assert_eq!(person(&replies[0]), person(&replies[1]));
+    // the same row; each project's secret gives its caller its own value (D-FPHWP)
+    assert_eq!(
+        unvalued(&person(&replies[0])),
+        unvalued(&person(&replies[1]))
+    );
     // the same meta daemon served both, and it still holds its store: nothing reopened it
     assert_eq!(w.daemon_pid(md.path()), Some(meta_pid));
     let held = rdy_engine::Rdy::open(md.path()).map(drop).unwrap_err();
@@ -383,8 +387,9 @@ fn agi3_full_crosses_ctl_without_duplicating_person_reads() {
     let mut mw = w.mcp(md.path());
     session(&mut mw, "agent:meta", "m1", "writer");
     let meta_pid = w.daemon_pid(md.path()).expect("meta's daemon");
-    // a reader on the project, whose reminder the ctl calls may or may not clear
-    let mut c = w.mcp(pd.path());
+    // a reader on the project, whose reminder the ctl calls may or may not clear (raw: the test
+    // client's own load of the values would clear it first)
+    let mut c = w.mcp(pd.path()).raw();
     session(&mut c, "agent:p", "p1", "reader");
     assert_eq!(c.call("rdy_overview", json!({})).ok()["reminder"], REMINDER);
     let stored = [

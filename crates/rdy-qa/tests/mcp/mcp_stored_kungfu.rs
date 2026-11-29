@@ -1500,18 +1500,10 @@ async fn r6205_no_static_value_fallback() {
     let broken = fx.w.project();
     let run = broken.path().join(".rdy/run");
     std::fs::create_dir_all(&run).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
+    rdy_qa::platform::set_mode(&run, 0o700).unwrap();
     let secret = run.join(SECRET_NAME);
     std::fs::write(&secret, [7u8; 31]).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
+    rdy_qa::platform::set_mode(&secret, 0o600).unwrap();
     let marks = Arc::new(SessionRegistry::new());
     let engine: Arc<dyn Engine> = Arc::new(
         Local::open(broken.path())
@@ -1603,12 +1595,14 @@ fn r6205_counts_and_secrets_stay_out_of_dump_clone() {
     let secret = std::fs::read(s.dir.path().join(".rdy/run").join(SECRET_NAME)).unwrap();
     assert_eq!(secret.len(), 32);
     let hex: String = secret.iter().map(|b| format!("{b:02x}")).collect();
-    let banned: [&[u8]; 5] = [
-        marker.as_bytes(),
-        SECRET_NAME.as_bytes(),
-        &secret,
-        hex.as_bytes(),
-        value.as_bytes(),
+    // what only the count file and the secret hold: the session's actor is the store's too,
+    // since its session settings live there
+    let banned: [(&str, &[u8]); 5] = [
+        ("kungfu", b"kungfu"),
+        ("a count row", b"not_loaded"),
+        ("the secret", &secret),
+        ("the secret in hex", hex.as_bytes()),
+        ("a value", value.as_bytes()),
     ];
 
     // the store holds no count and no secret
@@ -1616,8 +1610,8 @@ fn r6205_counts_and_secrets_stay_out_of_dump_clone() {
     tree_bytes(&s.dir.path().join(".rdy/store"), &mut files);
     assert!(!files.is_empty());
     for (path, b) in &files {
-        for n in banned {
-            assert!(!holds(b, n), "{}", path.display());
+        for (what, n) in banned {
+            assert!(!holds(b, n), "{what} in {}", path.display());
         }
     }
     // the dump holds neither; a load and a clone from it carry neither, and get a secret of
@@ -1627,8 +1621,8 @@ fn r6205_counts_and_secrets_stay_out_of_dump_clone() {
     let o = s.rdy(&["dump", "--out", file.to_str().unwrap()]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let dump = std::fs::read(&file).unwrap();
-    for n in banned {
-        assert!(!holds(&dump, n));
+    for (what, n) in banned {
+        assert!(!holds(&dump, n), "{what} in the dump");
     }
     s.stop();
     let env = s.env_pairs();
@@ -1674,8 +1668,8 @@ fn r6205_counts_and_secrets_stay_out_of_dump_clone() {
         let mut all = vec![];
         tree_bytes(&dir.join(".rdy"), &mut all);
         for (path, b) in &all {
-            for n in banned {
-                assert!(!holds(b, n), "{what}: {}", path.display());
+            for (needle, n) in banned {
+                assert!(!holds(b, n), "{what}: {needle} in {}", path.display());
             }
         }
         let theirs = SessionValues::open(&dir.join(".rdy")).unwrap();

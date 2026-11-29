@@ -34,6 +34,7 @@ use rdy_model::{
     signature::{StatementKind, StatementSource, statement},
 };
 use rdy_qa::fixtures::{output_within, project};
+use rdy_qa::instructions::unvalued;
 use rdy_qa::skip::{self, Why};
 use rdy_schema::{PackSet, TensionKind, TensionSeverity};
 use rdy_store::format::{
@@ -3547,6 +3548,29 @@ fn mcp_probes(rich: &Rich, seen: &mut Seen) {
     };
     let session =
         |who: &str, role: &str| json!({"actor": format!("agent:{who}"), "run": who, "role": role});
+
+    // a reader that never loaded its instructions: the replies that still owe the reminder. Each
+    // call passes its current value, derived as the server derives it, so nothing is loaded and
+    // no miss is warned (the writer below loads its values, which clears its reminder)
+    let mut fresh = isolated_mcp(dir).raw();
+    let r = fresh.call("rdy_session", session("fresh", "reader"));
+    assert!(r.is_ok(), "{r:?}");
+    for (tool, args) in [
+        ("rdy_overview", json!({})),
+        ("rdy_brief", json!({"ids": [a]})),
+    ] {
+        let mut args = args;
+        args["kungfu"] = json!(rdy_qa::mcp::derived_value(
+            dir,
+            "agent:fresh",
+            Some("fresh"),
+            tool
+        ));
+        let v = ok_of(&mcp_probe(seen, &mut fresh, tool, tool, args));
+        assert!(v["reminder"].is_string(), "{tool}: {v}");
+        assert!(!v.to_string().contains("W_KUNGFU"), "{tool}: {v}");
+    }
+    drop(fresh);
 
     // the writer reads
     let mut w = isolated_mcp(dir);
@@ -8698,16 +8722,6 @@ impl PersonHost for NoStoreHost {
     }
 }
 
-/// The rows and menu that the committed guide bundle and tool table say a full reply holds. The
-/// final row of a ruleset that owns tools carries its value's line (D-Y18E1); the value hashes the
-/// bundle's source rows. Computed here and not by the code under test.
-/// `v` with every kungfu value masked: a live reply states the caller's session value (D-FPHWP),
-/// where the committed bundle's expectation states the base's static one.
-fn unvalued(v: &Value) -> Value {
-    let re = Regex::new(r"kf-[0-9a-f]{8}").expect("the value pattern");
-    serde_json::from_str(&re.replace_all(&v.to_string(), "kf-VALUE")).expect("JSON")
-}
-
 /// Whether every value `v` states is a session value: none is the base's static digest that
 /// `rows` (the bundle's expectation) states for the same row.
 fn session_valued(v: &Value, rows: &Value) {
@@ -8727,6 +8741,9 @@ fn session_valued(v: &Value, rows: &Value) {
     );
 }
 
+/// The rows and menu that the committed guide bundle and tool table say a full reply holds. The
+/// final row of a ruleset that owns tools carries its value's line (D-Y18E1); the value hashes the
+/// bundle's source rows. Computed here and not by the code under test.
 fn bundle_reply(bundle: &Value, table: &Value) -> (Value, Value) {
     let (mut rows, mut menu) = (vec![], vec![]);
     for set in bundle["rulesets"].as_array().expect("rulesets") {
@@ -9725,8 +9742,15 @@ fn rtc7_release_guide_keeps_source_and_generated_suffix_separate() {
     .take(4)
     .map(|b| format!("{b:02x}"))
     .collect();
+    // the value is the caller's session value (D-FPHWP), never the one the source rows hash to
+    let value = Regex::new(r#"pass kungfu: "(kf-[0-9a-f]{8})""#)
+        .expect("the value pattern")
+        .captures(text)
+        .unwrap_or_else(|| panic!("a value line in {text}"))[1]
+        .to_string();
+    assert_ne!(value, format!("kf-{kf}"), "a static value");
     let suffix = format!(
-        "On every call to a tool in this ruleset, pass kungfu: \"kf-{kf}\". Tools: rdy_accept, rdy_asset, rdy_decide, rdy_intent, rdy_revoke, rdy_rule, rdy_supersede, rdy_write.\n"
+        "On every call to a tool in this ruleset, pass kungfu: \"{value}\". Tools: rdy_accept, rdy_asset, rdy_decide, rdy_intent, rdy_revoke, rdy_rule, rdy_supersede, rdy_write.\n"
     );
     let joiner = if raw.ends_with('\n') { "" } else { "\n" };
     assert_eq!(text, format!("{raw}{joiner}{suffix}"));

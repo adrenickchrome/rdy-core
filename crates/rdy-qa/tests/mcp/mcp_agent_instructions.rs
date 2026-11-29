@@ -12,7 +12,7 @@ use rdy_mcp::tools::{self, McpState};
 use rdy_qa::daemon::short_tempdir;
 use rdy_qa::fixtures::{land, write};
 use rdy_qa::git_repo::GitRepo;
-use rdy_qa::instructions::{Authored, REMINDER, Set, World, author};
+use rdy_qa::instructions::{Authored, REMINDER, Set, World, author, plain, unvalued};
 use rdy_qa::mcp::{DEADLINE, McpClient, Reply};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -271,7 +271,10 @@ fn ain4_one_tool_delivers_required_and_selected_rules_over_mcp() {
             ma.rules[1][0].clone()
         ]
     );
-    assert_eq!(v["instructions"][4]["text"], "Read the whole diff.");
+    // the final row of the loaded ruleset ends with its value line
+    let last = v["instructions"][4]["text"].as_str().unwrap();
+    assert_eq!(plain(last), "Read the whole diff.", "{v}");
+    assert_ne!(last, "Read the whole diff.", "{v}");
     // an id from the other layer is not found; a malformed one is a bad load
     let wrong = q(&pa.docs[1]);
     assert_eq!(
@@ -658,7 +661,11 @@ fn agi3_both_servers_share_full_and_closed_inputs() {
     );
     let a_false = served.call("rdy_instructions", json!({"full": false})).ok();
     assert_eq!(a, a_false);
-    assert_eq!(rdy_part(&a, "instructions"), rdy_part(&b, "instructions"));
+    // each server's caller has its own value: the rows match with the values masked
+    assert_eq!(
+        unvalued(&json!(rdy_part(&a, "instructions"))),
+        unvalued(&json!(rdy_part(&b, "instructions")))
+    );
     assert_eq!(rdy_part(&a, "menu"), rdy_part(&b, "menu"));
     assert_eq!(rdy_ids(&a, "instructions"), BOOTSTRAP_ROWS);
     // true gives every built-in body once, the same on both servers; stored required rules stay
@@ -668,7 +675,11 @@ fn agi3_both_servers_share_full_and_closed_inputs() {
     );
     let built = rdy_ids(&a, "instructions");
     assert_eq!(built.len(), 14, "{built:?}");
-    assert_eq!(rdy_part(&a, "instructions"), rdy_part(&b, "instructions"));
+    // each server's caller has its own value: the rows match with the values masked
+    assert_eq!(
+        unvalued(&json!(rdy_part(&a, "instructions"))),
+        unvalued(&json!(rdy_part(&b, "instructions")))
+    );
     assert_eq!(rdy_part(&a, "menu"), rdy_part(&b, "menu"));
     let mut once = built.clone();
     once.sort();

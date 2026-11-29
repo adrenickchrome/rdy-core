@@ -5,7 +5,7 @@
 //! a daemon starts or a store opens. Every person lives in an isolated home.
 use rdy_qa::daemon::short_tempdir;
 use rdy_qa::fixtures::output_within;
-use rdy_qa::instructions::World;
+use rdy_qa::instructions::{World, plain};
 use serde_json::{Value, json};
 use std::path::Path;
 use std::process::Output;
@@ -108,13 +108,14 @@ fn refused<'a>(r: &'a Run, code: &str) -> &'a Value {
     &r.json
 }
 
+/// The texts of `layer`'s rows, each without the value line a ruleset's final row ends with.
 fn texts(v: &Value, layer: &str) -> Vec<String> {
     v["instructions"]
         .as_array()
         .unwrap_or_else(|| panic!("instructions in {v}"))
         .iter()
         .filter(|r| r["layer"] == layer)
-        .map(|r| r["text"].as_str().unwrap_or_default().to_string())
+        .map(|r| plain(r["text"].as_str().unwrap_or_default()))
         .collect()
 }
 

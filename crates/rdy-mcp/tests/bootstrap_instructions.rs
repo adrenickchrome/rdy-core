@@ -120,9 +120,45 @@ impl Conn {
 }
 
 /// The built-in layer as a reply carries it: its rows and its menu (the bootstrap whole).
-fn builtin_set(full: bool) -> Value {
+/// The built-in layer as the projectless server delivers it to `actor`/`run`: the catalogue's
+/// source rows, each owner's final row with its line stating the caller's session value under
+/// this process's own secret (D-FPHWP), which a projectless server in this process shares.
+fn builtin_set(full: bool, actor: &str, run: &str) -> Value {
     let part = instructions::builtin(&LoadRequest::parse(&[]).unwrap().with_full(full)).unwrap();
-    serde_json::to_value(part).unwrap()
+    let mut v = serde_json::to_value(part).unwrap();
+    let values = rdy_engine::kungfu_session::SessionValues::ephemeral().unwrap();
+    let caller = Caller {
+        actor: actor.into(),
+        run: Some(run.into()),
+    };
+    let rows = v["instructions"].as_array_mut().unwrap();
+    let handles: Vec<String> = rows
+        .iter()
+        .map(|r| r["ruleset"].as_str().unwrap().to_string())
+        .collect();
+    for handle in handles.iter().collect::<std::collections::BTreeSet<_>>() {
+        let Some(owner) = rdy_engine::kungfu::owner(handle.strip_prefix("rdy:").unwrap()) else {
+            continue;
+        };
+        let at: Vec<usize> = (0..rows.len()).filter(|i| &handles[*i] == handle).collect();
+        let text = rdy_engine::kungfu_session::RulesetText {
+            handle: handle.clone(),
+            rows: at
+                .iter()
+                .map(|i| {
+                    (
+                        rows[*i]["id"].as_str().unwrap().to_string(),
+                        rows[*i]["text"].as_str().unwrap().to_string(),
+                    )
+                })
+                .collect(),
+        };
+        let value = values.value(&caller, &text);
+        let last = *at.last().unwrap();
+        let line = owner.delivered(rows[last]["text"].as_str().unwrap(), &value);
+        rows[last]["text"] = json!(line);
+    }
+    v
 }
 
 fn claim(actor: &str, run: &str) -> Value {
@@ -165,7 +201,7 @@ async fn ain4_projectless_mcp_can_claim_and_read_empty_instructions() {
         .await;
     assert!(!err, "{v}");
     let meta = home.path().join(".rdy").join("meta");
-    let built = builtin_set(false);
+    let built = builtin_set(false, "agent:p", "p1");
     assert_eq!(
         built["instructions"].as_array().unwrap().len(),
         3,
@@ -241,7 +277,7 @@ async fn ain4_projectless_mcp_can_claim_and_read_empty_instructions() {
     assert!(!err, "{v}");
     let (err, v) = c.call("rdy_instructions", json!({}), None).await;
     assert!(!err, "{v}");
-    let built = builtin_set(false);
+    let built = builtin_set(false, "agent:p", "p2");
     assert_eq!(
         v,
         json!({
@@ -408,7 +444,11 @@ async fn agi3_projectless_session_then_builtin_instructions() {
         .call("rdy_instructions", json!({"full": true}), None)
         .await;
     assert!(!err, "{f}");
-    assert_eq!(f["instructions"], builtin_set(true)["instructions"], "{f}");
+    assert_eq!(
+        f["instructions"],
+        builtin_set(true, "agent:p", "p1")["instructions"],
+        "{f}"
+    );
     assert_eq!(f["instructions"].as_array().unwrap().len(), 14, "{f}");
     // closed: a typed null or string is refused, nothing is read
     for bad in [

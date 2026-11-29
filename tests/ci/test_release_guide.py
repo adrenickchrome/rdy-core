@@ -499,21 +499,26 @@ class Agi1Bundle(unittest.TestCase):
         GUIDE.check(w.out, w.sidecar, w.receipt, w.export, w.projection)
 
 
-def kungfu_line(name, texts):
-    """The line an owner's final row carries, computed here and not by the code under test."""
+def kungfu_line(name, texts, source=False):
+    """The line an owner's final row carries, computed here and not by the code under test. A binary
+    states the caller's session value, which no file names; here each owner's stand-in is a value
+    that no source rows hash to. With `source`, the line states the value of the source rows."""
     value = 'kf-' + sha(''.join(texts).encode())[:8]
+    if not source:
+        value = 'kf-' + sha(('session ' + value).encode())[:8]
     return '%s%s". Tools: %s.\n' % (LINE_START, value, ', '.join(OWNER_TOOLS[name]))
 
 
-def reply_of(value):
+def reply_of(value, source=False):
     """The reply a binary built from bundle `value` gives in an empty home: every field from the
-    bundle, computed here and not by the code under test."""
+    bundle, computed here and not by the code under test. With `source`, each line states the value
+    of the source rows, as a binary that falls back to them would."""
     rows, menu = [], []
     for ruleset in value['rulesets']:
         handle = 'rdy:' + ruleset['name']
         texts = [row['text'] for row in ruleset['rows']]
         if ruleset['name'] in OWNER_TOOLS:
-            line = kungfu_line(ruleset['name'], texts)
+            line = kungfu_line(ruleset['name'], texts, source)
             texts[-1] += ('' if texts[-1].endswith('\n') else '\n') + line
         rows.extend({'id': row['id'], 'ruleset': handle, 'text': text, 'layer': 'rdy',
                      'locked': row['locked'], 'reason': []} for row, text in zip(ruleset['rows'], texts))
@@ -732,10 +737,10 @@ class Kfu1Binary(BinaryCase):
         self.assertEqual((out.returncode, out.stderr), (0, ''), out.stderr)
         self.assertEqual(out.stdout, sha(self.bundle.read_bytes()) + '\n')
 
-    def line_of(self, name):
+    def line_of(self, name, source=False):
         for ruleset in self.value['rulesets']:
             if ruleset['name'] == name:
-                return kungfu_line(name, [row['text'] for row in ruleset['rows']])
+                return kungfu_line(name, [row['text'] for row in ruleset['rows']], source)
         raise AssertionError(name)
 
     def test_kfu1_binary_comparison_checks_generated_lines(self):
@@ -761,13 +766,17 @@ class Kfu1Binary(BinaryCase):
 
         value = boot_line.split('"')[1]
         other_value = write_line.split('"')[1]
+        source_value = self.line_of('bootstrap', True).split('"')[1]
+        other_source = self.line_of('write', True).split('"')[1]
         boot_tools = boot_line.split('Tools: ')[1]
         write_tools = write_line.split('Tools: ')[1]
         for label, apply in (
                 ('missing from the bootstrap', edit(after, boot_line, '')),
                 ('missing from an owner', edit(write, write_line, '')),
                 ('missing from every owner', strip_every_line),
-                ('changed value', edit(after, value, 'kf-00000000')),
+                ('the source value', edit(after, value, source_value)),
+                ("another owner's source value", edit(after, value, other_source)),
+                ('every source value', lambda r: r.update(reply_of(self.value, True))),
                 ('value of another owner', edit(after, value, other_value)),
                 ('value in capitals', edit(after, value, value.upper())),
                 ('value with two more digits', edit(after, value + '"', value + '00"')),
@@ -870,7 +879,7 @@ class Kfu1Binary(BinaryCase):
         before = json.loads(raw)
         rows, menu = GUIDE.expected_reply(before, GUIDE.read_table(TABLE))
         self.assertEqual(before, json.loads(raw), 'deriving the reply changes no source row')
-        self.assertEqual(rows, self.good()['instructions'])
+        self.assertEqual(rows, reply_of(before, True)['instructions'])
         self.assertEqual(menu, self.good()['menu'])
         # The value hashes the source rows, split or not, and never a delivered line.
         boot = before['rulesets'][0]['rows']

@@ -204,7 +204,8 @@ fn delta(was: &str, now: &str) -> BTreeMap<String, (String, Value)> {
 ///   the flag group), and the optional `tool` parameter of `rdy_schema`. The tool rows read each
 ///   input schema from full help, so the compact listing moves no other row.
 /// - session-bound ruleset values: the message and fix of the refusal when the private secret
-///   cannot be read (`SECRET_MESSAGE`, `SECRET_FIX`).
+///   cannot be read (`SECRET_MESSAGE`, `SECRET_FIX`), and the fix of the warning when an
+///   instructions reply delivers a ruleset again without its current value (`RELOAD_FIX`).
 ///
 /// - fixed tool sets: the `tools` flag of `rdy mcp`, the `mcp_tools` flag of `rdy setup` (with
 ///   their places in the flag groups), and the `mcp.tools` config key with its default row in
@@ -212,7 +213,7 @@ fn delta(was: &str, now: &str) -> BTreeMap<String, (String, Value)> {
 ///
 /// A later task of the release that moves a contract surface adds its own leaves here, with the
 /// capture that writes them.
-const RELEASE_DELTA: [&str; 17] = [
+const RELEASE_DELTA: [&str; 18] = [
     "added /cli/tree/subcommands/name=mcp/args/id=describe",
     "added /cli/tree/subcommands/name=mcp/args/id=tools",
     "added /cli/tree/subcommands/name=setup/args/id=mcp_tools",
@@ -221,6 +222,7 @@ const RELEASE_DELTA: [&str; 17] = [
     "added /config/listing/configured/json_show_origin/key=mcp.tools",
     "added /config/listing/defaults/json/key=mcp.tools",
     "added /config/listing/defaults/json_show_origin/key=mcp.tools",
+    "added /errors_warnings/templates/RELOAD_FIX",
     "added /errors_warnings/templates/SECRET_FIX",
     "added /errors_warnings/templates/SECRET_MESSAGE",
     "added /mcp/tools/rdy_schema/input_schema/properties/tool",

@@ -23,7 +23,7 @@ use rdy_mcp::tools::*;
 use rdy_model::foreign::{ForeignSet, ForeignSource};
 use rdy_model::{BlockId, Hash, RepoId};
 use rdy_qa::fixtures::{approver, land, project, write, writer};
-use rdy_qa::instructions::{Set, World, author};
+use rdy_qa::instructions::{Set, World, author, plain};
 use rdy_qa::mcp::{McpClient, Reply};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -1251,7 +1251,11 @@ fn rpl36_two_profiles_two_teams_and_person_layer() {
     assert_eq!(row(&s.lk)["locked"], true, "{v}");
     assert_eq!(row(&lk2)["locked"], true, "{v}");
     // the first row of the person layer comes from the isolated meta project
-    assert_eq!(rows.last().unwrap()["text"], "Answer in British English.");
+    // (it is also the person ruleset's final row, so its value line follows the text)
+    assert_eq!(
+        plain(rows.last().unwrap()["text"].as_str().unwrap()),
+        "Answer in British English."
+    );
 
     // a locked team rule cannot be departed from, in either team
     for (alias, rule, team) in [("core", &s.lk, "docs"), ("ops", &lk2, "ops")] {

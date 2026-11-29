@@ -5,7 +5,7 @@
 //! out for the session's actor and run. `rdy new instruction` writes one instruction through the
 //! ordinary write, with the write's own checks. Every person here lives in an isolated home.
 use rdy_qa::daemon::short_tempdir;
-use rdy_qa::instructions::{REMINDER, Set, World, author};
+use rdy_qa::instructions::{REMINDER, Set, World, author, unvalued};
 use rdy_qa::mcp::McpClient;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -103,19 +103,12 @@ fn q(id: &str) -> String {
     format!("person:{id}")
 }
 
-/// `v` with every kungfu value masked. Each caller gets its own session values (D-FPHWP): the
-/// CLI's human, each agent run and each projectless process differ in those alone.
-fn unvalued(v: &Value) -> Value {
-    let re = regex::Regex::new(r"kf-[0-9a-f]{8}").unwrap();
-    serde_json::from_str(&re.replace_all(&v.to_string(), "kf-VALUE")).unwrap()
-}
-
 /// `rdy --json <args>` in `dir` as the world's human: the reply, which must succeed. An
 /// instructions reply comes with its values masked ([`unvalued`]).
 fn ok_json(w: &World, dir: &Path, args: &[&str]) -> Value {
     let (ok, v) = w.json(dir, args);
     assert!(ok, "rdy {args:?}: {v}");
-    if args.first() == Some(&"instructions") {
+    if args.contains(&"instructions") {
         unvalued(&v)
     } else {
         v
