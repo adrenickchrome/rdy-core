@@ -322,20 +322,31 @@ pub fn change_pairs(
 
 /// The pairs of the blocks `resolved` names, each in the scope it was resolved in: on the
 /// captured state `before` the action started on, else (a scope the action opened) on `after`.
-/// A block that is in neither is skipped.
+/// A block that is in neither is skipped. A stored version read alone gives the pairs taken as
+/// it was read.
 fn resolved_pairs(
     before: &ReadState,
     after: &ReadState,
     resolved: &Resolved,
 ) -> Vec<(String, String)> {
     let mut out = BTreeSet::new();
-    for (scope, id) in &resolved.0 {
-        for st in [before, after] {
-            if let Ok(m) = st.materialized(scope)
-                && let Some(b) = m.get(id)
-            {
-                add_pairs(st, &m, b, &mut out);
-                break;
+    for seen in &resolved.0 {
+        if out.len() >= MAX_PAIRS {
+            break;
+        }
+        match seen {
+            Seen::Scoped(scope, id) => {
+                for st in [before, after] {
+                    if let Ok(m) = st.materialized(scope)
+                        && let Some(b) = m.get(id)
+                    {
+                        add_pairs(st, &m, b, &mut out);
+                        break;
+                    }
+                }
+            }
+            Seen::Pair(t, a) => {
+                out.insert((t.clone(), a.clone()));
             }
         }
     }
@@ -643,15 +654,26 @@ impl CallCoverage {
 }
 
 thread_local! {
-    /// The blocks the action running on this thread resolved, while [`resolving`] collects.
-    static RESOLVED: std::cell::RefCell<Option<HashSet<(Scope, BlockId)>>> =
+    /// What the action running on this thread resolved, while [`resolving`] collects.
+    static RESOLVED: std::cell::RefCell<Option<HashSet<Seen>>> =
         const { std::cell::RefCell::new(None) };
 }
 
-/// The distinct blocks one action resolved from the ids, keys and paths it was given, each with
-/// the scope it was resolved in. At most [`MAX_PAIRS`] are kept.
+/// One thing an action resolved.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Seen {
+    /// A block resolved in a scope: its pairs are read there after the action.
+    Scoped(Scope, BlockId),
+    /// One (type, area) pair of a stored version read alone ([`note_stored`]), which no scope
+    /// may hold now: taken as it was resolved.
+    Pair(String, String),
+}
+
+/// What one action resolved from the ids, keys and paths it was given: distinct blocks, each
+/// with the scope it was resolved in, and the pairs of the stored versions it read alone. At
+/// most [`MAX_PAIRS`] are kept.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Resolved(Vec<(Scope, BlockId)>);
+pub struct Resolved(Vec<Seen>);
 
 impl Resolved {
     pub fn is_empty(&self) -> bool {
@@ -659,24 +681,29 @@ impl Resolved {
     }
 }
 
+/// Adds `items` to `all` while it holds fewer than [`MAX_PAIRS`].
+fn add_bounded(all: &mut HashSet<Seen>, items: impl IntoIterator<Item = Seen>) {
+    for b in items {
+        if all.len() >= MAX_PAIRS {
+            return;
+        }
+        all.insert(b);
+    }
+}
+
 /// Restores the collection [`resolving`] replaced (none, or an outer one), also when the action
 /// unwinds; a nested collection's blocks are the outer one's too.
 struct Collecting {
-    outer: Option<HashSet<(Scope, BlockId)>>,
+    outer: Option<HashSet<Seen>>,
     done: bool,
 }
 
 impl Collecting {
-    fn finish(&mut self) -> Vec<(Scope, BlockId)> {
+    fn finish(&mut self) -> Vec<Seen> {
         self.done = true;
         let mine = RESOLVED.with(|r| r.replace(None)).unwrap_or_default();
         if let Some(mut outer) = self.outer.take() {
-            for b in &mine {
-                if outer.len() >= MAX_PAIRS {
-                    break;
-                }
-                outer.insert(b.clone());
-            }
+            add_bounded(&mut outer, mine.iter().cloned());
             RESOLVED.with(|r| r.replace(Some(outer)));
         }
         mine.into_iter().collect()
@@ -691,9 +718,10 @@ impl Drop for Collecting {
     }
 }
 
-/// Runs action `f` on this thread and gives the blocks it resolved ([`note_resolved`]): what a
-/// call that writes no change addresses (a read, a context or an intent), whatever its reply's
-/// shape. It records only; it reads nothing.
+/// Runs action `f` on this thread and gives the blocks it resolved ([`note_resolved`],
+/// [`note_stored`]): what a call that writes no change addresses (a read, a context or an
+/// intent), whatever its reply's shape. A part of the action run on another thread is collected
+/// through a [`Carry`]. It records only; it reads nothing.
 pub fn resolving<R>(f: impl FnOnce() -> R) -> (R, Resolved) {
     let outer = RESOLVED.with(|r| r.replace(Some(HashSet::new())));
     let mut guard = Collecting { outer, done: false };
@@ -701,16 +729,70 @@ pub fn resolving<R>(f: impl FnOnce() -> R) -> (R, Resolved) {
     (out, Resolved(guard.finish()))
 }
 
+/// Whether this thread collects now.
+fn collecting() -> bool {
+    RESOLVED.with(|r| r.borrow().is_some())
+}
+
+/// Records `seen` while [`resolving`] collects. A no-op otherwise.
+fn note(seen: impl FnOnce() -> Vec<Seen>) {
+    RESOLVED.with(|r| {
+        if let Some(all) = r.borrow_mut().as_mut() {
+            add_bounded(all, seen());
+        }
+    });
+}
+
 /// Records that the running action resolved block `id` in `scope`, while [`resolving`]
 /// collects. A no-op otherwise.
 pub(crate) fn note_resolved(scope: &Scope, id: &BlockId) {
-    RESOLVED.with(|r| {
-        if let Some(all) = r.borrow_mut().as_mut()
-            && all.len() < MAX_PAIRS
-        {
-            all.insert((scope.clone(), id.clone()));
+    note(|| vec![Seen::Scoped(scope.clone(), id.clone())]);
+}
+
+/// Records that the running action read the stored version `block` alone, in its one-block tree
+/// `tree` (a content pin, D-FP6Y1): its own type, and the areas that tree gives, as resolved,
+/// whatever scope holds the block later. A no-op, building no tree, unless [`resolving`]
+/// collects.
+pub(crate) fn note_stored(st: &ReadState, block: &Block, tree: impl FnOnce() -> Materialized) {
+    if !collecting() {
+        return;
+    }
+    let mut pairs = BTreeSet::new();
+    add_pairs(st, &tree(), block, &mut pairs);
+    note(|| pairs.into_iter().map(|(t, a)| Seen::Pair(t, a)).collect());
+}
+
+/// The collection of an action that a thread hands to another to run, such as a daemon's
+/// writer: the other thread collects into it ([`Carry::run`]), and the handing thread takes it
+/// back into its own ([`Carry::land`]). Empty, and free, when the handing thread collects
+/// nothing.
+#[derive(Clone, Debug)]
+pub struct Carry(Option<Arc<std::sync::Mutex<Vec<Seen>>>>);
+
+impl Carry {
+    /// A carry for an action this thread hands on.
+    pub fn here() -> Carry {
+        Carry(collecting().then(Default::default))
+    }
+
+    /// Runs `f` on the thread it was handed to, collecting what it resolves for the handing
+    /// thread.
+    pub fn run<R>(&self, f: impl FnOnce() -> R) -> R {
+        let Some(slot) = &self.0 else {
+            return f();
+        };
+        let (out, got) = resolving(f);
+        slot.lock().unwrap_or_else(|e| e.into_inner()).extend(got.0);
+        out
+    }
+
+    /// Back on the handing thread: adds what the action resolved to this thread's collection.
+    pub fn land(self) {
+        if let Some(slot) = self.0 {
+            let got = std::mem::take(&mut *slot.lock().unwrap_or_else(|e| e.into_inner()));
+            note(|| got);
         }
-    });
+    }
 }
 
 /// What a call's result addresses.
@@ -860,15 +942,15 @@ mod tests {
             note_resolved(&Scope::Canon, &id("c-BBBB1"));
             resolving(|| note_resolved(&Scope::Inflight, &id("c-CCCC1")))
         });
-        assert_eq!(inner.0, vec![(Scope::Inflight, id("c-CCCC1"))]);
+        assert_eq!(inner.0, vec![Seen::Scoped(Scope::Inflight, id("c-CCCC1"))]);
         // a nested collection's blocks are the outer one's too
         let mut got = outer.0;
-        got.sort_by(|a, b| a.1.cmp(&b.1));
+        got.sort_by_key(|s| format!("{s:?}"));
         assert_eq!(
             got,
             vec![
-                (Scope::Canon, id("c-BBBB1")),
-                (Scope::Inflight, id("c-CCCC1"))
+                Seen::Scoped(Scope::Canon, id("c-BBBB1")),
+                Seen::Scoped(Scope::Inflight, id("c-CCCC1"))
             ]
         );
         // an unwinding action leaves no collection behind
@@ -880,6 +962,39 @@ mod tests {
         });
         assert!(unwound.is_err());
         RESOLVED.with(|r| assert!(r.borrow().is_none(), "the thread collects nothing now"));
+    }
+
+    #[test]
+    fn r6206_carry_collects_what_another_thread_resolves() {
+        let id = |s: &str| BlockId::parse(s).unwrap();
+        // a thread that collects nothing hands on an empty carry, and the other thread then
+        // collects nothing either
+        let idle = Carry::here();
+        assert!(idle.0.is_none());
+        std::thread::scope(|t| {
+            t.spawn(|| {
+                idle.run(|| note_resolved(&Scope::Canon, &id("c-AAAA1")));
+                RESOLVED.with(|r| assert!(r.borrow().is_none()));
+            });
+        });
+        // what the other thread resolves lands in the handing thread's collection
+        let ((), got) = resolving(|| {
+            note_resolved(&Scope::Canon, &id("c-BBBB1"));
+            let carry = Carry::here();
+            std::thread::scope(|t| {
+                t.spawn(|| carry.run(|| note_resolved(&Scope::Inflight, &id("c-CCCC1"))));
+            });
+            carry.land();
+        });
+        let mut got = got.0;
+        got.sort_by_key(|s| format!("{s:?}"));
+        assert_eq!(
+            got,
+            vec![
+                Seen::Scoped(Scope::Canon, id("c-BBBB1")),
+                Seen::Scoped(Scope::Inflight, id("c-CCCC1"))
+            ]
+        );
     }
 
     #[test]

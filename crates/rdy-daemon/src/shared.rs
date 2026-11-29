@@ -294,14 +294,23 @@ impl Engine for DaemonEngine {
             sessions: Some(Arc::clone(&self.0.instruction_sessions)),
             person: self.person_host(),
         };
-        self.0.writer.run(Box::new(move |r| {
+        // stage 1: what the action resolves on the writer counts for the calling action
+        let carry = rdy_engine::instruction_coverage::Carry::here();
+        let there = carry.clone();
+        let out = self.0.writer.run(Box::new(move |r| {
             r.set_instruction_env(env);
-            f(r)
-        }))
+            there.run(|| f(r))
+        }));
+        carry.land();
+        out
     }
 
     fn read_serialized(&self, f: ReadFn) -> Result<Value, RdyError> {
-        self.0.writer.read(f)
+        let carry = rdy_engine::instruction_coverage::Carry::here();
+        let there = carry.clone();
+        let out = self.0.writer.read(Box::new(move |r| there.run(|| f(r))));
+        carry.land();
+        out
     }
 
     fn republish(&self) -> Result<(), RdyError> {

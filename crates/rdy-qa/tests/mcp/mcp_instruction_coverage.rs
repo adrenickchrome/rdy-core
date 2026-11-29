@@ -6,6 +6,7 @@
 //! so that the test owns them.
 use crate::mcp_kungfu::{Wire, advisories, claim};
 use rdy_daemon::instructions::PersonReader;
+use rdy_engine::Scope;
 use rdy_engine::answer::AnswerRequest;
 use rdy_engine::answer::relay::RelayInput;
 use rdy_engine::engine::{Engine, Local};
@@ -13,10 +14,10 @@ use rdy_engine::instructions::PersonHost;
 use rdy_engine::kungfu_counts::{FILE_NAME, Recorder};
 use rdy_engine::kungfu_session::SessionRegistry;
 use rdy_engine::pending::{CARD_MAX_TOKENS, Item, PendingQuery};
-use rdy_engine::{Rdy, Session};
+use rdy_engine::{Rdy, RdyError, ReadState, Session};
 use rdy_mcp::notify::NotifyHub;
 use rdy_mcp::server::{RdyServer, serve};
-use rdy_model::{Hash, Role};
+use rdy_model::{BlockId, Hash, Role};
 use rdy_qa::fixtures::{land, write};
 use rdy_qa::instructions::{Authored, Dir, Set, World, author};
 use rdy_qa::mcp::DEADLINE;
@@ -502,6 +503,174 @@ async fn r6206_each_supported_selector_covers_its_action() {
     assert!(
         !fx.served.rows().keys().any(|k| all.contains(&k.ruleset)),
         "an all ruleset was counted"
+    );
+}
+
+/// The content hash a pin of `id` records in canon of the project at `dir`.
+fn canon_pin(dir: &Path, id: &str) -> String {
+    let r = Rdy::open(dir).unwrap();
+    let st = r.read();
+    let pin = st
+        .block(&Scope::Canon, &BlockId::parse(id).unwrap())
+        .unwrap()
+        .content_hash_with(st.reader().tracking())
+        .to_string();
+    drop(st);
+    r.close().unwrap();
+    pin
+}
+
+#[tokio::test]
+async fn r6206_content_pinned_read_covers_its_stored_version() {
+    let fx = fx();
+    let s = &fx.seed;
+    // the pinned version of the claim, then the claim is gone from every scope
+    let pin = canon_pin(fx.pd.path(), &s.notes_claim);
+    let section = canon_pin(fx.pd.path(), &s.pay_section);
+    let mut r = Rdy::open(fx.pd.path()).unwrap();
+    write(
+        &mut r,
+        "gone",
+        json!([{"op": "delete", "id": s.notes_claim}]),
+    )
+    .unwrap();
+    land(&mut r, "gone").unwrap();
+    r.close().unwrap();
+    let marks = Arc::new(SessionRegistry::new());
+    let engine = fx.engine(&marks).await;
+    let hub = NotifyHub::new();
+    let mut c = Wire::project(&engine, &hub, 1).await;
+    let me = claim("agent:a", "pinned");
+    // the stored version a pin reads gives its own type, though no scope holds it now
+    let (err, v) = c
+        .call(
+            "rdy_read",
+            json!({"id": format!("{}@{}", s.notes_claim, &pin[..16])}),
+            me.clone(),
+        )
+        .await;
+    assert!(!err, "{v}");
+    assert_eq!(warned(&v), fx.ps(&["claims"]), "{v}");
+    // a pinned read carries no tree (D-FP6Y1): the section's type, and no area of its doc
+    let (err, v) = c
+        .call(
+            "rdy_read",
+            json!({"id": format!("{}@{section}", s.pay_section)}),
+            me.clone(),
+        )
+        .await;
+    assert!(!err, "{v}");
+    assert_eq!(warned(&v), fx.ps(&["sections"]), "{v}");
+    // each covering call counts once
+    settle(&fx.served);
+    assert_eq!(
+        tally(&fx.served, "agent:a", "pinned"),
+        fx.ps(&["claims", "sections"])
+            .into_iter()
+            .map(|h| (h, 1))
+            .collect()
+    );
+}
+
+/// The daemon's engine, its writes and serialized reads on the daemon's writer thread, with this
+/// world's person reader in place of the process environment's.
+struct Daemoned {
+    _shared: Arc<rdy_daemon::shared::Shared>,
+    inner: Arc<dyn Engine>,
+    host: Arc<dyn PersonHost>,
+}
+
+impl Engine for Daemoned {
+    fn read(&self) -> Arc<ReadState> {
+        self.inner.read()
+    }
+    fn write(&self, f: rdy_engine::engine::WriteFn) -> Result<Value, RdyError> {
+        self.inner.write(f)
+    }
+    fn read_serialized(&self, f: rdy_engine::engine::ReadFn) -> Result<Value, RdyError> {
+        self.inner.read_serialized(f)
+    }
+    fn republish(&self) -> Result<(), RdyError> {
+        self.inner.republish()
+    }
+    fn open_report(&self) -> rdy_engine::OpenReport {
+        self.inner.open_report()
+    }
+    fn root(&self) -> std::path::PathBuf {
+        self.inner.root()
+    }
+    fn briefs(&self) -> Arc<rdy_engine::BriefRegistry> {
+        self.inner.briefs()
+    }
+    fn leases(&self) -> Arc<rdy_engine::semantic::lease::LeaseRegistry> {
+        self.inner.leases()
+    }
+    fn person_host(&self) -> Option<Arc<dyn PersonHost>> {
+        Some(Arc::clone(&self.host))
+    }
+    fn instruction_sessions(&self) -> Option<Arc<SessionRegistry>> {
+        self.inner.instruction_sessions()
+    }
+}
+
+#[tokio::test]
+async fn r6206_daemon_writer_calls_cover_their_resolved_blocks() {
+    let fx = fx();
+    let s = &fx.seed;
+    let post = json!({"op": "post", "blocks": [s.pay_section], "angle": "Rework the rates"});
+    let want = {
+        let mut all = fx.ps(&["payments", "sections", "writing"]);
+        all.push(fx.q("mine"));
+        sorted(all)
+    };
+    // in process, the action resolves the block on the calling thread
+    let local = {
+        let marks = Arc::new(SessionRegistry::new());
+        let engine = fx.engine(&marks).await;
+        let hub = NotifyHub::new();
+        let mut c = Wire::project(&engine, &hub, 1).await;
+        let (err, v) = c
+            .call("rdy_intent", post.clone(), claim("agent:a", "local"))
+            .await;
+        assert!(!err, "{v}");
+        warned(&v)
+    };
+    assert_eq!(local, want);
+    // a daemon resolves it on its writer thread; the reply names only the intent
+    let start = Instant::now();
+    let shared = loop {
+        match Rdy::open(fx.pd.path()) {
+            Ok(r) => break rdy_daemon::shared::Shared::new(r),
+            Err(e) if e.code == "E_LOCKED" && start.elapsed() < DEADLINE => {
+                tokio::task::yield_now().await
+            }
+            Err(e) => panic!("the store never came free: {e:?}"),
+        }
+    };
+    let engine: Arc<dyn Engine> = Arc::new(Daemoned {
+        inner: shared.engine(),
+        _shared: Arc::clone(&shared),
+        host: Arc::new(fx.reader()),
+    });
+    let hub = NotifyHub::new();
+    let mut c = Wire::project(&engine, &hub, 2).await;
+    let (err, v) = c
+        .call("rdy_intent", post.clone(), claim("agent:a", "daemon"))
+        .await;
+    assert!(!err, "{v}");
+    assert_eq!(
+        v.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["intent", "warnings"],
+        "{v}"
+    );
+    assert_eq!(warned(&v), want, "{v}");
+    settle(&fx.served);
+    assert_eq!(
+        tally(&fx.served, "agent:a", "daemon"),
+        fx.ps(&["payments", "sections", "writing"])
+            .into_iter()
+            .map(|h| (h, 1))
+            .collect()
     );
 }
 

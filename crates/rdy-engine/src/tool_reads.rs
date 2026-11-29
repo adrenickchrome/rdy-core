@@ -341,6 +341,8 @@ pub fn read_entries(
     // D-FP6Y1: `<id>@<content hash>` reads that stored block alone; an exact tag name, a suffix
     // that is not hex and an unpinned id go on to the tag and scoped reads
     if let Some(sc) = resolve_stored_content(st_, id, scope.as_deref())? {
+        // stage-1 coverage (D-DAXES): the stored version it reads, in the tree the read shows
+        crate::instruction_coverage::note_stored(st_, &sc.block, || stored_tree(&sc));
         return stored_content_entries(&sc, format, pattern.as_ref());
     }
     let (target, slug) = crate::section::split_address(id)?;
@@ -1051,6 +1053,17 @@ fn scan_stored_content(
     }
 }
 
+/// The one-block tree of a stored content block read alone: no ancestor and no descendant.
+fn stored_tree(sc: &StoredContent) -> crate::Materialized {
+    let b = &sc.block;
+    crate::Materialized::build(
+        rdy_model::StateSnapshot {
+            blocks: [(b.id.clone(), sc.object_hash)].into(),
+        },
+        [(b.id.clone(), b.clone())].into(),
+    )
+}
+
 /// The read of a stored content block alone, in `format`, after any pattern: the single-block
 /// formatters, with no scope facts (status, suspects, conflicts, justification or as-built) and
 /// a one-block tree, so no ancestor is invented and no descendant is read.
@@ -1067,12 +1080,7 @@ pub fn stored_content_entries(
         ));
     }
     let b = &sc.block;
-    let one = crate::Materialized::build(
-        rdy_model::StateSnapshot {
-            blocks: [(b.id.clone(), sc.object_hash)].into(),
-        },
-        [(b.id.clone(), b.clone())].into(),
-    );
+    let one = stored_tree(sc);
     let markdown = || {
         if b.is_redacted() {
             return format!("`{}` {}", b.id, crate::source_body(b));
