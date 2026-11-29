@@ -1108,9 +1108,11 @@ fn sync_state_facts() -> Value {
 // ---- dump and load ----
 
 /// An MCP client on `dir` whose home and config are the empty home of this test binary: a probe
-/// reads no operator file on any platform, and its replies cannot depend on one.
+/// reads no operator file on any platform, and its replies cannot depend on one. Its owned calls
+/// carry their current values derived from `dir`'s secret and load nothing, so each reply is the
+/// one a fresh agent gets (it still owes the reminder), as the released shapes were taken.
 fn isolated_mcp(dir: &Path) -> rdy_qa::mcp::McpClient {
-    rdy_qa::mcp::McpClient::start_isolated(dir, rdy_qa::fixtures::empty_home())
+    rdy_qa::mcp::McpClient::start_isolated(dir, rdy_qa::fixtures::empty_home()).derived(dir)
 }
 
 /// Runs the release binary in `dir` without a daemon; returns its exit value, stdout and stderr.
@@ -3548,29 +3550,6 @@ fn mcp_probes(rich: &Rich, seen: &mut Seen) {
     };
     let session =
         |who: &str, role: &str| json!({"actor": format!("agent:{who}"), "run": who, "role": role});
-
-    // a reader that never loaded its instructions: the replies that still owe the reminder. Each
-    // call passes its current value, derived as the server derives it, so nothing is loaded and
-    // no miss is warned (the writer below loads its values, which clears its reminder)
-    let mut fresh = isolated_mcp(dir).raw();
-    let r = fresh.call("rdy_session", session("fresh", "reader"));
-    assert!(r.is_ok(), "{r:?}");
-    for (tool, args) in [
-        ("rdy_overview", json!({})),
-        ("rdy_brief", json!({"ids": [a]})),
-    ] {
-        let mut args = args;
-        args["kungfu"] = json!(rdy_qa::mcp::derived_value(
-            dir,
-            "agent:fresh",
-            Some("fresh"),
-            tool
-        ));
-        let v = ok_of(&mcp_probe(seen, &mut fresh, tool, tool, args));
-        assert!(v["reminder"].is_string(), "{tool}: {v}");
-        assert!(!v.to_string().contains("W_KUNGFU"), "{tool}: {v}");
-    }
-    drop(fresh);
 
     // the writer reads
     let mut w = isolated_mcp(dir);

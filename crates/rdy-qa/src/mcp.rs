@@ -9,7 +9,7 @@ use crate::platform;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -318,6 +318,9 @@ pub struct McpClient {
     claim: Option<SessionKey>,
     /// The values real instructions replies delivered, per actor and run.
     kungfu: BTreeMap<SessionKey, KungfuValues>,
+    /// The project whose secret gives each owned call its value ([`McpClient::derived`]), in
+    /// place of a load.
+    derived: Option<PathBuf>,
 }
 
 /// An actor and its optional run.
@@ -1187,6 +1190,7 @@ impl McpClient {
             raw: false,
             claim: None,
             kungfu: BTreeMap::new(),
+            derived: None,
         })
     }
 
@@ -1336,6 +1340,15 @@ impl McpClient {
         self
     }
 
+    /// This session with each owned call's value derived from the secret of `project`, as the
+    /// server derives it ([`derived_value`]), in place of one a load delivered. No instructions
+    /// call runs, so every reply is a fresh agent's: it still owes the reminder. For probes that
+    /// pin the shapes such an agent sees.
+    pub fn derived(mut self, project: &Path) -> McpClient {
+        self.derived = Some(project.to_path_buf());
+        self
+    }
+
     /// `args` as a call of `tool` sends them, under the claim `meta` states or the connection's.
     /// A raw session sends them unchanged. Otherwise an owned tool's call with no `kungfu` key
     /// carries the session's value, loaded first by a real full instructions call when none is
@@ -1349,6 +1362,12 @@ impl McpClient {
             return args;
         };
         let has_value = args.as_object().is_some_and(|m| m.contains_key("kungfu"));
+        if let Some(dir) = &self.derived {
+            if owned(tool) && !has_value && args.is_object() {
+                args["kungfu"] = json!(derived_value(dir, &key.0, key.1.as_deref(), tool));
+            }
+            return args;
+        }
         if owned(tool)
             && !has_value
             && args.is_object()
