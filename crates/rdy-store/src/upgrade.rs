@@ -673,6 +673,7 @@ fn moved(backup: Option<PathBuf>) -> StoreError {
     StoreError::Upgrade {
         failure: UpgradeFailure::Moved,
         backup,
+        detail: None,
     }
 }
 
@@ -680,6 +681,7 @@ fn failed(failure: UpgradeFailure, backup: Option<&Path>) -> StoreError {
     StoreError::Upgrade {
         failure,
         backup: backup.map(Path::to_path_buf),
+        detail: None,
     }
 }
 
@@ -1039,9 +1041,13 @@ fn apply_with(
         StoreMode::Holder => store.check_holder(),
         StoreMode::Project => store.check_objects(),
     });
-    if checked.is_err() {
+    if let Err(e) = checked {
         drop(store);
-        return Err(failed(UpgradeFailure::CheckFailed, Some(&backup)));
+        return Err(StoreError::Upgrade {
+            failure: UpgradeFailure::CheckFailed,
+            backup: Some(backup),
+            detail: Some(e.to_string()),
+        });
     }
     hit(Phase::Checked)?;
     // the span-mapping step maps the history through the source end only now: the backup is
@@ -1316,7 +1322,12 @@ fn naming(e: StoreError, backup: &Path) -> StoreError {
         StoreError::Upgrade {
             failure,
             backup: None,
-        } => failed(failure, Some(backup)),
+            detail,
+        } => StoreError::Upgrade {
+            failure,
+            backup: Some(backup.to_path_buf()),
+            detail,
+        },
         e => e,
     }
 }
@@ -1663,6 +1674,7 @@ mod tests {
             Err(StoreError::Upgrade {
                 failure: UpgradeFailure::Limit,
                 backup: None,
+                detail: None,
             }) => {}
             other => panic!("{other:?}"),
         }

@@ -386,6 +386,7 @@ fn ok9_completion_refuses_corrupt_tags_signatures_and_folds() {
     let _f = known();
     for case in ["tag", "signature", "fold"] {
         let (_base, root, landing) = project();
+        let check;
         {
             let mut r = Rdy::open(&root).unwrap();
             match case {
@@ -400,7 +401,7 @@ fn ok9_completion_refuses_corrupt_tags_signatures_and_folds() {
                 _ => r.store_mut().seal(vec![bad_fold()]).unwrap(),
             }
             r.seal_open().unwrap();
-            assert!(r.fsck().is_err(), "{case}: fsck fails");
+            check = r.fsck().expect_err("fsck fails").message;
             r.close().unwrap();
         }
         let old = format_text(&root);
@@ -412,8 +413,10 @@ fn ok9_completion_refuses_corrupt_tags_signatures_and_folds() {
                 (e.code, e.message.clone()),
                 (
                     E_UPGRADE_FAILED,
+                    // the failure carries the fsck's own text
                     format!(
-                        "the upgrade batch is durable, but the store check failed; backup: {}",
+                        "the upgrade batch is durable, but the store check failed: {check}; \
+                         backup: {}",
                         names[0]
                     )
                 ),

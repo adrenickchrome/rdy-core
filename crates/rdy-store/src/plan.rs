@@ -465,7 +465,7 @@ fn binds_after_unbound(look: &dyn PlanLookup, p: &Plan) -> Result<bool, StoreErr
 /// The rule plan `h` (the record `p`) breaks against what `look` reads, if any: its chain, its
 /// bound proposal and its seal. A project needs a bound proposal and a seal's landing in the
 /// plan's own batch, and its chain to continue the view's latest version; a holder needs them
-/// before the plan.
+/// in the plan's batch or before it.
 pub(crate) fn invalid_context(
     h: &Hash,
     p: &Plan,
@@ -764,10 +764,16 @@ impl Held for NoneHeld {
 /// The resolver of one index pass (p-CST21: no second store walk): the store, through `held`,
 /// and the BLOCK and LANDING frames already seen in this pass that the index does not hold yet.
 /// Its buffers grow by fallible reservation, one entry per frame of the pass.
+///
+/// A lookup that finds neither is marked with the hash it looked for
+/// ([`Resolver::take_missed`]): a batch may hold a record before the BLOCK or LANDING it names
+/// (a hub's move writes a push in its file order), so the pass keeps that frame until the
+/// object comes ([`BatchRedo`]).
 pub(crate) struct Resolver<'a> {
     held: &'a dyn Held,
     blocks: HashMap<Hash, Location>,
     landings: HashMap<Hash, Location>,
+    missed: Cell<Option<Hash>>,
 }
 
 impl<'a> Resolver<'a> {
@@ -776,6 +782,18 @@ impl<'a> Resolver<'a> {
             held,
             blocks: HashMap::new(),
             landings: HashMap::new(),
+            missed: Cell::new(None),
+        }
+    }
+
+    /// The first hash a lookup missed since the last call.
+    pub(crate) fn take_missed(&self) -> Option<Hash> {
+        self.missed.take()
+    }
+
+    fn miss(&self, h: &Hash) {
+        if self.missed.get().is_none() {
+            self.missed.set(Some(*h));
         }
     }
 
@@ -799,17 +817,228 @@ impl<'a> Resolver<'a> {
     }
 
     fn block_id(&self, v: &Hash) -> Result<Option<BlockId>, StoreError> {
-        match self.blocks.get(v) {
+        let id = match self.blocks.get(v) {
             Some(loc) => self.held.block_id_at(*loc, v),
             None => self.held.block_id(v),
+        }?;
+        if id.is_none() {
+            self.miss(v);
         }
+        Ok(id)
     }
 
     fn landing_at(&self, l: &Hash) -> Result<Option<Location>, StoreError> {
-        match self.landings.get(l) {
+        let at = match self.landings.get(l) {
             Some(loc) => Ok(Some(*loc)),
             None => self.held.landing_at(l),
+        }?;
+        if at.is_none() {
+            self.miss(l);
         }
+        Ok(at)
+    }
+}
+
+/// A [`Held`] over a store's index that holds only what stands before `start`, the batch
+/// being walked: fsck and the deferral fold read a batch as its append did, when the index
+/// held the batches before it and the resolver the batch's frames before each one.
+pub(crate) struct HeldBefore<'a> {
+    reader: &'a StoreReader,
+    pub(crate) start: Cell<Location>,
+}
+
+impl<'a> HeldBefore<'a> {
+    pub(crate) fn new(reader: &'a StoreReader) -> HeldBefore<'a> {
+        HeldBefore {
+            reader,
+            start: Cell::new(Location {
+                segment: 0,
+                offset: 0,
+            }),
+        }
+    }
+
+    fn before(&self, kind: u8, h: &Hash) -> Result<bool, StoreError> {
+        Ok(self
+            .reader
+            .index()
+            .typed(kind, h)?
+            .is_some_and(|at| at < self.start.get()))
+    }
+}
+
+impl Held for HeldBefore<'_> {
+    fn block_id(&self, v: &Hash) -> Result<Option<BlockId>, StoreError> {
+        if !self.before(kinds::BLOCK, v)? {
+            return Ok(None);
+        }
+        self.reader.block_id(v)
+    }
+
+    fn block_id_at(&self, loc: Location, v: &Hash) -> Result<Option<BlockId>, StoreError> {
+        self.reader.block_id_at(loc, v)
+    }
+
+    fn landing_at(&self, l: &Hash) -> Result<Option<Location>, StoreError> {
+        Ok(self
+            .reader
+            .index()
+            .typed(kinds::LANDING, l)?
+            .filter(|at| *at < self.start.get()))
+    }
+}
+
+/// The frames of one batch whose rows a [`Resolver`] lookup missed, each kept with the hash it
+/// waits for. A kept frame gives no rows where it stands; it is derived again just after the
+/// BLOCK or LANDING it waits for is noted, and its rows go there ([`BatchRedo::on_noted`]); one
+/// whose object never comes is derived at the batch's end ([`BatchRedo::finish`]). The rule
+/// reads the frames in log order only, so append, replay, fsck and the deferral fold give the
+/// same rows in the same order, and only the frames still waiting are held.
+#[derive(Default)]
+pub(crate) struct BatchRedo {
+    kept: BTreeMap<u64, RedoFrame>,
+    waits: HashMap<Hash, Vec<u64>>,
+    next: u64,
+}
+
+struct RedoFrame {
+    kind: u8,
+    hash: Hash,
+    loc: Location,
+    payload: Vec<u8>,
+    checked: Option<u64>,
+}
+
+/// One frame a [`BatchRedo`] derives again: its kind, hash, position, payload and checked index
+/// link count, as it was first derived.
+pub(crate) struct Redone<'a> {
+    pub(crate) kind: u8,
+    pub(crate) hash: Hash,
+    pub(crate) loc: Location,
+    pub(crate) payload: &'a [u8],
+    pub(crate) checked: Option<u64>,
+}
+
+impl RedoFrame {
+    fn redone(&self) -> Redone<'_> {
+        Redone {
+            kind: self.kind,
+            hash: self.hash,
+            loc: self.loc,
+            payload: &self.payload,
+            checked: self.checked,
+        }
+    }
+}
+
+/// The derivation of one kept frame against the pass's resolver.
+pub(crate) type Derive<'d> =
+    &'d dyn Fn(&Resolver<'_>, Redone<'_>) -> Result<Vec<IndexEntry>, StoreError>;
+
+fn grow() -> StoreError {
+    StoreError::Refused("the plan index pass could not grow".into())
+}
+
+impl BatchRedo {
+    /// Whether a kept frame still waits: a pass may not mark its rows indexed past it.
+    pub(crate) fn waiting(&self) -> bool {
+        !self.kept.is_empty()
+    }
+
+    /// The rows `es` of the frame just derived by `r`, put on `out`; or, when one of `r`'s
+    /// lookups missed, none, and the frame is kept until the object it looked for comes.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn take(
+        &mut self,
+        r: &Resolver<'_>,
+        es: Vec<IndexEntry>,
+        out: &mut Vec<IndexEntry>,
+        kind: u8,
+        hash: Hash,
+        loc: Location,
+        payload: &[u8],
+        checked: Option<u64>,
+    ) -> Result<(), StoreError> {
+        let Some(missed) = r.take_missed() else {
+            out.try_reserve(es.len()).map_err(|_| grow())?;
+            out.extend(es);
+            return Ok(());
+        };
+        let mut copy = Vec::new();
+        copy.try_reserve_exact(payload.len()).map_err(|_| grow())?;
+        copy.extend_from_slice(payload);
+        self.keep(
+            missed,
+            RedoFrame {
+                kind,
+                hash,
+                loc,
+                payload: copy,
+                checked,
+            },
+        )
+    }
+
+    fn keep(&mut self, missed: Hash, f: RedoFrame) -> Result<(), StoreError> {
+        let id = self.next;
+        self.next += 1;
+        self.waits.try_reserve(1).map_err(|_| grow())?;
+        let w = self.waits.entry(missed).or_default();
+        w.try_reserve(1).map_err(|_| grow())?;
+        w.push(id);
+        self.kept.insert(id, f);
+        Ok(())
+    }
+
+    /// After the frame of logical kind `kind` and hash `hash` is noted in `r`: each kept frame
+    /// that waits for it, in log order, is derived again by `derive`; its rows go on `out`, or
+    /// it waits again for the next object it misses.
+    pub(crate) fn on_noted(
+        &mut self,
+        r: &Resolver<'_>,
+        kind: u8,
+        hash: &Hash,
+        out: &mut Vec<IndexEntry>,
+        derive: Derive<'_>,
+    ) -> Result<(), StoreError> {
+        if !matches!(kind, kinds::BLOCK | kinds::LANDING) {
+            return Ok(());
+        }
+        let Some(ids) = self.waits.remove(hash) else {
+            return Ok(());
+        };
+        for id in ids {
+            let Some(f) = self.kept.remove(&id) else {
+                continue;
+            };
+            let es = derive(r, f.redone())?;
+            match r.take_missed() {
+                Some(next) => self.keep(next, f)?,
+                None => {
+                    out.try_reserve(es.len()).map_err(|_| grow())?;
+                    out.extend(es);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// At the batch's end: each frame still kept, in log order, gives the rows `derive` reads
+    /// now; then none is kept.
+    pub(crate) fn finish(
+        &mut self,
+        r: &Resolver<'_>,
+        out: &mut Vec<IndexEntry>,
+        derive: Derive<'_>,
+    ) -> Result<(), StoreError> {
+        self.waits.clear();
+        for (_, f) in std::mem::take(&mut self.kept) {
+            let es = derive(r, f.redone())?;
+            r.take_missed();
+            out.try_reserve(es.len()).map_err(|_| grow())?;
+            out.extend(es);
+        }
+        Ok(())
     }
 }
 
@@ -1390,39 +1619,64 @@ impl StoreReader {
         end: Location,
         rows: &mut BTreeMap<(BlockId, BlockId), Option<DeferralRow>>,
     ) -> Result<(), StoreError> {
-        let mut r = Resolver::new(self);
+        let held = HeldBefore::new(self);
+        let mut r = Resolver::new(&held);
+        let mut redo = BatchRedo::default();
+        let derive: Derive<'_> = &|r, f| entries(f.kind, f.hash, f.loc, f.payload, r);
         self.for_each_batch(end, |b| {
             r.clear();
+            held.start.set(b.start);
+            // the batch's entries in log order, as the index derives them, then folded
+            let mut es: Vec<IndexEntry> = vec![];
             let mut at = b.start;
             for f in &b.frames {
                 let loc = at;
-                let len = match f {
+                let (kind, hash, len) = match f {
                     crate::dump::Frame::Present {
                         kind,
                         hash,
                         payload,
                     } => {
-                        for e in entries(*kind, *hash, loc, payload, &r)? {
-                            if let Some((b, c)) = pair_of(&e)
-                                && let Some(row) = rows.get_mut(&(b.clone(), c.clone()))
-                            {
-                                *row = reduce(*row, &e);
-                            }
-                        }
-                        r.note(*kind, *hash, loc)?;
-                        payload.len() as u64
+                        let e = entries(*kind, *hash, loc, payload, &r)?;
+                        redo.take(&r, e, &mut es, *kind, *hash, loc, payload, None)?;
+                        r.note(crate::codec::logical_kind(*kind), *hash, loc)?;
+                        (*kind, *hash, payload.len() as u64)
                     }
                     crate::dump::Frame::Dropped {
                         kind, hash, len, ..
                     } => {
-                        r.note(*kind, *hash, loc)?;
-                        u64::from(*len)
+                        r.note(crate::codec::logical_kind(*kind), *hash, loc)?;
+                        (*kind, *hash, u64::from(*len))
                     }
                 };
+                redo.on_noted(&r, crate::codec::logical_kind(kind), &hash, &mut es, derive)?;
                 at.offset += FRAME_HEADER + len;
+            }
+            redo.finish(&r, &mut es, derive)?;
+            for e in &es {
+                if let Some((b, c)) = pair_of(e)
+                    && let Some(row) = rows.get_mut(&(b.clone(), c.clone()))
+                {
+                    *row = reduce(*row, e);
+                }
             }
             Ok(())
         })
+    }
+}
+
+/// [`entries`] for fsck's walk: an ANSWER or TRANSITION that does not decode gives none (its
+/// own checks report it); a PLAN's error stands.
+fn checked_entries(
+    kind: u8,
+    hash: Hash,
+    loc: Location,
+    payload: &[u8],
+    r: &Resolver<'_>,
+) -> Result<Vec<IndexEntry>, StoreError> {
+    match entries(kind, hash, loc, payload, r) {
+        Err(_) if crate::codec::logical_kind(kind) != kinds::PLAN => Ok(vec![]),
+        x => x,
     }
 }
 
@@ -1491,8 +1745,61 @@ impl BatchLandings {
     }
 }
 
-/// fsck's view of the log at one plan's frame: the frames of the plan's batch before it, and
-/// what the walk folded from the plans before it.
+/// What the walk of `check_plans` folds from the plans it checked: each view's latest plan, the
+/// first plan of each seal's landing and of each bound proposal, and the open batch's landings.
+#[derive(Default)]
+struct PlanFold {
+    latest: HashMap<String, Hash>,
+    bound: HashMap<Hash, Hash>,
+    sealed: HashMap<Hash, Hash>,
+    landings: RefCell<BatchLandings>,
+}
+
+impl PlanFold {
+    /// fsck's view of the log at a plan of the batch at `batch_start` whose frames `batch` it
+    /// reads, by the holder's rules or a project's (`holder`).
+    fn look<'a>(
+        &'a self,
+        reader: &'a StoreReader,
+        holder: bool,
+        batch_start: Location,
+        batch: &'a [(u8, Hash)],
+    ) -> CheckLookup<'a> {
+        CheckLookup {
+            reader,
+            holder,
+            batch_start,
+            batch,
+            latest: &self.latest,
+            bound: &self.bound,
+            sealed: &self.sealed,
+            landings: &self.landings,
+        }
+    }
+
+    /// Folds in the checked plan `p` (hash `hash`): its view's latest plan (not for a fetched
+    /// plan, which names no local view's chain: no `plan/` ref names it), and its seal's
+    /// landing or its bound proposal.
+    fn fold(&mut self, p: &Plan, hash: Hash, from_fetch: bool) {
+        if !from_fetch {
+            self.latest.insert(p.view.clone(), hash);
+        }
+        match &p.seal {
+            Some(s) => {
+                self.sealed.entry(s.landing).or_insert(hash);
+            }
+            None => {
+                if let Some(prop) = p.proposal {
+                    self.bound.entry(prop).or_insert(hash);
+                }
+            }
+        }
+    }
+}
+
+/// fsck's view of the log at one plan's frame: the frames of the plan's batch (before it in a
+/// project; the whole batch by the holder's rules, which keep no order inside a batch), and
+/// what the walk folded from the plans checked before it.
 struct CheckLookup<'a> {
     reader: &'a StoreReader,
     holder: bool,
@@ -1662,10 +1969,7 @@ impl StoreReader {
         let mut n = 0usize;
         let mut batch: Vec<(u8, Hash)> = vec![];
         let mut batch_start = origin;
-        let mut latest: HashMap<String, Hash> = HashMap::new();
-        let mut bound: HashMap<Hash, Hash> = HashMap::new();
-        let mut sealed: HashMap<Hash, Hash> = HashMap::new();
-        let landings = RefCell::new(BatchLandings::default());
+        let mut fold = PlanFold::default();
         // the carried chains of the history refs (D-4PV25): an incomplete ref's frontier links
         // may be absent; a complete ref's, or any in a full check, must be held, perhaps in a
         // later batch of the history
@@ -1673,7 +1977,10 @@ impl StoreReader {
         // the derived rows the log gives, from the same entries and reducer as the index
         let want = crate::index::Index::in_memory()?;
         let mut rows: Vec<IndexEntry> = vec![];
-        let mut r = Resolver::new(self);
+        // a batch's rows read the index only before the batch, as its append did
+        let held = HeldBefore::new(self);
+        let mut r = Resolver::new(&held);
+        let derive: Derive<'_> = &|r, f| checked_entries(f.kind, f.hash, f.loc, f.payload, r);
         // the batches a fetch or a fork's take wrote (`redaction_io::marks_fetched`): their plans
         // came from another store, so they keep the holder's rules and move no plan ref
         let fetched = if holder {
@@ -1681,6 +1988,10 @@ impl StoreReader {
         } else {
             self.fetched_batches(origin, upto)?
         };
+        // the plans of the open batch that keep the holder's rules, in log order: each is
+        // checked against the whole batch once the batch ends
+        let mut pending: Vec<Hash> = vec![];
+        let mut redo = BatchRedo::default();
         self.for_each_record_from(origin, upto, |at, frame, next| {
             let (kind, hash, payload, residue) = match frame {
                 StoredFrame::Present {
@@ -1700,14 +2011,26 @@ impl StoreReader {
             let kind = crate::codec::logical_kind(raw);
             rows.extend(self.readiness_entries(raw, hash, at, payload, residue)?);
             if kind == kinds::BATCH_COMMIT {
+                // the batch's rows as the index derives them
+                redo.finish(&r, &mut rows, derive)?;
+                let from_fetch = fetched.contains(&batch_start);
+                self.check_batch_plans(
+                    &mut pending,
+                    batch_start,
+                    &batch,
+                    from_fetch,
+                    &mut fold,
+                    &carried,
+                )?;
                 batch.clear();
                 batch_start = next;
                 r.clear();
-                landings.borrow_mut().clear();
+                fold.landings.borrow_mut().clear();
                 return Ok(());
             }
             if batch.is_empty() {
                 batch_start = at;
+                held.start.set(at);
             }
             // a frame whose encoding does not split is the frame checks' to report; a PLAN's is
             // its damage
@@ -1723,66 +2046,26 @@ impl StoreReader {
                 if matches!(kind, kinds::PLAN | kinds::ANSWER | kinds::TRANSITION) {
                     // a TRANSITION and a PLAN by their stored frames, so their encodings are read
                     // (repo links, plan deltas)
-                    let es = match (kind, stored) {
-                        (kinds::TRANSITION | kinds::PLAN, Some(p)) => entries(raw, hash, at, p, &r),
-                        _ => entries(kind, hash, at, payload, &r),
+                    let (k, p) = match (kind, stored) {
+                        (kinds::TRANSITION | kinds::PLAN, Some(p)) => (raw, p),
+                        _ => (kind, payload),
                     };
-                    let es = match es {
-                        Ok(es) => es,
-                        // an answer or transition that does not decode is their checks' to
-                        // report
-                        Err(_) if kind != kinds::PLAN => vec![],
-                        Err(e) => return Err(e),
-                    };
-                    rows.extend(es);
+                    let es = checked_entries(k, hash, at, p, &r)?;
+                    redo.take(&r, es, &mut rows, k, hash, at, p, None)?;
                 }
                 if kind == kinds::PLAN {
                     let from_fetch = fetched.contains(&batch_start);
-                    let look = CheckLookup {
-                        reader: self,
-                        holder: holder || from_fetch,
-                        batch_start,
-                        batch: &batch,
-                        latest: &latest,
-                        bound: &bound,
-                        sealed: &sealed,
-                        landings: &landings,
-                    };
-                    // a whole version reads alone; a delta hydrates through the one plan fold
-                    let stored = stored.unwrap_or_default();
-                    let p = match plan_record::decode(raw, stored) {
-                        Ok((PlanRecord::Full(p), _)) => p,
-                        Ok((PlanRecord::Delta(_), _)) => {
-                            plan_record::fold(&hash, &frames_of(&look)).map_err(|e| match e {
-                                FoldError::Store(StoreError::NotFound(_)) => {
-                                    StoreError::Decode(damage(&hash, INVALID_CHAIN))
-                                }
-                                e => e.into_store(),
-                            })?
-                        }
-                        Err(_) => return Err(StoreError::Decode(damage(&hash, INVALID_FIELDS))),
-                    };
-                    if let Some(reason) = invalid_record(&p) {
-                        return Err(StoreError::Decode(damage(&hash, reason)));
-                    }
-                    let carried_plan = carried.get(&hash).copied();
-                    if let Some(reason) = invalid_context_deferring(&hash, &p, &look, carried_plan)?
-                    {
-                        return Err(StoreError::Decode(damage(&hash, reason)));
-                    }
-                    // a fetched plan names no local view's chain: no `plan/` ref names it
-                    if !from_fetch {
-                        latest.insert(p.view.clone(), hash);
-                    }
-                    match &p.seal {
-                        Some(s) => {
-                            sealed.entry(s.landing).or_insert(hash);
-                        }
-                        None => {
-                            if let Some(prop) = p.proposal {
-                                bound.entry(prop).or_insert(hash);
-                            }
-                        }
+                    if holder || from_fetch {
+                        // a holder's plan (and a fetched one) reads its links over its whole
+                        // batch, in any order, as the take's receive check reads an upload
+                        // (`stream_source::check_typed_context`): it is checked at the batch's
+                        // end
+                        pending.push(hash);
+                    } else {
+                        let look = fold.look(self, false, batch_start, &batch);
+                        let stored = stored.unwrap_or_default();
+                        let p = self.checked_plan(&hash, raw, stored, &look, &carried)?;
+                        fold.fold(&p, hash, false);
                     }
                     n += 1;
                 }
@@ -1791,11 +2074,23 @@ impl StoreReader {
                 return Err(StoreError::corrupt_at(at));
             }
             r.note(kind, hash, at)?;
+            redo.on_noted(&r, kind, &hash, &mut rows, derive)?;
             batch.push((kind, hash));
             Ok(())
         })?;
+        // a batch the index holds past its last marker
+        redo.finish(&r, &mut rows, derive)?;
+        let from_fetch = fetched.contains(&batch_start);
+        self.check_batch_plans(
+            &mut pending,
+            batch_start,
+            &batch,
+            from_fetch,
+            &mut fold,
+            &carried,
+        )?;
         if !holder {
-            for (view, h) in &latest {
+            for (view, h) in &fold.latest {
                 let name = plan_ref(view);
                 let named = self
                     .get_ref(&name)?
@@ -1808,7 +2103,7 @@ impl StoreReader {
                 }
             }
             for (name, _) in self.refs_with_prefix(PLAN_REF)? {
-                if !latest.contains_key(&name[PLAN_REF.len()..]) {
+                if !fold.latest.contains_key(&name[PLAN_REF.len()..]) {
                     return Err(StoreError::Decode(format!(
                         "plan ref {name:?} names no plan of its view"
                     )));
@@ -1827,6 +2122,61 @@ impl StoreReader {
         self.check_readiness_rows(&want, upto)?;
         self.check_dispute_rows(&want, upto)?;
         Ok(n)
+    }
+
+    /// Checks the plans `pending` of the batch at `batch_start`, whose frames are `batch`, by the
+    /// holder's rules, in log order, each against the whole batch, and folds each in; `pending`
+    /// is left empty.
+    fn check_batch_plans(
+        &self,
+        pending: &mut Vec<Hash>,
+        batch_start: Location,
+        batch: &[(u8, Hash)],
+        from_fetch: bool,
+        fold: &mut PlanFold,
+        carried: &HashMap<Hash, CarriedPlan>,
+    ) -> Result<(), StoreError> {
+        for hash in pending.drain(..) {
+            let (raw, stored) = self.get_kind_raw(kinds::PLAN, &hash)?;
+            let look = fold.look(self, true, batch_start, batch);
+            let p = self.checked_plan(&hash, raw, &stored, &look, carried)?;
+            fold.fold(&p, hash, from_fetch);
+        }
+        Ok(())
+    }
+
+    /// The plan `hash`, its stored frame `stored` of raw kind `raw`, decoded (a delta through the
+    /// one plan fold over `look`) and checked: its own rules and its chain, bound proposal and
+    /// seal against what `look` reads, with the frontier links of a `carried` chain deferred.
+    fn checked_plan(
+        &self,
+        hash: &Hash,
+        raw: u8,
+        stored: &[u8],
+        look: &CheckLookup<'_>,
+        carried: &HashMap<Hash, CarriedPlan>,
+    ) -> Result<Plan, StoreError> {
+        // a whole version reads alone; a delta hydrates through the one plan fold
+        let p = match plan_record::decode(raw, stored) {
+            Ok((PlanRecord::Full(p), _)) => p,
+            Ok((PlanRecord::Delta(_), _)) => {
+                plan_record::fold(hash, &frames_of(look)).map_err(|e| match e {
+                    FoldError::Store(StoreError::NotFound(_)) => {
+                        StoreError::Decode(damage(hash, INVALID_CHAIN))
+                    }
+                    e => e.into_store(),
+                })?
+            }
+            Err(_) => return Err(StoreError::Decode(damage(hash, INVALID_FIELDS))),
+        };
+        if let Some(reason) = invalid_record(&p) {
+            return Err(StoreError::Decode(damage(hash, reason)));
+        }
+        if let Some(reason) = invalid_context_deferring(hash, &p, look, carried.get(hash).copied())?
+        {
+            return Err(StoreError::Decode(damage(hash, reason)));
+        }
+        Ok(p)
     }
 
     /// The carried PLAN chains of the project's history refs (the closed state link table,

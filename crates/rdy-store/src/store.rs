@@ -6,7 +6,7 @@ use crate::holder::{Creation, FirstBatch, RefRules, RefWrite, StoreMode, Walk};
 use crate::index::{Checked, Index, IndexEntry};
 use crate::kinds::{self, BlobManifest, RefUpdate};
 use crate::merge::Conflict;
-use crate::plan::{Held, NoneHeld, Resolver};
+use crate::plan::{BatchRedo, Held, NoneHeld, Resolver};
 use crate::redaction_io::{RedactionCounts, VerifyReport};
 use crate::segment::{
     CrashPoint, HEADER, Location, SegmentLog, SegmentReader, find_gap, find_unsealed, seg_path,
@@ -1296,6 +1296,46 @@ fn already_exists(dir: &Path, what: &str) -> StoreError {
 /// Frames a catch-up applies to the index in one commit.
 pub const CATCH_UP_CHUNK: usize = 1000;
 
+/// The most frames a replay reads past a batch's first frame that waits for a later BLOCK or
+/// LANDING of its batch (`crate::plan::BatchRedo`) before that frame's rows are given: the
+/// commit waits for them, so a crash never leaves a frame's rows out of an index that marks it
+/// read. A holder check reads at most `check_holder::MAX_OBJECTS` objects and a take carries
+/// at most as many, so no batch a move or a take writes comes near it; and the batch's append
+/// held all its rows at once. Past it the replay fails and names the batch.
+pub const MAX_REPLAY_WAIT_FRAMES: u64 = 1 << 20;
+
+thread_local! {
+    /// A test's smaller [`CATCH_UP_CHUNK`] and [`MAX_REPLAY_WAIT_FRAMES`], on this thread.
+    static REPLAY_LIMITS: std::cell::Cell<Option<(usize, u64)>> =
+        const { std::cell::Cell::new(None) };
+    /// This thread's replay counts: the most frames read while a frame waited, then the frames
+    /// read and the commits made since the last wait ended.
+    static REPLAY_COUNTS: std::cell::Cell<(u64, u64, u64)> =
+        const { std::cell::Cell::new((0, 0, 0)) };
+}
+
+/// Sets this thread's replay chunk and wait cap for a test, until the guard drops.
+#[doc(hidden)]
+pub fn replay_limits_for_tests(chunk: usize, wait: u64) -> impl Drop {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            REPLAY_LIMITS.with(|c| c.set(None));
+        }
+    }
+    REPLAY_LIMITS.with(|c| c.set(Some((chunk, wait))));
+    REPLAY_COUNTS.with(|c| c.set((0, 0, 0)));
+    Reset
+}
+
+/// This thread's replay counts since the last [`replay_limits_for_tests`]: the most frames
+/// read while a frame waited, then the frames read and the commits made since the last wait
+/// ended.
+#[doc(hidden)]
+pub fn replay_counts_for_tests() -> (u64, u64, u64) {
+    REPLAY_COUNTS.with(std::cell::Cell::get)
+}
+
 /// What a catch-up replayed: frames read and index commits made.
 #[derive(Default)]
 struct CatchUp {
@@ -1328,6 +1368,15 @@ fn replay_into(
         auth: auth.as_ref(),
     };
     let mut r = Resolver::new(&held);
+    let mut redo = BatchRedo::default();
+    let derive: crate::plan::Derive<'_> =
+        &|r, f| frame_entries(f.kind, f.hash, f.loc, f.payload, r, f.checked);
+    let (chunk, cap) = REPLAY_LIMITS
+        .with(std::cell::Cell::get)
+        .unwrap_or((CATCH_UP_CHUNK, MAX_REPLAY_WAIT_FRAMES));
+    // the batch being read, and how many of its frames were read while a frame waited
+    let mut batch_start = from;
+    let mut waited = 0u64;
     log.for_each_view(from, |loc, v, next| {
         if fail_after == Some(done.frames) {
             return Err(StoreError::Db("injected replay failure".into()));
@@ -1371,15 +1420,49 @@ fn replay_into(
                     .frame_entries(v.kind, v.hash, loc)
                     .unwrap_or_default()
             }
-            Some(payload) => entries_for_frame(v.kind, v.hash, loc, payload, &mut r)?,
+            Some(payload) => {
+                let es = entries_for_frame(v.kind, v.hash, loc, payload, &mut r)?;
+                let mut out = vec![];
+                redo.take(&r, es, &mut out, v.kind, v.hash, loc, payload, None)?;
+                out
+            }
             None => {
                 r.note(crate::codec::logical_kind(v.kind), v.hash, loc)?;
                 auth.entries_for_hole(v.kind, v.hash, loc)?
             }
         });
+        // a kept frame's rows come just after the BLOCK or LANDING it waits for, or at its
+        // batch's marker; while one waits, the commit waits
+        let logical = crate::codec::logical_kind(v.kind);
+        redo.on_noted(&r, logical, &v.hash, &mut entries, derive)?;
+        if v.kind == kinds::BATCH_COMMIT {
+            redo.finish(&r, &mut entries, derive)?;
+            batch_start = next;
+        }
+        if redo.waiting() {
+            waited += 1;
+            REPLAY_COUNTS.with(|c| c.set((c.get().0.max(waited), 0, 0)));
+            if waited > cap {
+                return Err(StoreError::Refused(format!(
+                    "the batch at segment {} offset {} holds a record that waits for an object \
+                     more than {cap} frames later; the index cannot be built from it",
+                    batch_start.segment, batch_start.offset
+                )));
+            }
+        } else {
+            waited = 0;
+            REPLAY_COUNTS.with(|c| {
+                let (p, f, n) = c.get();
+                c.set((p, f + 1, n));
+            });
+        }
         done.frames += 1;
         in_chunk += 1;
-        if in_chunk == CATCH_UP_CHUNK {
+        if in_chunk >= chunk && !redo.waiting() {
+            REPLAY_COUNTS.with(|c| {
+                let (p, f, n) = c.get();
+                c.set((p, f, n + 1));
+            });
             index.apply(&entries, next)?;
             done.commits += 1;
             entries.clear();
@@ -1388,6 +1471,8 @@ fn replay_into(
         }
         Ok::<(), StoreError>(())
     })?;
+    // a batch past the log's last marker
+    redo.finish(&r, &mut entries, derive)?;
     if in_chunk > 0 || done.commits == 0 {
         index.apply(&entries, end)?;
         done.commits += 1;
@@ -2967,6 +3052,9 @@ impl Store {
     ) -> Result<Vec<IndexEntry>, StoreError> {
         let reader = self.reader();
         let mut r = Resolver::new(&reader);
+        let mut redo = BatchRedo::default();
+        let derive: crate::plan::Derive<'_> =
+            &|r, f| frame_entries(f.kind, f.hash, f.loc, f.payload, r, f.checked);
         let mut out = vec![];
         for ((kind, payload), (at, hash)) in frames.iter().zip(placed) {
             if crate::codec::logical_kind(*kind) == kinds::REDACTION_APPLY
@@ -2991,9 +3079,13 @@ impl Store {
                 out.extend(links_entry(*kind, *hash, payload));
                 out.push(auth.request_entry(*kind, *hash, payload)?);
             } else {
-                out.extend(entries_for_frame(*kind, *hash, *at, payload, &mut r)?);
+                let es = entries_for_frame(*kind, *hash, *at, payload, &mut r)?;
+                redo.take(&r, es, &mut out, *kind, *hash, *at, payload, None)?;
             }
+            let logical = crate::codec::logical_kind(*kind);
+            redo.on_noted(&r, logical, hash, &mut out, derive)?;
         }
+        redo.finish(&r, &mut out, derive)?;
         Ok(out)
     }
 
@@ -3006,16 +3098,21 @@ impl Store {
     ) -> Result<Vec<IndexEntry>, StoreError> {
         let reader = self.reader();
         let mut r = Resolver::new(&reader);
+        let mut redo = BatchRedo::default();
+        let derive: crate::plan::Derive<'_> =
+            &|r, f| frame_entries(f.kind, f.hash, f.loc, f.payload, r, f.checked);
         let mut out = vec![];
         for ((kind, payload), (at, hash)) in frames.iter().zip(placed) {
             let checked = self
                 .checked_links
                 .as_ref()
                 .and_then(|c| c.get(&(*kind, *hash)).copied());
-            out.extend(entries_for_checked_frame(
-                *kind, *hash, *at, payload, &mut r, checked,
-            )?);
+            let es = entries_for_checked_frame(*kind, *hash, *at, payload, &mut r, checked)?;
+            redo.take(&r, es, &mut out, *kind, *hash, *at, payload, checked)?;
+            let logical = crate::codec::logical_kind(*kind);
+            redo.on_noted(&r, logical, hash, &mut out, derive)?;
         }
+        redo.finish(&r, &mut out, derive)?;
         Ok(out)
     }
 
@@ -6542,6 +6639,9 @@ impl Store {
         let mut buf = Vec::new();
         let reader = self.reader();
         let mut r = Resolver::new(&reader);
+        let mut redo = BatchRedo::default();
+        let derive: crate::plan::Derive<'_> =
+            &|r, f| frame_entries(f.kind, f.hash, f.loc, f.payload, r, f.checked);
         for (i, w) in plan.writes.iter().enumerate() {
             if let Some(hook) = self.faults.take_append.as_mut() {
                 hook(i as u64);
@@ -6556,9 +6656,11 @@ impl Store {
                     if !plan.redaction {
                         // the count a batch check of these exact bytes found, by the frame's key
                         let checked = plan.index_links.get(&(at.kind, hash)).copied();
-                        entries.extend(entries_for_checked_frame(
-                            at.kind, hash, loc, &buf, &mut r, checked,
-                        )?);
+                        let es =
+                            entries_for_checked_frame(at.kind, hash, loc, &buf, &mut r, checked)?;
+                        redo.take(&r, es, &mut entries, at.kind, hash, loc, &buf, checked)?;
+                        let logical = crate::codec::logical_kind(at.kind);
+                        redo.on_noted(&r, logical, &hash, &mut entries, derive)?;
                     }
                     frames.push((at.kind, hash));
                 }
@@ -6581,7 +6683,10 @@ impl Store {
                     })?;
                     let (loc, hash) = self.log.append_unrolled(*raw, payload)?;
                     if !plan.redaction {
-                        entries.extend(entries_for_frame(*raw, hash, loc, payload, &mut r)?);
+                        let es = entries_for_frame(*raw, hash, loc, payload, &mut r)?;
+                        redo.take(&r, es, &mut entries, *raw, hash, loc, payload, None)?;
+                        let logical = crate::codec::logical_kind(*raw);
+                        redo.on_noted(&r, logical, &hash, &mut entries, derive)?;
                     }
                     frames.push((*raw, hash));
                 }
@@ -6589,9 +6694,13 @@ impl Store {
         }
         for (kind, payload) in refs {
             let (loc, hash) = self.log.append_unrolled(*kind, payload)?;
-            entries.extend(entries_for_frame(*kind, hash, loc, payload, &mut r)?);
+            let es = entries_for_frame(*kind, hash, loc, payload, &mut r)?;
+            redo.take(&r, es, &mut entries, *kind, hash, loc, payload, None)?;
             frames.push((*kind, hash));
         }
+        // a take writes in dependency order, so this keeps no frame; it keeps the rows the same
+        // as a replay's whatever the order
+        redo.finish(&r, &mut entries, derive)?;
         self.log.crash_point(CrashPoint::BeforeMarker);
         self.log
             .append_marker(start, frames.iter().map(|(_, h)| h))?;

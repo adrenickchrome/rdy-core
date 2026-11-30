@@ -194,6 +194,12 @@ fn cause() -> BlockId {
 }
 
 fn build() -> Built {
+    build_with(false)
+}
+
+/// [`build`]; with `clear`, the subject's suspect opens before the landing's batch and the
+/// landing's batch ends with its clear, after the seal.
+fn build_with(clear: bool) -> Built {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("s");
     let mut s = Store::create(&path).unwrap();
@@ -247,6 +253,10 @@ fn build() -> Built {
             None,
         ))
         .unwrap();
+    if clear {
+        s.seal(vec![moves(vec![], vec![suspect("b-00001", "r1")])])
+            .unwrap();
+    }
     // the landing and its seal, one batch
     let before_seal = s.log_end();
     s.set_held(true).unwrap();
@@ -273,7 +283,12 @@ fn build() -> Built {
         ..v2.clone()
     };
     s.write_guarded_for_tests(plan_frames(&v3)).unwrap();
-    s.seal(vec![]).unwrap();
+    if clear {
+        s.seal(vec![moves(vec![suspect("b-00001", "r1")], vec![])])
+            .unwrap();
+    } else {
+        s.seal(vec![]).unwrap();
+    }
     s.set_held(false).unwrap();
     let after_seal = s.log_end();
     Built {
@@ -1331,6 +1346,41 @@ fn cp3_latest_deferral_preserves_captured_reads_and_expires_on_clear() {
             .unwrap();
         assert!(plan(both[0]));
         assert_eq!(both[1], None);
+    };
+    check(s);
+    s.check_objects().unwrap();
+    s.reindex().unwrap();
+    check(s);
+}
+
+/// A seal's acceptance and a clear after it in the seal's own batch: a captured read at that
+/// batch's end sees the clear, from the table row and from the fold over the log alike (a
+/// later acceptance makes the row newer than the end, so the read folds), and so does a
+/// reindex.
+#[test]
+fn cp3_a_clear_after_the_seal_in_its_batch_holds_for_a_captured_read() {
+    let mut b = build_with(true);
+    let subject = b.subject.id.clone();
+    let end = b.after_seal;
+    let s = &mut b.s;
+    assert_eq!(s.accepted_deferral(&subject, &cause(), end).unwrap(), None);
+    let again = answer(
+        &reaffirm_item(),
+        AnswerAct::KeepSuspect,
+        vec![b.subject.version_hash()],
+        Some("it holds again"),
+    );
+    let again_id = s.put_answer(&again).unwrap();
+    let check = |s: &Store| {
+        assert_eq!(
+            s.accepted_deferral(&subject, &cause(), end).unwrap(),
+            None,
+            "the clear in the seal's batch expires the seal's acceptance"
+        );
+        assert!(matches!(
+            s.accepted_deferral(&subject, &cause(), s.log_end()).unwrap(),
+            Some(AcceptedDeferral::KeepSuspect { answer, .. }) if answer == again_id
+        ));
     };
     check(s);
     s.check_objects().unwrap();

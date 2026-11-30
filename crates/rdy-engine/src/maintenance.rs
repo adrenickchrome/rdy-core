@@ -249,6 +249,7 @@ fn moved() -> RdyError {
     StoreError::Upgrade {
         failure: rdy_store::error::UpgradeFailure::Moved,
         backup: None,
+        detail: None,
     }
     .into()
 }
