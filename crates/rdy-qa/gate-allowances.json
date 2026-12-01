@@ -98,6 +98,7 @@
       "rdy-mcp/test/order": 5,
       "rdy-mcp/test/params": 5,
       "rdy-mcp/test/rule_params": 5,
+      "rdy-mcp/test/tool_listing": 5,
       "rdy-mcp/test/tool_reads": 5,
       "rdy-mcp/test/tools": 5,
       "rdy-mcp/test/windows_contract": 5,

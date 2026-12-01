@@ -142,7 +142,9 @@ fn plx7_dependency_policy_limits_mpl_to_two_exact_versions() {
         .map(|e| {
             let t = e.as_table().expect("an ignore table");
             assert!(
-                t.get("reason").and_then(|r| r.as_str()).is_some_and(|r| !r.is_empty()),
+                t.get("reason")
+                    .and_then(|r| r.as_str())
+                    .is_some_and(|r| !r.is_empty()),
                 "every ignore gives a reason"
             );
             t["id"].as_str().expect("an advisory id")
