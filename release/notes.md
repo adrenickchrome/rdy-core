@@ -1,6 +1,6 @@
 **Your intent, ready for anyone who needs it.** rdy stores what you intend and decided, and gives it to whoever needs it in a form they can use: a docs site for people, briefings and instructions for agents. Before an agent writes, rdy shows it what governs the change and what depends on it. After the write, rdy shows what the change affected. Nothing joins the accepted design until a person approves it.
 
-This release fixes a check of hub stores. A hub store whose plans came in a different order from their chain failed `rdy fsck`, and failed its upgrade to the store feature `dedup_spans`. rdy now checks those plans over the whole batch. Projects were never affected. The store and dump formats and the store features do not change, so rdy 0.62.0 opens a 0.61.0 store as it is. Everything in the 0.61.0 notes still holds. This release keeps the compatibility promise of Release 1. See "About Release 1" below.
+This release makes the MCP tool listing small, and lets you pick the set of tools that a server lists. Kungfu values now hold for one agent session, and rdy warns when you act without a ruleset that covers the action. Approval cards show which covering rulesets the proposing session did not hold. The store and dump formats and the store features do not change, so rdy 0.63.0 opens a 0.62.0 store as it is. This release keeps the compatibility promise of Release 1. See "About Release 1" below.
 
 ## What you get
 
@@ -27,26 +27,26 @@ To install from the archive instead:
 **macOS (Apple silicon):**
 
 ```sh
-curl -LO https://github.com/adrenickchrome/rdy-core/releases/download/v0.62.0/rdy-0.62.0-aarch64-apple-darwin.tar.gz
-tar -xzf rdy-0.62.0-aarch64-apple-darwin.tar.gz
-mkdir -p ~/.local/bin && mv rdy-0.62.0-aarch64-apple-darwin/rdy ~/.local/bin/
+curl -LO https://github.com/adrenickchrome/rdy-core/releases/download/v0.63.0/rdy-0.63.0-aarch64-apple-darwin.tar.gz
+tar -xzf rdy-0.63.0-aarch64-apple-darwin.tar.gz
+mkdir -p ~/.local/bin && mv rdy-0.63.0-aarch64-apple-darwin/rdy ~/.local/bin/
 ```
 
 **Linux (x86_64):**
 
 ```sh
-curl -LO https://github.com/adrenickchrome/rdy-core/releases/download/v0.62.0/rdy-0.62.0-x86_64-unknown-linux-gnu.tar.gz
-tar -xzf rdy-0.62.0-x86_64-unknown-linux-gnu.tar.gz
-mkdir -p ~/.local/bin && mv rdy-0.62.0-x86_64-unknown-linux-gnu/rdy ~/.local/bin/
+curl -LO https://github.com/adrenickchrome/rdy-core/releases/download/v0.63.0/rdy-0.63.0-x86_64-unknown-linux-gnu.tar.gz
+tar -xzf rdy-0.63.0-x86_64-unknown-linux-gnu.tar.gz
+mkdir -p ~/.local/bin && mv rdy-0.63.0-x86_64-unknown-linux-gnu/rdy ~/.local/bin/
 ```
 
 **Windows (x86_64), in PowerShell:**
 
 ```powershell
-Invoke-WebRequest -OutFile rdy-0.62.0-x86_64-pc-windows-msvc.tar.gz https://github.com/adrenickchrome/rdy-core/releases/download/v0.62.0/rdy-0.62.0-x86_64-pc-windows-msvc.tar.gz
-tar.exe -xzf rdy-0.62.0-x86_64-pc-windows-msvc.tar.gz
+Invoke-WebRequest -OutFile rdy-0.63.0-x86_64-pc-windows-msvc.tar.gz https://github.com/adrenickchrome/rdy-core/releases/download/v0.63.0/rdy-0.63.0-x86_64-pc-windows-msvc.tar.gz
+tar.exe -xzf rdy-0.63.0-x86_64-pc-windows-msvc.tar.gz
 New-Item -ItemType Directory -Force "$HOME\.local\bin" | Out-Null
-Move-Item -Force rdy-0.62.0-x86_64-pc-windows-msvc\rdy.exe "$HOME\.local\bin\"
+Move-Item -Force rdy-0.63.0-x86_64-pc-windows-msvc\rdy.exe "$HOME\.local\bin\"
 ```
 
 On macOS and Linux, if `~/.local/bin` is not on your PATH, add `export PATH="$HOME/.local/bin:$PATH"` to your shell profile. On Windows, add `$HOME\.local\bin` to your PATH. Then check:
@@ -55,7 +55,7 @@ On macOS and Linux, if `~/.local/bin` is not on your PATH, add `export PATH="$HO
 rdy --version
 ```
 
-It prints `rdy 0.62.0`.
+It prints `rdy 0.63.0`.
 
 On macOS, if you downloaded the archive in a browser instead of with curl, macOS may block the binary. Run `xattr -d com.apple.quarantine ~/.local/bin/rdy` once.
 
@@ -75,7 +75,7 @@ Each installer checks the release signature and the archive's SHA-256 before it 
 
 ## Release key
 
-This release is signed by rdy's machine release key, the same key that signed 0.46.0, 0.47.0, 0.48.0, 0.49.0, 0.50.0, 0.51.0, 0.52.0, 0.53.0, 0.54.0, 0.55.0, 0.56.0, 0.57.0, 0.60.0 and 0.61.0. To check the signature of your download, follow "Verify the download" in the README. The allowed-signers line for v0.62.0:
+This release is signed by rdy's machine release key, the same key that signed 0.46.0, 0.47.0, 0.48.0, 0.49.0, 0.50.0, 0.51.0, 0.52.0, 0.53.0, 0.54.0, 0.55.0, 0.56.0, 0.57.0, 0.60.0, 0.61.0 and 0.62.0. To check the signature of your download, follow "Verify the download" in the README. The allowed-signers line for v0.63.0:
 
 ```text
 rdy-release namespaces="rdy-release-v1" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIUyk+U70yjuD/Ixg86ti9BBo0Kc/NL0ps3KAOAIVC/8
@@ -83,7 +83,7 @@ rdy-release namespaces="rdy-release-v1" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIUy
 
 Fingerprint: `SHA256:Tj8hfra0U07asaeSZkt1b5e1HGJ+w8vMzLrn+G6/+/M`.
 
-Compare this line and fingerprint with the ones in the README at v0.62.0. Use the key only when both match.
+Compare this line and fingerprint with the ones in the README at v0.63.0. Use the key only when both match.
 
 ## Try it: your first project
 
@@ -159,22 +159,49 @@ Compare this line and fingerprint with the ones in the README at v0.62.0. Use th
 
    The site keeps running after `rdy site` exits. To stop it, close your agent's session first: quit the agent, or end the `rdy mcp` process that your client started. `rdy mcp` ends when its standard input closes. Then run `rdy serve --stop` in the project folder. An `rdy mcp` that is still open logs `E_DAEMON_GONE`. `rdy serve --stop` prints `stopped`, or `no daemon running` when none was running. Your meta project has its own daemon, which starts at the agent's first `rdy_instructions` call. Stop it with `rdy serve --stop --project <path>`. Use the path that `rdy setup` printed when it created the project. By default, the path is `.rdy/meta` in your home folder, such as `~/.rdy/meta`.
 
-## What changed since 0.61.0
+## What changed since 0.62.0
+
+### New features
+
+- **A small tool listing.** The MCP tool listing now fits in 48,000 bytes. Before, it took about 128,000 bytes. Each tool gives a short caption. Its input schema keeps its limits, enums, patterns, required parameters and object shapes. The listing leaves out each parameter description over 30 bytes, and the descriptions of 21 shared parameters, such as `brief`, `view` and `max_tokens`. The bootstrap of the agent guide explains each shared parameter once. rdy accepts the same input as before.
+- **Full help for one tool.** `rdy_schema {tool: "<tool>"}` gives the tool's whole description and input schema, word for word. `rdy mcp --describe <tool>` prints the same help as one line of JSON. It starts no server and needs no project. An unknown tool gives `E_BAD_INPUT`, "unknown tool <tool>", with the nearest name in `corrected` when there is one. `tool` and `block_type` cannot be used together.
+- **Pick a tool set.** `rdy mcp --tools <set>` and the config key `mcp.tools` pick the tools that a server lists:
+  - `full`, the default: every tool.
+  - `core`: the tools of `rdy:write`, `rdy:after-write`, `rdy:approvals` and `rdy:parallel`.
+  - `read`: the tools of `rdy:read`.
+  - 1 to 12 `rdy:` ruleset ids, separated by commas.
+
+  Every set also lists the tools of `rdy:bootstrap` and the tools that no ruleset owns. A tool outside the set is unlisted, not forbidden: a call to it runs as usual, and `rdy_schema {tool}` gives its parameters. When a ruleset that you load owns an unlisted tool, `rdy_instructions` says so. The set is fixed when the server starts. `--tools` wins over `mcp.tools`, and works only for a stdio server. For MCP over HTTP, set `mcp.tools` and start the server again. You set `mcp.tools` in `.rdy/local.yaml` or in your user config. A value that rdy cannot read gives `W_CONFIG_UNKNOWN`, "mcp.tools is invalid; using full". `rdy setup --mcp-tools <set>` writes the key to `.rdy/local.yaml` in a project, or to your user config outside a project.
+- **Kungfu values for each session.** rdy now makes a ruleset's kungfu value from your actor and run, the ruleset's text, and a private secret of the project in `.rdy/run/kungfu-secret`. So each agent session has its own values. The secret stays out of the store, dumps and clones. A server with no project uses a new random secret for each process.
+  - A stored ruleset, in the project or in your meta project, now ends with a value line too: "Kungfu: <value>. Pass this value when you load this ruleset again."
+  - When a value that you pass is not current, or is missing after an earlier load, the reply adds `W_KUNGFU`, with the fix "Read the ruleset below and keep its kungfu value."
+  - When rdy cannot read the secret, `rdy_instructions` refuses with `E_IO`, "cannot read the private kungfu secret", and the fix "repair .rdy/run/kungfu-secret, then load the ruleset again".
+- **A warning for a ruleset that you did not load.** A ruleset of the project or of your meta project covers an action when one of its `act:`, `type:` or `area:` selectors matches the action, a block that it addresses, or that block's area. When your session calls a tool for a covered action and has not loaded that ruleset, the reply adds `W_KUNGFU`, "A ruleset covers this action and has not been loaded.", with the fix `Call rdy_instructions {load: ["<ruleset>"]} and read it.` and the ruleset. You get it once for each ruleset in a session. A reply gives at most 8 such rows, then one row with the count of the others. Coverage warnings are advice only. They never block a call. Built-in rulesets cover no action, and sessions of a person get no coverage warning.
+- **Instruction coverage on approval cards.** A proposal's approve card has a new fact, "Instruction coverage", right after "Change plan". It says "All covering rulesets were held.", or it names each covering ruleset that the proposing session did not hold, with a coverage digest. rdy sets it at the proposal, and it is part of the card hash. `rdy_propose` and `rdy propose --json` give it as `instruction_coverage`, with `name` and `value`. `rdy_pending`, `rdy pending`, the local approval page and the approval form of `rdy_answer` show it on the card.
 
 ### Changes
 
-- **`E_UPGRADE_FAILED` names the failed check.** When the store check of an upgrade fails, the message of `E_UPGRADE_FAILED` now gives that check's own error after the failure's text, as `: <error>`, before `; backup: <name>`.
-- **Moving to 0.62.0.** You need no step of your own. Store format 19, dump format 4 and the store features stay as in rdy 0.61.0. rdy 0.62.0 opens a 0.61.0 store as it is, and loads every earlier dump. A hub store that failed its upgrade to `dedup_spans` upgrades cleanly with rdy 0.62.0.
+- **Kungfu values change at the upgrade.** A value is now bound to a session, so the values that an agent got from rdy 0.62.0 are not current in rdy 0.63.0. An agent must call `rdy_instructions` again to get its current values. Until it does, its calls run as usual and get `W_KUNGFU`.
+- **A card moves with a reversal or a removal.** An approve card is now also out of date, with `E_PROPOSAL_MOVED`, when a landing after its assessment adds, removes or changes a `supersedes`, `revokes` or `refines` link to a block in its reach. The same is true when a removal request matches content that the proposal holds. Show the corrected card, then answer again with its `card_hash`. A removal of an older version no longer moves a card whose current reach it does not touch.
+- **Approve cards get a new hash once.** The hash of an approve card now includes its stored assessment, so every approve card that rdy 0.62.0 showed has a new `card_hash` in rdy 0.63.0. An approval with the old hash is refused once with `E_PROPOSAL_MOVED`. Read the card again, show it, and send the same answer with the new `card_hash`.
+- **Site pages run no inline script.** Both content policies of the site now allow only rdy's fixed theme script, by its hash, in place of `'unsafe-inline'`.
+- **Moving to 0.63.0.** You need no step of your own. Store format 19, dump format 4 and the store features stay as in rdy 0.62.0. rdy 0.63.0 opens a 0.62.0 store as it is, and loads every earlier dump. After the upgrade, each agent calls `rdy_instructions` again for its new kungfu values.
 
 ### Fixes
 
-- **A hub store with plans out of order.** Before, a hub store whose batch held a plan before the plan that it follows failed `rdy fsck` with `plan <hash>: invalid chain`, and its upgrade to the store feature `dedup_spans` (rdy 0.60.0) failed with `E_UPGRADE_FAILED`. A hub move writes the files of a push in any order, so such a batch is valid. rdy now checks a hub store's plans against the whole batch, as the check at receive always did. Projects are unchanged and were never affected.
-- **A hub move checks before it writes.** A hub move now runs the same plan and answer checks as an upload, before it writes.
+- **A corrected card gets a new hash.** Before, after a refusal for a change of reach, the corrected card kept the old card hash. Now the hash of an approve card includes its stored assessment. So a corrected assessment gives a new `card_hash`, and rdy refuses the old one.
+- **Damaged store files at open.** When rdy opens a store with a damaged end, it now reads the stored kind of each frame, and checks the dedup map's end too. A failed append to the dedup map is cut back before rdy acknowledges the write. Before, some of these cases cut a batch that rdy had acknowledged. Damage before the batch of a committed take now gives the existing corruption refusal, and rdy cuts nothing.
+- **The daemon stays responsive.** A live site update to a connection that stops now ends within 30 seconds. A wait for the start lock no longer blocks a worker thread.
+- **MCP notifications and stop.** A stdio connection now queues at most 64 notifications, and a full queue closes the stream. A notification never waits for a client. `rdy mcp` stops without waiting for its standard input.
+- **The renderer.** Markup flags are put back after a failed render. The check of a drawn SVG also reads CSS escapes. An attribute name that is not ASCII no longer stops a render.
+- **A private landing-check folder.** In rdy-adapter, the landing check uses a new private temporary folder. When the folder is not private, the check refuses with `E_IO`, "the landing-check scratch directory is not private", and the fix "check the temporary directory permissions and try again".
+- **Secrets are erased.** rdy erases a hub secret from memory when it no longer uses it.
 
 ### Project and build
 
-- **Tests.** New tests run `rdy fsck` and the `dedup_spans` upgrade on a hub store whose batch holds a plan before the plan that it follows.
-- No new dependency.
+- **Release path.** A candidate that already passed its release gate is signed with no budget override.
+- **The 0.63.0 contract.** `crates/rdy-qa/fixtures/contracts/rdy-0630-v1.json` is the contract of this release. The 0.61.0 contract stays frozen. The tests pin the 28 changes from it.
+- **Dependencies.** New: `zeroize` 1.9.1. rdy-adapter now uses `tempfile` at run time.
 
 ## Feedback
 
@@ -302,7 +329,14 @@ This is early. Tell us what worked and what did not: https://github.com/adrenick
   - If you change the arguments of rdy's entry in `.claude/settings.local.json` and install the edit hook again, the file gets a second `PostToolUse` entry.
   - When the `commit-msg` launcher has lost its executable bit, installing the code hook again keeps it with no warning, and Git ignores it.
   - With `rdy mcp --no-daemon`, `rdy_hook` cannot install or remove a hook. Start `rdy mcp` without `--no-daemon`.
-- After a refusal for a change of reach, the corrected card keeps the old card hash.
+- Instruction coverage and session values:
+  - A reply near its byte limit of 16,777,216 bytes can pass it when rdy adds reload warnings.
+  - The menu's size of a stored ruleset leaves out its kungfu value line, so the menu shows fewer tokens than rdy delivers.
+  - The CLI checks coverage only for edits and `rdy propose`. Other commands, such as `rdy show` and `rdy review`, give no coverage warning.
+  - A relayed review request does not count as a relay, so a ruleset with an `act:relay` selector gives no warning for it.
+  - When more than 1,024 of a person's rulesets cover one call, rdy counts only the first 1,024.
+  - Coverage reads the rulesets as they are after the action, not when the call starts. A write that adds the first rule of a ruleset warns about that ruleset. A write that removes its last rule gives no warning.
+  - A daemon connection that does not give `--tools` reads `mcp.tools` again when it connects. So a change of `mcp.tools` reaches new connections before the daemon starts again.
 - When a later change in the same view edits the target of a claim, the claim's pin can stay on the earlier content. The pin refresh covers only the pins of decisions.
 - The corrected card in an `E_PROPOSAL_MOVED` refusal has no `base_status`. Read `rdy_pending` for it.
 - A print through a profile of your session's own view that is not recorded yet is refused as "no view". A recorded view works.
@@ -312,8 +346,8 @@ This is early. Tell us what worked and what did not: https://github.com/adrenick
 
 rdy is licensed MIT OR Apache-2.0. The binaries also contain two libraries under the [Mozilla Public License 2.0](https://www.mozilla.org/MPL/2.0/): `imbl` 7.0.2 and `imbl-sized-chunks` 0.2.0. This release attaches the exact source code of each, as its crates.io crate file. Each SHA-256 matches rdy's `Cargo.lock` at this release:
 
-- [imbl-7.0.2.crate](https://github.com/adrenickchrome/rdy-core/releases/download/v0.62.0/imbl-7.0.2.crate) — SHA-256: `46bad832b9b463ed9398b8506488cc2e3b897a9d44f13af115f382aac71f4fec`
-- [imbl-sized-chunks-0.2.0.crate](https://github.com/adrenickchrome/rdy-core/releases/download/v0.62.0/imbl-sized-chunks-0.2.0.crate) — SHA-256: `2a0813be332553f857953298749fa19549e8b61b80589757c29b4e2a804fa9c6`
+- [imbl-7.0.2.crate](https://github.com/adrenickchrome/rdy-core/releases/download/v0.63.0/imbl-7.0.2.crate) — SHA-256: `46bad832b9b463ed9398b8506488cc2e3b897a9d44f13af115f382aac71f4fec`
+- [imbl-sized-chunks-0.2.0.crate](https://github.com/adrenickchrome/rdy-core/releases/download/v0.63.0/imbl-sized-chunks-0.2.0.crate) — SHA-256: `2a0813be332553f857953298749fa19549e8b61b80589757c29b4e2a804fa9c6`
 
 Each archive's `THIRD-PARTY-NOTICES.txt` gives the license of every library in the binary.
 
@@ -372,11 +406,11 @@ cd '/path/to/download' &&
 'printf' '%s\n' 'rdy-release namespaces="rdy-release-v1" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIUyk+U70yjuD/Ixg86ti9BBo0Kc/NL0ps3KAOAIVC/8' > '/path/to/download/release-allowed-signers' &&
 'ssh-keygen' '-Y' 'verify' '-f' 'release-allowed-signers' '-I' 'rdy-release' '-n' 'rdy-release-v1' '-s' 'SHA256SUMS.sig' < '/path/to/download/SHA256SUMS' &&
 'shasum' '-a' '256' '-c' '--ignore-missing' 'SHA256SUMS' &&
-'mkdir' '/path/to/unpack' '/path/to/rdy-0.62.0' &&
-'tar' '-xzf' '/path/to/download/rdy-0.62.0-aarch64-apple-darwin.tar.gz' '-C' '/path/to/unpack' &&
-'mkdir' '-p' '/path/to/rdy-0.62.0/bin' &&
-'install' '-m' '755' '/path/to/unpack/rdy-0.62.0-aarch64-apple-darwin/rdy' '/path/to/rdy-0.62.0/bin/rdy' &&
-'/path/to/rdy-0.62.0/bin/rdy' '--version'
+'mkdir' '/path/to/unpack' '/path/to/rdy-0.63.0' &&
+'tar' '-xzf' '/path/to/download/rdy-0.63.0-aarch64-apple-darwin.tar.gz' '-C' '/path/to/unpack' &&
+'mkdir' '-p' '/path/to/rdy-0.63.0/bin' &&
+'install' '-m' '755' '/path/to/unpack/rdy-0.63.0-aarch64-apple-darwin/rdy' '/path/to/rdy-0.63.0/bin/rdy' &&
+'/path/to/rdy-0.63.0/bin/rdy' '--version'
 ```
 
 On Linux amd64:
@@ -386,11 +420,11 @@ cd '/path/to/download' &&
 'printf' '%s\n' 'rdy-release namespaces="rdy-release-v1" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIUyk+U70yjuD/Ixg86ti9BBo0Kc/NL0ps3KAOAIVC/8' > '/path/to/download/release-allowed-signers' &&
 'ssh-keygen' '-Y' 'verify' '-f' 'release-allowed-signers' '-I' 'rdy-release' '-n' 'rdy-release-v1' '-s' 'SHA256SUMS.sig' < '/path/to/download/SHA256SUMS' &&
 'sha256sum' '-c' '--ignore-missing' 'SHA256SUMS' &&
-'mkdir' '/path/to/unpack' '/path/to/rdy-0.62.0' &&
-'tar' '-xzf' '/path/to/download/rdy-0.62.0-x86_64-unknown-linux-gnu.tar.gz' '-C' '/path/to/unpack' &&
-'mkdir' '-p' '/path/to/rdy-0.62.0/bin' &&
-'install' '-m' '755' '/path/to/unpack/rdy-0.62.0-x86_64-unknown-linux-gnu/rdy' '/path/to/rdy-0.62.0/bin/rdy' &&
-'/path/to/rdy-0.62.0/bin/rdy' '--version'
+'mkdir' '/path/to/unpack' '/path/to/rdy-0.63.0' &&
+'tar' '-xzf' '/path/to/download/rdy-0.63.0-x86_64-unknown-linux-gnu.tar.gz' '-C' '/path/to/unpack' &&
+'mkdir' '-p' '/path/to/rdy-0.63.0/bin' &&
+'install' '-m' '755' '/path/to/unpack/rdy-0.63.0-x86_64-unknown-linux-gnu/rdy' '/path/to/rdy-0.63.0/bin/rdy' &&
+'/path/to/rdy-0.63.0/bin/rdy' '--version'
 ```
 
 On Windows amd64, in PowerShell:
@@ -403,16 +437,16 @@ $s = [IO.File]::Open('C:\path\to\download\release-allowed-signers', [IO.FileMode
 & 'cmd.exe' '/d' '/c' 'ssh-keygen.exe -Y verify -f release-allowed-signers -I rdy-release -n rdy-release-v1 -s SHA256SUMS.sig < SHA256SUMS'
 if ($LASTEXITCODE -ne 0) { throw 'a step failed' }
 $n = 0; foreach ($line in [IO.File]::ReadAllLines('C:\path\to\download\SHA256SUMS')) { $want = $line.Substring(0, 64); $name = $line.Substring(66); $file = [IO.Path]::Combine('C:\path\to\download', $name); if (Test-Path -LiteralPath $file) { $got = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLower(); if ($got -cne $want) { throw ($name + ': FAILED') }; [Console]::Out.Write($name + ': OK' + [char]10); $n++ } }; if ($n -eq 0) { throw 'no archive was checked' }
-foreach ($dir in @('C:\path\to\unpack', 'C:\path\to\rdy-0.62.0')) { if (Test-Path -LiteralPath $dir) { throw ($dir + ' exists') }; [void][IO.Directory]::CreateDirectory($dir) }
-& (Join-Path $env:SystemRoot 'System32\tar.exe') '-xzf' 'C:\path\to\download\rdy-0.62.0-x86_64-pc-windows-msvc.tar.gz' '-C' 'C:\path\to\unpack'
+foreach ($dir in @('C:\path\to\unpack', 'C:\path\to\rdy-0.63.0')) { if (Test-Path -LiteralPath $dir) { throw ($dir + ' exists') }; [void][IO.Directory]::CreateDirectory($dir) }
+& (Join-Path $env:SystemRoot 'System32\tar.exe') '-xzf' 'C:\path\to\download\rdy-0.63.0-x86_64-pc-windows-msvc.tar.gz' '-C' 'C:\path\to\unpack'
 if ($LASTEXITCODE -ne 0) { throw 'a step failed' }
-[void][IO.Directory]::CreateDirectory('C:\path\to\rdy-0.62.0\bin')
-[IO.File]::Copy('C:\path\to\unpack\rdy-0.62.0-x86_64-pc-windows-msvc\rdy.exe', 'C:\path\to\rdy-0.62.0\bin\rdy.exe')
-& 'C:\path\to\rdy-0.62.0\bin\rdy.exe' '--version'
+[void][IO.Directory]::CreateDirectory('C:\path\to\rdy-0.63.0\bin')
+[IO.File]::Copy('C:\path\to\unpack\rdy-0.63.0-x86_64-pc-windows-msvc\rdy.exe', 'C:\path\to\rdy-0.63.0\bin\rdy.exe')
+& 'C:\path\to\rdy-0.63.0\bin\rdy.exe' '--version'
 if ($LASTEXITCODE -ne 0) { throw 'a step failed' }
 }
 # Add the version's bin directory to PATH in this session:
-# $env:Path = 'C:\path\to\rdy-0.62.0\bin;' + $env:Path
+# $env:Path = 'C:\path\to\rdy-0.63.0\bin;' + $env:Path
 # rdy needs SSH_AUTH_SOCK, even when ssh works without it. Set it to the agent pipe:
 # $env:SSH_AUTH_SOCK = '\\.\pipe\openssh-ssh-agent'
 ```
@@ -426,16 +460,16 @@ cd '/path/to/download' &&
 'printf' '%s\n' 'rdy-release namespaces="rdy-release-v1" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIUyk+U70yjuD/Ixg86ti9BBo0Kc/NL0ps3KAOAIVC/8' > '/path/to/download/release-allowed-signers' &&
 'ssh-keygen' '-Y' 'verify' '-f' 'release-allowed-signers' '-I' 'rdy-release' '-n' 'rdy-release-v1' '-s' 'SHA256SUMS.sig' < '/path/to/download/SHA256SUMS' &&
 'shasum' '-a' '256' '-c' '--ignore-missing' 'SHA256SUMS' &&
-'xattr' '-d' 'com.apple.quarantine' '/path/to/download/rdy-0.62.0-aarch64-apple-darwin.tar.gz' &&
-'mkdir' '/path/to/unpack' '/path/to/rdy-0.62.0' &&
-'tar' '-xzf' '/path/to/download/rdy-0.62.0-aarch64-apple-darwin.tar.gz' '-C' '/path/to/unpack' &&
-'mkdir' '-p' '/path/to/rdy-0.62.0/bin' &&
-'install' '-m' '755' '/path/to/unpack/rdy-0.62.0-aarch64-apple-darwin/rdy' '/path/to/rdy-0.62.0/bin/rdy' &&
-'/path/to/rdy-0.62.0/bin/rdy' '--version'
+'xattr' '-d' 'com.apple.quarantine' '/path/to/download/rdy-0.63.0-aarch64-apple-darwin.tar.gz' &&
+'mkdir' '/path/to/unpack' '/path/to/rdy-0.63.0' &&
+'tar' '-xzf' '/path/to/download/rdy-0.63.0-aarch64-apple-darwin.tar.gz' '-C' '/path/to/unpack' &&
+'mkdir' '-p' '/path/to/rdy-0.63.0/bin' &&
+'install' '-m' '755' '/path/to/unpack/rdy-0.63.0-aarch64-apple-darwin/rdy' '/path/to/rdy-0.63.0/bin/rdy' &&
+'/path/to/rdy-0.63.0/bin/rdy' '--version'
 ```
 
 Add the version's bin directory to PATH in this shell.
-Replace `<version-prefix>` with the version prefix, such as `/path/to/rdy-0.62.0`:
+Replace `<version-prefix>` with the version prefix, such as `/path/to/rdy-0.63.0`:
 
 ```sh
 export PATH="<version-prefix>/bin:$PATH"
