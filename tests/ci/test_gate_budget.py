@@ -248,7 +248,7 @@ JOB_LINES = {
     ('release-candidate.yml', 'install-linux'): 'install_check',
     ('release-candidate.yml', 'install-windows'): 'install_check',
 }
-HANG_GUARD_MINUTES = {'gate': 45, 'candidate_build': 30, 'candidate_check': 1, 'manifest': 1, 'budget': 1, 'sign': 1,
+HANG_GUARD_MINUTES = {'gate': 45, 'candidate_build': 50, 'candidate_check': 1, 'manifest': 1, 'budget': 1, 'sign': 1,
                       'install_check': 30}
 
 
@@ -344,7 +344,7 @@ class HardStops(unittest.TestCase):
         path = longest_path(workflow('gate.yml')) + longest_path(workflow('release-candidate.yml'))
         self.assertGreater(path, RELEASE_GATE_CEILING_SECONDS)
         # check, the slowest build, assemble, budget, sign, the slowest install: the candidate's longest path
-        self.assertEqual(longest_path(workflow('release-candidate.yml')), 60 + 1800 + 60 + 60 + 60 + 1800)
+        self.assertEqual(longest_path(workflow('release-candidate.yml')), 60 + 3000 + 60 + 60 + 60 + 1800)
 
     def test_every_gate_run_has_the_release_tier_and_a_clock_inside_its_hang_guard(self):
         gate_line = budget_file()['lines']['gate']

@@ -443,12 +443,12 @@ class rsig4_Candidate(Fixture):
             if line.strip().startswith('- uses:') or line.strip().startswith('uses:'):
                 self.assertRegex(line, r'uses: [\w./-]+@[0-9a-f]{40} # v')
         # The build jobs run no test (plan Task 1): each reads its target's counts from the gate.yml run that
-        # the check job found at S, and builds from git archive within its 12-minute line; 30 minutes is its
+        # the check job found at S, and builds from git archive within its 12-minute line; 50 minutes is its
         # hang guard, not a budget verdict.
         for name, runner in (('build-mac', 'macos-26'), ('build-linux', 'ubuntu-26.04')):
             job = jobs[name]
             self.assertIn('    runs-on: ' + runner + '\n', job)
-            self.assertIn('    timeout-minutes: 30\n', job)
+            self.assertIn('    timeout-minutes: 50\n', job)
             self.assertIn('    needs: check\n', job)
             self.assertIn('    permissions:\n      actions: read\n      contents: read\n    outputs:', job)
             self.assertIn('candidate.py check-ref', job)
@@ -465,7 +465,7 @@ class rsig4_Candidate(Fixture):
             self.assertIn('artifact_digest: ${{ steps.upload.outputs.artifact-digest }}', job)
         windows = jobs['build-windows']
         self.assertIn('    runs-on: windows-2025\n', windows)
-        self.assertIn('    timeout-minutes: 30\n', windows)
+        self.assertIn('    timeout-minutes: 50\n', windows)
         self.assertIn('    needs: check\n', windows)
         self.assertIn('    permissions:\n      actions: read\n      contents: read\n    outputs:', windows)
         self.assertIn('actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0', windows)
@@ -589,7 +589,7 @@ class rsig4_Candidate(Fixture):
                 job = jobs[name]
                 self.assertIn('    name: Native candidate (' + target + ')\n', job)
                 self.assertIn('    runs-on: ' + runner + '\n', job)
-                self.assertIn('    timeout-minutes: 30\n', job)
+                self.assertIn('    timeout-minutes: 50\n', job)
                 # the existing required status and fast-gate checks stay
                 self.assertIn('    needs: check\n', job)
                 self.assertIn('candidate.py check-ref', job)

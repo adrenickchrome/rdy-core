@@ -61,7 +61,7 @@ jobs:
     needs: check
     runs-on: macos-26
     # a hang guard, not a budget verdict: the budget job measures the time
-    timeout-minutes: 30
+    timeout-minutes: 50
     permissions:
       actions: read
       contents: read
@@ -132,7 +132,7 @@ jobs:
     needs: check
     runs-on: ubuntu-26.04
     # a hang guard, not a budget verdict: the budget job measures the time
-    timeout-minutes: 30
+    timeout-minutes: 50
     permissions:
       actions: read
       contents: read
@@ -230,7 +230,7 @@ jobs:
     needs: check
     runs-on: windows-2025
     # a hang guard, not a budget verdict: the budget job measures the time
-    timeout-minutes: 30
+    timeout-minutes: 50
     permissions:
       actions: read
       contents: read
