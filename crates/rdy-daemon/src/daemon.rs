@@ -2333,8 +2333,12 @@ mod tests {
             None,
             "the record went before the reply"
         );
+        #[cfg(unix)]
         assert_eq!(sys::endpoint_liveness(&socket).await, sys::Liveness::Gone);
         assert_eq!(serving.await.unwrap().unwrap(), ExitReason::ProjectGone);
+        // A Windows pipe name lives while any server instance is open; the instances close as serving ends.
+        #[cfg(windows)]
+        assert_eq!(sys::endpoint_liveness(&socket).await, sys::Liveness::Gone);
         handle.drained();
     }
 
