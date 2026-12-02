@@ -133,7 +133,7 @@ fn kfu5_errors_reference_names_code_without_parameter() {
         *row,
         (
             "W_KUNGFU",
-            "A call lacks the current value from its tool's ruleset. The call still runs. The warning asks the agent to reload its instructions.",
+            "A call or an instructions reply has a kungfu value that is missing or not current, or a ruleset that covers the call is not loaded. The call still runs. The warning names the ruleset to load again.",
             "Call rdy_instructions and load the ruleset named by the warning."
         )
     );

@@ -13,8 +13,7 @@ use serde_json::{Value, json};
 pub struct SchemaParams {
     /// Describe one block type; omit to list all types.
     pub block_type: Option<String>,
-    /// One tool's full help: its whole description and input schema, as `rdy mcp --describe`
-    /// prints them. Not with block_type.
+    /// One tool's full help: its whole description and input schema, as `rdy mcp --describe` prints them. Not with block_type.
     pub tool: Option<String>,
 }
 

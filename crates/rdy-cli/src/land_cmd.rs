@@ -203,6 +203,9 @@ fn propose_text(v: &Value) -> String {
         }
     }
     t.push_str(&brief_text::consequences_text(v));
+    if let Some(value) = v["instruction_coverage"]["value"].as_str() {
+        t.push_str(&format!("\nInstruction coverage: {value}"));
+    }
     t.push_str(&plan_text(v));
     t.push_str(&new_keys_text(v));
     // D-2YCVK: the propose report warns (W_UNAPPLIED_DECISION), as approve prints its warnings
@@ -1212,6 +1215,22 @@ pi-00000000000000bb confirm c-CCCCC: open (c-AAAAA)"
             assert_eq!(sent["proposal"], sent_as.as_str(), "{named}");
         }
         local.close().unwrap();
+    }
+
+    /// r64010: the propose text prints the `Instruction coverage` fact after the consequences
+    /// and before the readiness lines, and prints nothing for it when the reply holds none.
+    #[test]
+    fn r64010_propose_text_prints_instruction_coverage() {
+        let mut v = json!({
+            "ref": "P-1@1", "changes": 1, "tensions": [], "ready": true, "issues": [],
+            "policy": {"block": null, "version": null, "verdict": "needs_person", "rule": null, "role": null, "reasons": ["no authority policy is set"]}
+        });
+        assert!(!propose_text(&v).contains("Instruction coverage"));
+        v["instruction_coverage"] = json!({"value": "2 of 3 selectors covered"});
+        assert_eq!(
+            propose_text(&v),
+            "proposal P-1@1 (1 changes)\nInstruction coverage: 2 of 3 selectors covered\nready\npolicy: needs a person: no authority policy is set\napprove with: rdy approve P-1@1"
+        );
     }
 
     /// A propose reply that could not read its tensions or its coverage says so, as a write

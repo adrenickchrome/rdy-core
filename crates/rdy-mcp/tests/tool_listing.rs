@@ -377,3 +377,38 @@ async fn r6202_in_process_listing_fits_and_repeats() {
         "the listing is {bytes} bytes, over {LISTING_BUDGET}"
     );
 }
+
+/// r64010: the `tool` parameter of rdy_schema is described on one line, with no line break.
+#[test]
+fn r64010_schema_tool_description_has_no_line_break() {
+    let t = full_tools()
+        .iter()
+        .find(|t| t.name.as_ref() == "rdy_schema")
+        .expect("rdy_schema is registered");
+    let schema = Value::Object((*t.input_schema).clone());
+    let d = schema["properties"]["tool"]["description"]
+        .as_str()
+        .expect("the tool parameter has a description");
+    assert!(!d.contains('\n'), "no line break: {d:?}");
+    assert_eq!(
+        d,
+        "One tool's full help: its whole description and input schema, as `rdy mcp --describe` prints them. Not with block_type."
+    );
+}
+
+/// r64010: the W_KUNGFU row names every case the warning covers.
+#[test]
+fn r64010_kungfu_row_names_every_case() {
+    let row = rdy_mcp::tools::ERROR_ROWS
+        .iter()
+        .find(|(c, _, _)| *c == "W_KUNGFU")
+        .expect("a W_KUNGFU row");
+    assert_eq!(
+        row.1,
+        "A call or an instructions reply has a kungfu value that is missing or not current, or a ruleset that covers the call is not loaded. The call still runs. The warning names the ruleset to load again."
+    );
+    assert_eq!(
+        row.2,
+        "Call rdy_instructions and load the ruleset named by the warning."
+    );
+}
