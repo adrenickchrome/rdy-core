@@ -8974,7 +8974,7 @@ fn kfu6_release_surface_keeps_argument_undisclosed() {
         row,
         &json!([
             "W_KUNGFU",
-            "A call or an instructions reply has a kungfu value that is missing or not current, or a ruleset that covers the call is not loaded. The call still runs. The warning names the ruleset to load again.",
+            "A call or an instructions reply lacks the current value of a ruleset, or a ruleset that covers the call is not loaded. The call still runs. The warning names the ruleset to load again.",
             "Call rdy_instructions and load the ruleset named by the warning."
         ])
     );
@@ -9003,9 +9003,9 @@ fn kfu6_release_surface_keeps_argument_undisclosed() {
     }
     let errors = surface.to_string();
     assert_eq!(
-        errors.matches("W_KUNGFU").count() + 1,
+        errors.matches("W_KUNGFU").count(),
         errors.to_lowercase().matches("kungfu").count(),
-        "the code name and the one `kungfu value` of the W_KUNGFU row's message (pinned above) are the only mentions of the word in the errors surface"
+        "the code name is the only mention of the word in the errors surface"
     );
     let all = fixture["errors_warnings"].to_string();
     assert!(!all.contains("kf-"), "no value in the errors surface");

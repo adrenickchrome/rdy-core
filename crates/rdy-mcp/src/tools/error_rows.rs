@@ -548,7 +548,7 @@ pub const ERROR_ROWS: &[(&str, &str, &str)] = &[
     ),
     (
         W_KUNGFU,
-        "A call or an instructions reply has a kungfu value that is missing or not current, or a ruleset that covers the call is not loaded. The call still runs. The warning names the ruleset to load again.",
+        "A call or an instructions reply lacks the current value of a ruleset, or a ruleset that covers the call is not loaded. The call still runs. The warning names the ruleset to load again.",
         "Call rdy_instructions and load the ruleset named by the warning.",
     ),
     (
