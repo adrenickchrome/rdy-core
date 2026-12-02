@@ -896,9 +896,12 @@ pub fn list_guarded(
     (guarded, problems)
 }
 
+/// What [`list_guarded`] gives: the guarded ids of each binary, and the problem lines.
+pub type GuardedIds = (BTreeMap<String, BTreeSet<String>>, Vec<String>);
+
 /// A [`list_guarded`] run on its own thread, started by [`start_guarded_listing`].
 pub struct GuardedListing {
-    thread: std::thread::JoinHandle<(BTreeMap<String, BTreeSet<String>>, Vec<String>)>,
+    thread: std::thread::JoinHandle<GuardedIds>,
     /// The text of the first listing child that panicked. The pool's own panic says only that a
     /// worker panicked.
     first_panic: std::sync::Arc<std::sync::Mutex<Option<String>>>,
@@ -930,7 +933,7 @@ pub fn start_guarded_listing(
 impl GuardedListing {
     /// Waits for the listing. A listing that panicked gives no ids and one problem line,
     /// `guarded-id listing stopped: <panic text>`.
-    pub fn finish(self) -> (BTreeMap<String, BTreeSet<String>>, Vec<String>) {
+    pub fn finish(self) -> GuardedIds {
         self.thread.join().unwrap_or_else(|p| {
             let text = self
                 .first_panic
