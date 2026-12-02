@@ -194,6 +194,16 @@ fn run_op(
     send(args)
 }
 
+/// Whether a push or restore reply has a refused end: canon, or any view. A reply that holds
+/// a card (`confirmation_required`) or was `cancelled` has no ends, so it is not refused.
+pub(crate) fn push_refused(v: &Value) -> bool {
+    let refused = |end: &Value| end["status"] == "refused";
+    refused(&v["canon"])
+        || v["views"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|row| refused(&row["end"])))
+}
+
 /// `rdy push`: the `push` op's reply and its text.
 pub(crate) fn push(env: &Env, a: PushArgs, as_json: bool) -> Result<(Value, String), ErrorReply> {
     let v = run_op(
@@ -667,5 +677,33 @@ mod tests {
         ] {
             assert!(t.contains(line), "{t}");
         }
+    }
+}
+
+#[cfg(test)]
+mod push_exit_tests {
+    use super::push_refused;
+    use serde_json::json;
+
+    /// r6409: only a refused end makes a push refused.
+    #[test]
+    fn r6409_push_refused_reads_only_refused_ends() {
+        let r = json!({"status": "refused"});
+        for end in ["taken", "up_to_date", "held", "held_open"] {
+            let v = json!({"canon": {"status": end},
+                "views": [{"view": "a", "end": {"status": end}}]});
+            assert!(!push_refused(&v), "{end}");
+        }
+        for status in ["confirmation_required", "cancelled"] {
+            assert!(!push_refused(&json!({"status": status})), "{status}");
+        }
+        assert!(push_refused(&json!({"canon": r, "views": []})));
+        assert!(push_refused(&json!({"canon": {"status": "taken"},
+            "views": [{"view": "a", "end": {"status": "taken"}},
+                      {"view": "b", "end": r}]})));
+        // a restore reply has the same ends
+        assert!(push_refused(
+            &json!({"holder": false, "canon": r, "views": []})
+        ));
     }
 }

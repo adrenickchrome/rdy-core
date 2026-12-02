@@ -561,6 +561,8 @@ fn main() -> ExitCode {
         } => !as_json,
         _ => false,
     };
+    // `rdy push` exits non-zero when the hub refused canon or a view; what it prints is the same
+    let is_push = matches!(cli.cmd, Cmd::Push(_));
     match run(cli, &env, projectless) {
         Ok((v, text)) => {
             if !own_warnings {
@@ -574,7 +576,11 @@ fn main() -> ExitCode {
             } else if !text.is_empty() {
                 println!("{text}");
             }
-            ExitCode::SUCCESS
+            if is_push && sync_cmd::push_refused(&v) {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            }
         }
         Err(e) => {
             print_error(&e, as_json);
