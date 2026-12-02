@@ -325,6 +325,17 @@ impl Machine {
         v
     }
 
+    /// A push whose hub refused an end: it exits non-zero and prints the same reply on stdout.
+    fn cli_refused(&self, args: &[&str]) -> Value {
+        let mut all = vec!["--project", self.path().to_str().unwrap(), "--json"];
+        all.extend_from_slice(args);
+        let o = self.command(self.path(), &all).output().expect("run rdy");
+        assert!(!o.status.success(), "{} rdy {args:?} exited 0", self.name);
+        let text = String::from_utf8_lossy(&o.stdout).into_owned();
+        assert_no_token(&text);
+        serde_json::from_str(text.trim()).unwrap_or_else(|e| panic!("{e}: {text}"))
+    }
+
     fn cli_err(&self, args: &[&str]) -> Value {
         let (ok, v) = self.cli(args);
         assert!(!ok, "{} rdy {args:?} succeeded: {v}", self.name);
@@ -1222,9 +1233,10 @@ fn scc10_restore_and_tag_collision_are_atomic() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     // B is a copy: it holds the remote and the base
     let b = copy_of("b", &a, &hub1);
-    // a refused restore moves nothing (a hub code in no table is core's own text), and a retry takes
+    // a refused restore exits non-zero and moves nothing (a hub code in no table is core's own
+    // text), and a retry takes
     hub1.script(&[Verdict::Refuse(422, "E_HUB_REFUSED".into())]);
-    let v = a.cli_ok(&["push", "--restore", "p.rdydump"]);
+    let v = a.cli_refused(&["push", "--restore", "p.rdydump"]);
     assert_eq!(v["canon"]["status"], "refused", "{v}");
     assert_eq!(v["canon"]["error"]["code"], "E_UPSTREAM_REFUSED", "{v}");
     assert_eq!(
