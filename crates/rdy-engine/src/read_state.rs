@@ -860,6 +860,109 @@ impl ReadState {
         &self.reader
     }
 
+    /// The state that `reader` holds, read as a full publish reads a state (D-ZNZZK "The
+    /// reads"): its log end, canon, views, tags, coordination, plan, foreign and review heads,
+    /// read from `reader`, with new caches and no cell built. The pack, the project directory
+    /// and the gate settings are this state's. It is never published. With a reader under a
+    /// move overlay ([`StoreReader::with_overlay`]) it is the state the holder will publish once
+    /// the move is applied, and nothing is written.
+    pub fn over(&self, reader: StoreReader) -> Result<ReadState, RdyError> {
+        if let Some(e) = &self.error {
+            return Err(e.clone());
+        }
+        let seq = reader.indexed_upto()?;
+        let features = reader.store_features()?;
+        let canon_head = reader.canon_head()?;
+        let coord_heads = Arc::new(CoordHeads::read(
+            &reader,
+            &CoordHeads::default(),
+            reader.intent_heads()?.into_iter().collect(),
+            reader.alt_heads()?.into_iter().collect(),
+        )?);
+        let foreign = Arc::new(if features.has(rdy_store::format::FEATURE_FOREIGN_COPY) {
+            crate::foreign::ForeignState::read(&reader, seq, None)?
+        } else {
+            crate::foreign::ForeignState::empty(seq)
+        });
+        let plan_heads = crate::plan::api::plan_heads_in(&reader)?;
+        let semantic = Arc::new(SemanticState::read(&reader)?);
+        let dismissals = Arc::new(reader.dismissals()?.into_iter().collect());
+        // only the pairs whose latest review dismisses
+        let mut mention_dismissals = imbl::OrdMap::new();
+        for (block, entity, review) in reader.mention_reviews()? {
+            if reader.review(&review)?.verdict == rdy_model::Verdict::Dismiss {
+                mention_dismissals.insert((block, entity), review);
+            }
+        }
+        let mut views = imbl::HashMap::new();
+        for (name, _) in reader.refs_with_prefix("view/")? {
+            let name = name.strip_prefix("view/").unwrap_or(&name).to_string();
+            let Some(head) = reader.view_head(&name)? else {
+                continue;
+            };
+            let included = reader.included_at(&name, &head)?;
+            let entry = Entry::new(Some(name.clone()), head.base, Some(head), included);
+            views.insert(name, Arc::new(entry));
+        }
+        // the version tags, in version order (as a full publish reads them)
+        let mut tags: Vec<(semver::Version, Tag)> = reader
+            .refs_with_prefix("tag/")?
+            .into_iter()
+            .filter_map(|(_, value)| {
+                let bytes = <[u8; 32]>::try_from(value.as_slice()).ok()?;
+                let t = reader.read_tag(&Hash(bytes)).ok()?;
+                crate::version::parse_version(&t.name).ok().map(|v| (v, t))
+            })
+            .collect();
+        tags.sort_by(|a, b| a.0.cmp_precedence(&b.0));
+        let caches = crate::handle::EpochCaches::new();
+        Ok(ReadState {
+            seq,
+            check_records: features.has(rdy_store::format::FEATURE_CHECK_REQUEST),
+            canon_head,
+            canon: Arc::new(Entry::new(None, canon_head, None, Arc::new(vec![]))),
+            views,
+            tags: Arc::new(tags),
+            pack: Arc::clone(&self.pack),
+            areas: Arc::clone(&self.areas),
+            rules: self.rules.clone(),
+            root: Arc::clone(&self.root),
+            reads_files: self.reads_files,
+            explicit_base: self.explicit_base,
+            name: Arc::clone(&self.name),
+            description: self.description.clone(),
+            require_up_to_date: self.require_up_to_date,
+            idle_days: self.idle_days,
+            coverage_target: self.coverage_target,
+            coverage_gate: self.coverage_gate,
+            propose_cadence: self.propose_cadence,
+            propose_changes: self.propose_changes,
+            decisions_home: self.decisions_home.clone(),
+            site_base_path: self.site_base_path.clone(),
+            history: Arc::new(crate::partial_history::HistoryCell::capture(&reader)),
+            reader,
+            as_of: caches.as_of,
+            vpos: caches.vpos,
+            proposal_touched: caches.proposal_touched,
+            canon_step_cache: caches.canon_step_cache,
+            inflight_cell: Arc::default(),
+            coord_heads,
+            foreign,
+            plan_heads,
+            retirement_origins: Arc::default(),
+            coord: OnceLock::new(),
+            tensions: Arc::default(),
+            dismissals,
+            mention_dismissals: Arc::new(mention_dismissals),
+            semantic,
+            lease_ttl_ms: self.lease_ttl_ms,
+            coverage_memo: Default::default(),
+            memo: Default::default(),
+            detectors: self.detectors,
+            error: None,
+        })
+    }
+
     /// The views with a `view/` ref, sorted.
     ///
     /// On a state that holds an error (every content read returns it) this answers from the

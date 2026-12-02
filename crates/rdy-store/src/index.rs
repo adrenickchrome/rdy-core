@@ -12,9 +12,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 mod stage;
+mod view;
 
 pub use stage::IndexDelta;
 use stage::{Def, TableRows, TableSource, Tbl, text_key};
+pub(crate) use view::IndexOverlay;
+use view::{IndexView, ReadTables, ViewTable};
 
 /// hash -> the location of the first frame written with that hash, of whatever kind (untyped reads).
 const OBJECTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("objects");
@@ -407,7 +410,18 @@ pub struct ActiveObject {
     pub residue: Option<Hash>,
 }
 
+/// The index of a store: its database, and the overlay of a prepared move that every query of
+/// this handle reads under, if any ([`Index::with_overlay`]). A handle with an overlay shares
+/// the database of the handle it was made from and writes nothing.
 pub struct Index {
+    core: Arc<IndexCore>,
+    /// The move overlay every query reads under ([`IndexOverlay`]); none for a store's own
+    /// index and every plain reader's.
+    overlay: Option<Arc<IndexOverlay>>,
+}
+
+/// The index's database and the state every handle of it shares.
+struct IndexCore {
     db: Database,
     /// Whether the active redaction mask may hold a row: false only while it is empty, so the
     /// reads of a store with no applied redaction never open its tables.
@@ -590,10 +604,10 @@ pub struct IndexDump {
 }
 
 fn dump_table(
-    r: &redb::ReadTransaction,
+    r: &impl ReadTables,
     def: TableDefinition<&'static [u8], &'static [u8]>,
 ) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, StoreError> {
-    let t = r.open_table(def).map_err(db)?;
+    let t = r.table(def).map_err(db)?;
     let mut out = BTreeMap::new();
     for item in t.iter().map_err(db)? {
         let (k, v) = item.map_err(db)?;
@@ -621,7 +635,7 @@ fn name_prefix(name: &str) -> Vec<u8> {
 
 /// The hashes keyed under `name` in a name-then-hash table, in ascending hash order.
 fn hashes_under(
-    t: &redb::ReadOnlyTable<&'static [u8], &'static [u8]>,
+    t: &ViewTable<&'static [u8], &'static [u8]>,
     name: &str,
     what: &str,
 ) -> Result<Vec<Hash>, StoreError> {
@@ -1923,10 +1937,13 @@ impl Index {
             t.first().map_err(db)?.is_some()
         };
         Ok(Index {
-            db: database,
-            redacted: AtomicBool::new(redacted),
-            reads: AtomicU64::new(0),
-            eraser: Eraser::default(),
+            core: Arc::new(IndexCore {
+                db: database,
+                redacted: AtomicBool::new(redacted),
+                reads: AtomicU64::new(0),
+                eraser: Eraser::default(),
+            }),
+            overlay: None,
         })
     }
 
@@ -1947,7 +1964,7 @@ impl Index {
     /// makes every earlier non-durable commit durable. It always writes, so redb never skips it
     /// as an empty commit.
     pub fn checkpoint(&self) -> Result<(), StoreError> {
-        let w = self.db.begin_write().map_err(db)?;
+        let w = self.core.db.begin_write().map_err(db)?;
         {
             let mut meta = w.open_table(META).map_err(db)?;
             let upto = match meta.get("indexed_upto").map_err(db)? {
@@ -1971,7 +1988,7 @@ impl Index {
         upto: Location,
         durability: Durability,
     ) -> Result<(), StoreError> {
-        let mut w = self.db.begin_write().map_err(db)?;
+        let mut w = self.core.db.begin_write().map_err(db)?;
         w.set_durability(durability).map_err(db)?;
         {
             let mut rows = WriteRows::new(&w);
@@ -1979,7 +1996,7 @@ impl Index {
             let derived = derive_rows(&mut rows, entries, Some(upto), &mut effects);
             // a mask row may be in this commit: its readers read the mask from now on
             if effects.masks {
-                self.redacted.store(true, Ordering::Release);
+                self.core.redacted.store(true, Ordering::Release);
             }
             derived?;
         }
@@ -1988,8 +2005,8 @@ impl Index {
     }
 
     pub fn object(&self, h: &Hash) -> Result<Option<Location>, StoreError> {
-        let r = self.begin_read()?;
-        let t = r.open_table(OBJECTS).map_err(db)?;
+        let r = self.view()?;
+        let t = r.table(OBJECTS).map_err(db)?;
         match t.get(&h.0[..]).map_err(db)? {
             Some(v) => Ok(Some(dec(v.value())?)),
             None => Ok(None),
@@ -1998,13 +2015,13 @@ impl Index {
 
     /// The location of the object of `kind` with hash `h`.
     pub fn typed(&self, kind: u8, h: &Hash) -> Result<Option<Location>, StoreError> {
-        typed_in(&self.begin_read()?, kind, h)
+        typed_in(&self.view()?, kind, h)
     }
 
     /// The changes with an op that produces `version`, in ascending hash order.
     pub fn producers(&self, version: &Hash) -> Result<Vec<Hash>, StoreError> {
-        let r = self.begin_read()?;
-        let t = r.open_table(PRODUCERS).map_err(db)?;
+        let r = self.view()?;
+        let t = r.table(PRODUCERS).map_err(db)?;
         let mut out = vec![];
         for item in t.range(&version.0[..]..).map_err(db)? {
             let (k, _) = item.map_err(db)?;
@@ -2026,25 +2043,58 @@ impl Index {
         kind: u8,
         f: impl FnMut(Hash) -> Result<(), StoreError>,
     ) -> Result<(), StoreError> {
-        for_each_object_of_in(&self.begin_read()?, kind, f)
+        for_each_object_of_in(&self.view()?, kind, f)
     }
 
-    /// A read transaction of the index, counted ([`Index::read_transactions`]).
+    /// A read transaction of the index, counted ([`Index::read_transactions`]): the live
+    /// index, which [`Index::stage`] stages a move over.
     fn begin_read(&self) -> Result<redb::ReadTransaction, StoreError> {
-        self.reads.fetch_add(1, Ordering::Relaxed);
-        self.db.begin_read().map_err(db)
+        self.core.reads.fetch_add(1, Ordering::Relaxed);
+        self.core.db.begin_read().map_err(db)
+    }
+
+    /// A read of the index for a query: a counted read transaction under this index's overlay,
+    /// if it has one. Every query opens its tables through it ([`ReadTables::table`]). An
+    /// overlay reads only over the index it was prepared on: once the live index moved past
+    /// it, every read under it refuses, and no row of it reaches a read of another state.
+    fn view(&self) -> Result<IndexView, StoreError> {
+        let txn = self.begin_read()?;
+        if let Some(o) = &self.overlay {
+            let live = acknowledged_in(&txn)?.unwrap_or(Location {
+                segment: 0,
+                offset: 0,
+            });
+            if live != o.base() {
+                return Err(stale_overlay(o.base(), live));
+            }
+        }
+        Ok(IndexView::new(txn, self.overlay.clone()))
+    }
+
+    /// This index with `overlay` over it: every query of the handle reads the live index under
+    /// the overlay. The handle shares this one's database and writes nothing.
+    pub(crate) fn with_overlay(&self, overlay: Arc<IndexOverlay>) -> Index {
+        Index {
+            core: Arc::clone(&self.core),
+            overlay: Some(overlay),
+        }
+    }
+
+    /// Whether this handle reads under a move overlay.
+    pub(crate) fn has_overlay(&self) -> bool {
+        self.overlay.is_some()
     }
 
     /// The read transactions this index has begun (a test hook: a closure walk begins one).
     #[doc(hidden)]
     pub fn read_transactions(&self) -> u64 {
-        self.reads.load(Ordering::Relaxed)
+        self.core.reads.load(Ordering::Relaxed)
     }
 
     /// One read transaction for a closure walk ([`IndexRead`]): every query of the walk reads
     /// the index as it stood when this began.
     pub(crate) fn read_for_closure(&self) -> Result<IndexRead, StoreError> {
-        let txn = self.begin_read()?;
+        let txn = self.view()?;
         // an apply sets the flag before its commit, so a row this transaction sees is flagged
         let redacted = self.any_redaction_active();
         Ok(IndexRead { txn, redacted })
@@ -2052,8 +2102,8 @@ impl Index {
 }
 
 /// The location of the object of `kind` with hash `h`, read in `r`.
-fn typed_in(r: &redb::ReadTransaction, kind: u8, h: &Hash) -> Result<Option<Location>, StoreError> {
-    let t = r.open_table(TYPED).map_err(db)?;
+fn typed_in(r: &impl ReadTables, kind: u8, h: &Hash) -> Result<Option<Location>, StoreError> {
+    let t = r.table(TYPED).map_err(db)?;
     match t.get(&typed_key(kind, h)[..]).map_err(db)? {
         Some(v) => Ok(Some(dec(v.value())?)),
         None => Ok(None),
@@ -2062,12 +2112,12 @@ fn typed_in(r: &redb::ReadTransaction, kind: u8, h: &Hash) -> Result<Option<Loca
 
 /// [`Index::for_each_object_of`] in the read transaction `r`.
 fn for_each_object_of_in(
-    r: &redb::ReadTransaction,
+    r: &impl ReadTables,
     kind: u8,
     mut f: impl FnMut(Hash) -> Result<(), StoreError>,
 ) -> Result<(), StoreError> {
     {
-        let t = r.open_table(TYPED).map_err(db)?;
+        let t = r.table(TYPED).map_err(db)?;
         for item in t.iter().map_err(db)? {
             let (k, _) = item.map_err(db)?;
             let key = k.value();
@@ -2107,8 +2157,8 @@ impl Index {
             .iter()
             .map(|&[hi, lo]| (nibble(hi) << 4) | nibble(lo))
             .collect();
-        let r = self.begin_read()?;
-        let t = r.open_table(TYPED).map_err(db)?;
+        let r = self.view()?;
+        let t = r.table(TYPED).map_err(db)?;
         for item in t.range(&whole[..]..).map_err(db)? {
             let (k, _) = item.map_err(db)?;
             let key = k.value();
@@ -2137,15 +2187,15 @@ impl Index {
 
     /// The ops of `view`'s chain, in ascending hash order.
     pub fn view_ops(&self, view: &str) -> Result<Vec<Hash>, StoreError> {
-        let r = self.begin_read()?;
-        let t = r.open_table(VIEW_OPS).map_err(db)?;
+        let r = self.view()?;
+        let t = r.table(VIEW_OPS).map_err(db)?;
         hashes_under(&t, view, "view op entry")
     }
 
     /// The changes with an op that deletes `block`, in ascending hash order.
     pub fn deleters(&self, block: &BlockId) -> Result<Vec<Hash>, StoreError> {
-        let r = self.begin_read()?;
-        let t = r.open_table(DELETERS).map_err(db)?;
+        let r = self.view()?;
+        let t = r.table(DELETERS).map_err(db)?;
         hashes_under(&t, block.as_str(), "deleter entry")
     }
 
@@ -2161,8 +2211,8 @@ impl Index {
         if blocks.peek().is_none() {
             return Ok(BTreeMap::new());
         }
-        let r = self.begin_read()?;
-        let deleters = r.open_table(DELETERS).map_err(db)?;
+        let r = self.view()?;
+        let deleters = r.table(DELETERS).map_err(db)?;
         let mut out = BTreeMap::new();
         let mut tables = None;
         for block in blocks {
@@ -2174,10 +2224,7 @@ impl Index {
                 continue;
             }
             if tables.is_none() {
-                tables = Some((
-                    r.open_table(LANDED).map_err(db)?,
-                    r.open_table(TYPED).map_err(db)?,
-                ));
+                tables = Some((r.table(LANDED).map_err(db)?, r.table(TYPED).map_err(db)?));
             }
             let (landed, typed) = tables.as_ref().expect("opened above");
             let mut rows = Vec::with_capacity(changes.len());
@@ -2204,8 +2251,8 @@ impl Index {
     /// change whose `replayed_from` chain reaches it (D-NME32); None for any other change. A
     /// reader that needs the first carrier in log order reads the log.
     pub fn landing_of(&self, change: &Hash) -> Result<Option<Hash>, StoreError> {
-        let r = self.begin_read()?;
-        let t = r.open_table(LANDED).map_err(db)?;
+        let r = self.view()?;
+        let t = r.table(LANDED).map_err(db)?;
         match t.get(&change.0[..]).map_err(db)? {
             Some(v) => Ok(Some(hash_from(v.value(), "landed entry")?)),
             None => Ok(None),
@@ -2215,8 +2262,8 @@ impl Index {
     /// Every landing whose LANDING frame carries `change`, on canon or not, in ascending hash
     /// order. It follows no replay.
     pub fn carriers(&self, change: &Hash) -> Result<Vec<Hash>, StoreError> {
-        let r = self.begin_read()?;
-        let t = r.open_table(CARRIERS).map_err(db)?;
+        let r = self.view()?;
+        let t = r.table(CARRIERS).map_err(db)?;
         let mut lo = change.0.to_vec();
         lo.extend_from_slice(&[0u8; 32]);
         let mut hi = change.0.to_vec();
@@ -2238,9 +2285,9 @@ impl Index {
         change: &Hash,
         before: Option<Location>,
     ) -> Result<Option<Hash>, StoreError> {
-        let r = self.begin_read()?;
-        let t = r.open_table(CARRIERS).map_err(db)?;
-        let typed = r.open_table(TYPED).map_err(db)?;
+        let r = self.view()?;
+        let t = r.table(CARRIERS).map_err(db)?;
+        let typed = r.table(TYPED).map_err(db)?;
         let mut lo = change.0.to_vec();
         lo.extend_from_slice(&[0u8; 32]);
         let mut hi = change.0.to_vec();
@@ -2270,14 +2317,14 @@ impl Index {
     /// Canon's head and every landed row as (change, landing), in change order, from one read:
     /// the rows that head gives, while a writer moves canon.
     pub(crate) fn canon_and_landed(&self) -> Result<CanonRows, StoreError> {
-        let r = self.begin_read()?;
+        let r = self.view()?;
         let head = r
-            .open_table(REFS)
+            .table(REFS)
             .map_err(db)?
             .get(CANON_REF)
             .map_err(db)?
             .and_then(|v| canon_value(v.value()));
-        let t = r.open_table(LANDED).map_err(db)?;
+        let t = r.table(LANDED).map_err(db)?;
         let mut out = Vec::new();
         for item in t.iter().map_err(db)? {
             let (k, v) = item.map_err(db)?;
@@ -2292,7 +2339,7 @@ impl Index {
     /// Test hook: overwrites the landed entry of `change` with raw bytes, so a test can damage it.
     #[doc(hidden)]
     pub fn set_landed_raw_for_tests(&self, change: &Hash, raw: &[u8]) -> Result<(), StoreError> {
-        let w = self.db.begin_write().map_err(db)?;
+        let w = self.core.db.begin_write().map_err(db)?;
         {
             let mut t = w.open_table(LANDED).map_err(db)?;
             t.insert(&change.0[..], raw).map_err(db)?;
@@ -2304,7 +2351,7 @@ impl Index {
     /// rule may lack it.
     #[doc(hidden)]
     pub fn remove_landed_for_tests(&self, change: &Hash) -> Result<(), StoreError> {
-        let w = self.db.begin_write().map_err(db)?;
+        let w = self.core.db.begin_write().map_err(db)?;
         {
             let mut t = w.open_table(LANDED).map_err(db)?;
             t.remove(&change.0[..]).map_err(db)?;
@@ -2315,7 +2362,7 @@ impl Index {
     /// Test hook: removes the landed rows' revision, as an index an earlier rdy wrote lacks it.
     #[doc(hidden)]
     pub fn forget_landed_revision_for_tests(&self) -> Result<(), StoreError> {
-        let w = self.db.begin_write().map_err(db)?;
+        let w = self.core.db.begin_write().map_err(db)?;
         {
             let mut t = w.open_table(META).map_err(db)?;
             t.remove(LANDED_REVISION_KEY).map_err(db)?;
@@ -2327,7 +2374,7 @@ impl Index {
     /// leaves it behind `indexed_upto`.
     #[doc(hidden)]
     pub fn set_landed_upto_for_tests(&self, upto: Location) -> Result<(), StoreError> {
-        let w = self.db.begin_write().map_err(db)?;
+        let w = self.core.db.begin_write().map_err(db)?;
         {
             let mut t = w.open_table(META).map_err(db)?;
             t.insert(LANDED_UPTO_KEY, &enc(&upto)[..]).map_err(db)?;
@@ -2337,11 +2384,47 @@ impl Index {
 
     /// Every table's rows, from one read transaction.
     #[doc(hidden)]
+    /// Every table, `meta` and `diagrams` too, by name, each with its rows in key order, read
+    /// in one transaction under this handle's overlay (a test hook).
+    pub(crate) fn tables_for_tests(
+        &self,
+    ) -> Result<BTreeMap<String, Vec<(Vec<u8>, Vec<u8>)>>, StoreError> {
+        let r = self.view()?;
+        let rows = |t: ViewTable<&'static [u8], &'static [u8]>| {
+            let mut v = vec![];
+            for item in t.iter().map_err(db)? {
+                let (k, val) = item.map_err(db)?;
+                v.push((k.value().to_vec(), val.value().to_vec()));
+            }
+            Ok::<_, StoreError>(v)
+        };
+        let mut out = BTreeMap::new();
+        for t in Tbl::ALL {
+            let v = match t.def() {
+                Def::Bytes(def) => rows(r.table(def).map_err(db)?)?,
+                Def::Text(def) => {
+                    let mut v = vec![];
+                    for item in r.table(def).map_err(db)?.iter().map_err(db)? {
+                        let (k, val) = item.map_err(db)?;
+                        v.push((k.value().as_bytes().to_vec(), val.value().to_vec()));
+                    }
+                    v
+                }
+            };
+            out.insert(t.name().to_string(), v);
+        }
+        out.insert(
+            DIAGRAMS.name().to_string(),
+            rows(r.table(DIAGRAMS).map_err(db)?)?,
+        );
+        Ok(out)
+    }
+
     pub fn dump(&self) -> Result<IndexDump, StoreError> {
-        let r = self.begin_read()?;
+        let r = self.view()?;
         let named = |def: TableDefinition<&'static str, &'static [u8]>| {
             let mut out = BTreeMap::new();
-            for item in r.open_table(def).map_err(db)?.iter().map_err(db)? {
+            for item in r.table(def).map_err(db)?.iter().map_err(db)? {
                 let (k, v) = item.map_err(db)?;
                 out.insert(k.value().as_bytes().to_vec(), v.value().to_vec());
             }
@@ -2383,7 +2466,7 @@ impl Index {
             landing_waits: dump_table(&r, LANDING_WAITS)?,
             snapshot_deltas: dump_table(&r, SNAPSHOT_DELTAS)?,
             first_briefed_change: r
-                .open_table(META)
+                .table(META)
                 .map_err(db)?
                 .get(FIRST_BRIEFED_CHANGE_KEY)
                 .map_err(db)?
@@ -2394,8 +2477,8 @@ impl Index {
     /// The capacity counts (TASK-2340): the distinct portable objects the index holds and the
     /// sum of their object links ([`HOLDER_COUNTS`]).
     pub fn holder_counts(&self) -> Result<(u64, u64), StoreError> {
-        let r = self.begin_read()?;
-        let t = r.open_table(HOLDER_COUNTS).map_err(db)?;
+        let r = self.view()?;
+        let t = r.table(HOLDER_COUNTS).map_err(db)?;
         let get = |key: &[u8]| -> Result<u64, StoreError> {
             t.get(key)
                 .map_err(db)?
@@ -2413,8 +2496,8 @@ impl Index {
         &self,
         features: &crate::format::StoreFeatures,
     ) -> Result<(u64, u64), StoreError> {
-        let r = self.begin_read()?;
-        let t = r.open_table(HOLDER_COUNTS).map_err(db)?;
+        let r = self.view()?;
+        let t = r.table(HOLDER_COUNTS).map_err(db)?;
         let get = |key: &[u8]| -> Result<u64, StoreError> {
             t.get(key)
                 .map_err(db)?
@@ -2436,8 +2519,8 @@ impl Index {
     /// The chain depth of `landing` ([`LANDING_DEPTHS`]), if the index holds it and its whole
     /// chain.
     pub fn landing_depth(&self, landing: &Hash) -> Result<Option<u64>, StoreError> {
-        let r = self.begin_read()?;
-        let t = r.open_table(LANDING_DEPTHS).map_err(db)?;
+        let r = self.view()?;
+        let t = r.table(LANDING_DEPTHS).map_err(db)?;
         t.get(&landing.0[..])
             .map_err(db)?
             .map(|v| u64_from(v.value()))
@@ -2446,12 +2529,12 @@ impl Index {
 
     /// The snapshot delta of `landing` and its location, if one is indexed ([`SNAPSHOT_DELTAS`]).
     pub fn snapshot_delta(&self, landing: &Hash) -> Result<Option<(Hash, Location)>, StoreError> {
-        snapshot_delta_in(&self.begin_read()?, landing)
+        snapshot_delta_in(&self.view()?, landing)
     }
 
     /// The seal of `landing` and its location, if one is indexed.
     pub(crate) fn plan_seal(&self, landing: &Hash) -> Result<Option<(Hash, Location)>, StoreError> {
-        plan_seal_in(&self.begin_read()?, landing)
+        plan_seal_in(&self.view()?, landing)
     }
 
     /// The bound plan of proposal version `proposal` and its location, if one is indexed.
@@ -2459,8 +2542,8 @@ impl Index {
         &self,
         proposal: &Hash,
     ) -> Result<Option<(Hash, Location)>, StoreError> {
-        let r = self.begin_read()?;
-        let t = r.open_table(PLAN_PROPOSALS).map_err(db)?;
+        let r = self.view()?;
+        let t = r.table(PLAN_PROPOSALS).map_err(db)?;
         match t.get(&proposal.0[..]).map_err(db)? {
             Some(v) => Ok(Some(hash_at_from(v.value(), "plan proposal entry")?)),
             None => Ok(None),
@@ -2473,8 +2556,8 @@ impl Index {
         proposal: &Hash,
         end: Location,
     ) -> Result<Option<Hash>, StoreError> {
-        let r = self.begin_read()?;
-        let t = r.open_table(ASSESSMENT_PROPOSALS).map_err(db)?;
+        let r = self.view()?;
+        let t = r.table(ASSESSMENT_PROPOSALS).map_err(db)?;
         let from = version_at_key(
             proposal,
             &Location {
@@ -2502,8 +2585,8 @@ impl Index {
         max: usize,
         what: &str,
     ) -> Result<Vec<Hash>, StoreError> {
-        let r = self.begin_read()?;
-        let t = r.open_table(def).map_err(db)?;
+        let r = self.view()?;
+        let t = r.table(def).map_err(db)?;
         let from = hash_at_value(
             subject,
             &Location {
@@ -2559,15 +2642,10 @@ impl Index {
         end: Location,
         max: usize,
     ) -> Result<(Vec<Hash>, usize), StoreError> {
-        let r = self.begin_read()?;
+        let r = self.view()?;
         let mut kept: BTreeMap<Location, Hash> = BTreeMap::new();
         let mut omitted = 0usize;
-        for item in r
-            .open_table(DISPUTE_LANDINGS)
-            .map_err(db)?
-            .iter()
-            .map_err(db)?
-        {
+        for item in r.table(DISPUTE_LANDINGS).map_err(db)?.iter().map_err(db)? {
             let (k, v) = item.map_err(db)?;
             let (_, at) = hash_at_from(k.value(), "dispute landing key")?;
             if at >= end {
@@ -2585,10 +2663,10 @@ impl Index {
     /// Every row of the two dispute tables, decoded: (landing, the dispute's location) -> the
     /// dispute, and (dispute, the resolution's location) -> the resolution.
     pub(crate) fn dispute_rows(&self) -> Result<DisputeRows, StoreError> {
-        let r = self.begin_read()?;
+        let r = self.view()?;
         let rows = |def: TableDefinition<&'static [u8], &'static [u8]>, what: &str| {
             let mut out = BTreeMap::new();
-            for item in r.open_table(def).map_err(db)?.iter().map_err(db)? {
+            for item in r.table(def).map_err(db)?.iter().map_err(db)? {
                 let (k, v) = item.map_err(db)?;
                 out.insert(hash_at_from(k.value(), what)?, hash_from(v.value(), what)?);
             }
@@ -2602,8 +2680,8 @@ impl Index {
 
     /// The location of the log's first CHANGE whose links record a briefing, if one is indexed.
     pub(crate) fn first_briefed_change(&self) -> Result<Option<Location>, StoreError> {
-        let r = self.begin_read()?;
-        let t = r.open_table(META).map_err(db)?;
+        let r = self.view()?;
+        let t = r.table(META).map_err(db)?;
         match t.get(FIRST_BRIEFED_CHANGE_KEY).map_err(db)? {
             Some(v) => Ok(Some(dec(v.value())?)),
             None => Ok(None),
@@ -2613,10 +2691,10 @@ impl Index {
     /// Every row of the assessment table, decoded: (version, the assessment's location) -> the
     /// assessment.
     pub(crate) fn assessment_rows(&self) -> Result<BTreeMap<(Hash, Location), Hash>, StoreError> {
-        let r = self.begin_read()?;
+        let r = self.view()?;
         let mut out = BTreeMap::new();
         for item in r
-            .open_table(ASSESSMENT_PROPOSALS)
+            .table(ASSESSMENT_PROPOSALS)
             .map_err(db)?
             .iter()
             .map_err(db)?
@@ -2635,8 +2713,8 @@ impl Index {
         &self,
         decision: &BlockId,
     ) -> Result<Vec<(Hash, Location)>, StoreError> {
-        let r = self.begin_read()?;
-        let t = r.open_table(PLAN_DECISIONS).map_err(db)?;
+        let r = self.view()?;
+        let t = r.table(PLAN_DECISIONS).map_err(db)?;
         let prefix = name_prefix(decision.as_str());
         let mut out = vec![];
         for item in t.range(&prefix[..]..).map_err(db)? {
@@ -2658,8 +2736,8 @@ impl Index {
         block: &BlockId,
         cause: &BlockId,
     ) -> Result<Option<crate::plan::DeferralRow>, StoreError> {
-        let r = self.begin_read()?;
-        let t = r.open_table(PLAN_DEFERRALS).map_err(db)?;
+        let r = self.view()?;
+        let t = r.table(PLAN_DEFERRALS).map_err(db)?;
         match t.get(&pair_key(block, cause)[..]).map_err(db)? {
             Some(v) => Ok(Some(deferral_from(v.value())?)),
             None => Ok(None),
@@ -2668,21 +2746,16 @@ impl Index {
 
     /// Every row of the four plan tables, decoded, from one read transaction.
     pub(crate) fn plan_rows(&self) -> Result<crate::plan::PlanRows, StoreError> {
-        let r = self.begin_read()?;
+        let r = self.view()?;
         let mut out = crate::plan::PlanRows::default();
-        for item in r.open_table(PLAN_SEALS).map_err(db)?.iter().map_err(db)? {
+        for item in r.table(PLAN_SEALS).map_err(db)?.iter().map_err(db)? {
             let (k, v) = item.map_err(db)?;
             out.seals.insert(
                 hash_from(k.value(), "plan seal entry")?,
                 hash_at_from(v.value(), "plan seal entry")?,
             );
         }
-        for item in r
-            .open_table(PLAN_DECISIONS)
-            .map_err(db)?
-            .iter()
-            .map_err(db)?
-        {
+        for item in r.table(PLAN_DECISIONS).map_err(db)?.iter().map_err(db)? {
             let (k, v) = item.map_err(db)?;
             let key = k.value();
             let bad = || StoreError::Decode("plan decision entry holds a damaged key".into());
@@ -2699,22 +2772,12 @@ impl Index {
                 hash_at_from(v.value(), "plan decision entry")?,
             );
         }
-        for item in r
-            .open_table(PLAN_DEFERRALS)
-            .map_err(db)?
-            .iter()
-            .map_err(db)?
-        {
+        for item in r.table(PLAN_DEFERRALS).map_err(db)?.iter().map_err(db)? {
             let (k, v) = item.map_err(db)?;
             out.deferrals
                 .insert(pair_from(k.value())?, deferral_from(v.value())?);
         }
-        for item in r
-            .open_table(PLAN_PROPOSALS)
-            .map_err(db)?
-            .iter()
-            .map_err(db)?
-        {
+        for item in r.table(PLAN_PROPOSALS).map_err(db)?.iter().map_err(db)? {
             let (k, v) = item.map_err(db)?;
             out.proposals.insert(
                 hash_from(k.value(), "plan proposal entry")?,
@@ -2727,8 +2790,8 @@ impl Index {
     /// The signatures of `subject`, in ascending hash order: at most `cap`. Reading one more
     /// entry stops the read with `signing input exceeds {cap} signatures per subject`.
     pub fn signatures_of(&self, subject: &Hash, cap: usize) -> Result<Vec<Hash>, StoreError> {
-        let r = self.begin_read()?;
-        let t = r.open_table(SIGNATURES).map_err(db)?;
+        let r = self.view()?;
+        let t = r.table(SIGNATURES).map_err(db)?;
         let mut out = vec![];
         for item in t.range(&subject.0[..]..).map_err(db)? {
             let (k, _) = item.map_err(db)?;
@@ -2755,7 +2818,7 @@ impl Index {
         cap: usize,
         end: Location,
     ) -> Result<Vec<Hash>, StoreError> {
-        signatures_before_in(&self.begin_read()?, subject, cap, end)
+        signatures_before_in(&self.view()?, subject, cap, end)
     }
 
     /// Calls `f` with the hash of every signature, in subject then hash order, from one read
@@ -2764,8 +2827,8 @@ impl Index {
         &self,
         f: &mut dyn FnMut(Hash) -> Result<(), StoreError>,
     ) -> Result<(), StoreError> {
-        let r = self.begin_read()?;
-        let t = r.open_table(SIGNATURES).map_err(db)?;
+        let r = self.view()?;
+        let t = r.table(SIGNATURES).map_err(db)?;
         for item in t.iter().map_err(db)? {
             let (k, _) = item.map_err(db)?;
             f(signature_from(k.value())?.1)?;
@@ -2780,9 +2843,9 @@ impl Index {
         &self,
         subject_of: &mut dyn FnMut(Hash) -> Result<Hash, StoreError>,
     ) -> Result<bool, StoreError> {
-        let r = self.begin_read()?;
-        let typed = r.open_table(TYPED).map_err(db)?;
-        let rows = r.open_table(SIGNATURES).map_err(db)?;
+        let r = self.view()?;
+        let typed = r.table(TYPED).map_err(db)?;
+        let rows = r.table(SIGNATURES).map_err(db)?;
         let mut n: u64 = 0;
         for item in typed.iter().map_err(db)? {
             let (k, _) = item.map_err(db)?;
@@ -2801,12 +2864,12 @@ impl Index {
             }
             n += 1;
         }
-        Ok(redb::ReadableTableMetadata::len(&rows).map_err(db)? == n)
+        Ok(rows.len().map_err(db)? == n)
     }
 
     /// Drops the signature table in a durable commit (`Store::drop_signature_table_for_tests`).
     pub(crate) fn drop_signature_table_for_tests(&self) -> Result<(), StoreError> {
-        let w = self.db.begin_write().map_err(db)?;
+        let w = self.core.db.begin_write().map_err(db)?;
         w.delete_table(SIGNATURES).map_err(db)?;
         w.commit().map_err(db)?;
         Ok(())
@@ -2869,7 +2932,7 @@ impl Index {
             ))));
         }
         crate::fsutil::sync_dir(dir)?;
-        *self.eraser.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(Doomed {
+        *self.core.eraser.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(Doomed {
             file,
             kept,
             id,
@@ -2881,7 +2944,12 @@ impl Index {
     /// Closes the index and then overwrites its file with zeros, if [`Index::erase_on_close`]
     /// set one: the error of the zero write or its sync.
     pub(crate) fn close_and_erase(self) -> Result<(), StoreError> {
-        let Index { db, eraser, .. } = self;
+        // an overlay reader still holds the database: the last handle to drop closes it, and the
+        // eraser's drop zeroes the file then, as for any reader that outlives a removal
+        let Ok(core) = Arc::try_unwrap(self.core) else {
+            return Ok(());
+        };
+        let IndexCore { db, eraser, .. } = core;
         drop(db);
         eraser.erase().map_err(|e| StoreError::Io(e.error))
     }
@@ -2890,8 +2958,8 @@ impl Index {
     /// (`erase_due` in `meta`): its file may then hold text the removal erased, such as a cached
     /// drawing (D-6H0ZX; ruling task-7 Round 2, F3).
     pub(crate) fn erase_due(&self) -> Result<bool, StoreError> {
-        let r = self.begin_read()?;
-        let meta = r.open_table(META).map_err(db)?;
+        let r = self.view()?;
+        let meta = r.table(META).map_err(db)?;
         Ok(meta.get(ERASE_DUE_KEY).map_err(db)?.is_some())
     }
 
@@ -2900,7 +2968,7 @@ impl Index {
     /// diagram table is empty), the diagram cache's count is set to 0 in the same commit. The
     /// caller's next checkpoint keeps it.
     pub(crate) fn clear_erase_due(&self, new_file: bool) -> Result<(), StoreError> {
-        let mut w = self.db.begin_write().map_err(db)?;
+        let mut w = self.core.db.begin_write().map_err(db)?;
         w.set_durability(Durability::None).map_err(db)?;
         {
             let mut meta = w.open_table(META).map_err(db)?;
@@ -2919,7 +2987,7 @@ impl Index {
     #[cfg(test)]
     #[doc(hidden)]
     pub(crate) fn drop_diagram_table_for_tests(&self) -> Result<(), StoreError> {
-        let w = self.db.begin_write().map_err(db)?;
+        let w = self.core.db.begin_write().map_err(db)?;
         w.delete_table(DIAGRAMS).map_err(db)?;
         w.open_table(META)
             .map_err(db)?
@@ -2932,7 +3000,7 @@ impl Index {
     /// Writes one raw `meta` value in a durable commit (a test hook).
     #[cfg(test)]
     pub(crate) fn set_meta_for_tests(&self, key: &str, value: &[u8]) -> Result<(), StoreError> {
-        let w = self.db.begin_write().map_err(db)?;
+        let w = self.core.db.begin_write().map_err(db)?;
         w.open_table(META)
             .map_err(db)?
             .insert(key, value)
@@ -2944,8 +3012,8 @@ impl Index {
     /// The cached drawing under `key`, as stored (D-XM8MP; `diagram_cache` decodes it). One
     /// read transaction.
     pub(crate) fn diagram(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
-        let r = self.begin_read()?;
-        let t = r.open_table(DIAGRAMS).map_err(db)?;
+        let r = self.view()?;
+        let t = r.table(DIAGRAMS).map_err(db)?;
         Ok(t.get(key).map_err(db)?.map(|v| v.value().to_vec()))
     }
 
@@ -2956,10 +3024,11 @@ impl Index {
     /// row is subtracted first; every sum saturates.
     pub(crate) fn put_diagram(&self, key: &[u8], value: &[u8], cap: u64) -> Result<(), StoreError> {
         let row = diagram_row_bytes(key, value);
-        if row > cap {
+        // an overlay reader writes nothing, not even a cached drawing
+        if row > cap || self.overlay.is_some() {
             return Ok(());
         }
-        let mut w = self.db.begin_write().map_err(db)?;
+        let mut w = self.core.db.begin_write().map_err(db)?;
         w.set_durability(Durability::None).map_err(db)?;
         let kept = {
             let meta = w.open_table(META).map_err(db)?;
@@ -2994,17 +3063,21 @@ impl Index {
     /// The diagram cache's rows, and its `meta` count (None when the key is missing or not 8
     /// bytes long).
     pub(crate) fn diagram_counts(&self) -> Result<(usize, Option<u64>), StoreError> {
-        let r = self.begin_read()?;
-        let rows = r.open_table(DIAGRAMS).map_err(db)?.len().map_err(db)?;
-        let meta = r.open_table(META).map_err(db)?;
-        let count = diagram_count(&meta)?;
+        let r = self.view()?;
+        let rows = r.table(DIAGRAMS).map_err(db)?.len().map_err(db)?;
+        let meta = r.table(META).map_err(db)?;
+        let count = meta
+            .get(DIAGRAM_COUNT_KEY)
+            .map_err(db)?
+            .and_then(|v| <[u8; 8]>::try_from(v.value()).ok())
+            .map(u64::from_le_bytes);
         Ok((usize::try_from(rows).unwrap_or(usize::MAX), count))
     }
 
     /// Empties the diagram cache and sets its count to 0 in one durable commit (D-XM8MP, rule
     /// 13a: an open after an unclean shutdown).
     pub(crate) fn clear_diagrams(&self) -> Result<(), StoreError> {
-        let mut w = self.db.begin_write().map_err(db)?;
+        let mut w = self.core.db.begin_write().map_err(db)?;
         w.set_durability(Durability::Immediate).map_err(db)?;
         w.delete_table(DIAGRAMS).map_err(db)?;
         {
@@ -3032,8 +3105,8 @@ impl Index {
         def: TableDefinition<&'static [u8], &'static [u8]>,
         what: &str,
     ) -> Result<Vec<(Hash, Hash)>, StoreError> {
-        let r = self.begin_read()?;
-        let t = r.open_table(def).map_err(db)?;
+        let r = self.view()?;
+        let t = r.table(def).map_err(db)?;
         let mut out = vec![];
         for item in t.iter().map_err(db)? {
             let (k, v) = item.map_err(db)?;
@@ -3046,7 +3119,7 @@ impl Index {
     /// hook that damages the index (a key that is not a version and a change).
     #[doc(hidden)]
     pub fn put_raw_producer_for_tests(&self, key: &[u8]) -> Result<(), StoreError> {
-        let w = self.db.begin_write().map_err(db)?;
+        let w = self.core.db.begin_write().map_err(db)?;
         {
             let mut t = w.open_table(PRODUCERS).map_err(db)?;
             t.insert(key, &[][..]).map_err(db)?;
@@ -3067,7 +3140,7 @@ impl Index {
     /// The rows of the seven redaction tables, from one read transaction: carriers, items,
     /// objects, applied, active, spans, carried places.
     pub(crate) fn redaction_rows(&self) -> Result<RedactionRows, StoreError> {
-        let r = self.begin_read()?;
+        let r = self.view()?;
         Ok([
             dump_table(&r, REDACTION_CARRIERS)?,
             dump_table(&r, REDACTION_ITEMS)?,
@@ -3089,7 +3162,7 @@ impl Index {
         apply: &Hash,
         request: &Hash,
     ) -> Result<(), StoreError> {
-        let w = self.db.begin_write().map_err(db)?;
+        let w = self.core.db.begin_write().map_err(db)?;
         {
             let mut spans = w.open_table(REDACTION_SPANS).map_err(db)?;
             let mut v = Vec::with_capacity(64 + 69);
@@ -3107,7 +3180,7 @@ impl Index {
                 .map_err(db)?;
         }
         w.commit().map_err(db)?;
-        self.redacted.store(true, Ordering::Release);
+        self.core.redacted.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -3115,7 +3188,7 @@ impl Index {
     /// path calls it: it is the test hook of an index that forgot the log's authorization.
     #[doc(hidden)]
     pub fn clear_redaction_rows_for_tests(&self) -> Result<(), StoreError> {
-        let w = self.db.begin_write().map_err(db)?;
+        let w = self.core.db.begin_write().map_err(db)?;
         for def in [
             REDACTION_APPLIED,
             REDACTION_ACTIVE,
@@ -3126,13 +3199,13 @@ impl Index {
             w.open_table(def).map_err(db)?;
         }
         w.commit().map_err(db)?;
-        self.redacted.store(false, Ordering::Release);
+        self.core.redacted.store(false, Ordering::Release);
         Ok(())
     }
 
     /// Whether the active redaction mask may hold a row (see `Index::redacted`).
     pub fn any_redaction_active(&self) -> bool {
-        self.redacted.load(Ordering::Acquire)
+        self.core.redacted.load(Ordering::Acquire)
     }
 
     /// Every active mask row of `kind`, as (object hash, row), in ascending hash order: one read
@@ -3141,8 +3214,8 @@ impl Index {
         if !self.any_redaction_active() {
             return Ok(vec![]);
         }
-        let r = self.begin_read()?;
-        let t = r.open_table(REDACTION_ACTIVE).map_err(db)?;
+        let r = self.view()?;
+        let t = r.table(REDACTION_ACTIVE).map_err(db)?;
         let mut out = vec![];
         for item in t.iter().map_err(db)? {
             let (k, v) = item.map_err(db)?;
@@ -3162,7 +3235,7 @@ impl Index {
 
     /// The request logged for carrier change `carrier`, if one was.
     pub fn redaction_carrier(&self, carrier: &Hash) -> Result<Option<Hash>, StoreError> {
-        redaction_carrier_in(&self.begin_read()?, carrier)
+        redaction_carrier_in(&self.view()?, carrier)
     }
 
     /// The active mask's row for the object of `kind` with hash `h`.
@@ -3170,8 +3243,8 @@ impl Index {
         if !self.any_redaction_active() {
             return Ok(None);
         }
-        let r = self.begin_read()?;
-        let t = r.open_table(REDACTION_ACTIVE).map_err(db)?;
+        let r = self.view()?;
+        let t = r.table(REDACTION_ACTIVE).map_err(db)?;
         match t.get(&typed_key(kind, h)[..]).map_err(db)? {
             Some(v) => Ok(Some(active_object_from(v.value())?)),
             None => Ok(None),
@@ -3188,8 +3261,8 @@ impl Index {
         if hashes.is_empty() || !self.any_redaction_active() {
             return Ok(None);
         }
-        let r = self.begin_read()?;
-        let t = r.open_table(REDACTION_ACTIVE).map_err(db)?;
+        let r = self.view()?;
+        let t = r.table(REDACTION_ACTIVE).map_err(db)?;
         for h in hashes {
             let lo = typed_key(0, h);
             let hi = typed_key(u8::MAX, h);
@@ -3211,8 +3284,8 @@ impl Index {
         if from >= upto || !self.any_redaction_active() {
             return Ok(out);
         }
-        let r = self.begin_read()?;
-        let t = r.open_table(REDACTION_SPANS).map_err(db)?;
+        let r = self.view()?;
+        let t = r.table(REDACTION_SPANS).map_err(db)?;
         let (lo, hi) = (loc_key(&from), loc_key(&upto));
         for item in t.range(&lo[..]..&hi[..]).map_err(db)? {
             let (k, v) = item.map_err(db)?;
@@ -3242,12 +3315,12 @@ impl Index {
         &self,
         loc: &Location,
     ) -> Result<Option<SpanRow>, StoreError> {
-        redaction_span_row_at_in(&self.begin_read()?, loc)
+        redaction_span_row_at_in(&self.view()?, loc)
     }
 
     /// The requests that name the object of `kind` with hash `h`, applied or not, ascending.
     pub fn redaction_requests_naming(&self, kind: u8, h: &Hash) -> Result<Vec<Hash>, StoreError> {
-        redaction_requests_naming_in(&self.begin_read()?, kind, h)
+        redaction_requests_naming_in(&self.view()?, kind, h)
     }
 
     /// Request `request`'s items: the objects it removes or names (kind, hash, residue), and the
@@ -3257,8 +3330,8 @@ impl Index {
         &self,
         request: &Hash,
     ) -> Result<(Vec<(u8, Hash, Option<Hash>)>, Vec<RedactedSpan>), StoreError> {
-        let r = self.begin_read()?;
-        let t = r.open_table(REDACTION_ITEMS).map_err(db)?;
+        let r = self.view()?;
+        let t = r.table(REDACTION_ITEMS).map_err(db)?;
         let (lo, mid, hi) = (
             item_prefix(request, 0),
             item_prefix(request, 1),
@@ -3288,16 +3361,16 @@ impl Index {
         &self,
         request: &Hash,
     ) -> Result<Option<(Hash, Location)>, StoreError> {
-        redaction_applied_in(&self.begin_read()?, request)
+        redaction_applied_in(&self.view()?, request)
     }
 
     pub fn get_ref(&self, name: &str) -> Result<Option<Vec<u8>>, StoreError> {
-        get_ref_in(&self.begin_read()?, name)
+        get_ref_in(&self.view()?, name)
     }
 
     pub fn refs_with_prefix(&self, prefix: &str) -> Result<Vec<(String, Vec<u8>)>, StoreError> {
-        let r = self.begin_read()?;
-        let t = r.open_table(REFS).map_err(db)?;
+        let r = self.view()?;
+        let t = r.table(REFS).map_err(db)?;
         let mut out = vec![];
         for item in t.range(prefix..).map_err(db)? {
             let (k, v) = item.map_err(db)?;
@@ -3313,8 +3386,8 @@ impl Index {
     /// `refs_with_prefix("open/")` gives less the empty ones, read from [`OPEN_PROPOSALS`], so
     /// the cost follows the open proposals, not every view that ever proposed.
     pub fn open_proposal_refs(&self) -> Result<Vec<(String, Vec<u8>)>, StoreError> {
-        let r = self.begin_read()?;
-        let t = r.open_table(OPEN_PROPOSALS).map_err(db)?;
+        let r = self.view()?;
+        let t = r.table(OPEN_PROPOSALS).map_err(db)?;
         let mut out = vec![];
         for item in t.iter().map_err(db)? {
             let (k, v) = item.map_err(db)?;
@@ -3327,8 +3400,8 @@ impl Index {
     /// read in one read transaction: a writer that proposes or lands between two reads would
     /// make a sound index look damaged (rdr1).
     pub fn open_proposals_match_refs(&self) -> Result<bool, StoreError> {
-        let r = self.begin_read()?;
-        let refs = r.open_table(REFS).map_err(db)?;
+        let r = self.view()?;
+        let refs = r.table(REFS).map_err(db)?;
         let mut named = vec![];
         for item in refs.range(OPEN_PREFIX..).map_err(db)? {
             let (k, v) = item.map_err(db)?;
@@ -3339,7 +3412,7 @@ impl Index {
                 named.push((k.value().to_string(), v.value().to_vec()));
             }
         }
-        let open = r.open_table(OPEN_PROPOSALS).map_err(db)?;
+        let open = r.table(OPEN_PROPOSALS).map_err(db)?;
         let mut table = vec![];
         for item in open.iter().map_err(db)? {
             let (k, v) = item.map_err(db)?;
@@ -3350,8 +3423,8 @@ impl Index {
 
     /// How many refs start with `prefix`, counted without reading their values.
     pub fn count_refs(&self, prefix: &str) -> Result<usize, StoreError> {
-        let r = self.begin_read()?;
-        let t = r.open_table(REFS).map_err(db)?;
+        let r = self.view()?;
+        let t = r.table(REFS).map_err(db)?;
         let mut n = 0;
         for item in t.range(prefix..).map_err(db)? {
             let (k, _) = item.map_err(db)?;
@@ -3368,8 +3441,8 @@ impl Index {
     /// them (known issue 2309). The store's open then rebuilds the index from the log; the index
     /// is not damaged, so its `indexed_upto` is still the log's floor.
     pub fn counts_behind(&self) -> Result<bool, StoreError> {
-        let r = self.begin_read()?;
-        let t = r.open_table(META).map_err(db)?;
+        let r = self.view()?;
+        let t = r.table(META).map_err(db)?;
         let at = |key: &str| -> Result<Option<Vec<u8>>, StoreError> {
             Ok(t.get(key).map_err(db)?.map(|v| v.value().to_vec()))
         };
@@ -3381,8 +3454,8 @@ impl Index {
     /// them, with rows by its own rule. The store's open then rebuilds the index from the log,
     /// as it does for counts behind ([`Index::counts_behind`]).
     pub fn landed_behind(&self) -> Result<bool, StoreError> {
-        let r = self.begin_read()?;
-        let t = r.open_table(META).map_err(db)?;
+        let r = self.view()?;
+        let t = r.table(META).map_err(db)?;
         let at = |key: &str| -> Result<Option<Vec<u8>>, StoreError> {
             Ok(t.get(key).map_err(db)?.map(|v| v.value().to_vec()))
         };
@@ -3391,7 +3464,7 @@ impl Index {
 
     /// The acknowledged end of the log, or None if this index has never applied a write.
     pub fn acknowledged(&self) -> Result<Option<Location>, StoreError> {
-        acknowledged_in(&self.begin_read()?)
+        acknowledged_in(&self.view()?)
     }
 
     pub fn indexed_upto(&self) -> Result<Location, StoreError> {
@@ -3442,10 +3515,10 @@ fn u64_from(v: &[u8]) -> Result<u64, StoreError> {
 
 /// [`Index`]'s query of the same name, in the read transaction `r`.
 fn snapshot_delta_in(
-    r: &redb::ReadTransaction,
+    r: &impl ReadTables,
     landing: &Hash,
 ) -> Result<Option<(Hash, Location)>, StoreError> {
-    let t = r.open_table(SNAPSHOT_DELTAS).map_err(db)?;
+    let t = r.table(SNAPSHOT_DELTAS).map_err(db)?;
     match t.get(&landing.0[..]).map_err(db)? {
         Some(v) => Ok(Some(hash_at_from(v.value(), "snapshot delta entry")?)),
         None => Ok(None),
@@ -3454,10 +3527,10 @@ fn snapshot_delta_in(
 
 /// [`Index`]'s query of the same name, in the read transaction `r`.
 fn plan_seal_in(
-    r: &redb::ReadTransaction,
+    r: &impl ReadTables,
     landing: &Hash,
 ) -> Result<Option<(Hash, Location)>, StoreError> {
-    let t = r.open_table(PLAN_SEALS).map_err(db)?;
+    let t = r.table(PLAN_SEALS).map_err(db)?;
     match t.get(&landing.0[..]).map_err(db)? {
         Some(v) => Ok(Some(hash_at_from(v.value(), "plan seal entry")?)),
         None => Ok(None),
@@ -3466,13 +3539,13 @@ fn plan_seal_in(
 
 /// [`Index`]'s query of the same name, in the read transaction `r`.
 fn signatures_before_in(
-    r: &redb::ReadTransaction,
+    r: &impl ReadTables,
     subject: &Hash,
     cap: usize,
     end: Location,
 ) -> Result<Vec<Hash>, StoreError> {
-    let t = r.open_table(SIGNATURES).map_err(db)?;
-    let typed = r.open_table(TYPED).map_err(db)?;
+    let t = r.table(SIGNATURES).map_err(db)?;
+    let typed = r.table(TYPED).map_err(db)?;
     let mut out = vec![];
     for item in t.range(&subject.0[..]..).map_err(db)? {
         let (k, _) = item.map_err(db)?;
@@ -3497,11 +3570,8 @@ fn signatures_before_in(
 }
 
 /// [`Index`]'s query of the same name, in the read transaction `r`.
-fn redaction_carrier_in(
-    r: &redb::ReadTransaction,
-    carrier: &Hash,
-) -> Result<Option<Hash>, StoreError> {
-    let t = r.open_table(REDACTION_CARRIERS).map_err(db)?;
+fn redaction_carrier_in(r: &impl ReadTables, carrier: &Hash) -> Result<Option<Hash>, StoreError> {
+    let t = r.table(REDACTION_CARRIERS).map_err(db)?;
     match t.get(&carrier.0[..]).map_err(db)? {
         Some(v) => Ok(Some(hash_from(v.value(), "redaction carrier entry")?)),
         None => Ok(None),
@@ -3510,11 +3580,11 @@ fn redaction_carrier_in(
 
 /// [`Index`]'s query of the same name, in the read transaction `r`.
 fn for_each_carried_place_in(
-    r: &redb::ReadTransaction,
+    r: &impl ReadTables,
     before: Location,
     mut f: impl FnMut(Location, Hash) -> Result<(), StoreError>,
 ) -> Result<(), StoreError> {
-    let t = r.open_table(REDACTION_CARRIED_AT).map_err(db)?;
+    let t = r.table(REDACTION_CARRIED_AT).map_err(db)?;
     for item in t.range(..&loc_key(&before)[..]).map_err(db)? {
         let (k, v) = item.map_err(db)?;
         let loc = loc_from(k.value(), "carried place entry")?;
@@ -3525,10 +3595,10 @@ fn for_each_carried_place_in(
 
 /// [`Index`]'s query of the same name, in the read transaction `r`.
 fn redaction_span_row_at_in(
-    r: &redb::ReadTransaction,
+    r: &impl ReadTables,
     loc: &Location,
 ) -> Result<Option<SpanRow>, StoreError> {
-    let t = r.open_table(REDACTION_SPANS).map_err(db)?;
+    let t = r.table(REDACTION_SPANS).map_err(db)?;
     match t.get(&loc_key(loc)[..]).map_err(db)? {
         Some(v) => Ok(Some(span_row_from(*loc, v.value())?)),
         None => Ok(None),
@@ -3537,11 +3607,11 @@ fn redaction_span_row_at_in(
 
 /// [`Index`]'s query of the same name, in the read transaction `r`.
 fn redaction_requests_naming_in(
-    r: &redb::ReadTransaction,
+    r: &impl ReadTables,
     kind: u8,
     h: &Hash,
 ) -> Result<Vec<Hash>, StoreError> {
-    let t = r.open_table(REDACTION_OBJECTS).map_err(db)?;
+    let t = r.table(REDACTION_OBJECTS).map_err(db)?;
     let prefix = typed_key(kind, h);
     let mut out = vec![];
     for item in t.range(&prefix[..]..).map_err(db)? {
@@ -3557,10 +3627,10 @@ fn redaction_requests_naming_in(
 
 /// [`Index`]'s query of the same name, in the read transaction `r`.
 fn redaction_applied_in(
-    r: &redb::ReadTransaction,
+    r: &impl ReadTables,
     request: &Hash,
 ) -> Result<Option<(Hash, Location)>, StoreError> {
-    let t = r.open_table(REDACTION_APPLIED).map_err(db)?;
+    let t = r.table(REDACTION_APPLIED).map_err(db)?;
     match t.get(&request.0[..]).map_err(db)? {
         Some(v) => {
             let v = v.value();
@@ -3580,14 +3650,22 @@ fn redaction_applied_in(
 }
 
 /// [`Index`]'s query of the same name, in the read transaction `r`.
-fn get_ref_in(r: &redb::ReadTransaction, name: &str) -> Result<Option<Vec<u8>>, StoreError> {
-    let t = r.open_table(REFS).map_err(db)?;
+fn get_ref_in(r: &impl ReadTables, name: &str) -> Result<Option<Vec<u8>>, StoreError> {
+    let t = r.table(REFS).map_err(db)?;
     Ok(t.get(name).map_err(db)?.map(|v| v.value().to_vec()))
 }
 
 /// [`Index`]'s query of the same name, in the read transaction `r`.
-fn acknowledged_in(r: &redb::ReadTransaction) -> Result<Option<Location>, StoreError> {
-    let t = r.open_table(META).map_err(db)?;
+/// The refusal of a read under a move overlay prepared at `base` once the live index is at
+/// `live`: an internal invariant, never a store format error.
+pub(crate) fn stale_overlay(base: Location, live: Location) -> StoreError {
+    StoreError::Db(format!(
+        "a move overlay prepared over the index at {base:?} does not sit on the index at {live:?}"
+    ))
+}
+
+fn acknowledged_in(r: &impl ReadTables) -> Result<Option<Location>, StoreError> {
+    let t = r.table(META).map_err(db)?;
     t.get("indexed_upto")
         .map_err(db)?
         .map(|v| dec(v.value()))
@@ -3599,7 +3677,7 @@ fn acknowledged_in(r: &redb::ReadTransaction) -> Result<Option<Location>, StoreE
 /// delta, signature and removal row of the walk reads the index as it stood when it began. Each
 /// query is the [`Index`] query of the same name, with the same key parsing and row checks.
 pub(crate) struct IndexRead {
-    txn: redb::ReadTransaction,
+    txn: IndexView,
     /// Whether the active mask may hold a row, as [`Index::any_redaction_active`] read it once
     /// the transaction began.
     redacted: bool,

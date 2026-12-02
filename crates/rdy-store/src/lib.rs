@@ -37,6 +37,7 @@ pub mod layout;
 pub mod merge;
 pub mod meta;
 pub mod object_refs;
+pub mod overlay_reader;
 pub mod pio;
 pub mod plan;
 pub mod plan_record;

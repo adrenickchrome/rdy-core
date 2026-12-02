@@ -13,6 +13,7 @@ mod merge;
 mod merge_conflicts;
 mod merge_store;
 mod move_prepare;
+mod overlay_reader;
 mod plan;
 mod plan_delta;
 mod policy_landing;

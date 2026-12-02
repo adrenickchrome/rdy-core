@@ -6,6 +6,7 @@ use crate::holder::{Creation, FirstBatch, RefRules, RefWrite, StoreMode, Walk};
 use crate::index::{Checked, Index, IndexEntry};
 use crate::kinds::{self, BlobManifest, RefUpdate};
 use crate::merge::Conflict;
+use crate::overlay_reader::MoveOverlay;
 use crate::plan::{BatchRedo, Held, NoneHeld, Resolver};
 use crate::redaction_io::{RedactionCounts, VerifyReport};
 use crate::segment::{
@@ -83,6 +84,9 @@ pub struct OpenReport {
 #[derive(Clone)]
 pub struct StoreReader {
     index: Arc<Index>,
+    /// The segments this reader reads by position, under its move overlay if it has one
+    /// ([`StoreReader::with_overlay`]).
+    log: LogView,
     shared: Arc<ReaderShared>,
     /// trk1: the project pack's tracking fields, which the freeze checks let change on a frozen
     /// decision. Empty until the engine calls [`Store::set_tracking`].
@@ -96,6 +100,100 @@ pub struct StoreReader {
     /// incomplete history's frontier, so no partial-history exception applies, while the
     /// history ref itself is kept as it is. False for every other reader.
     pub(crate) full_history: bool,
+}
+
+/// The log a reader reads by position ([`StoreReader::segments`]): the store's segments, and the
+/// frames of the move overlay the reader reads under, past the live end, if it has one. The
+/// reads it names here (`read_hashed`, `header`, `for_each_from`, `for_each_view_from`) read
+/// the overlay's frames past the live end and the live log before it. It dereferences to the
+/// segments for every other read, which reads the live log alone.
+#[derive(Clone)]
+pub(crate) struct LogView {
+    shared: Arc<ReaderShared>,
+    overlay: Option<Arc<MoveOverlay>>,
+}
+
+impl std::ops::Deref for LogView {
+    type Target = SegmentReader;
+
+    fn deref(&self) -> &SegmentReader {
+        &self.shared.segments
+    }
+}
+
+impl LogView {
+    /// The live log of `shared`, with no overlay.
+    fn live(shared: &Arc<ReaderShared>) -> LogView {
+        LogView {
+            shared: Arc::clone(shared),
+            overlay: None,
+        }
+    }
+
+    /// The overlay whose frames start at `loc`'s side of the live end, if `loc` is past it.
+    fn past_end(&self, loc: Location) -> Option<&MoveOverlay> {
+        self.overlay.as_deref().filter(|o| o.holds(loc))
+    }
+
+    /// `SegmentReader::read_hashed`, under the overlay.
+    pub(crate) fn read_hashed(&self, loc: Location) -> std::io::Result<(u8, Hash, Vec<u8>)> {
+        match self.past_end(loc) {
+            Some(o) => o.read_hashed(loc),
+            None => self.shared.segments.read_hashed(loc),
+        }
+    }
+
+    /// `SegmentReader::header`, under the overlay.
+    pub(crate) fn header(&self, loc: Location) -> std::io::Result<Option<(u32, u8, Hash)>> {
+        match self.past_end(loc) {
+            Some(o) => Ok(o.header(loc)),
+            None => self.shared.segments.header(loc),
+        }
+    }
+
+    /// `SegmentReader::for_each_view_from`, under the overlay.
+    pub(crate) fn for_each_view_from<E: From<std::io::Error>>(
+        &self,
+        from: Location,
+        upto: Location,
+        holes: &crate::segment::Holes,
+        f: impl FnMut(Location, crate::segment::FrameView<'_>, Location) -> Result<(), E>,
+    ) -> Result<(), E> {
+        match &self.overlay {
+            Some(o) => {
+                crate::overlay_reader::walk_view(&self.shared.segments, o, from, upto, holes, f)
+            }
+            None => self
+                .shared
+                .segments
+                .for_each_view_from(from, upto, holes, f),
+        }
+    }
+
+    /// `SegmentReader::for_each_from`, under the overlay.
+    pub(crate) fn for_each_from<E: From<std::io::Error>>(
+        &self,
+        from: Location,
+        upto: Location,
+        mut f: impl FnMut(Location, u8, Hash, &[u8], Location) -> Result<(), E>,
+    ) -> Result<(), E> {
+        if self.overlay.is_none() {
+            return self.shared.segments.for_each_from(from, upto, f);
+        }
+        self.for_each_view_from(
+            from,
+            upto,
+            &crate::segment::NO_HOLES,
+            |loc, v, next| match v.payload {
+                Some(p) => f(loc, v.kind, v.hash, p, next),
+                None => Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "a walk with no holes met a frame with no payload",
+                )
+                .into()),
+            },
+        )
+    }
 }
 
 /// What every reader of one store shares, whatever index it holds.
@@ -2460,24 +2558,26 @@ impl Store {
             index_rebuilt,
             ..OpenReport::default()
         };
+        let shared = Arc::new(ReaderShared {
+            dir: dir.to_path_buf(),
+            segments: SegmentReader::open_with(&segments, Arc::clone(&spans)),
+            sets: Mutex::new(HashMap::new()),
+            frames_read: AtomicU64::new(0),
+            refs_read: AtomicU64::new(0),
+            kind_walks: AtomicU64::new(0),
+            carried_frames_read: AtomicU64::new(0),
+            maps: crate::snapshot::MapCache::new(),
+            fold_held: AtomicBool::new(false),
+            epoch: Arc::new(AtomicU64::new(0)),
+            poisoned: AtomicBool::new(false),
+            pending: AtomicBool::new(false),
+            access,
+            _hold: None,
+        });
         let reader = StoreReader {
             index: Arc::new(index),
-            shared: Arc::new(ReaderShared {
-                dir: dir.to_path_buf(),
-                segments: SegmentReader::open_with(&segments, Arc::clone(&spans)),
-                sets: Mutex::new(HashMap::new()),
-                frames_read: AtomicU64::new(0),
-                refs_read: AtomicU64::new(0),
-                kind_walks: AtomicU64::new(0),
-                carried_frames_read: AtomicU64::new(0),
-                maps: crate::snapshot::MapCache::new(),
-                fold_held: AtomicBool::new(false),
-                epoch: Arc::new(AtomicU64::new(0)),
-                poisoned: AtomicBool::new(false),
-                pending: AtomicBool::new(false),
-                access,
-                _hold: None,
-            }),
+            log: LogView::live(&shared),
+            shared,
             tracking: Arc::default(),
             epoch: 0,
             preview: None,
@@ -2667,27 +2767,29 @@ impl Store {
         let creation = read_creation(&log)?;
         let index = Index::open(&private.path().join("index.redb"))?;
         replay_into(&log, &index, ORIGIN, None, RefRules::new(creation))?;
+        let shared = Arc::new(ReaderShared {
+            dir: dir.to_path_buf(),
+            segments: SegmentReader::open_with(&segments, Arc::clone(&spans)),
+            sets: Mutex::new(HashMap::new()),
+            frames_read: AtomicU64::new(0),
+            refs_read: AtomicU64::new(0),
+            kind_walks: AtomicU64::new(0),
+            carried_frames_read: AtomicU64::new(0),
+            maps: crate::snapshot::MapCache::new(),
+            fold_held: AtomicBool::new(false),
+            epoch: Arc::new(AtomicU64::new(0)),
+            poisoned: AtomicBool::new(false),
+            pending: AtomicBool::new(false),
+            access,
+            _hold: Some(ReadOnlyHold {
+                _lock: lock.clone(),
+                dir: private,
+            }),
+        });
         let reader = StoreReader {
             index: Arc::new(index),
-            shared: Arc::new(ReaderShared {
-                dir: dir.to_path_buf(),
-                segments: SegmentReader::open_with(&segments, Arc::clone(&spans)),
-                sets: Mutex::new(HashMap::new()),
-                frames_read: AtomicU64::new(0),
-                refs_read: AtomicU64::new(0),
-                kind_walks: AtomicU64::new(0),
-                carried_frames_read: AtomicU64::new(0),
-                maps: crate::snapshot::MapCache::new(),
-                fold_held: AtomicBool::new(false),
-                epoch: Arc::new(AtomicU64::new(0)),
-                poisoned: AtomicBool::new(false),
-                pending: AtomicBool::new(false),
-                access,
-                _hold: Some(ReadOnlyHold {
-                    _lock: lock.clone(),
-                    dir: private,
-                }),
-            }),
+            log: LogView::live(&shared),
+            shared,
             tracking: Arc::default(),
             epoch: 0,
             preview: None,
@@ -3460,6 +3562,7 @@ impl Store {
         shared.maps.clear();
         self.reader = Some(StoreReader {
             index: Arc::new(index),
+            log: LogView::live(&shared),
             shared,
             tracking,
             epoch,
@@ -4543,9 +4646,61 @@ impl StoreReader {
         &self.index
     }
 
-    /// The segments this reader reads by position.
-    pub(crate) fn segments(&self) -> &SegmentReader {
-        &self.shared.segments
+    /// This reader under `overlay` (D-ZNZZK "The reads"): it reads the store as it will be once
+    /// the prepared move is applied. Every index query, ref read and object read looks in the
+    /// overlay first, then in the live store; a row the overlay removes hides the live row; a
+    /// log place past the live end reads the overlay's frames. The reader writes nothing, and
+    /// keeps this one's tracking fields, epoch and masks. The overlay is held by `Arc` and
+    /// dropped with the last reader that holds it.
+    ///
+    /// An overlay sits on the index it was prepared over: when this reader's `indexed_upto` is
+    /// not the overlay's [`MoveOverlay::checked_at`], it is refused (an internal invariant,
+    /// `StoreError::Db`, never `E_STORE_FORMAT`), and a read under it refuses the same way once
+    /// the live index moves on. A reader already under an overlay takes no second one.
+    pub fn with_overlay(&self, overlay: Arc<MoveOverlay>) -> Result<StoreReader, StoreError> {
+        if self.overlay().is_some() || self.index.has_overlay() {
+            return Err(StoreError::Db(
+                "a reader under a move overlay takes no second overlay".into(),
+            ));
+        }
+        let live = self.index.indexed_upto()?;
+        if live != overlay.checked_at() {
+            return Err(crate::index::stale_overlay(overlay.checked_at(), live));
+        }
+        Ok(StoreReader {
+            index: Arc::new(self.index.with_overlay(Arc::clone(overlay.index()))),
+            log: LogView {
+                shared: Arc::clone(&self.shared),
+                overlay: Some(overlay),
+            },
+            ..self.clone()
+        })
+    }
+
+    /// The move overlay this reader reads under, if any ([`StoreReader::with_overlay`]).
+    pub fn overlay(&self) -> Option<&Arc<MoveOverlay>> {
+        self.log.overlay.as_ref()
+    }
+
+    /// Where this reader's index has read the log to: the log end once its index caught up.
+    /// Under a move overlay, the log end once the move is applied ([`MoveOverlay::end`]).
+    pub fn indexed_upto(&self) -> Result<Location, StoreError> {
+        self.index.indexed_upto()
+    }
+
+    /// Every table of the index as this reader reads it, by name, each with its rows in key
+    /// order: `meta` and `diagrams` too (a test hook).
+    #[doc(hidden)]
+    pub fn index_tables_for_tests(
+        &self,
+    ) -> Result<BTreeMap<String, Vec<(Vec<u8>, Vec<u8>)>>, StoreError> {
+        self.index.tables_for_tests()
+    }
+
+    /// The segments this reader reads by position: the live log, and past its end the frames of
+    /// the move overlay this reader reads under, if any ([`StoreReader::with_overlay`]).
+    pub(crate) fn segments(&self) -> &LogView {
+        &self.log
     }
 
     /// The preview overlay of this reader, if it is a preview reader.
@@ -4577,10 +4732,18 @@ impl StoreReader {
         Ok(())
     }
 
+    /// The view sets this reader caches: the store's, or its overlay's own, so a set read
+    /// under an overlay never serves a reader of another state.
+    fn sets(&self) -> &Mutex<HashMap<String, CachedSet>> {
+        match self.overlay() {
+            Some(o) => &o.sets,
+            None => &self.shared.sets,
+        }
+    }
+
     /// The cached (head, set) of view `name`, if `included` has read one.
     pub(crate) fn cached_set(&self, name: &str) -> Option<CachedSet> {
-        self.shared
-            .sets
+        self.sets()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(name)
@@ -4589,8 +4752,7 @@ impl StoreReader {
 
     /// Caches `set` as view `name`'s included set at `head`.
     pub(crate) fn cache_set(&self, name: &str, head: Hash, set: Arc<Vec<Hash>>) {
-        self.shared
-            .sets
+        self.sets()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(name.to_string(), (head, set));
@@ -4611,11 +4773,10 @@ impl StoreReader {
         self.refuse_pending()?;
         let spans = self.index().redaction_spans_in(from, upto)?;
         if spans.is_empty() {
-            return self.shared.segments.for_each_from(from, upto, f);
+            return self.segments().for_each_from(from, upto, f);
         }
         let holes = holes_of(&spans);
-        self.shared
-            .segments
+        self.segments()
             .for_each_view_from(from, upto, &holes, |loc, v, next| {
                 if let Some(s) = spans.get(&loc) {
                     return Err(StoreError::Redacted { request: s.request });
@@ -4638,8 +4799,18 @@ impl StoreReader {
 
     /// This reader's map cache and the tag of what it reads through: its index and its removal
     /// epoch. Readers of one store share the cache; an entry of another index or epoch is never
-    /// served.
+    /// served. A reader under a move overlay reads the overlay's own cache, tagged with the
+    /// overlay, which no reader of another state reads.
     pub(crate) fn map_cache(&self) -> (&crate::snapshot::MapCache, crate::snapshot::CacheTag) {
+        if let Some(o) = self.overlay() {
+            return (
+                &o.maps,
+                crate::snapshot::CacheTag {
+                    source: Arc::as_ptr(o) as usize as u64,
+                    epoch: self.epoch,
+                },
+            );
+        }
         (
             &self.shared.maps,
             crate::snapshot::CacheTag {
@@ -4697,7 +4868,7 @@ impl StoreReader {
     fn read_object(&self, h: &Hash, loc: Location) -> Result<(u8, Vec<u8>), StoreError> {
         self.refuse_pending()?;
         self.shared.frames_read.fetch_add(1, Ordering::Relaxed);
-        let (kind, found, payload) = self.shared.segments.read_hashed(loc)?;
+        let (kind, found, payload) = self.segments().read_hashed(loc)?;
         if found != *h {
             return Err(StoreError::Decode(format!(
                 "the index places {h} at {loc:?}, which holds {found}; run rdy reindex"
@@ -4720,7 +4891,7 @@ impl StoreReader {
             .index()
             .typed(kind, h)?
             .ok_or(StoreError::NotFound(*h))?;
-        match self.shared.segments.header(loc)? {
+        match self.segments().header(loc)? {
             Some((len, _, found)) if found == *h => Ok(u64::from(len)),
             _ => Err(StoreError::Decode(format!(
                 "the index places {h} at {loc:?}, which does not hold it; run rdy reindex"
