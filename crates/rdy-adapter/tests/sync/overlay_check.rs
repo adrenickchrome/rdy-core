@@ -326,6 +326,9 @@ fn holder_state(root: &Path) -> HolderState {
     (end, digest, refs)
 }
 
+/// How a case checks its push on a snapshot.
+type Quarantine<'a> = dyn Fn(&Snapshot) -> CheckedQuarantine + 'a;
+
 /// The entries of directory `dir`.
 fn entries(dir: &Path) -> Vec<String> {
     let mut out: Vec<String> = std::fs::read_dir(dir)
@@ -356,7 +359,7 @@ fn r6505_the_check_writes_nothing() {
         "an open and a close write nothing"
     );
 
-    let cases: [(&str, &dyn Fn(&Snapshot) -> CheckedQuarantine, Vec<Hash>); 3] = [
+    let cases: [(&str, &Quarantine<'_>, Vec<Hash>); 3] = [
         ("extend", &|s| check(s, &[&k.e2]).unwrap(), vec![k.p1, k.p2]),
         ("force", &|s| check(s, &[&k.eq]).unwrap(), vec![k.p1, k.q2]),
         (
