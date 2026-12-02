@@ -241,6 +241,9 @@ JOB_LINES = {
     ('release-candidate.yml', 'build-mac'): 'candidate_build',
     ('release-candidate.yml', 'build-linux'): 'candidate_build',
     ('release-candidate.yml', 'build-windows'): 'candidate_build',
+    ('release-candidate.yml', 'checker-mac'): 'candidate_build',
+    ('release-candidate.yml', 'checker-linux'): 'candidate_build',
+    ('release-candidate.yml', 'checker-windows'): 'candidate_build',
     ('release-candidate.yml', 'assemble'): 'manifest',
     ('release-candidate.yml', 'budget'): 'budget',
     ('release-candidate.yml', 'sign'): 'sign',
@@ -538,6 +541,10 @@ def install(target):
     return 'Native install (' + target + ')'
 
 
+def checker(target):
+    return 'Install checker (' + target + ')'
+
+
 class GateTime(unittest.TestCase):
     def check(self, client, target='1800', ceiling='2700', now=T0 + 3600, commit=S, candidate=None, final=False):
         return BUDGET.check(client, V, commit, budget_file(),
@@ -609,6 +616,34 @@ class GateTime(unittest.TestCase):
         self.assertEqual(lines['candidate_build']['selected_seconds'], 490)
         self.assertEqual(BUDGET.union_seconds([(0, 600), (100, 500), (300, 900)]), 900)
         self.assertEqual(record['runs'][0]['seconds'], 900)
+
+    def test_r64012_checker_time_counts_once_under_candidate_build(self):
+        # The install checker jobs run beside the builds: their time shows under candidate_build, and a checker
+        # inside the build jobs' interval adds no second to the single pass.
+        self.assertEqual(BUDGET.line_of('release-candidate.yml', 'Install checker (x86_64-pc-windows-msvc)'),
+                         'candidate_build')
+        gate = [named('Release gate', 0, 900)]
+        builds = [named(CHECK_JOB, 900, 910), named(build(MAC_T), 910, 1300), named(build(LINUX_T), 910, 1200),
+                  named(build(WINDOWS_T), 950, 1400)]
+        manifest = [named(MANIFEST_JOB, 1400, 1410)]
+        inside = [named(checker(MAC_T), 920, 1250), named(checker(LINUX_T), 915, 1100),
+                  named(checker(WINDOWS_T), 960, 1390)]
+        plain = self.check(release(gate=[(1, [gate])], candidate=[(2, [builds + manifest])]))
+        beside = self.check(release(gate=[(1, [gate])], candidate=[(2, [builds + inside + manifest])]))
+
+        def build_line(record):
+            return [line for line in record['lines'] if line['line'] == 'candidate_build'][0]['selected_seconds']
+
+        self.assertEqual(beside['total_seconds'], plain['total_seconds'])
+        self.assertEqual(build_line(beside), build_line(plain))
+        self.assertEqual(build_line(plain), 490)
+        self.assertEqual(sorted(j['name'] for j in beside['selected_jobs'] if j['name'].startswith('Install checker (')),
+                         sorted(checker(t) for t in TARGETS))
+        # an attempt of only the check and build jobs: a checker that ends 30 s after the last build adds 30 s
+        alone = self.check(release(gate=[(1, [gate])], candidate=[(2, [builds])]))
+        late = self.check(release(gate=[(1, [gate])], candidate=[(2, [builds + [named(checker(WINDOWS_T), 960, 1430)]])]))
+        self.assertEqual(late['total_seconds'], alone['total_seconds'] + 30)
+        self.assertEqual(build_line(late), build_line(alone) + 30)
 
     def test_a_cancelled_run_counts_and_a_running_attempt_ends_now(self):
         client = release(gate=[(1, [done((0,), (5,), 'cancelled')], {'conclusion': 'cancelled'}),

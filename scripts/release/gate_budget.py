@@ -67,12 +67,14 @@ CEILING_LITERAL_RE = re.compile(r'^RELEASE_GATE_CEILING_SECONDS = ([0-9]+)$', re
 STATES = ('on_target', 'over_target', 'over_ceiling')
 ESTIMATE, FINAL = 'estimate', 'final'
 # The release-candidate.yml jobs of each budget line (the gate line is every gate.yml job). The lines
-# are targets for the table; only the total is checked.
+# are targets for the table; only the total is checked. The install checker jobs run beside the builds;
+# their time shows under candidate_build.
 BUDGET_JOB = 'Release gate budget'
 SIGN_JOB = 'Sign SHA256SUMS'
 CANDIDATE_LINES = {'Candidate source and version': 'candidate_check', 'Candidate manifest': 'manifest',
                    BUDGET_JOB: 'budget', SIGN_JOB: 'sign'}
 CANDIDATE_BUILD_PREFIX = 'Native candidate ('
+CHECKER_PREFIX = 'Install checker ('
 INSTALL_PREFIX = 'Native install ('
 INSTALL_JOBS = tuple(INSTALL_PREFIX + target + ')' for target in cand.RELEASE_TARGETS)
 # Read only by the final report: before signing these are the allowances of the budget file.
@@ -229,7 +231,7 @@ def line_of(workflow, job_name):
     if workflow == GATE_WORKFLOW:
         return 'gate'
     if workflow == CANDIDATE_WORKFLOW:
-        if job_name.startswith(CANDIDATE_BUILD_PREFIX):
+        if job_name.startswith(CANDIDATE_BUILD_PREFIX) or job_name.startswith(CHECKER_PREFIX):
             return 'candidate_build'
         if job_name.startswith(INSTALL_PREFIX):
             return 'install_check'

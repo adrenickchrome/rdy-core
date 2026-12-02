@@ -9,9 +9,9 @@
 # ceiling; its result never stops the signature. The sign job then signs that SHA256SUMS once, after the source
 # check and the assembly passed, with the release key in AWS KMS through OIDC (environment release-sign-ci).
 # Each native install job then installs the signed archive of its target with the install checker that its
-# build job built, on the target's own runner; a failed install leaves the final timing report incomplete and
-# never retracts the signature. Nothing here needs a secret or writes code or a ref to the repository; only the
-# budget job may open an issue. A reserved or released version never builds again.
+# checker job built beside the builds, on the target's own runner; a failed install leaves the final timing
+# report incomplete and never retracts the signature. Nothing here needs a secret or writes code or a ref to
+# the repository; only the budget job may open an issue. A reserved or released version never builds again.
 name: release-candidate
 on:
   push:
@@ -68,7 +68,6 @@ jobs:
     outputs:
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
       artifact_digest: ${{ steps.upload.outputs.artifact-digest }}
-      checker_artifact_id: ${{ steps.checker.outputs.artifact-id }}
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
@@ -117,16 +116,6 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 90
-      - name: Build the install checker
-        # The install job runs it on the signed archive. It is its own artifact, never part of the candidate.
-        run: cargo build --locked --release -p rdy-qa --bin qa-release-install
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        id: checker
-        with:
-          name: rdy-checker-aarch64-apple-darwin-a${{ github.run_attempt }}
-          path: target/release/qa-release-install
-          if-no-files-found: error
-          retention-days: 90
   build-linux:
     name: Native candidate (x86_64-unknown-linux-gnu)
     needs: check
@@ -139,7 +128,6 @@ jobs:
     outputs:
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
       artifact_digest: ${{ steps.upload.outputs.artifact-digest }}
-      checker_artifact_id: ${{ steps.checker.outputs.artifact-id }}
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
@@ -215,16 +203,6 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 90
-      - name: Build the install checker
-        # The install job runs it on the signed archive. It is its own artifact, never part of the candidate.
-        run: cargo build --locked --release -p rdy-qa --bin qa-release-install
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        id: checker
-        with:
-          name: rdy-checker-x86_64-unknown-linux-gnu-a${{ github.run_attempt }}
-          path: target/release/qa-release-install
-          if-no-files-found: error
-          retention-days: 90
   build-windows:
     name: Native candidate (x86_64-pc-windows-msvc)
     needs: check
@@ -237,7 +215,6 @@ jobs:
     outputs:
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
       artifact_digest: ${{ steps.upload.outputs.artifact-digest }}
-      checker_artifact_id: ${{ steps.checker.outputs.artifact-id }}
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
@@ -291,6 +268,110 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 90
+  checker-mac:
+    # The install checker of each target is built in its own job, beside the candidate builds. The manifest,
+    # the budget job and the signature never wait for it; only the install job of its target downloads it.
+    name: Install checker (aarch64-apple-darwin)
+    needs: check
+    runs-on: macos-26
+    # a hang guard, not a budget verdict: the budget job measures the time
+    timeout-minutes: 50
+    permissions:
+      contents: read
+    outputs:
+      checker_artifact_id: ${{ steps.checker.outputs.artifact-id }}
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      COMMIT: ${{ needs.check.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.check.outputs.commit }}
+          persist-credentials: false
+      - name: Toolchain
+        run: rustup toolchain install 1.99.0 --profile minimal
+      - name: Not root
+        run: test "$(id -u)" -ne 0
+      - name: Locked dependencies
+        run: cargo fetch --locked
+      - name: Build the install checker
+        # The install job runs it on the signed archive. It is its own artifact, never part of the candidate.
+        run: cargo build --locked --release -p rdy-qa --bin qa-release-install
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: checker
+        with:
+          name: rdy-checker-aarch64-apple-darwin-a${{ github.run_attempt }}
+          path: target/release/qa-release-install
+          if-no-files-found: error
+          retention-days: 90
+  checker-linux:
+    name: Install checker (x86_64-unknown-linux-gnu)
+    needs: check
+    runs-on: ubuntu-26.04
+    # a hang guard, not a budget verdict: the budget job measures the time
+    timeout-minutes: 50
+    permissions:
+      contents: read
+    outputs:
+      checker_artifact_id: ${{ steps.checker.outputs.artifact-id }}
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      COMMIT: ${{ needs.check.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.check.outputs.commit }}
+          persist-credentials: false
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+      - name: Toolchain
+        run: rustup toolchain install 1.99.0 --profile minimal
+      - name: Not root
+        run: test "$(id -u)" -ne 0
+      - name: Locked dependencies
+        run: cargo fetch --locked
+      - name: Build the install checker
+        # The install job runs it on the signed archive. It is its own artifact, never part of the candidate.
+        run: cargo build --locked --release -p rdy-qa --bin qa-release-install
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: checker
+        with:
+          name: rdy-checker-x86_64-unknown-linux-gnu-a${{ github.run_attempt }}
+          path: target/release/qa-release-install
+          if-no-files-found: error
+          retention-days: 90
+  checker-windows:
+    name: Install checker (x86_64-pc-windows-msvc)
+    needs: check
+    runs-on: windows-2025
+    # a hang guard, not a budget verdict: the budget job measures the time
+    timeout-minutes: 50
+    permissions:
+      contents: read
+    outputs:
+      checker_artifact_id: ${{ steps.checker.outputs.artifact-id }}
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      COMMIT: ${{ needs.check.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.check.outputs.commit }}
+          persist-credentials: false
+      - name: Toolchain
+        shell: pwsh
+        run: rustup toolchain install 1.99.0 --profile minimal
+      - name: Default toolchain
+        shell: pwsh
+        run: rustup default 1.99.0
       - name: Build the install checker
         # The install job runs it on the signed archive. It is its own artifact, never part of the candidate.
         shell: pwsh
@@ -493,9 +574,9 @@ jobs:
           if-no-files-found: error
           retention-days: 90
   install-mac:
-    # The signed aarch64-apple-darwin archive, installed and run on its own runner by the checker its build job built.
+    # The signed aarch64-apple-darwin archive, installed and run on its own runner by the checker that checker-mac built.
     name: Native install (aarch64-apple-darwin)
-    needs: [check, build-mac, assemble, sign]
+    needs: [check, checker-mac, assemble, sign]
     if: ${{ !cancelled() && needs.sign.result == 'success' }}
     runs-on: macos-26
     # a hang guard, not a budget verdict
@@ -527,7 +608,7 @@ jobs:
       - name: Download the install checker
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          artifact-ids: ${{ needs.build-mac.outputs.checker_artifact_id }}
+          artifact-ids: ${{ needs.checker-mac.outputs.checker_artifact_id }}
           path: ${{ runner.temp }}/checker
           merge-multiple: true
           digest-mismatch: error
@@ -546,9 +627,9 @@ jobs:
             --version "$VERSION" --commit "$COMMIT" --target aarch64-apple-darwin \
             --unpack "$work/unpack" --prefix "$work/rdy-$VERSION"
   install-linux:
-    # The signed x86_64-unknown-linux-gnu archive, installed and run on its own runner by the checker its build job built.
+    # The signed x86_64-unknown-linux-gnu archive, installed and run on its own runner by the checker that checker-linux built.
     name: Native install (x86_64-unknown-linux-gnu)
-    needs: [check, build-linux, assemble, sign]
+    needs: [check, checker-linux, assemble, sign]
     if: ${{ !cancelled() && needs.sign.result == 'success' }}
     runs-on: ubuntu-26.04
     # a hang guard, not a budget verdict
@@ -580,7 +661,7 @@ jobs:
       - name: Download the install checker
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          artifact-ids: ${{ needs.build-linux.outputs.checker_artifact_id }}
+          artifact-ids: ${{ needs.checker-linux.outputs.checker_artifact_id }}
           path: ${{ runner.temp }}/checker
           merge-multiple: true
           digest-mismatch: error
@@ -599,10 +680,11 @@ jobs:
             --version "$VERSION" --commit "$COMMIT" --target x86_64-unknown-linux-gnu \
             --unpack "$work/unpack" --prefix "$work/rdy-$VERSION"
   install-windows:
-    # The signed x86_64-pc-windows-msvc archive, installed and run on its own runner by the checker its build job
-    # built. The download folder is in the runner's profile, which only that account and the administrators reach.
+    # The signed x86_64-pc-windows-msvc archive, installed and run on its own runner by the checker that
+    # checker-windows built. The download folder is in the runner's profile, which only that account and the
+    # administrators reach.
     name: Native install (x86_64-pc-windows-msvc)
-    needs: [check, build-windows, assemble, sign]
+    needs: [check, checker-windows, assemble, sign]
     if: ${{ !cancelled() && needs.sign.result == 'success' }}
     runs-on: windows-2025
     # a hang guard, not a budget verdict
@@ -637,7 +719,7 @@ jobs:
       - name: Download the install checker
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          artifact-ids: ${{ needs.build-windows.outputs.checker_artifact_id }}
+          artifact-ids: ${{ needs.checker-windows.outputs.checker_artifact_id }}
           path: ${{ runner.temp }}/checker
           merge-multiple: true
           digest-mismatch: error

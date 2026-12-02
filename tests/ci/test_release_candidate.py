@@ -428,6 +428,7 @@ class rsig4_Candidate(Fixture):
 
         jobs = workflow_jobs(WORKFLOW)
         self.assertEqual(sorted(jobs), ['assemble', 'budget', 'build-linux', 'build-mac', 'build-windows', 'check',
+                                        'checker-linux', 'checker-mac', 'checker-windows',
                                         'install-linux', 'install-mac', 'install-windows', 'sign'])
         self.assertIn('\npermissions: {}\n', WORKFLOW)
         self.assertNotIn('continue-on-error', WORKFLOW)
@@ -596,15 +597,12 @@ class rsig4_Candidate(Fixture):
                 self.assertIn('name: fast-gate-' + target + '\n', job)
                 self.assertIn('run-id: ${{ needs.check.outputs.gate_run_id }}\n', job)
                 self.assertIn('digest-mismatch: error\n', job)
-                # the install checker: built here and uploaded on its own, never into the candidate artifact
-                self.assertIn('cargo build --locked --release -p rdy-qa --bin qa-release-install', job)
-                self.assertIn('name: rdy-checker-' + target + '-a${{ github.run_attempt }}', job)
-                self.assertIn('checker_artifact_id: ${{ steps.checker.outputs.artifact-id }}', job)
+                # the install checker is built in its own job, beside this one (r64012 pins it there)
+                self.assertNotIn('qa-release-install', job)
                 self.assertEqual(job.count('path: ${{ runner.temp }}/candidate-out\n'), 1)
-                self.assertLess(job.index('candidate.py build'), job.index('qa-release-install'))
-        for name, target, runner, build in (('install-mac', MAC, 'macos-26', 'build-mac'),
-                                            ('install-linux', LINUX, 'ubuntu-26.04', 'build-linux'),
-                                            ('install-windows', WINDOWS, 'windows-2025', 'build-windows')):
+        for name, target, runner, build in (('install-mac', MAC, 'macos-26', 'checker-mac'),
+                                            ('install-linux', LINUX, 'ubuntu-26.04', 'checker-linux'),
+                                            ('install-windows', WINDOWS, 'windows-2025', 'checker-windows')):
             with self.subTest(job=name):
                 job = jobs[name]
                 self.assertIn('    name: Native install (' + target + ')\n', job)
@@ -627,6 +625,72 @@ class rsig4_Candidate(Fixture):
         self.assertIn('signature_artifact_id: ${{ steps.signature.outputs.artifact-id }}', jobs['sign'])
         # the assembly reads the same three build artifacts as before: the candidate is unchanged
         self.assertNotIn('checker', jobs['assemble'])
+
+    def test_r64012_the_checker_builds_beside_the_candidate(self):
+        # The install checker is built in its own job per target, beside the archive builds: it never shares
+        # a job with a candidate build, and the manifest and the signature never wait for it.
+        jobs = workflow_jobs(WORKFLOW)
+        self.assertEqual(sorted(jobs), sorted(['assemble', 'budget', 'build-linux', 'build-mac', 'build-windows',
+                                               'check', 'install-linux', 'install-mac', 'install-windows', 'sign',
+                                               'checker-linux', 'checker-mac', 'checker-windows']))
+        for name, target, runner, binary in (('checker-mac', MAC, 'macos-26', 'qa-release-install'),
+                                             ('checker-linux', LINUX, 'ubuntu-26.04', 'qa-release-install'),
+                                             ('checker-windows', WINDOWS, 'windows-2025', 'qa-release-install.exe')):
+            with self.subTest(job=name):
+                job = jobs[name]
+                self.assertIn('    name: Install checker (' + target + ')\n', job)
+                self.assertIn('    needs: check\n', job)
+                self.assertIn('    runs-on: ' + runner + '\n', job)
+                self.assertIn('    # a hang guard, not a budget verdict: the budget job measures the time\n'
+                              '    timeout-minutes: 50\n', job)
+                self.assertIn('    permissions:\n      contents: read\n    outputs:', job)
+                self.assertIn('    outputs:\n      checker_artifact_id: ${{ steps.checker.outputs.artifact-id }}\n',
+                              job)
+                self.assertIn('ref: ${{ needs.check.outputs.commit }}\n', job)
+                self.assertIn('persist-credentials: false', job)
+                self.assertIn('rustup toolchain install 1.99.0 --profile minimal\n', job)
+                self.assertIn('run: cargo build --locked --release -p rdy-qa --bin qa-release-install\n', job)
+                self.assertIn('name: rdy-checker-' + target + '-a${{ github.run_attempt }}\n', job)
+                self.assertIn('path: target/release/' + binary + '\n', job)
+                self.assertIn('if-no-files-found: error', job)
+                self.assertIn('retention-days: 90', job)
+                self.assertEqual(job.count('id: checker\n'), 1)
+                self.assertLess(job.index('qa-release-install'), job.index('id: checker'))
+                for env in ('CARGO_PROFILE_DEV_DEBUG: "0"', 'CARGO_PROFILE_TEST_DEBUG: "0"', 'CARGO_INCREMENTAL: "0"',
+                            'COMMIT: ${{ needs.check.outputs.commit }}'):
+                    self.assertIn('      ' + env + '\n', job)
+                # no candidate step, no candidate output, no token, no download
+                for word in ('candidate.py', 'candidate-out', 'id-token', 'download-artifact', 'actions: read',
+                             'github.token', 'secrets.'):
+                    self.assertNotIn(word, job, word)
+        self.assertIn('Free disk space', jobs['checker-linux'])
+        self.assertIn('rustup default 1.99.0', jobs['checker-windows'])
+        self.assertEqual(jobs['checker-windows'].count('shell: pwsh'), jobs['checker-windows'].count('        run:'))
+        for name in ('checker-mac', 'checker-linux'):
+            self.assertIn('run: test "$(id -u)" -ne 0\n', jobs[name])
+            self.assertIn('run: cargo fetch --locked\n', jobs[name])
+        for name in ('build-mac', 'build-linux', 'build-windows'):
+            with self.subTest(job=name):
+                self.assertNotIn('qa-release-install', jobs[name])
+                self.assertNotIn('checker', jobs[name])
+        # the manifest and the signature never wait on a checker: the candidate is unchanged
+        self.assertIn('    needs: [check, build-mac, build-windows, build-linux]\n', jobs['assemble'])
+        self.assertNotIn('checker', jobs['assemble'])
+        self.assertNotIn('checker', jobs['sign'])
+
+    def test_r64012_installs_take_their_targets_checker(self):
+        jobs = workflow_jobs(WORKFLOW)
+        for name, checker in (('install-mac', 'checker-mac'), ('install-linux', 'checker-linux'),
+                              ('install-windows', 'checker-windows')):
+            with self.subTest(job=name):
+                job = jobs[name]
+                self.assertIn('    needs: [check, ' + checker + ', assemble, sign]\n', job)
+                self.assertIn('artifact-ids: ${{ needs.' + checker + '.outputs.checker_artifact_id }}', job)
+                self.assertNotIn('build-', job)
+                self.assertIn("    if: ${{ !cancelled() && needs.sign.result == 'success' }}\n", job)
+                self.assertEqual(job.count('digest-mismatch: error'), 3)
+                self.assertIn('artifact-ids: ${{ needs.assemble.outputs.artifact_id }}', job)
+                self.assertIn('artifact-ids: ${{ needs.sign.outputs.signature_artifact_id }}', job)
 
     def test_rsig4_host_paths_refuse_the_candidate(self):
         flags = CANDIDATE.remap_flags(home='/Users/runner', cargo_home='/Users/runner/.cargo',
