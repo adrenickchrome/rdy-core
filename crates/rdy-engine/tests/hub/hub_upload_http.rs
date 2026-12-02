@@ -7,7 +7,8 @@ use crate::hub_tls;
 use hub_tls::{Ca, LOOPBACK, Recorded, Reply, Server};
 use rdy_engine::hub_http::{
     BodyEncoding, HttpHubTransport, JsonLimits, MAX_UPLOAD_BODY_BYTES, MAX_UPLOAD_REPLY_BYTES,
-    UploadHttpRequest, UploadMethod, check_json, decode_bounded_json, route,
+    REQUEST_TIMEOUT, UploadHttpRequest, UploadMethod, WRITE_REQUEST_TIMEOUT, check_json,
+    decode_bounded_json, route, upload_timeout,
 };
 use rdy_engine::hub_types::*;
 use rdy_engine::{
@@ -22,6 +23,7 @@ use std::io::{self, Read};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 const ACCESS: &str = "rdyh_a_0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcd2F6gYf";
 const REFRESH: &str = "rdyh_r_efghijklmnopqrstuvwxyz0123456789ABCDEFGH3qAvLC";
@@ -89,6 +91,7 @@ fn post<'a>(destination: &'a str, body: &'a mut dyn Read, len: u64) -> UploadHtt
         body_len: len,
         reply_limit: REPLY_CAP,
         encoding: BodyEncoding::Identity,
+        write: false,
     }
 }
 
@@ -101,6 +104,7 @@ fn get(destination: &str) -> UploadHttpRequest<'_> {
         body_len: 0,
         reply_limit: REPLY_CAP,
         encoding: BodyEncoding::Identity,
+        write: false,
     }
 }
 
@@ -685,6 +689,7 @@ fn hpb3_upload_streams_exact_length_without_redirects() {
             body_len: 0,
             reply_limit: REPLY_CAP,
             encoding: BodyEncoding::Identity,
+            write: false,
         })
     });
     assert_eq!(r.expect("no body").0, 200);
@@ -779,6 +784,7 @@ fn hpb3_upload_streams_exact_length_without_redirects() {
         body_len: 5,
         reply_limit: REPLY_CAP,
         encoding: BodyEncoding::Identity,
+        write: false,
     };
     assert_eq!(local(unsent(&a, || up(no_body))).code, E_IO);
     // The media type is one header value.
@@ -1096,4 +1102,32 @@ fn hpb3_transport_failures_hide_tokens_and_raw_bodies() {
 
     assert_eq!(a.finish(), 0);
     assert_eq!(refused.finish(), 0);
+}
+
+/// A write step's base time is 120 s and a read step's is 30 s; both add one second for each
+/// [`UPLOAD_MIN_RATE`](rdy_engine::hub_http::UPLOAD_MIN_RATE) bytes of body and reply cap.
+#[test]
+fn r6503_write_steps_wait_longer_than_reads() {
+    assert_eq!(WRITE_REQUEST_TIMEOUT, Duration::from_secs(120));
+    assert_eq!(REQUEST_TIMEOUT, Duration::from_secs(30));
+    // The size term of a body and the 1 MiB reply cap at 128 KiB/s.
+    for (body_len, size) in [(0, 8), (1_048_576, 16), (67_108_864, 520)] {
+        for (write, base) in [(true, 120), (false, 30)] {
+            let request = UploadHttpRequest {
+                method: UploadMethod::Post,
+                destination: "https://hub.invalid/sync/v1/write",
+                content_type: SYNC_JSON,
+                body: None,
+                body_len,
+                reply_limit: REPLY_CAP,
+                encoding: BodyEncoding::Identity,
+                write,
+            };
+            assert_eq!(
+                upload_timeout(&request),
+                Duration::from_secs(base + size),
+                "{body_len} bytes, write: {write}"
+            );
+        }
+    }
 }

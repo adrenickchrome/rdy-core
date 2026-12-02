@@ -1300,6 +1300,20 @@ struct Exchange<'a> {
     encoding: BodyEncoding,
 }
 
+/// The upload request of one step: a write only when the step may write hub state.
+fn upload_request(x: Exchange<'_>) -> UploadHttpRequest<'_> {
+    UploadHttpRequest {
+        method: x.method,
+        destination: x.url,
+        content_type: x.content_type,
+        body: x.body,
+        body_len: x.body_len,
+        reply_limit: x.reply_limit,
+        encoding: x.encoding,
+        write: x.effect == Effect::Write,
+    }
+}
+
 pub(crate) fn limits(bytes: usize, values: usize) -> JsonLimits {
     JsonLimits {
         bytes,
@@ -1491,27 +1505,19 @@ impl HttpPublishWire {
 
     /// [`exchange`](Self::exchange), with the hub's refusal told apart from every other error.
     fn exchange_split(&self, cx: &UploadContext, x: Exchange<'_>) -> Result<Vec<u8>, PostError> {
-        let effect = x.effect;
+        let (effect, success, reply_limit) = (x.effect, x.success, x.reply_limit);
         let sent = self.transport.upload(
             &cx.install,
             cx.ca_file.as_deref(),
             &cx.claim,
             &cx.bearer,
-            UploadHttpRequest {
-                method: x.method,
-                destination: x.url,
-                content_type: x.content_type,
-                body: x.body,
-                body_len: x.body_len,
-                reply_limit: x.reply_limit,
-                encoding: x.encoding,
-            },
+            upload_request(x),
         );
         let (status, body) = sent.map_err(|f| PostError::Other(failed(cx, effect, f)))?;
-        if x.success.contains(&status) {
+        if success.contains(&status) {
             return Ok(body);
         }
-        Err(refused(cx, effect, status, &body, x.reply_limit))
+        Err(refused(cx, effect, status, &body, reply_limit))
     }
 
     /// `POST <url>` of a read step with the JSON body `json` as `content_type`, whose reply at
@@ -1546,6 +1552,7 @@ impl HttpPublishWire {
                 body_len: len,
                 reply_limit: REPLY_BYTES,
                 encoding: BodyEncoding::Identity,
+                write: false,
             },
             ReplySink {
                 status: 200,
@@ -2144,6 +2151,26 @@ mod tests {
             "http://hub.invalid/sync",
         ] {
             assert!(resolve_base(&fence, &install, bad).is_err(), "{bad}");
+        }
+    }
+
+    /// Only a step that may write hub state is sent as a write, so only it gets the longer
+    /// time. The sync `write` route and every publish step go through [`upload_request`].
+    #[test]
+    fn r6503_publish_and_sync_write_steps_are_writes() {
+        for (effect, write) in [(Effect::Write, true), (Effect::Read, false)] {
+            let request = upload_request(Exchange {
+                effect,
+                method: UploadMethod::Post,
+                url: "https://hub.invalid/sync/v1/write",
+                content_type: "application/json",
+                body: None,
+                body_len: 0,
+                reply_limit: REPLY_BYTES,
+                success: &[200],
+                encoding: BodyEncoding::Identity,
+            });
+            assert_eq!(request.write, write);
         }
     }
 

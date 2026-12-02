@@ -95,6 +95,7 @@ fn run_into(reply: Reply, encoding: ReplyEncoding, limit: u64, out: &mut Vec<u8>
             body_len: REQUEST_BODY.len() as u64,
             reply_limit: 1_048_576,
             encoding: BodyEncoding::Identity,
+            write: false,
         },
         ReplySink {
             status: 200,
@@ -672,6 +673,7 @@ fn r59013_decoded_limits_are_not_wire_limits() {
                 body_len: REQUEST_BODY.len() as u64,
                 reply_limit: 1_048_576,
                 encoding: BodyEncoding::Identity,
+                write: false,
             },
             ReplySink {
                 status: 200,

@@ -71,6 +71,9 @@ use ureq::unversioned::transport::{ConnectionDetails, Connector, DefaultConnecto
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// The longest whole exchange.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// The base time of a hub step that writes: a large write can take more than [`REQUEST_TIMEOUT`]
+/// on the hub.
+pub const WRITE_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 /// The longest upload body, in bytes.
 pub const MAX_UPLOAD_BODY_BYTES: u64 = 2_147_483_648;
 /// The highest reply cap an upload caller may choose, in bytes.
@@ -78,7 +81,8 @@ pub const MAX_UPLOAD_REPLY_BYTES: usize = 16_777_216;
 /// The copying buffer an upload body streams through, in bytes.
 pub const UPLOAD_BUFFER_BYTES: usize = 65_536;
 /// The slowest average rate an upload must keep, in bytes per second: an upload's whole exchange
-/// may take [`REQUEST_TIMEOUT`] plus one second for each this many body and reply bytes.
+/// may take its base time ([`upload_timeout`]) plus one second for each this many body and reply
+/// bytes.
 pub const UPLOAD_MIN_RATE: u64 = 131_072;
 /// The longest upload media type, in bytes.
 const MAX_MEDIA_TYPE_BYTES: usize = 256;
@@ -199,6 +203,8 @@ pub fn zstd_frame(
 /// - `encoding`: [`BodyEncoding::Zstd`] adds `Content-Encoding: zstd` to a POST; the body is then
 ///   the frame and `body_len` its length.
 /// - `reply_limit`: the caller's reply cap, at most [`MAX_UPLOAD_REPLY_BYTES`].
+/// - `write`: whether the step may write hub state; its base time is then
+///   [`WRITE_REQUEST_TIMEOUT`], else [`REQUEST_TIMEOUT`].
 pub struct UploadHttpRequest<'a> {
     pub method: UploadMethod,
     pub destination: &'a str,
@@ -207,6 +213,22 @@ pub struct UploadHttpRequest<'a> {
     pub body_len: u64,
     pub reply_limit: usize,
     pub encoding: BodyEncoding,
+    pub write: bool,
+}
+
+/// The longest whole exchange of `request`: its base time, [`WRITE_REQUEST_TIMEOUT`] for a write
+/// step and [`REQUEST_TIMEOUT`] for any other, plus the time its body and reply cap need at
+/// [`UPLOAD_MIN_RATE`].
+pub fn upload_timeout(request: &UploadHttpRequest<'_>) -> Duration {
+    let base = if request.write {
+        WRITE_REQUEST_TIMEOUT
+    } else {
+        REQUEST_TIMEOUT
+    };
+    // A slow link gets time in proportion to the bytes it must carry.
+    let reply_bytes = u64::try_from(request.reply_limit).unwrap_or(u64::MAX);
+    let carried = request.body_len.saturating_add(reply_bytes);
+    base.saturating_add(Duration::from_secs(carried.div_ceil(UPLOAD_MIN_RATE)))
 }
 
 impl fmt::Debug for UploadHttpRequest<'_> {
@@ -219,6 +241,7 @@ impl fmt::Debug for UploadHttpRequest<'_> {
             .field("body_len", &self.body_len)
             .field("reply_limit", &self.reply_limit)
             .field("encoding", &self.encoding)
+            .field("write", &self.write)
             .finish_non_exhaustive()
     }
 }
@@ -465,6 +488,7 @@ impl HttpHubTransport {
         }
         self.fence.check(request.destination)?;
         // 2. The request's bounds, before anything is read or allocated.
+        let timeout = upload_timeout(&request);
         let UploadHttpRequest {
             method,
             destination,
@@ -473,6 +497,7 @@ impl HttpHubTransport {
             body_len,
             reply_limit,
             encoding,
+            write: _,
         } = request;
         if body_len > MAX_UPLOAD_BODY_BYTES {
             let cap = usize::try_from(MAX_UPLOAD_BODY_BYTES).unwrap_or(usize::MAX);
@@ -527,11 +552,6 @@ impl HttpHubTransport {
             (false, None) => Payload::Bytes(Vec::new()),
             (false, Some(reader)) => Payload::Stream(Exact::new(reader, body_len)),
         };
-        // A slow link gets time in proportion to the bytes it must carry.
-        let reply_bytes = u64::try_from(reply_limit).unwrap_or(u64::MAX);
-        let carried = body_len.saturating_add(reply_bytes);
-        let timeout =
-            REQUEST_TIMEOUT.saturating_add(Duration::from_secs(carried.div_ceil(UPLOAD_MIN_RATE)));
         Ok(Prepared {
             method,
             url: destination.to_string(),
