@@ -822,6 +822,7 @@ fn r6204_secret_creation_is_private_and_race_safe() {
             .join(SECRET_NAME)
             .exists()
     );
+    r.close().unwrap();
     // the store's files never hold the secret either
     let mut stack = vec![dot.clone()];
     while let Some(dir) = stack.pop() {
@@ -844,7 +845,6 @@ fn r6204_secret_creation_is_private_and_race_safe() {
             }
         }
     }
-    r.close().unwrap();
 }
 
 #[test]
