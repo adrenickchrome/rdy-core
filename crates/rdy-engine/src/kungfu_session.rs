@@ -20,7 +20,7 @@ use crate::error::{E_IO, RdyError};
 use crate::instructions::Caller;
 use rdy_store::{fileid, pio};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs::File;
@@ -531,6 +531,19 @@ impl SessionRegistry {
         self.read(caller, handle, |m| m.last.clone()).flatten()
     }
 
+    /// Whether `value` is the last delivered value of a live mark for `caller` whose handle is
+    /// absent from `delivered`.
+    pub fn holds_value(&self, caller: &Caller, value: &str, delivered: &BTreeSet<&str>) -> bool {
+        let (mut e, now) = self.live();
+        let Some(m) = e.sessions.get_mut(&key_of(caller)) else {
+            return false;
+        };
+        m.touched = now;
+        m.handles.iter().any(|(h, mark)| {
+            !delivered.contains(h.as_str()) && mark.delivered && mark.last.as_deref() == Some(value)
+        })
+    }
+
     /// Marks `handle`'s warning as sent for `caller`: true only for the first warning since the
     /// last delivery or correct value. With no room for the mark the warning goes out again: a
     /// later reply may repeat it, and no call is refused.
@@ -583,4 +596,37 @@ pub fn builtin_text(name: &str) -> Option<&'static RulesetText> {
         })
         .iter()
         .find(|t| t.handle.strip_prefix("rdy:") == Some(name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn who(actor: &str, run: &str) -> Caller {
+        Caller {
+            actor: actor.into(),
+            run: Some(run.into()),
+        }
+    }
+
+    #[test]
+    fn r6411_holds_value_reads_only_this_caller() {
+        let reg = SessionRegistry::new();
+        let me = who("agent:a", "r1");
+        let other = who("agent:a", "r2");
+        reg.mark_delivered(&me, "rdy:write", "kf-aaaaaaaa");
+        reg.mark_delivered(&me, "rdy:write", "kf-bbbbbbbb");
+        reg.mark_delivered(&other, "rdy:write", "kf-cccccccc");
+        let none = BTreeSet::new();
+        assert!(reg.holds_value(&me, "kf-bbbbbbbb", &none));
+        // another run's value, an older value and an unknown value
+        assert!(!reg.holds_value(&me, "kf-cccccccc", &none));
+        assert!(!reg.holds_value(&me, "kf-aaaaaaaa", &none));
+        assert!(!reg.holds_value(&me, "kf-dddddddd", &none));
+        // a caller with no session holds nothing
+        assert!(!reg.holds_value(&who("agent:z", "r9"), "kf-bbbbbbbb", &none));
+        // a handle in `delivered` is not searched
+        let skip: BTreeSet<&str> = ["rdy:write"].into();
+        assert!(!reg.holds_value(&me, "kf-bbbbbbbb", &skip));
+    }
 }

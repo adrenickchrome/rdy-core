@@ -522,8 +522,9 @@ pub(crate) fn finish_with(
 
 /// The case of each complete ruleset an instructions reply delivers, by O10: a supplied current
 /// value is no miss; a supplied value that is the ruleset's last delivered one is `Wrong`; then,
-/// when a supplied value matched no ruleset (or the list was invalid), every ruleset left is
-/// `Wrong`; else a ruleset left that a complete reply delivered before is `Lost`, and one never
+/// when a supplied value matched no ruleset that this reply delivers and is not the last delivered
+/// value of a ruleset the caller holds (or the list was invalid), every ruleset left is `Wrong`;
+/// else a ruleset left that a complete reply delivered before is `Lost`, and one never
 /// delivered counts nothing. One entry per `valued` ruleset, in its order.
 pub(crate) fn classify(
     registry: Option<&SessionRegistry>,
@@ -551,10 +552,13 @@ pub(crate) fn classify(
             out[i] = Some(Some(Case::Wrong));
         }
     }
+    let delivered: BTreeSet<&str> = valued.iter().map(|v| v.handle.as_str()).collect();
     let unmatched = match supplied {
         SuppliedList::Absent => false,
         SuppliedList::Invalid => true,
-        SuppliedList::Valid(s) => s.iter().any(|v| !matched.contains(v)),
+        SuppliedList::Valid(s) => s.iter().any(|v| {
+            !matched.contains(v) && !registry.is_some_and(|r| r.holds_value(caller, v, &delivered))
+        }),
     };
     out.into_iter()
         .zip(valued)
@@ -625,5 +629,95 @@ pub(crate) fn reloaded(
         for v in valued {
             r.mark_delivered(caller, &v.handle, &v.value);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn me() -> Caller {
+        Caller {
+            actor: "agent:tut".into(),
+            run: Some("r1".into()),
+        }
+    }
+
+    fn valued(handle: &str, value: &str) -> Valued {
+        Valued {
+            handle: handle.into(),
+            layer: Layer::Rdy,
+            value: value.into(),
+        }
+    }
+
+    fn list(values: &[&str]) -> SuppliedList {
+        SuppliedList::Valid(values.iter().map(|v| v.to_string()).collect())
+    }
+
+    #[test]
+    fn r6411_classify_ignores_a_held_undelivered_value() {
+        let reg = SessionRegistry::new();
+        reg.mark_delivered(&me(), "rdy:write", "kf-11111111");
+        let reply = [
+            valued("rdy:bootstrap", "kf-22222222"),
+            valued("rdy:approvals", "kf-33333333"),
+        ];
+        let got = classify(
+            Some(&reg),
+            &me(),
+            &list(&["kf-22222222", "kf-11111111"]),
+            &reply,
+        );
+        assert_eq!(got, vec![None, None]);
+    }
+
+    #[test]
+    fn r6411_wrong_value_still_warns() {
+        let reg = SessionRegistry::new();
+        reg.mark_delivered(&me(), "rdy:write", "kf-11111111");
+        let other = Caller {
+            actor: "agent:tut".into(),
+            run: Some("r2".into()),
+        };
+        reg.mark_delivered(&other, "rdy:write", "kf-44444444");
+        let reply = [
+            valued("rdy:bootstrap", "kf-22222222"),
+            valued("rdy:approvals", "kf-33333333"),
+        ];
+        let got = classify(
+            Some(&reg),
+            &me(),
+            &list(&["kf-22222222", "kf-00000000"]),
+            &reply,
+        );
+        assert_eq!(got, vec![None, Some(Case::Wrong)]);
+        // the value delivered to another run
+        let got = classify(
+            Some(&reg),
+            &me(),
+            &list(&["kf-22222222", "kf-44444444"]),
+            &reply,
+        );
+        assert_eq!(got, vec![None, Some(Case::Wrong)]);
+        let got = classify(Some(&reg), &me(), &SuppliedList::Invalid, &reply);
+        assert_eq!(got, vec![Some(Case::Wrong), Some(Case::Wrong)]);
+    }
+
+    #[test]
+    fn r6411_a_delivered_rulesets_extra_old_value_still_warns() {
+        let reg = SessionRegistry::new();
+        reg.mark_delivered(&me(), "rdy:write", "kf-aaaaaaaa");
+        let reply = [
+            valued("rdy:write", "kf-bbbbbbbb"),
+            valued("rdy:approvals", "kf-33333333"),
+        ];
+        let got = classify(
+            Some(&reg),
+            &me(),
+            &list(&["kf-bbbbbbbb", "kf-aaaaaaaa"]),
+            &reply,
+        );
+        assert_eq!(got, vec![None, Some(Case::Wrong)]);
     }
 }
