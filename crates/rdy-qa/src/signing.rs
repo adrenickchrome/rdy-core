@@ -7,6 +7,7 @@
 //! the ones a real signing act stores (D-1Z951, D-17AA8). That signer builds the fixture's
 //! records only. The perf vectors do not use it: they are fixed bytes (statement, SSHSIG blob,
 //! trust key), so the benchmark input cannot move with a change of the builder or the wrapper.
+use ed25519_dalek::{Signer, SigningKey};
 use rdy_engine::allowed_signers::AllowedSigners;
 use rdy_engine::signature_check::{CheckContext, SignatureSubject};
 use rdy_engine::signing_crypto::{
@@ -17,9 +18,8 @@ use rdy_model::signature::{Signature, StatementSource, parse_statement, statemen
 use rdy_model::{
     ActorRun, Assurance, Hash, LandingRecord, Provenance, RepoId, Role, signature::StatementKind,
 };
-use ssh_key::private::Ed25519Keypair;
-use ssh_key::public::KeyData;
-use ssh_key::{Algorithm, PrivateKey, PublicKey, SigningKey};
+use ssh_key::PublicKey;
+use ssh_key::public::{Ed25519PublicKey, KeyData};
 
 /// The seed of the person's key.
 const PERSON_SEED: [u8; 32] = [0x70; 32];
@@ -40,8 +40,14 @@ pub enum TestKey {
 struct Material([u8; 32]);
 
 impl Material {
+    fn signing_key(&self) -> SigningKey {
+        SigningKey::from_bytes(&self.0)
+    }
+
     fn public_key(&self) -> PublicKey {
-        PublicKey::from(KeyData::Ed25519(Ed25519Keypair::from_seed(&self.0).public))
+        PublicKey::from(KeyData::Ed25519(Ed25519PublicKey(
+            self.signing_key().verifying_key().to_bytes(),
+        )))
     }
 
     fn blob(&self) -> Vec<u8> {
@@ -53,19 +59,12 @@ impl Material {
     /// The SSH signature blob (algorithm, then signature) of `payload`, as an agent's sign
     /// response carries it.
     fn sign(&self, payload: &[u8]) -> Vec<u8> {
-        let key = PrivateKey::from(Ed25519Keypair::from_seed(&self.0));
+        let signature = self.signing_key().sign(payload);
         let mut out = Vec::new();
         put_string(&mut out, b"ssh-ed25519");
-        put_string(&mut out, &raw_sign(&key, payload));
+        put_string(&mut out, &signature.to_bytes());
         out
     }
-}
-
-/// The 64 raw Ed25519 signature bytes of `message`.
-fn raw_sign<S: SigningKey>(key: &S, message: &[u8]) -> Vec<u8> {
-    let signature = key.sign(message);
-    debug_assert_eq!(signature.algorithm(), Algorithm::Ed25519);
-    signature.as_bytes().to_vec()
 }
 
 /// An SSH `string`: a big-endian length, then the bytes.
@@ -433,5 +432,26 @@ mod tests {
             SK_STATEMENT.replace('\n', "\\n"),
             "statement"
         );
+    }
+
+    /// The QA signer's SSHSIG blob for one fixed seed and message, captured at the base before
+    /// the signer moved from ssh-key's keypair to ed25519-dalek 3. Ed25519 is deterministic, so
+    /// the blob must not change by one byte.
+    const R6405_PERSON_BLOB: &str = "53534853494700000001000000330000000b7373682d656432353531390000002019204c8c3ba85ba059cd18ac9017bd02a18da5d10c68fb779a34be43ef0677910000000f7264792d617070726f76616c2d76310000000000000006736861353132000000530000000b7373682d656432353531390000004077097e5266c9360a61f4352cb44f2b802699a4ea09937e4c1c93fb73d5ba347b84baa0a0667be641cd2279b14e9ca7fe221a891500ca6a79773af5b617067706";
+    const R6405_AGENT_BLOB: &str = "53534853494700000001000000330000000b7373682d656432353531390000002038aa2fe43ae0b78882f9a103fcacbf7be885effae1109ce46a2b477b774ee2480000000f7264792d617070726f76616c2d76310000000000000006736861353132000000530000000b7373682d65643235353139000000403ea9ff840422b8f7d29d451ac2a7c529fded2ab411a970372eb89737da4811814ef993171b02134b475ef1f32f89d6001cf1c8e951096495c680d019f828a500";
+
+    #[test]
+    fn r6405_test_signer_bytes_are_unchanged() {
+        let agent = QaAgent::new();
+        for (key, want) in [
+            (TestKey::Person, R6405_PERSON_BLOB),
+            (TestKey::Agent, R6405_AGENT_BLOB),
+        ] {
+            let info = key_info(&agent, &QaAgent::fingerprint(key));
+            let blob = sign_sshsig(&agent, &info, "rdy-approval-v1", b"r6405 fixed message\n")
+                .expect("the test agent signs");
+            let hex: String = blob.iter().map(|b| format!("{b:02x}")).collect();
+            assert_eq!(hex, want, "{key:?}");
+        }
     }
 }

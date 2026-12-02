@@ -17,6 +17,7 @@
 //! and the release controller's `admission.json` there, under their own closed schemas. Any other
 //! entry refuses. Every bound refuses the whole set; nothing is truncated or skipped.
 use crate::release_install::{self, GuideCommand};
+use rdy_engine::signing_crypto::verify_ed25519_sshsig;
 use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -327,8 +328,13 @@ pub fn sshsig_check(
     {
         return Err(SigFault::Invalid);
     }
-    key.verify(namespace, message, &sig)
-        .map_err(|_| SigFault::Invalid)?;
+    // The key and the namespace were matched above; the signature covers the SSHSIG signed
+    // data (empty reserved bytes, as checked).
+    let signed_data =
+        SshSig::signed_data(namespace, sig.hash_alg(), message).map_err(|_| SigFault::Invalid)?;
+    if !verify_ed25519_sshsig(key.key_data(), &signed_data, sig.signature()) {
+        return Err(SigFault::Invalid);
+    }
     if key.algorithm() == Algorithm::SkEd25519
         && !sig
             .signature()

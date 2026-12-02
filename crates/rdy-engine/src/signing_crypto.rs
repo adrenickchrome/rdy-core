@@ -16,10 +16,12 @@ use crate::{
     E_BAD_INPUT, NoAgentCause, RdyError, no_agent, signing_key_type, signing_limit,
     signing_selector,
 };
+use ed25519_dalek::Verifier;
+use sha2::{Digest, Sha256};
 use ssh_encoding::base64::{Base64, Base64Unpadded, Encoding};
 use ssh_encoding::{Decode, Encode};
 use ssh_key::public::KeyData;
-use ssh_key::{Algorithm, HashAlg, PublicKey, Signature, SshSig};
+use ssh_key::{Algorithm, HashAlg, Signature, SshSig};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// The SSHSIG namespace of a person's approval.
@@ -65,6 +67,8 @@ const SHA512: &[u8] = b"sha512";
 /// The length of an Ed25519 public key and of its signature.
 const ED25519_KEY_LEN: usize = 32;
 const ED25519_SIG_LEN: usize = 64;
+/// The flags byte and the 4-byte counter after an sk signature's 64 Ed25519 bytes.
+const SK_TRAILER_LEN: usize = 1 + 4;
 /// The longest key type or hash name rdy reads.
 const NAME_MAX: usize = 64;
 /// The prefix of a SHA256 fingerprint.
@@ -370,10 +374,18 @@ pub(crate) fn verify_generic(namespace: &str, statement: &[u8], blob: &[u8]) -> 
     ) else {
         return out;
     };
-    if PublicKey::from(key_data)
-        .verify(namespace, statement, &normalized)
-        .is_err()
-    {
+    // The signature binds its own namespace: it must be the one the caller checks under.
+    if normalized.namespace() != namespace {
+        return out;
+    }
+    let Ok(signed_data) = SshSig::signed_data(namespace, normalized.hash_alg(), statement) else {
+        return out;
+    };
+    if !verify_ed25519_sshsig(
+        normalized.public_key(),
+        &signed_data,
+        normalized.signature(),
+    ) {
         return out;
     }
     out.valid = true;
@@ -384,6 +396,53 @@ pub(crate) fn verify_generic(namespace: &str, statement: &[u8], blob: &[u8]) -> 
             .get(ED25519_SIG_LEN)
             .is_some_and(|flags| flags & SK_USER_PRESENT != 0);
     out
+}
+
+/// Whether `sig` is `key`'s signature over `signed_data`, the SSHSIG signed data that
+/// [`SshSig::signed_data`] builds from the namespace, the hash algorithm and the message.
+///
+/// This is the check ssh-key 0.6.7 made, on ed25519-dalek 3. A plain Ed25519 key verifies the
+/// 64 signature bytes over the signed data (`VerifyingKey::verify`, not `verify_strict`). An
+/// sk-Ed25519 key verifies its 64 signature bytes over `sha256(application) || flags and counter
+/// || sha256(signed_data)`, so the flags byte and the counter are signed too. The signature's
+/// algorithm must be the key's. Every other key type is refused. The caller checks the key, the
+/// namespace, the hash algorithm and the sk user-present flag.
+pub fn verify_ed25519_sshsig(key: &KeyData, signed_data: &[u8], sig: &Signature) -> bool {
+    match key {
+        KeyData::Ed25519(public) => {
+            sig.algorithm() == Algorithm::Ed25519
+                && ed25519_verify(&public.0, signed_data, sig.as_bytes())
+        }
+        KeyData::SkEd25519(sk) => {
+            if sig.algorithm() != Algorithm::SkEd25519 {
+                return false;
+            }
+            let Some((raw, flags_and_counter)) = sig.as_bytes().split_at_checked(ED25519_SIG_LEN)
+            else {
+                return false;
+            };
+            if flags_and_counter.len() != SK_TRAILER_LEN {
+                return false;
+            }
+            let mut message = Vec::with_capacity(32 + SK_TRAILER_LEN + 32);
+            message.extend(Sha256::digest(sk.application().as_bytes()));
+            message.extend(flags_and_counter);
+            message.extend(Sha256::digest(signed_data));
+            ed25519_verify(&sk.public_key().0, &message, raw)
+        }
+        _ => false,
+    }
+}
+
+/// Whether the 64 bytes `sig` are the Ed25519 signature of `message` by the public key `key`.
+fn ed25519_verify(key: &[u8; ED25519_KEY_LEN], message: &[u8], sig: &[u8]) -> bool {
+    let (Ok(key), Ok(sig)) = (
+        ed25519_dalek::VerifyingKey::from_bytes(key),
+        ed25519_dalek::Signature::from_slice(sig),
+    ) else {
+        return false;
+    };
+    key.verify(message, &sig).is_ok()
 }
 
 // ---- selectors and keys ----
@@ -841,8 +900,8 @@ mod tests {
     //! `example`. Provenance and the OpenSSH 10.3p1 cross-check are in
     //! `tests/signing_crypto.rs`; the checksums are pinned here again.
 
-    use super::{CryptoCheck, verify_generic, verify_sshsig};
-    use ssh_key::SshSig;
+    use super::{CryptoCheck, verify_ed25519_sshsig, verify_generic, verify_sshsig};
+    use ssh_key::{Algorithm, HashAlg, Signature, SshSig};
 
     const ED_SIG: &str = include_str!("../tests/fixtures/sshsig/sshsig_ed25519");
     const SK_SIG: &str = include_str!("../tests/fixtures/sshsig/sshsig_sk_ed25519");
@@ -919,6 +978,73 @@ mod tests {
             assert_eq!(
                 verify_sshsig("example", b"testing", &b),
                 check(false, fp, ty, false)
+            );
+        }
+    }
+
+    /// The signed data of an SSHSIG over `message` in `namespace`, as OpenSSH signs it (sha512,
+    /// empty reserved bytes).
+    fn signed(namespace: &str, message: &[u8]) -> Vec<u8> {
+        SshSig::signed_data(namespace, HashAlg::Sha512, message).unwrap()
+    }
+
+    /// The signature with one byte at `at` flipped.
+    fn flipped(sig: &Signature, at: usize) -> Signature {
+        let mut bytes = sig.as_bytes().to_vec();
+        bytes[at] ^= 0x01;
+        Signature::new(sig.algorithm(), bytes).unwrap()
+    }
+
+    #[test]
+    fn r6405_helper_matches_the_openssh_vectors() {
+        for pem in [ED_SIG, SK_SIG, RESERVED_SIG] {
+            let sig = SshSig::from_pem(pem).unwrap();
+            let key = sig.public_key();
+            let good = signed("example", b"testing");
+            assert!(verify_ed25519_sshsig(key, &good, sig.signature()), "{pem}");
+            // one flipped message byte
+            assert!(!verify_ed25519_sshsig(
+                key,
+                &signed("example", b"testinG"),
+                sig.signature()
+            ));
+            // one flipped signature byte, in the first and in the last of the 64
+            for at in [0, 63] {
+                assert!(!verify_ed25519_sshsig(
+                    key,
+                    &good,
+                    &flipped(sig.signature(), at)
+                ));
+            }
+            // a wrong namespace
+            assert!(!verify_ed25519_sshsig(
+                key,
+                &signed("examplf", b"testing"),
+                sig.signature()
+            ));
+            // the signed data is bound to the key
+            let other = SshSig::from_pem(if pem == SK_SIG { ED_SIG } else { SK_SIG }).unwrap();
+            assert!(!verify_ed25519_sshsig(
+                other.public_key(),
+                &good,
+                sig.signature()
+            ));
+        }
+    }
+
+    #[test]
+    fn r6405_sk_flags_are_signed() {
+        let sig = SshSig::from_pem(SK_SIG).unwrap();
+        assert_eq!(sig.algorithm(), Algorithm::SkEd25519);
+        let key = sig.public_key();
+        let good = signed("example", b"testing");
+        assert!(verify_ed25519_sshsig(key, &good, sig.signature()));
+        assert_eq!(sig.signature().as_bytes().len(), 64 + 5);
+        // the flags byte, then each of the four counter bytes
+        for at in 64..69 {
+            assert!(
+                !verify_ed25519_sshsig(key, &good, &flipped(sig.signature(), at)),
+                "byte {at}"
             );
         }
     }

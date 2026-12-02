@@ -127,36 +127,35 @@ fn plx7_source_tool_matches_the_locked_assets() {
     }
 }
 
+/// The advisory policy ignores nothing, and the lock file holds no curve25519-dalek 4: the
+/// Ed25519 checks moved to ed25519-dalek 3, so RUSTSEC-2026-0620 no longer applies.
+#[test]
+fn r6405_no_curve25519_dalek_4() {
+    let text = fs::read_to_string(root().join("deny.toml")).expect("deny.toml");
+    let policy: toml::Table = toml::from_str(&text).expect("deny.toml parses");
+    let advisories = policy["advisories"].as_table().expect("advisories");
+    let ignored = advisories["ignore"].as_array().expect("ignore");
+    assert!(ignored.is_empty(), "no advisory is ignored: {ignored:?}");
+    assert!(
+        !text.contains("RUSTSEC-2026-0620"),
+        "the old ignore and its comment are gone"
+    );
+    let lock = fs::read_to_string(root().join("Cargo.lock")).expect("Cargo.lock");
+    assert!(
+        !lock.contains("name = \"curve25519-dalek\"\nversion = \"4."),
+        "the lock file holds curve25519-dalek 4"
+    );
+}
+
 #[test]
 fn plx7_dependency_policy_limits_mpl_to_two_exact_versions() {
     let text = fs::read_to_string(root().join("deny.toml")).expect("deny.toml");
-    assert!(text.starts_with(
-        "# Reviewed dependency policy. One time-boxed advisory ignore. MPL exceptions name exact crate versions.\n"
-    ));
-    let policy: toml::Table = toml::from_str(&text).expect("deny.toml parses");
-    let advisories = policy["advisories"].as_table().expect("advisories");
-    let ignored: Vec<&str> = advisories["ignore"]
-        .as_array()
-        .expect("ignore")
-        .iter()
-        .map(|e| {
-            let t = e.as_table().expect("an ignore table");
-            assert!(
-                t.get("reason")
-                    .and_then(|r| r.as_str())
-                    .is_some_and(|r| !r.is_empty()),
-                "every ignore gives a reason"
-            );
-            t["id"].as_str().expect("an advisory id")
-        })
-        .collect();
-    assert_eq!(ignored, ["RUSTSEC-2026-0620"], "only the time-boxed ignore");
-    // The ignore lives only while the lock file still holds curve25519-dalek 4.
-    let lock = fs::read_to_string(root().join("Cargo.lock")).expect("Cargo.lock");
     assert!(
-        lock.contains("name = \"curve25519-dalek\"\nversion = \"4."),
-        "curve25519-dalek 4 is gone: remove the RUSTSEC-2026-0620 ignore"
+        text.starts_with(
+            "# Reviewed dependency policy. MPL exceptions name exact crate versions.\n"
+        )
     );
+    let policy: toml::Table = toml::from_str(&text).expect("deny.toml parses");
     let licenses = policy["licenses"].as_table().expect("licenses");
     let allow: Vec<&str> = licenses["allow"]
         .as_array()
