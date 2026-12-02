@@ -228,10 +228,9 @@ pub struct Store {
     /// receiving operations that write through the ordinary path map nothing (D-1ER84). Their
     /// end leaves what they wrote to the next compact (`Store::leave_received`).
     no_map_pass: bool,
-    /// While a move writes its checked objects (`Store::write_move_checked`): the index link
-    /// counts a batch check found for them, by raw kind and hash, which their index entries
-    /// read instead of a decode. None for every other write.
-    checked_links: Option<crate::take_batch::IndexLinks>,
+    /// The segment size limit the log was given (`SEGMENT_MAX`, or a test's
+    /// `set_segment_max`): a prepared batch's places follow it (`place_batch`).
+    segment_max: u64,
     /// The held batch not yet sealed, if any.
     open: Option<OpenBatch>,
     /// Set by a failed seal: the index holds entries of frames the log no longer holds, so no
@@ -763,6 +762,311 @@ fn entries_for_checked_frame(
     let out = frame_entries(kind, hash, loc, payload, r, checked)?;
     r.note(crate::codec::logical_kind(kind), hash, loc)?;
     Ok(out)
+}
+
+/// The places `frames` take when one batch of them is appended at `end` of a log whose
+/// segments hold `segment_max` bytes, with their hashes: as `SegmentLog::append_batch` places
+/// them. The segment rolls only before the batch, when the frames and a marker would not fit
+/// in the current one. The write of a prepared batch checks that the log placed its frames
+/// here ([`Store::apply_prepared_write`]).
+fn place_batch(
+    end: Location,
+    segment_max: u64,
+    frames: &[(u8, Vec<u8>)],
+) -> Result<Vec<(Location, Hash)>, StoreError> {
+    if frames.iter().any(|(_, p)| p.len() > u32::MAX as usize) {
+        return Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "payload too large",
+        )));
+    }
+    let size: u64 = frames
+        .iter()
+        .map(|(_, p)| crate::segment::HEADER + p.len() as u64)
+        .sum::<u64>()
+        + crate::segment::HEADER
+        + crate::segment::MARKER_MAX;
+    let mut at = end;
+    if at.offset > 0 && at.offset + size > segment_max {
+        at = Location {
+            segment: at.segment + 1,
+            offset: 0,
+        };
+    }
+    let mut out = Vec::with_capacity(frames.len());
+    for (_, payload) in frames {
+        out.push((at, Hash::of(payload)));
+        at.offset += crate::segment::HEADER + payload.len() as u64;
+    }
+    Ok(out)
+}
+
+/// What a prepared batch's index pass reads of earlier objects: the store through `reader`, and
+/// the batch's own frames, which are not in the log yet, from memory at the places they will
+/// take. A frame's bytes are the ones its append writes, so the pass derives the rows the
+/// append's own pass derives.
+struct PendingHeld<'a> {
+    reader: &'a StoreReader,
+    frames: BTreeMap<Location, (u8, &'a [u8], Hash)>,
+}
+
+impl Held for PendingHeld<'_> {
+    fn block_id(&self, v: &Hash) -> Result<Option<BlockId>, StoreError> {
+        Held::block_id(self.reader, v)
+    }
+
+    fn block_id_at(&self, loc: Location, v: &Hash) -> Result<Option<BlockId>, StoreError> {
+        match self.frames.get(&loc) {
+            Some((raw, payload, found))
+                if found == v && crate::codec::logical_kind(*raw) == kinds::BLOCK =>
+            {
+                Ok(
+                    crate::codec::decode_record::<rdy_model::Block>(*raw, payload)
+                        .ok()
+                        .map(|b| b.id),
+                )
+            }
+            Some(_) => Held::block_id(self.reader, v),
+            None => Held::block_id_at(self.reader, loc, v),
+        }
+    }
+
+    fn landing_at(&self, l: &Hash) -> Result<Option<Location>, StoreError> {
+        Held::landing_at(self.reader, l)
+    }
+}
+
+/// The index entries of `frames`, appended at `placed`, in order: each read against `held` (the
+/// store and the batch's frames) and the frames before it. `checked` holds the index link
+/// counts a batch check of the frames' exact bytes found, by raw kind and hash.
+fn placed_entries_with(
+    held: &dyn Held,
+    frames: &[(u8, Vec<u8>)],
+    placed: &[(Location, Hash)],
+    checked: Option<&crate::take_batch::IndexLinks>,
+) -> Result<Vec<IndexEntry>, StoreError> {
+    let mut r = Resolver::new(held);
+    let mut redo = BatchRedo::default();
+    let derive: crate::plan::Derive<'_> =
+        &|r, f| frame_entries(f.kind, f.hash, f.loc, f.payload, r, f.checked);
+    let mut out = vec![];
+    for ((kind, payload), (at, hash)) in frames.iter().zip(placed) {
+        let checked = checked.and_then(|c| c.get(&(*kind, *hash)).copied());
+        let es = entries_for_checked_frame(*kind, *hash, *at, payload, &mut r, checked)?;
+        redo.take(&r, es, &mut out, *kind, *hash, *at, payload, checked)?;
+        let logical = crate::codec::logical_kind(*kind);
+        redo.on_noted(&r, logical, hash, &mut out, derive)?;
+    }
+    redo.finish(&r, &mut out, derive)?;
+    Ok(out)
+}
+
+/// The ref update frames of `refs`, logged at `at`: each takes `at` with its offset counted
+/// up by its place in `refs` (a ref's `at` names the write, not a frame).
+fn ref_items_at(at: Location, refs: Vec<(String, Vec<u8>)>) -> Vec<(u8, Vec<u8>)> {
+    refs.into_iter()
+        .enumerate()
+        .map(|(i, (name, value))| {
+            let at = Location {
+                segment: at.segment,
+                offset: at.offset + i as u64,
+            };
+            (kinds::REF_UPDATE, encode(&RefUpdate { name, value, at }))
+        })
+        .collect()
+}
+
+/// `items` with what `index` already holds left out, and the hash of every item (kind1: by
+/// kind and hash; a ref update or a transition record is never left out).
+fn dedupe_in(index: &Index, items: Vec<(u8, Vec<u8>)>) -> Result<(Vec<Hash>, Frames), StoreError> {
+    let mut hashes = Vec::with_capacity(items.len());
+    let mut batch = Vec::with_capacity(items.len());
+    let mut seen = BTreeSet::new();
+    for (kind, payload) in items {
+        let hash = Hash::of(&payload);
+        hashes.push(hash);
+        // kind1: dedupe by (kind, hash); the same bytes under another kind are another
+        // object. A ref update or a transition record is never deduped: two batches may log
+        // the same bytes.
+        let logical = crate::codec::logical_kind(kind);
+        if logical != kinds::REF_UPDATE
+            && logical != kinds::TRANSITION
+            && (seen.contains(&(logical, hash)) || index.typed(logical, &hash)?.is_some())
+        {
+            continue;
+        }
+        seen.insert((logical, hash));
+        batch.push((kind, payload));
+    }
+    Ok((hashes, batch))
+}
+
+/// The feature manifest a batch of `items` activates over `current` (D-WWAK7), if it uses a
+/// feature `current` lacks, and the items with its `meta/store_features` ref (logged at `at`)
+/// joined: the pure part of [`Store::first_use`]. `mode` is the store's.
+fn first_use_items(
+    current: &StoreFeatures,
+    mode: StoreMode,
+    mut items: Frames,
+    how: RefWrite,
+    at: Location,
+) -> Result<(Frames, Option<StoreFeatures>), StoreError> {
+    let mut needed: Vec<format::StoreFeature> = vec![];
+    for (raw, payload) in &items {
+        let kind = crate::codec::logical_kind(*raw);
+        // a holder's first `hub_canon` ref activates the feature in its batch (D-DZDB7)
+        if kind == kinds::REF_UPDATE
+            && how == RefWrite::Move
+            && mode == StoreMode::Holder
+            && !current.has(format::FEATURE_HUB_CANON)
+            && crate::holder::decode_ref(payload)
+                .is_some_and(|u| crate::hub_canon::is_hub_ref(&u.name))
+        {
+            let f = format::registered(format::FEATURE_HUB_CANON);
+            if !needed.contains(&f) {
+                needed.push(f);
+            }
+        }
+        // a project's first `meta/sync/` ref activates `sync_state` in its batch (D-3RSCW)
+        if kind == kinds::REF_UPDATE
+            && matches!(how, RefWrite::Sync | RefWrite::Take)
+            && mode == StoreMode::Project
+            && !current.has(format::FEATURE_SYNC_STATE)
+            && crate::holder::decode_ref(payload)
+                .is_some_and(|u| crate::sync_state::is_sync_ref(&u.name))
+        {
+            let f = format::registered(format::FEATURE_SYNC_STATE);
+            if !needed.contains(&f) {
+                needed.push(f);
+            }
+        }
+        if kind == kinds::REF_UPDATE || kind == kinds::BATCH_COMMIT {
+            continue;
+        }
+        for f in format::required_features(*raw, payload) {
+            if !current.has(&f.name) && !needed.contains(&f) {
+                needed.push(f);
+            }
+        }
+    }
+    if needed.is_empty() {
+        return Ok((items, None));
+    }
+    let merged = current.merged(&needed);
+    // the merged manifest keeps the manifest's bounds, or nothing changes
+    merged.validate_written().map_err(|e| e.store_error())?;
+    items.extend(ref_items_at(
+        at,
+        vec![(format::REF_STORE_FEATURES.into(), merged.to_json())],
+    ));
+    Ok((items, Some(merged)))
+}
+
+/// Where a move's batch is prepared ([`prepare_write`]): the log end its frames follow, the
+/// segment size, and the store's features and mode.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct WriteBase {
+    pub(crate) end: Location,
+    pub(crate) segment_max: u64,
+    pub(crate) features: StoreFeatures,
+    pub(crate) mode: StoreMode,
+}
+
+impl WriteBase {
+    /// The base of a reader of a store at rest: the log ends where the index does, and the
+    /// segments hold the store's default size.
+    pub(crate) fn of_reader(reader: &StoreReader, end: Location) -> Result<WriteBase, StoreError> {
+        Ok(WriteBase {
+            end,
+            segment_max: SEGMENT_MAX,
+            features: reader.store_features()?,
+            mode: reader.mode()?,
+        })
+    }
+}
+
+/// A move's batch, computed over a reader with no write (D-ZNZZK): the frames the write
+/// appends (the pushed objects the store lacks, the move's refs, and the features ref of a
+/// first use), the place each takes after `base.end`, the index entries of those frames, and
+/// the features the batch activates. [`Store::apply_prepared_write`] writes exactly it.
+pub(crate) struct PreparedWrite {
+    pub(crate) base: WriteBase,
+    pub(crate) frames: Frames,
+    pub(crate) places: Vec<(Location, Hash)>,
+    pub(crate) entries: Vec<IndexEntry>,
+    pub(crate) activated: Option<StoreFeatures>,
+}
+
+impl std::fmt::Debug for PreparedWrite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedWrite")
+            .field("base", &self.base)
+            .field("frames", &self.frames.len())
+            .field("places", &self.places)
+            .field("entries", &self.entries.len())
+            .field("activated", &self.activated)
+            .finish()
+    }
+}
+
+/// Prepares a move's write of `records` and `refs` over `reader` at `base`: the checks of a
+/// move's write (`Store::write_move`), in its order, then its frames, their places and their
+/// index entries, with no write. `links` holds the index link counts a batch check of the
+/// records' exact bytes found.
+pub(crate) fn prepare_write(
+    reader: &StoreReader,
+    base: WriteBase,
+    records: Frames,
+    refs: Vec<(String, Vec<u8>)>,
+    links: Option<crate::take_batch::IndexLinks>,
+) -> Result<PreparedWrite, StoreError> {
+    let mut items = records;
+    items.extend(ref_items_at(base.end, refs));
+    crate::redaction::refuse_redaction_kinds(&items)?;
+    // a store whose failed write could not be rolled back takes no write
+    if reader.shared.poisoned.load(Ordering::Acquire) {
+        return Err(if reader.shared.pending.load(Ordering::Acquire) {
+            StoreError::RedactionPending
+        } else {
+            poisoned_error()
+        });
+    }
+    crate::holder::check_ref_writes(base.mode, &items, RefWrite::Move, |k, h| {
+        reader.has_kind(k, h)
+    })?;
+    crate::holder::refuse_upgrade_writes(&items, RefWrite::Move)?;
+    reader.refuse_removed(&items)?;
+    reader.check_new_signatures(&items)?;
+    let (items, activated) =
+        first_use_items(&base.features, base.mode, items, RefWrite::Move, base.end)?;
+    // an apply seals only through `seal_apply_batch`
+    if items
+        .iter()
+        .any(|(k, _)| crate::codec::logical_kind(*k) == kinds::REDACTION_APPLY)
+    {
+        return Err(StoreError::Refused(
+            "a redaction apply seals only through the checked apply writer".into(),
+        ));
+    }
+    let (_, frames) = dedupe_in(reader.index(), items)?;
+    let places = place_batch(base.end, base.segment_max, &frames)?;
+    let held = PendingHeld {
+        reader,
+        frames: frames
+            .iter()
+            .zip(&places)
+            .map(|((raw, payload), (at, hash))| (*at, (*raw, &payload[..], *hash)))
+            .collect(),
+    };
+    let entries = placed_entries_with(&held, &frames, &places, links.as_ref())?;
+    drop(held);
+    Ok(PreparedWrite {
+        base,
+        frames,
+        places,
+        entries,
+        activated,
+    })
 }
 
 /// The entry of a CHANGE at `at` whose links record its writer's briefing (O3): the first one
@@ -2199,7 +2503,7 @@ impl Store {
             last_batch_end: ORIGIN,
             held: false,
             no_map_pass: false,
-            checked_links: None,
+            segment_max: SEGMENT_MAX,
             open: None,
             stale_index: false,
             creation,
@@ -2414,7 +2718,7 @@ impl Store {
             last_batch_end: ORIGIN,
             held: false,
             no_map_pass: false,
-            checked_links: None,
+            segment_max: SEGMENT_MAX,
             open: None,
             stale_index: false,
             creation,
@@ -3096,24 +3400,7 @@ impl Store {
         frames: &[(u8, Vec<u8>)],
         placed: &[(Location, Hash)],
     ) -> Result<Vec<IndexEntry>, StoreError> {
-        let reader = self.reader();
-        let mut r = Resolver::new(&reader);
-        let mut redo = BatchRedo::default();
-        let derive: crate::plan::Derive<'_> =
-            &|r, f| frame_entries(f.kind, f.hash, f.loc, f.payload, r, f.checked);
-        let mut out = vec![];
-        for ((kind, payload), (at, hash)) in frames.iter().zip(placed) {
-            let checked = self
-                .checked_links
-                .as_ref()
-                .and_then(|c| c.get(&(*kind, *hash)).copied());
-            let es = entries_for_checked_frame(*kind, *hash, *at, payload, &mut r, checked)?;
-            redo.take(&r, es, &mut out, *kind, *hash, *at, payload, checked)?;
-            let logical = crate::codec::logical_kind(*kind);
-            redo.on_noted(&r, logical, hash, &mut out, derive)?;
-        }
-        redo.finish(&r, &mut out, derive)?;
-        Ok(out)
+        placed_entries_with(&self.reader(), frames, placed, None)
     }
 
     /// What a batch does once it is durable in the log: it becomes `last_batch`, and the index
@@ -3449,36 +3736,93 @@ impl Store {
         self.write_refs(items, RefWrite::Take)
     }
 
-    /// A move's write (`Store::move_canon`): `write`, where a holder's `hub_canon` refs stand
-    /// beside the move's objects, and the first of them activates the feature in its batch. As
+    /// Where a move's batch is prepared under this writer (`prepare_write`): the log's end and
+    /// segment size, the sealed features and the store's mode.
+    pub(crate) fn write_base(&self) -> Result<WriteBase, StoreError> {
+        Ok(WriteBase {
+            end: self.log.end(),
+            segment_max: self.segment_max,
+            features: self.features.clone(),
+            mode: self.creation.mode,
+        })
+    }
+
+    /// A move's write (`Store::move_canon`): the batch `prepared` holds, prepared over this
+    /// store as it is now ([`Store::write_base`]), where a holder's `hub_canon` refs stand
+    /// beside the move's objects and the first of them activates the feature in its batch. As
     /// in the take's write, the pushed objects may hold PLAN records (a holder keeps them with
     /// no `plan/` ref, which its ref families refuse). The move is one sealed batch of its own,
-    /// held batches on or off (as `write_sealed`): the caller refuses a move while one is open.
-    pub(crate) fn write_move(
+    /// held batches on or off: the caller refuses a move while one is open.
+    ///
+    /// It writes exactly the prepared frames, at the prepared places, and applies exactly the
+    /// prepared index entries: `FORMAT` first lists the features the batch activates, then the
+    /// frames and their marker are appended and synced, then indexed. A log that places a frame
+    /// elsewhere than prepared fails the write. A failure rolls the log back to where it was
+    /// and puts `FORMAT` back, as a failed `write` does.
+    pub(crate) fn apply_prepared_write(
         &mut self,
-        items: Vec<(u8, Vec<u8>)>,
-    ) -> Result<Vec<Hash>, StoreError> {
-        debug_assert!(self.open.is_none(), "move_canon refuses an open held batch");
-        let held = std::mem::replace(&mut self.held, false);
-        let result = self.write_refs(items, RefWrite::Move);
-        self.held = held;
+        prepared: PreparedWrite,
+    ) -> Result<(), StoreError> {
+        self.ensure_writable()?;
+        if self.poisoned {
+            return Err(self.poisoned_err());
+        }
+        if self.open.is_some() {
+            return Err(batch_open("before a move"));
+        }
+        let published = match &prepared.activated {
+            Some(f) => self.publish_mirror(f)?,
+            None => false,
+        };
+        let start = self.log.end();
+        let result = self.append_prepared(&prepared);
+        if result.is_ok() {
+            self.writes += 1;
+            if let Some(f) = prepared.activated {
+                self.features = f;
+            }
+        }
+        self.synced_unindexed = false;
+        // nothing past `start` was acknowledged: discard it, as a failed `write` does
+        if result.is_err() && self.roll_back(start) && published {
+            self.restore_mirror();
+        }
         result
     }
 
-    /// [`Store::write_move`] of objects whose index link counts a batch check of their exact
-    /// bytes found (`links`, by raw kind and hash): each object's links entry is that count,
-    /// with no decode. A frame with no count, and the move's refs, are indexed as any write's.
-    /// The counts go with the frames by key, so a duplicate the write leaves out moves no count
-    /// onto another record.
-    pub(crate) fn write_move_checked(
-        &mut self,
-        items: Vec<(u8, Vec<u8>)>,
-        links: crate::take_batch::IndexLinks,
-    ) -> Result<Vec<Hash>, StoreError> {
-        self.checked_links = Some(links);
-        let result = self.write_move(items);
-        self.checked_links = None;
-        result
+    /// The append, sync and index of [`Store::apply_prepared_write`], as `append_and_index`
+    /// makes them for a write.
+    fn append_prepared(&mut self, prepared: &PreparedWrite) -> Result<(), StoreError> {
+        if prepared.frames.is_empty() {
+            self.last_batch.clear();
+            self.last_batch_end = self.log.end();
+            return Ok(());
+        }
+        let placed = self.log.append_batch(&prepared.frames)?;
+        if placed != prepared.places {
+            return Err(StoreError::Db(
+                "the log placed a prepared batch elsewhere than it was prepared".into(),
+            ));
+        }
+        self.log.crash_point(CrashPoint::BeforeSync);
+        self.log.sync()?;
+        self.synced_unindexed = true;
+        self.log.crash_point(CrashPoint::AfterSync);
+        if self.take_index_fault() {
+            return Err(StoreError::Db("injected index failure".into()));
+        }
+        self.index().apply(&prepared.entries, self.log.end())?;
+        self.synced_unindexed = false;
+        self.log.crash_point(CrashPoint::AfterIndex);
+        self.acknowledge(
+            prepared
+                .frames
+                .iter()
+                .zip(&prepared.places)
+                .map(|((kind, _), (_, hash))| (*kind, *hash))
+                .collect(),
+        );
+        Ok(())
     }
 
     /// The ref rules of a write or seal of `items`, before anything is appended.
@@ -3609,54 +3953,14 @@ impl Store {
     /// `hub_canon` the same way (D-DZDB7). A project's sync state batch or fetch
     /// (`RefWrite::Sync`, `RefWrite::Take`) that writes its first `meta/sync/` ref activates
     /// `sync_state` (D-3RSCW). No other write activates a feature by a ref.
-    fn first_use(&self, mut items: Frames, how: RefWrite) -> Result<FirstUse, StoreError> {
+    fn first_use(&self, items: Frames, how: RefWrite) -> Result<FirstUse, StoreError> {
         let current = self.held_features.as_ref().unwrap_or(&self.features);
-        let mut needed: Vec<format::StoreFeature> = vec![];
-        for (raw, payload) in &items {
-            let kind = crate::codec::logical_kind(*raw);
-            // a holder's first `hub_canon` ref activates the feature in its batch (D-DZDB7)
-            if kind == kinds::REF_UPDATE
-                && how == RefWrite::Move
-                && self.creation.mode == StoreMode::Holder
-                && !current.has(format::FEATURE_HUB_CANON)
-                && crate::holder::decode_ref(payload)
-                    .is_some_and(|u| crate::hub_canon::is_hub_ref(&u.name))
-            {
-                let f = format::registered(format::FEATURE_HUB_CANON);
-                if !needed.contains(&f) {
-                    needed.push(f);
-                }
-            }
-            // a project's first `meta/sync/` ref activates `sync_state` in its batch (D-3RSCW)
-            if kind == kinds::REF_UPDATE
-                && matches!(how, RefWrite::Sync | RefWrite::Take)
-                && self.creation.mode == StoreMode::Project
-                && !current.has(format::FEATURE_SYNC_STATE)
-                && crate::holder::decode_ref(payload)
-                    .is_some_and(|u| crate::sync_state::is_sync_ref(&u.name))
-            {
-                let f = format::registered(format::FEATURE_SYNC_STATE);
-                if !needed.contains(&f) {
-                    needed.push(f);
-                }
-            }
-            if kind == kinds::REF_UPDATE || kind == kinds::BATCH_COMMIT {
-                continue;
-            }
-            for f in format::required_features(*raw, payload) {
-                if !current.has(&f.name) && !needed.contains(&f) {
-                    needed.push(f);
-                }
-            }
-        }
-        if needed.is_empty() {
+        let (items, merged) =
+            first_use_items(current, self.creation.mode, items, how, self.log.end())?;
+        let Some(merged) = merged else {
             return Ok((items, None, false));
-        }
-        let merged = current.merged(&needed);
-        // the merged manifest keeps the manifest's bounds, or nothing changes
-        merged.validate_written().map_err(|e| e.store_error())?;
+        };
         let published = self.publish_mirror(&merged)?;
-        items.extend(self.ref_items(vec![(format::REF_STORE_FEATURES.into(), merged.to_json())]));
         Ok((items, Some(merged), published))
     }
 
@@ -3688,27 +3992,7 @@ impl Store {
 
     /// `items` with what the store already holds left out, and the hash of every item.
     fn dedupe(&self, items: Vec<(u8, Vec<u8>)>) -> Result<(Vec<Hash>, Frames), StoreError> {
-        let mut hashes = Vec::with_capacity(items.len());
-        let mut batch = Vec::with_capacity(items.len());
-        let mut seen = BTreeSet::new();
-        for (kind, payload) in items {
-            let hash = Hash::of(&payload);
-            hashes.push(hash);
-            // kind1: dedupe by (kind, hash); the same bytes under another kind are another
-            // object. A ref update or a transition record is never deduped: two batches may log
-            // the same bytes.
-            let logical = crate::codec::logical_kind(kind);
-            if logical != kinds::REF_UPDATE
-                && logical != kinds::TRANSITION
-                && (seen.contains(&(logical, hash))
-                    || self.index().typed(logical, &hash)?.is_some())
-            {
-                continue;
-            }
-            seen.insert((logical, hash));
-            batch.push((kind, payload));
-        }
-        Ok((hashes, batch))
+        dedupe_in(self.index(), items)
     }
 
     /// A write of a held batch: its frames join the open batch (the first write of a batch
@@ -3957,6 +4241,7 @@ impl Store {
     #[doc(hidden)]
     pub fn set_segment_max(&mut self, max: u64) {
         self.log.set_max_len(max);
+        self.segment_max = max;
     }
 
     /// Test hook: the next write's index update fails after its frames are appended.
@@ -4043,17 +4328,7 @@ impl Store {
     }
 
     fn ref_items(&self, refs: Vec<(String, Vec<u8>)>) -> Vec<(u8, Vec<u8>)> {
-        let at = self.log.end();
-        refs.into_iter()
-            .enumerate()
-            .map(|(i, (name, value))| {
-                let at = Location {
-                    segment: at.segment,
-                    offset: at.offset + i as u64,
-                };
-                (kinds::REF_UPDATE, encode(&RefUpdate { name, value, at }))
-            })
-            .collect()
+        ref_items_at(self.log.end(), refs)
     }
 
     /// Writes refs in one batch. A `dismiss/` ref is refused: only `put_dismissal` writes one,

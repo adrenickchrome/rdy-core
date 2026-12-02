@@ -53,6 +53,7 @@
 use crate::error::StoreError;
 use crate::format::{StoreFeature, StoreFeatures};
 use crate::holder::StoreMode;
+use crate::index::IndexDelta;
 use crate::kinds;
 use crate::object_refs::{ObjectKey, ObjectRef, portable_kinds, portable_refs_of};
 use crate::segment::Location;
@@ -1658,9 +1659,258 @@ fn plan_move(
     }
 }
 
+/// One frame of a [`PreparedMove`]: its raw kind, its bytes, its object id (the hash of its
+/// bytes) and the log place it takes after the live end. A removal's frames have no place: its
+/// checked take places them ([`PreparedMove::removes`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PreparedFrame<'a> {
+    kind: u8,
+    bytes: &'a [u8],
+    hash: Hash,
+    at: Option<Location>,
+}
+
+impl<'a> PreparedFrame<'a> {
+    /// The frame's raw kind byte (`crate::codec`).
+    pub fn kind(&self) -> u8 {
+        self.kind
+    }
+
+    /// The frame's logical kind.
+    pub fn logical_kind(&self) -> u8 {
+        crate::codec::logical_kind(self.kind)
+    }
+
+    /// The frame's payload, as the log holds it.
+    pub fn bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+
+    /// The frame's object id: the hash of its payload.
+    pub fn hash(&self) -> Hash {
+        self.hash
+    }
+
+    /// The log place the frame takes; none for a removal's frame.
+    pub fn at(&self) -> Option<Location> {
+        self.at
+    }
+}
+
+/// A hub move computed with no write (D-ZNZZK "One computation, two uses"): what
+/// [`Store::apply_move`] writes, from [`StoreReader::prepare_move`] or [`Store::prepare_move`].
+/// It holds the move and its outcome, the frames to write with the log place each takes after
+/// the live end, the ref changes (`canon`, a force's `replaced/<old tip>`, `held/`, `view/`,
+/// and the carried `tag/` refs with their relay answers), the index delta those frames make
+/// ([`IndexDelta`]), the live `indexed_upto` it was computed at, and whether it carries a
+/// removal. It holds no store lock and no reader.
+///
+/// A move whose compare failed holds no frame: its outcome is [`Moved::Behind`]. A move that
+/// carries a removal holds its frames and refs but no place and no delta (O3): its checked
+/// take judges the removal over the log it writes, so it is never staged
+/// ([`PreparedMove::overlay_ready`]).
+#[derive(Debug)]
+pub struct PreparedMove {
+    /// The plan, the move, the compare and the clock it was prepared for: a holder that moved
+    /// since prepares it again ([`Store::apply_move`]).
+    batch: MoveBatch,
+    mv: CanonMove,
+    expected: Option<Hash>,
+    at_ms: i64,
+    outcome: Moved,
+    refs: Vec<(String, Vec<u8>)>,
+    /// The frames, their places and their index entries; none for a failed compare or a
+    /// removal.
+    write: Option<crate::store::PreparedWrite>,
+    delta: Option<IndexDelta>,
+    checked_at: Location,
+    /// The directory of the store it was prepared over.
+    dir: std::path::PathBuf,
+    /// The removal epoch of the store it was prepared over.
+    epoch: u64,
+    removes: bool,
+}
+
+impl PreparedMove {
+    /// The move: seed, extend, force, hold or a view head.
+    pub fn mv(&self) -> &CanonMove {
+        &self.mv
+    }
+
+    /// What applying it does: [`Moved::Moved`] with the ref value it writes, or
+    /// [`Moved::Behind`] with the tip or head the compare found.
+    pub fn outcome(&self) -> Moved {
+        self.outcome
+    }
+
+    /// The frames the move writes, in log order: the pushed objects the holder lacks, the ref
+    /// updates, and the features ref of a first use. A removal's are its present records and
+    /// its ref updates, with no place.
+    pub fn frames(&self) -> Vec<PreparedFrame<'_>> {
+        match &self.write {
+            Some(w) => w
+                .frames
+                .iter()
+                .zip(&w.places)
+                .map(|((kind, bytes), (at, hash))| PreparedFrame {
+                    kind: *kind,
+                    bytes,
+                    hash: *hash,
+                    at: Some(*at),
+                })
+                .collect(),
+            None if self.removes => self
+                .batch
+                .records
+                .iter()
+                .map(|(kind, bytes)| PreparedFrame {
+                    kind: *kind,
+                    bytes,
+                    hash: Hash::of(bytes),
+                    at: None,
+                })
+                .collect(),
+            None => vec![],
+        }
+    }
+
+    /// The refs the move sets, by name and value, in the order it writes them (the features
+    /// ref of a first use is a frame, not one of these).
+    pub fn refs(&self) -> &[(String, Vec<u8>)] {
+        &self.refs
+    }
+
+    /// The index rows the move's frames change, over the index it was prepared on; none for a
+    /// removal, and none when the holder kept moving while it was prepared.
+    pub fn delta(&self) -> Option<&IndexDelta> {
+        self.delta.as_ref()
+    }
+
+    /// The live `indexed_upto` it was computed at.
+    pub fn checked_at(&self) -> Location {
+        self.checked_at
+    }
+
+    /// Whether the move carries a removal (its plan's pushed history does).
+    pub fn removes(&self) -> bool {
+        self.removes
+    }
+
+    /// Whether a reader can read the move as an overlay: it writes, it carries no removal, and
+    /// its index delta was staged.
+    pub fn overlay_ready(&self) -> bool {
+        !self.removes && self.write.is_some() && self.delta.is_some()
+    }
+}
+
+/// Prepares move `mv` of plan `batch` over `reader` (see [`Store::move_canon_with`]): the
+/// recheck of a plan checked before the holder last moved, the compare and the chain rule
+/// (`plan_move`), the tag rule, then the write's frames, places and index entries at `base`
+/// (`crate::store::prepare_write`), and the index delta of the frames, staged at `checked_at`,
+/// the `indexed_upto` the reads began at: none when the index moved past it.
+#[allow(clippy::too_many_arguments)]
+fn prepare_over<E>(
+    reader: &StoreReader,
+    base: crate::store::WriteBase,
+    checked_at: Location,
+    batch: &MoveBatch,
+    mv: &CanonMove,
+    expected: Option<Hash>,
+    at_ms: i64,
+    tag_rule: impl FnOnce(&StoreReader, &[CarriedTag]) -> Result<Vec<Hash>, E>,
+) -> Result<PreparedMove, TakeError<E>> {
+    let rechecked;
+    let plan = if batch.history.is_some() || checked_at == batch.checked_at {
+        batch
+    } else {
+        // the holder moved since the check: its context checks run again, over the holder as
+        // it is now; the records' own facts stay theirs
+        rechecked =
+            reader.check_move_batch_with(batch.records.clone(), batch.head, batch.facts.clone())?;
+        &rechecked
+    };
+    let mut prepared = PreparedMove {
+        batch: batch.clone(),
+        mv: mv.clone(),
+        expected,
+        at_ms,
+        outcome: Moved::Behind { tip: None },
+        refs: vec![],
+        write: None,
+        delta: None,
+        checked_at,
+        dir: reader.dir().to_path_buf(),
+        epoch: reader.redaction_epoch(),
+        removes: plan.history.is_some(),
+    };
+    let (mut refs, carried) = match plan_move(reader, plan, mv, expected, at_ms)? {
+        Ok(planned) => planned,
+        Err(tip) => {
+            prepared.outcome = Moved::Behind { tip };
+            return Ok(prepared);
+        }
+    };
+    if !carried.is_empty() {
+        let chosen = tag_rule(reader, &carried).map_err(TakeError::Validation)?;
+        let overlay = Overlay::new(reader, &plan.records);
+        refs.extend(tag_refs(reader, &overlay, &carried, &chosen)?);
+    }
+    prepared.outcome = Moved::Moved { tip: plan.head };
+    prepared.refs = refs.clone();
+    if plan.history.is_some() {
+        return Ok(prepared);
+    }
+    let links = plan.facts.as_ref().map(|f| f.index_links(&plan.records));
+    let write = crate::store::prepare_write(reader, base, plan.records.clone(), refs, links)?;
+    prepared.delta = reader.index().stage_at(&write.entries, checked_at)?;
+    prepared.write = Some(write);
+    Ok(prepared)
+}
+
+impl StoreReader {
+    /// Prepares move `mv` of plan `batch` with the store's own tag rule (`store_tag_rule`):
+    /// [`StoreReader::prepare_move_with`], its errors as the store's.
+    pub fn prepare_move(
+        &self,
+        batch: &MoveBatch,
+        mv: &CanonMove,
+        expected: Option<Hash>,
+        at_ms: i64,
+    ) -> Result<PreparedMove, StoreError> {
+        self.prepare_move_with(batch, mv, expected, at_ms, store_tag_rule)
+            .map_err(take_to_store)
+    }
+
+    /// Prepares move `mv` of plan `batch`, expecting `expected`, over this reader with no
+    /// write (D-ZNZZK): the checks [`Store::move_canon_with`] runs, the frames it writes with
+    /// the places they take after the live end, the refs, and the index delta of the frames.
+    /// It reads the index and the log only: it opens no index write, appends no frame and sets
+    /// no ref, and `FORMAT` stays as it is. A compare that fails is a [`PreparedMove`] whose
+    /// outcome is `Behind`; a chain rule or a tag rule that fails is its error, as the move's.
+    ///
+    /// The frames' places follow the index's `indexed_upto`, the live end of a store at rest.
+    /// A holder that moved while it prepared gives the move with no delta (the delta is staged
+    /// only over the index the reads began at). [`Store::apply_move`] prepares it again when
+    /// the holder moved since.
+    pub fn prepare_move_with<E>(
+        &self,
+        batch: &MoveBatch,
+        mv: &CanonMove,
+        expected: Option<Hash>,
+        at_ms: i64,
+        tag_rule: impl FnOnce(&StoreReader, &[CarriedTag]) -> Result<Vec<Hash>, E>,
+    ) -> Result<PreparedMove, TakeError<E>> {
+        self.ensure_writable()?;
+        let at = self.index().indexed_upto()?;
+        let base = crate::store::WriteBase::of_reader(self, at)?;
+        prepare_over(self, base, at, batch, mv, expected, at_ms, tag_rule)
+    }
+}
+
 impl Store {
-    /// Move `mv` of plan `batch` (see the module docs) with the store's own tag rule
-    /// (`store_tag_rule`): [`Store::move_canon_with`], its errors as the store's.
+    /// [`Store::move_canon_with`] with the store's own tag rule (`store_tag_rule`): prepares
+    /// the move ([`Store::prepare_move`]) and applies it ([`Store::apply_move`]), its errors as
+    /// the store's.
     pub fn move_canon(
         &mut self,
         batch: &MoveBatch,
@@ -1668,8 +1918,80 @@ impl Store {
         expected: Option<Hash>,
         at_ms: i64,
     ) -> Result<Moved, StoreError> {
-        self.move_canon_with(batch, mv, expected, at_ms, store_tag_rule)
+        let prepared = self.prepare_move(batch, mv, expected, at_ms)?;
+        self.apply_move(prepared)
+    }
+
+    /// [`StoreReader::prepare_move`] over this store under its writer: the frames' places
+    /// follow the log's own end and segment size.
+    pub fn prepare_move(
+        &self,
+        batch: &MoveBatch,
+        mv: &CanonMove,
+        expected: Option<Hash>,
+        at_ms: i64,
+    ) -> Result<PreparedMove, StoreError> {
+        self.prepare_move_with(batch, mv, expected, at_ms, store_tag_rule)
             .map_err(take_to_store)
+    }
+
+    /// [`StoreReader::prepare_move_with`] over this store under its writer: the frames' places
+    /// follow the log's own end and segment size, and nothing moves while it prepares. An open
+    /// held batch refuses it, as it refuses the move.
+    pub fn prepare_move_with<E>(
+        &self,
+        batch: &MoveBatch,
+        mv: &CanonMove,
+        expected: Option<Hash>,
+        at_ms: i64,
+        tag_rule: impl FnOnce(&StoreReader, &[CarriedTag]) -> Result<Vec<Hash>, E>,
+    ) -> Result<PreparedMove, TakeError<E>> {
+        self.ensure_writable()?;
+        if self.open_batch().is_some() {
+            return Err(crate::store::batch_open("before a move").into());
+        }
+        let reader = self.reader();
+        let at = reader.index().indexed_upto()?;
+        let base = self.write_base()?;
+        prepare_over(&reader, base, at, batch, mv, expected, at_ms, tag_rule)
+    }
+
+    /// Applies prepared move `prepared` with the store's own tag rule: [`Store::apply_move_with`],
+    /// its errors as the store's.
+    pub fn apply_move(&mut self, prepared: PreparedMove) -> Result<Moved, StoreError> {
+        self.apply_move_with(prepared, store_tag_rule)
+            .map_err(take_to_store)
+    }
+
+    /// Applies prepared move `prepared` under the writer: when the holder is still the one it
+    /// was prepared on (the same `indexed_upto`, log end, segment size, features and removal
+    /// epoch), it writes exactly its frames, refs and index entries in one batch; else it
+    /// prepares the move again here, with `tag_rule`, and writes that. A compare that failed
+    /// writes nothing and gives `Behind`. A move that carries a removal goes through the
+    /// store's checked take (`Store::take_history_move`), as [`Store::move_canon_with`] says. A
+    /// batch that fails to write leaves the objects, the refs, the features and the index as
+    /// they were.
+    pub fn apply_move_with<E>(
+        &mut self,
+        prepared: PreparedMove,
+        tag_rule: impl FnOnce(&StoreReader, &[CarriedTag]) -> Result<Vec<Hash>, E>,
+    ) -> Result<Moved, TakeError<E>> {
+        self.ensure_writable()?;
+        if self.open_batch().is_some() {
+            return Err(crate::store::batch_open("before a move").into());
+        }
+        let prepared = if self.still_prepared(&prepared)? {
+            prepared
+        } else {
+            self.prepare_move_with(
+                &prepared.batch,
+                &prepared.mv,
+                prepared.expected,
+                prepared.at_ms,
+                tag_rule,
+            )?
+        };
+        self.write_prepared(prepared)
     }
 
     /// Move `mv` of plan `batch` (see the module docs): the compare of `expected` with the
@@ -1679,7 +2001,9 @@ impl Store {
     /// writer's clock, for a `replaced/` mark. Returns `Moved::Behind` with nothing written when
     /// the compare fails; a chain rule that fails is `Refused` with D-47HVF's reason. A batch
     /// that fails to write leaves the objects, the refs, the features and the index as they
-    /// were.
+    /// were. The move is one computation with two uses (D-ZNZZK): it is prepared
+    /// ([`Store::prepare_move_with`]) and applied ([`Store::apply_move_with`]) under this
+    /// writer.
     ///
     /// A seed, an extend or a force carries the tags of the history it makes canon
     /// ([`CarriedTag`]). `tag_rule` gets them and returns the ones the move names, or its own
@@ -1701,54 +2025,53 @@ impl Store {
         at_ms: i64,
         tag_rule: impl FnOnce(&StoreReader, &[CarriedTag]) -> Result<Vec<Hash>, E>,
     ) -> Result<Moved, TakeError<E>> {
-        self.ensure_writable()?;
-        if self.open_batch().is_some() {
-            return Err(crate::store::batch_open("before a move").into());
-        }
-        let reader = self.reader();
-        let rechecked;
-        let batch = if batch.history.is_some() || reader.index().indexed_upto()? == batch.checked_at
+        let prepared = self.prepare_move_with(batch, mv, expected, at_ms, tag_rule)?;
+        // prepared under this writer: nothing moved since, so it is applied as it is
+        self.write_prepared(prepared)
+    }
+
+    /// Whether `prepared` was prepared on this holder as it is now: the same store, the same
+    /// `indexed_upto` and removal epoch and, for a write, the same log end, segment size and
+    /// features.
+    fn still_prepared(&self, prepared: &PreparedMove) -> Result<bool, StoreError> {
+        if self.dir() != prepared.dir
+            || self.reader().index().indexed_upto()? != prepared.checked_at
+            || self.redaction_epoch() != prepared.epoch
         {
-            batch
-        } else {
-            // the holder moved since the check: its context checks run again, over the holder as
-            // it is now; the records' own facts stay theirs
-            rechecked = reader.check_move_batch_with(
-                batch.records.clone(),
-                batch.head,
-                batch.facts.clone(),
-            )?;
-            &rechecked
-        };
-        let (mut refs, carried) = match plan_move(&reader, batch, mv, expected, at_ms)? {
-            Ok(planned) => planned,
-            Err(tip) => return Ok(Moved::Behind { tip }),
-        };
-        if !carried.is_empty() {
-            let chosen = tag_rule(&reader, &carried).map_err(TakeError::Validation)?;
-            let overlay = Overlay::new(&reader, &batch.records);
-            refs.extend(tag_refs(&reader, &overlay, &carried, &chosen)?);
+            return Ok(false);
         }
-        drop(reader);
-        let tip = batch.head;
-        match &batch.history {
-            None => {
-                let mut items = batch.records.clone();
-                items.extend(self.ref_items_pub(refs));
-                match &batch.facts {
-                    Some(f) => {
-                        let links = f.index_links(&batch.records);
-                        self.write_move_checked(items, links)?;
-                    }
-                    None => {
-                        self.write_move(items)?;
-                    }
-                }
-            }
-            Some(h) => {
+        match &prepared.write {
+            Some(w) => Ok(w.base == self.write_base()?),
+            None => Ok(true),
+        }
+    }
+
+    /// Writes `prepared`, prepared on this holder as it is now: nothing for a failed compare,
+    /// the checked take for a removal, else exactly its frames and index entries.
+    fn write_prepared<E>(&mut self, prepared: PreparedMove) -> Result<Moved, TakeError<E>> {
+        let PreparedMove {
+            batch,
+            outcome,
+            refs,
+            write,
+            removes,
+            ..
+        } = prepared;
+        if let Moved::Behind { .. } = outcome {
+            return Ok(outcome);
+        }
+        match (write, &batch.history) {
+            (Some(w), _) => self.apply_prepared_write(w)?,
+            (None, Some(h)) if removes => {
                 self.take_history_move(&h.files, &h.target, &batch.records, refs)?;
             }
+            (None, _) => {
+                return Err(StoreError::Refused(
+                    "a prepared move holds no write and no removal".into(),
+                )
+                .into());
+            }
         }
-        Ok(Moved::Moved { tip })
+        Ok(outcome)
     }
 }

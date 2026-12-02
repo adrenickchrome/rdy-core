@@ -11,6 +11,11 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+mod stage;
+
+pub use stage::IndexDelta;
+use stage::{Def, TableRows, TableSource, Tbl, text_key};
+
 /// hash -> the location of the first frame written with that hash, of whatever kind (untyped reads).
 const OBJECTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("objects");
 /// hash (32 bytes) followed by the kind byte -> the location of that kind's object with that hash.
@@ -659,18 +664,6 @@ fn signature_from(key: &[u8]) -> Result<(Hash, Hash), StoreError> {
     ))
 }
 
-/// The four plan tables of a write: seals, decisions, deferrals, proposals.
-type PlanTables<'t> = [redb::Table<'t, &'static [u8], &'static [u8]>; 4];
-
-fn plan_tables(w: &redb::WriteTransaction) -> Result<PlanTables<'_>, StoreError> {
-    Ok([
-        w.open_table(PLAN_SEALS).map_err(db)?,
-        w.open_table(PLAN_DECISIONS).map_err(db)?,
-        w.open_table(PLAN_DEFERRALS).map_err(db)?,
-        w.open_table(PLAN_PROPOSALS).map_err(db)?,
-    ])
-}
-
 /// A plan table value: a hash, then a location (`loc_key`).
 fn hash_at_value(h: &Hash, at: &Location) -> [u8; 44] {
     let mut v = [0u8; 44];
@@ -923,282 +916,359 @@ pub(crate) fn check_not_held(path: &Path) -> Result<(), StoreError> {
 /// carried places.
 pub(crate) type RedactionRows = [BTreeMap<Vec<u8>, Vec<u8>>; 7];
 
-/// The two landing depth tables of one write transaction (TASK-2340).
-struct LandingDepthTables<'t> {
-    depths: redb::Table<'t, &'static [u8], &'static [u8]>,
-    waits: redb::Table<'t, &'static [u8], &'static [u8]>,
+/// The landing depth rows of one apply (TASK-2340): indexes landing `landing` with `prev`. It
+/// gets its depth when `prev` has one (or it has no `prev`), else it waits for `prev`. A
+/// landing that gets its depth gives the landings that wait for it theirs, and so on down every
+/// chain that waited. A landing with a depth already keeps it (a later frame of the same
+/// landing names the same `prev`).
+fn fold_depth(
+    rows: &mut impl TableRows,
+    landing: &Hash,
+    prev: Option<&Hash>,
+) -> Result<(), StoreError> {
+    if landing_depth(rows, landing)?.is_some() {
+        return Ok(());
+    }
+    let below = match prev {
+        None => 0,
+        Some(p) => match landing_depth(rows, p)? {
+            Some(d) => d,
+            None => {
+                let mut key = [0u8; 64];
+                key[..32].copy_from_slice(&p.0);
+                key[32..].copy_from_slice(&landing.0);
+                rows.set(Tbl::LandingWaits, &key[..], &[][..])?;
+                return Ok(());
+            }
+        },
+    };
+    // iterative: a chain that waited may be as long as the log
+    let mut todo = vec![(*landing, below.saturating_add(1))];
+    while let Some((l, d)) = todo.pop() {
+        rows.set(Tbl::LandingDepths, &l.0[..], &d.to_le_bytes()[..])?;
+        // every wait key is `prev` (32 bytes) || landing (32 bytes): the keys under `l` sort
+        // before `l` followed by 33 bytes 0xFF
+        let mut hi = [0xFFu8; 65];
+        hi[..32].copy_from_slice(&l.0);
+        let waiting = rows.range(Tbl::LandingWaits, &l.0[..], &hi[..])?;
+        for (key, _) in waiting {
+            rows.remove(Tbl::LandingWaits, &key[..])?;
+            let child = hash_from(&key[32..], "landing wait entry")?;
+            if landing_depth(rows, &child)?.is_none() {
+                todo.push((child, d.saturating_add(1)));
+            }
+        }
+    }
+    Ok(())
 }
 
-impl LandingDepthTables<'_> {
-    /// Indexes landing `landing` with `prev`: it gets its depth when `prev` has one (or it has
-    /// no `prev`), else it waits for `prev`. A landing that gets its depth gives the landings
-    /// that wait for it theirs, and so on down every chain that waited. A landing with a depth
-    /// already keeps it (a later frame of the same landing names the same `prev`).
-    fn fold(&mut self, landing: &Hash, prev: Option<&Hash>) -> Result<(), StoreError> {
-        if self.depth(landing)?.is_some() {
-            return Ok(());
+fn landing_depth(rows: &mut impl TableRows, landing: &Hash) -> Result<Option<u64>, StoreError> {
+    rows.get(Tbl::LandingDepths, &landing.0[..])?
+        .map(|v| u64_from(&v))
+        .transpose()
+}
+
+/// A request's rows: its carrier (the first request logged for a carrier keeps it), its
+/// objects both ways, and its spans.
+fn redaction_request(
+    rows: &mut impl TableRows,
+    request: &Hash,
+    carrier: &Hash,
+    objects: &[(u8, Hash, Option<Hash>)],
+    spans: &[RedactedSpan],
+) -> Result<(), StoreError> {
+    if rows.get(Tbl::RedactionCarriers, &carrier.0[..])?.is_none() {
+        rows.set(Tbl::RedactionCarriers, &carrier.0[..], &request.0[..])?;
+    }
+    for (kind, h, residue) in objects {
+        rows.set(
+            Tbl::RedactionItems,
+            &item_object_key(request, *kind, h)[..],
+            residue_bytes(residue),
+        )?;
+        let mut key = Vec::with_capacity(65);
+        key.extend_from_slice(&typed_key(*kind, h));
+        key.extend_from_slice(&request.0);
+        rows.set(Tbl::RedactionObjects, &key[..], &[][..])?;
+    }
+    for span in spans {
+        rows.set(
+            Tbl::RedactionItems,
+            &item_span_key(request, &span.loc)[..],
+            &span_value(span)[..],
+        )?;
+    }
+    Ok(())
+}
+
+/// An apply's rows: the request's objects and spans enter the active mask, where an earlier
+/// apply keeps what it holds. A second apply of a request changes nothing; an apply of a
+/// request the log does not hold before it is `RedactionCorrupt` at the apply. Marks
+/// `effects.masks` once the mask holds a row of it.
+fn redaction_apply(
+    rows: &mut impl TableRows,
+    effects: &mut Effects,
+    apply: &Hash,
+    request: &Hash,
+    loc: &Location,
+) -> Result<(), StoreError> {
+    if rows.get(Tbl::RedactionApplied, &request.0[..])?.is_some() {
+        return Ok(());
+    }
+    let mut objects = vec![];
+    let (lo, mid, hi) = (
+        item_prefix(request, 0),
+        item_prefix(request, 1),
+        item_prefix(request, 2),
+    );
+    for (k, v) in rows.range(Tbl::RedactionItems, &lo[..], &mid[..])? {
+        objects.push((
+            k[33],
+            hash_from(&k[34..], "redaction item")?,
+            residue_from(&v, "redaction item")?,
+        ));
+    }
+    let mut spans = vec![];
+    for (k, v) in rows.range(Tbl::RedactionItems, &mid[..], &hi[..])? {
+        let at = loc_from(&k[33..], "redaction item")?;
+        spans.push(span_from(at, &v, "redaction item")?);
+    }
+    if objects.is_empty() && spans.is_empty() {
+        return Err(StoreError::RedactionCorrupt {
+            segment: loc.segment,
+            offset: loc.offset,
+        });
+    }
+    let mut a = Vec::with_capacity(44);
+    a.extend_from_slice(&apply.0);
+    a.extend_from_slice(&loc_key(loc));
+    rows.set(Tbl::RedactionApplied, &request.0[..], &a[..])?;
+    effects.masks = true;
+    for (kind, h, residue) in objects {
+        let key = typed_key(kind, &h);
+        let held = rows.get(Tbl::RedactionActive, &key[..])?;
+        let mut residue = residue;
+        if let Some(v) = held {
+            let row = active_object_from(&v)?;
+            if is_apply_row(rows, &row.request, &row.apply)? {
+                continue;
+            }
+            // a carried record's row has the residue that reads the object; the apply takes
+            // the row over (it covers the object) but lists no span of it when the frame
+            // was removed before, so the residue stays
+            residue = residue.or(row.residue);
         }
-        let below = match prev {
-            None => 0,
-            Some(p) => match self.depth(p)? {
-                Some(d) => d,
-                None => {
-                    let mut key = [0u8; 64];
-                    key[..32].copy_from_slice(&p.0);
-                    key[32..].copy_from_slice(&landing.0);
-                    self.waits.insert(&key[..], &[][..]).map_err(db)?;
-                    return Ok(());
-                }
-            },
+        let mut v = Vec::with_capacity(108);
+        v.extend_from_slice(&request.0);
+        v.extend_from_slice(&a);
+        v.extend_from_slice(residue_bytes(&residue));
+        rows.set(Tbl::RedactionActive, &key[..], &v[..])?;
+    }
+    for span in spans {
+        let key = loc_key(&span.loc);
+        let held = rows.get(Tbl::RedactionSpans, &key[..])?;
+        if let Some(v) = held
+            && span_row_from(span.loc, &v)?.held.is_none()
+        {
+            // an earlier apply keeps the frame
+            continue;
+        }
+        let mut v = Vec::with_capacity(64 + 69);
+        v.extend_from_slice(&apply.0);
+        v.extend_from_slice(&request.0);
+        v.extend_from_slice(&span_value(&span));
+        rows.set(Tbl::RedactionSpans, &key[..], &v[..])?;
+    }
+    Ok(())
+}
+
+/// Whether a mask row of `request` and `apply` is an apply's: `redaction_applied` names that
+/// apply for that request. Any other row is a carried record's.
+fn is_apply_row(
+    rows: &mut impl TableRows,
+    request: &Hash,
+    apply: &Hash,
+) -> Result<bool, StoreError> {
+    Ok(rows
+        .get(Tbl::RedactionApplied, &request.0[..])?
+        .is_some_and(|v| v.get(..32) == Some(&apply.0[..])))
+}
+
+/// A carried record's rows. Every span gets a `redaction_spans` row with the record, its
+/// source request and its `held` flag where no row holds the frame yet; a `held: false` span
+/// also takes over a `held: true` row (it accounts for the zeros the earlier record holds).
+/// An apply's row, and an earlier `held: false` row, keep the frame. Only a `held: false`
+/// span's object enters the active mask, where no row holds it yet; it marks `effects.masks`.
+fn redaction_carried(
+    rows: &mut impl TableRows,
+    effects: &mut Effects,
+    carried: &Hash,
+    request: &Hash,
+    loc: &Location,
+    spans: &[(RedactedSpan, bool)],
+) -> Result<(), StoreError> {
+    rows.set(Tbl::RedactionCarriedAt, &loc_key(loc)[..], &carried.0[..])?;
+    for (span, held) in spans {
+        let key = loc_key(&span.loc);
+        let row = rows
+            .get(Tbl::RedactionSpans, &key[..])?
+            .map(|v| span_row_from(span.loc, &v))
+            .transpose()?;
+        let take = match row {
+            None => true,
+            Some(r) => !*held && r.held == Some(true),
         };
-        // iterative: a chain that waited may be as long as the log
-        let mut todo = vec![(*landing, below.saturating_add(1))];
-        while let Some((l, d)) = todo.pop() {
-            self.depths
-                .insert(&l.0[..], &d.to_le_bytes()[..])
-                .map_err(db)?;
-            let mut waiting = Vec::new();
-            for item in self.waits.range(&l.0[..]..).map_err(db)? {
-                let (k, _) = item.map_err(db)?;
-                let key = k.value();
-                if !key.starts_with(&l.0) {
-                    break;
-                }
-                waiting.push(key.to_vec());
-            }
-            for key in waiting {
-                self.waits.remove(&key[..]).map_err(db)?;
-                let child = hash_from(&key[32..], "landing wait entry")?;
-                if self.depth(&child)?.is_none() {
-                    todo.push((child, d.saturating_add(1)));
-                }
-            }
+        if take {
+            let mut v = Vec::with_capacity(64 + 69 + 1);
+            v.extend_from_slice(&carried.0);
+            v.extend_from_slice(&request.0);
+            v.extend_from_slice(&span_value(span));
+            v.push(held_byte(*held));
+            rows.set(Tbl::RedactionSpans, &key[..], &v[..])?;
         }
-        Ok(())
+        if *held {
+            continue;
+        }
+        effects.masks = true;
+        let key = typed_key(span.kind, &span.hash);
+        if rows.get(Tbl::RedactionActive, &key[..])?.is_none() {
+            let mut v = Vec::with_capacity(108);
+            v.extend_from_slice(&request.0);
+            v.extend_from_slice(&carried.0);
+            v.extend_from_slice(&loc_key(loc));
+            v.extend_from_slice(residue_bytes(&span.residue));
+            rows.set(Tbl::RedactionActive, &key[..], &v[..])?;
+        }
     }
-
-    fn depth(&self, landing: &Hash) -> Result<Option<u64>, StoreError> {
-        self.depths
-            .get(&landing.0[..])
-            .map_err(db)?
-            .map(|v| u64_from(v.value()))
-            .transpose()
-    }
+    Ok(())
 }
 
-/// The seven redaction tables of one write transaction.
-struct RedactionTables<'t> {
-    carriers: redb::Table<'t, &'static [u8], &'static [u8]>,
-    items: redb::Table<'t, &'static [u8], &'static [u8]>,
-    objects: redb::Table<'t, &'static [u8], &'static [u8]>,
-    applied: redb::Table<'t, &'static [u8], &'static [u8]>,
-    active: redb::Table<'t, &'static [u8], &'static [u8]>,
-    spans: redb::Table<'t, &'static [u8], &'static [u8]>,
-    carried_at: redb::Table<'t, &'static [u8], &'static [u8]>,
+/// The apply computation's rows over a write transaction: each table opened once, on first
+/// use, and each change written to it at once.
+struct WriteRows<'t> {
+    w: &'t redb::WriteTransaction,
+    bytes: BTreeMap<Tbl, redb::Table<'t, &'static [u8], &'static [u8]>>,
+    texts: BTreeMap<Tbl, redb::Table<'t, &'static str, &'static [u8]>>,
 }
 
-impl<'t> RedactionTables<'t> {
-    fn open(w: &'t redb::WriteTransaction) -> Result<RedactionTables<'t>, StoreError> {
-        Ok(RedactionTables {
-            carriers: w.open_table(REDACTION_CARRIERS).map_err(db)?,
-            items: w.open_table(REDACTION_ITEMS).map_err(db)?,
-            objects: w.open_table(REDACTION_OBJECTS).map_err(db)?,
-            applied: w.open_table(REDACTION_APPLIED).map_err(db)?,
-            active: w.open_table(REDACTION_ACTIVE).map_err(db)?,
-            spans: w.open_table(REDACTION_SPANS).map_err(db)?,
-            carried_at: w.open_table(REDACTION_CARRIED_AT).map_err(db)?,
+impl<'t> WriteRows<'t> {
+    fn new(w: &'t redb::WriteTransaction) -> WriteRows<'t> {
+        WriteRows {
+            w,
+            bytes: BTreeMap::new(),
+            texts: BTreeMap::new(),
+        }
+    }
+
+    fn bytes(
+        &mut self,
+        t: Tbl,
+        def: TableDefinition<'static, &'static [u8], &'static [u8]>,
+    ) -> Result<&mut redb::Table<'t, &'static [u8], &'static [u8]>, StoreError> {
+        Ok(match self.bytes.entry(t) {
+            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::btree_map::Entry::Vacant(e) => {
+                e.insert(self.w.open_table(def).map_err(db)?)
+            }
         })
     }
 
-    /// A request's rows: its carrier (the first request logged for a carrier keeps it), its
-    /// objects both ways, and its spans.
-    fn request(
+    fn texts(
         &mut self,
-        request: &Hash,
-        carrier: &Hash,
-        objects: &[(u8, Hash, Option<Hash>)],
-        spans: &[RedactedSpan],
-    ) -> Result<(), StoreError> {
-        if self.carriers.get(&carrier.0[..]).map_err(db)?.is_none() {
-            self.carriers
-                .insert(&carrier.0[..], &request.0[..])
-                .map_err(db)?;
-        }
-        for (kind, h, residue) in objects {
-            self.items
-                .insert(
-                    &item_object_key(request, *kind, h)[..],
-                    residue_bytes(residue),
-                )
-                .map_err(db)?;
-            let mut key = Vec::with_capacity(65);
-            key.extend_from_slice(&typed_key(*kind, h));
-            key.extend_from_slice(&request.0);
-            self.objects.insert(&key[..], &[][..]).map_err(db)?;
-        }
-        for span in spans {
-            self.items
-                .insert(
-                    &item_span_key(request, &span.loc)[..],
-                    &span_value(span)[..],
-                )
-                .map_err(db)?;
-        }
-        Ok(())
+        t: Tbl,
+        def: TableDefinition<'static, &'static str, &'static [u8]>,
+    ) -> Result<&mut redb::Table<'t, &'static str, &'static [u8]>, StoreError> {
+        Ok(match self.texts.entry(t) {
+            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::btree_map::Entry::Vacant(e) => {
+                e.insert(self.w.open_table(def).map_err(db)?)
+            }
+        })
+    }
+}
+
+impl TableSource for WriteRows<'_> {
+    fn get(&mut self, t: Tbl, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(match t.def() {
+            Def::Bytes(def) => self
+                .bytes(t, def)?
+                .get(key)
+                .map_err(db)?
+                .map(|v| v.value().to_vec()),
+            Def::Text(def) => self
+                .texts(t, def)?
+                .get(text_key(key)?)
+                .map_err(db)?
+                .map(|v| v.value().to_vec()),
+        })
     }
 
-    /// An apply's rows: the request's objects and spans enter the active mask, where an earlier
-    /// apply keeps what it holds. A second apply of a request changes nothing; an apply of a
-    /// request the log does not hold before it is `RedactionCorrupt` at the apply.
-    fn apply(
+    fn range(
         &mut self,
-        flag: &AtomicBool,
-        apply: &Hash,
-        request: &Hash,
-        loc: &Location,
-    ) -> Result<(), StoreError> {
-        if self.applied.get(&request.0[..]).map_err(db)?.is_some() {
-            return Ok(());
-        }
-        let mut objects = vec![];
-        let (lo, mid, hi) = (
-            item_prefix(request, 0),
-            item_prefix(request, 1),
-            item_prefix(request, 2),
-        );
-        for item in self.items.range(&lo[..]..&mid[..]).map_err(db)? {
-            let (k, v) = item.map_err(db)?;
-            let k = k.value();
-            objects.push((
-                k[33],
-                hash_from(&k[34..], "redaction item")?,
-                residue_from(v.value(), "redaction item")?,
-            ));
-        }
-        let mut spans = vec![];
-        for item in self.items.range(&mid[..]..&hi[..]).map_err(db)? {
-            let (k, v) = item.map_err(db)?;
-            let at = loc_from(&k.value()[33..], "redaction item")?;
-            spans.push(span_from(at, v.value(), "redaction item")?);
-        }
-        if objects.is_empty() && spans.is_empty() {
-            return Err(StoreError::RedactionCorrupt {
-                segment: loc.segment,
-                offset: loc.offset,
-            });
-        }
-        let mut a = Vec::with_capacity(44);
-        a.extend_from_slice(&apply.0);
-        a.extend_from_slice(&loc_key(loc));
-        self.applied.insert(&request.0[..], &a[..]).map_err(db)?;
-        flag.store(true, Ordering::Release);
-        for (kind, h, residue) in objects {
-            let key = typed_key(kind, &h);
-            let held = self
-                .active
-                .get(&key[..])
-                .map_err(db)?
-                .map(|v| v.value().to_vec());
-            let mut residue = residue;
-            if let Some(v) = held {
-                let row = active_object_from(&v)?;
-                if self.is_apply_row(&row.request, &row.apply)? {
-                    continue;
+        t: Tbl,
+        lo: &[u8],
+        hi: &[u8],
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StoreError> {
+        let mut out = vec![];
+        match t.def() {
+            Def::Bytes(def) => {
+                for item in self.bytes(t, def)?.range(lo..hi).map_err(db)? {
+                    let (k, v) = item.map_err(db)?;
+                    out.push((k.value().to_vec(), v.value().to_vec()));
                 }
-                // a carried record's row has the residue that reads the object; the apply takes
-                // the row over (it covers the object) but lists no span of it when the frame
-                // was removed before, so the residue stays
-                residue = residue.or(row.residue);
             }
-            let mut v = Vec::with_capacity(108);
-            v.extend_from_slice(&request.0);
-            v.extend_from_slice(&a);
-            v.extend_from_slice(residue_bytes(&residue));
-            self.active.insert(&key[..], &v[..]).map_err(db)?;
+            Def::Text(def) => {
+                let (lo, hi) = (text_key(lo)?, text_key(hi)?);
+                for item in self.texts(t, def)?.range(lo..hi).map_err(db)? {
+                    let (k, v) = item.map_err(db)?;
+                    out.push((k.value().as_bytes().to_vec(), v.value().to_vec()));
+                }
+            }
         }
-        for span in spans {
-            let key = loc_key(&span.loc);
-            let held = self
-                .spans
-                .get(&key[..])
+        Ok(out)
+    }
+
+    fn len(&mut self, t: Tbl) -> Result<u64, StoreError> {
+        match t.def() {
+            Def::Bytes(def) => self.bytes(t, def)?.len().map_err(db),
+            Def::Text(def) => self.texts(t, def)?.len().map_err(db),
+        }
+    }
+}
+
+impl TableRows for WriteRows<'_> {
+    fn set(&mut self, t: Tbl, key: &[u8], value: &[u8]) -> Result<bool, StoreError> {
+        Ok(match t.def() {
+            Def::Bytes(def) => self
+                .bytes(t, def)?
+                .insert(key, value)
                 .map_err(db)?
-                .map(|v| v.value().to_vec());
-            if let Some(v) = held
-                && span_row_from(span.loc, &v)?.held.is_none()
-            {
-                // an earlier apply keeps the frame
-                continue;
+                .is_some(),
+            Def::Text(def) => self
+                .texts(t, def)?
+                .insert(text_key(key)?, value)
+                .map_err(db)?
+                .is_some(),
+        })
+    }
+
+    fn remove(&mut self, t: Tbl, key: &[u8]) -> Result<(), StoreError> {
+        match t.def() {
+            Def::Bytes(def) => {
+                self.bytes(t, def)?.remove(key).map_err(db)?;
             }
-            let mut v = Vec::with_capacity(64 + 69);
-            v.extend_from_slice(&apply.0);
-            v.extend_from_slice(&request.0);
-            v.extend_from_slice(&span_value(&span));
-            self.spans.insert(&key[..], &v[..]).map_err(db)?;
+            Def::Text(def) => {
+                self.texts(t, def)?.remove(text_key(key)?).map_err(db)?;
+            }
         }
         Ok(())
     }
 
-    /// Whether a mask row of `request` and `apply` is an apply's: `redaction_applied` names that
-    /// apply for that request. Any other row is a carried record's.
-    fn is_apply_row(&self, request: &Hash, apply: &Hash) -> Result<bool, StoreError> {
-        Ok(self
-            .applied
-            .get(&request.0[..])
-            .map_err(db)?
-            .is_some_and(|v| v.value().get(..32) == Some(&apply.0[..])))
-    }
-
-    /// A carried record's rows. Every span gets a `redaction_spans` row with the record, its
-    /// source request and its `held` flag where no row holds the frame yet; a `held: false` span
-    /// also takes over a `held: true` row (it accounts for the zeros the earlier record holds).
-    /// An apply's row, and an earlier `held: false` row, keep the frame. Only a `held: false`
-    /// span's object enters the active mask, where no row holds it yet.
-    fn carried(
-        &mut self,
-        flag: &AtomicBool,
-        carried: &Hash,
-        request: &Hash,
-        loc: &Location,
-        spans: &[(RedactedSpan, bool)],
-    ) -> Result<(), StoreError> {
-        self.carried_at
-            .insert(&loc_key(loc)[..], &carried.0[..])
-            .map_err(db)?;
-        for (span, held) in spans {
-            let key = loc_key(&span.loc);
-            let row = self
-                .spans
-                .get(&key[..])
-                .map_err(db)?
-                .map(|v| span_row_from(span.loc, v.value()))
-                .transpose()?;
-            let take = match row {
-                None => true,
-                Some(r) => !*held && r.held == Some(true),
-            };
-            if take {
-                let mut v = Vec::with_capacity(64 + 69 + 1);
-                v.extend_from_slice(&carried.0);
-                v.extend_from_slice(&request.0);
-                v.extend_from_slice(&span_value(span));
-                v.push(held_byte(*held));
-                self.spans.insert(&key[..], &v[..]).map_err(db)?;
-            }
-            if *held {
-                continue;
-            }
-            flag.store(true, Ordering::Release);
-            let key = typed_key(span.kind, &span.hash);
-            if self.active.get(&key[..]).map_err(db)?.is_none() {
-                let mut v = Vec::with_capacity(108);
-                v.extend_from_slice(&request.0);
-                v.extend_from_slice(&carried.0);
-                v.extend_from_slice(&loc_key(loc));
-                v.extend_from_slice(residue_bytes(&span.residue));
-                self.active.insert(&key[..], &v[..]).map_err(db)?;
-            }
+    fn clear(&mut self, t: Tbl) -> Result<(), StoreError> {
+        match t.def() {
+            Def::Bytes(def) => self.bytes(t, def)?.retain(|_, _| false).map_err(db),
+            Def::Text(def) => self.texts(t, def)?.retain(|_, _| false).map_err(db),
         }
-        Ok(())
     }
 }
 
@@ -1340,11 +1410,11 @@ fn carries_from(v: &[u8]) -> Result<(Option<Hash>, Vec<Hash>), StoreError> {
 /// carry, and each change its `replayed_from` chain reaches, gets a row when it has none, the
 /// oldest landing first, so a row keeps the oldest carrier. A move that does not extend canon
 /// (`was` is not on `now`'s chain) empties the table and walks `now`'s whole chain, so a chain
-/// that left canon lands nothing. The walk ends at a landing the index does not hold.
+/// that left canon lands nothing. The walk ends at a landing the index does not hold. Staged
+/// ([`Index::stage`]), the emptied table is a delta whose `landed` is cleared, with the rows of
+/// the walk.
 fn follow_canon(
-    landed: &mut redb::Table<'_, &'static [u8], &'static [u8]>,
-    carries: &redb::Table<'_, &'static [u8], &'static [u8]>,
-    replays: &redb::Table<'_, &'static [u8], &'static [u8]>,
+    rows: &mut impl TableRows,
     was: Option<Hash>,
     now: Option<Hash>,
 ) -> Result<(), StoreError> {
@@ -1353,7 +1423,7 @@ fn follow_canon(
     }
     // no chain is longer than the landings the index holds: a longer walk is a loop of
     // damaged rows, and ends
-    let most = carries.len().map_err(db)?;
+    let most = rows.len(Tbl::LandingCarries)?;
     let mut chain: Vec<(Hash, Vec<Hash>)> = Vec::new();
     let mut extends = was.is_none();
     let mut at = now;
@@ -1365,35 +1435,368 @@ fn follow_canon(
         if chain.len() as u64 >= most {
             break;
         }
-        let Some(row) = carries.get(&l.0[..]).map_err(db)? else {
+        let Some(row) = rows.get(Tbl::LandingCarries, &l.0[..])? else {
             break;
         };
-        let (prev, changes) = carries_from(row.value())?;
+        let (prev, changes) = carries_from(&row)?;
         chain.push((l, changes));
         at = prev;
     }
     if !extends {
-        landed.retain(|_, _| false).map_err(db)?;
+        rows.clear(Tbl::Landed)?;
     }
-    let steps = replays.len().map_err(db)?;
+    let steps = rows.len(Tbl::Replays)?;
     for (l, changes) in chain.iter().rev() {
         for c in changes {
             let mut next = Some(*c);
             let mut n = 0u64;
             while let Some(x) = next {
-                if landed.get(&x.0[..]).map_err(db)?.is_none() {
-                    landed.insert(&x.0[..], &l.0[..]).map_err(db)?;
+                if rows.get(Tbl::Landed, &x.0[..])?.is_none() {
+                    rows.set(Tbl::Landed, &x.0[..], &l.0[..])?;
                 }
                 if n >= steps {
                     break;
                 }
                 n += 1;
-                next = match replays.get(&x.0[..]).map_err(db)? {
-                    Some(v) => Some(hash_from(v.value(), "replay entry")?),
+                next = match rows.get(Tbl::Replays, &x.0[..])? {
+                    Some(v) => Some(hash_from(&v, "replay entry")?),
                     None => None,
                 };
             }
         }
+    }
+    Ok(())
+}
+
+/// What an apply computation found beyond its rows: whether a redaction mask row was set, so
+/// the index's readers must read the mask (`Index::redacted`).
+#[derive(Default)]
+pub(crate) struct Effects {
+    pub(crate) masks: bool,
+}
+
+/// The one computation of every row change that applying `entries` makes (D-ZNZZK "One
+/// computation, two uses"), over `rows`: [`Index::apply`] runs it over the write transaction,
+/// which writes each change, and [`Index::stage`] over a read transaction under a delta. With
+/// `upto`, the write's positions (`indexed_upto`, and the counts and landed rows kept to it)
+/// are set too.
+pub(crate) fn derive_rows(
+    rows: &mut impl TableRows,
+    entries: &[IndexEntry],
+    upto: Option<Location>,
+    effects: &mut Effects,
+) -> Result<(), StoreError> {
+    // a redaction apply marks the index: its file may hold what the removal erases
+    let mut applied_removal = false;
+    // the capacity counts (TASK-2340): the keys whose frame just indexed was their first,
+    // until that frame's links are charged, and what this commit adds. A later frame of
+    // the same key removes its mark, so only the first frame's links are charged however
+    // the frames split across commits
+    let mut first: std::collections::HashSet<[u8; 33]> = std::collections::HashSet::new();
+    let (mut add_objects, mut add_edges) = (0u64, 0u64);
+    // what a holder under `snapshot_delta` takes back off (see [`HOLDER_COUNTS`])
+    let (mut add_snapshots, mut add_snapshot_edges, mut add_states) = (0u64, 0u64, 0u64);
+    for e in entries {
+        match e {
+            IndexEntry::Object { kind, hash, loc } => {
+                let at = enc(loc);
+                let key = typed_key(*kind, hash);
+                let new = !rows.set(Tbl::Typed, &key[..], &at[..])?;
+                if new && crate::object_refs::is_portable(*kind) {
+                    add_objects += 1;
+                    add_snapshots += u64::from(*kind == kinds::SNAPSHOT);
+                    first.insert(key);
+                } else {
+                    first.remove(&key);
+                }
+                // the untyped entry keeps the first frame written with this hash
+                if rows.get(Tbl::Objects, &hash.0[..])?.is_none() {
+                    rows.set(Tbl::Objects, &hash.0[..], &at[..])?;
+                }
+            }
+            IndexEntry::Links { kind, hash, links } => {
+                if first.remove(&typed_key(*kind, hash)) {
+                    add_edges += links;
+                    match *kind {
+                        kinds::SNAPSHOT => add_snapshot_edges += links,
+                        kinds::LANDING => add_states += 1,
+                        _ => {}
+                    }
+                }
+            }
+            IndexEntry::LandingDepth { landing, prev } => {
+                fold_depth(rows, landing, prev.as_ref())?;
+            }
+            IndexEntry::Producer { version, change } => {
+                let mut key = [0u8; 64];
+                key[..32].copy_from_slice(&version.0);
+                key[32..].copy_from_slice(&change.0);
+                rows.set(Tbl::Producers, &key[..], &[][..])?;
+            }
+            IndexEntry::Ref(name, value) => {
+                // canon's head before the move, read in this commit
+                let was = match name.as_str() {
+                    CANON_REF => Some(
+                        rows.get(Tbl::Refs, CANON_REF.as_bytes())?
+                            .and_then(|v| canon_value(&v)),
+                    ),
+                    _ => None,
+                };
+                rows.set(Tbl::Refs, name.as_bytes(), &value[..])?;
+                if name.starts_with(OPEN_PREFIX) {
+                    if value.is_empty() {
+                        rows.remove(Tbl::OpenProposals, name.as_bytes())?;
+                    } else {
+                        rows.set(Tbl::OpenProposals, name.as_bytes(), &value[..])?;
+                    }
+                }
+                // a history completion (D-GGTYA): canon's rows were kept to the
+                // frontier while the history was arriving; its records are held now,
+                // so the rows are rebuilt over canon's whole chain
+                let completes = completes_history(name, value);
+                let moves = match was {
+                    Some(was) => Some((was, canon_value(value))),
+                    None if completes => {
+                        rows.clear(Tbl::Landed)?;
+                        let head = rows
+                            .get(Tbl::Refs, CANON_REF.as_bytes())?
+                            .and_then(|v| canon_value(&v));
+                        Some((None, head))
+                    }
+                    None => None,
+                };
+                if let Some((was, now)) = moves {
+                    follow_canon(rows, was, now)?;
+                }
+            }
+            IndexEntry::ViewOp { view, op } => {
+                let mut key = name_prefix(view);
+                key.extend_from_slice(&op.0);
+                rows.set(Tbl::ViewOps, &key[..], &[][..])?;
+            }
+            IndexEntry::Landed { change, landing } => {
+                // the first landing that carried a change keeps it
+                if rows.get(Tbl::Landed, &change.0[..])?.is_none() {
+                    rows.set(Tbl::Landed, &change.0[..], &landing.0[..])?;
+                }
+            }
+            IndexEntry::LandingCarries {
+                landing,
+                prev,
+                changes,
+            } => {
+                // a later frame of the same landing names the same fields
+                if rows.get(Tbl::LandingCarries, &landing.0[..])?.is_none() {
+                    rows.set(
+                        Tbl::LandingCarries,
+                        &landing.0[..],
+                        &carries_value(prev.as_ref(), changes)[..],
+                    )?;
+                    for c in changes {
+                        let mut key = Vec::with_capacity(64);
+                        key.extend_from_slice(&c.0);
+                        key.extend_from_slice(&landing.0);
+                        rows.set(Tbl::Carriers, &key[..], &[][..])?;
+                    }
+                }
+            }
+            IndexEntry::Replay { change, source } => {
+                if rows.get(Tbl::Replays, &change.0[..])?.is_none() {
+                    rows.set(Tbl::Replays, &change.0[..], &source.0[..])?;
+                }
+            }
+            IndexEntry::Deleted { block, change } => {
+                let mut key = name_prefix(block.as_str());
+                key.extend_from_slice(&change.0);
+                rows.set(Tbl::Deleters, &key[..], &[][..])?;
+            }
+            IndexEntry::TensionOpen { id, record } => {
+                rows.set(Tbl::OpenTensions, &id.0[..], &record.0[..])?;
+            }
+            IndexEntry::TensionShut { id } => {
+                rows.remove(Tbl::OpenTensions, &id.0[..])?;
+            }
+            IndexEntry::SuspectOpen { key, record } => {
+                rows.set(Tbl::OpenSuspects, &key.0[..], &record.0[..])?;
+            }
+            IndexEntry::SuspectShut { key } => {
+                rows.remove(Tbl::OpenSuspects, &key.0[..])?;
+            }
+            IndexEntry::RedactionRequest {
+                request,
+                carrier,
+                objects,
+                spans,
+            } => {
+                redaction_request(rows, request, carrier, objects, spans)?;
+            }
+            IndexEntry::RedactionApply {
+                apply,
+                request,
+                loc,
+            } => {
+                applied_removal = true;
+                redaction_apply(rows, effects, apply, request, loc)?;
+            }
+            IndexEntry::RedactionCarried {
+                carried,
+                request,
+                loc,
+                spans,
+            } => {
+                redaction_carried(rows, effects, carried, request, loc, spans)?;
+            }
+            IndexEntry::Signature { subject, signature } => {
+                rows.set(
+                    Tbl::Signatures,
+                    &signature_key(subject, signature)[..],
+                    &[][..],
+                )?;
+            }
+            IndexEntry::SnapshotDelta { landing, delta, at } => {
+                let kept = match rows.get(Tbl::SnapshotDeltas, &landing.0[..])? {
+                    Some(v) => Some(hash_at_from(&v, "snapshot delta entry")?.0),
+                    None => None,
+                };
+                match kept {
+                    // a repeated physical copy of the same delta is no second delta
+                    Some(k) if k == *delta => {}
+                    Some(_) => {
+                        return Err(StoreError::Decode(format!(
+                            "landing {landing}: expected exactly one snapshot delta"
+                        )));
+                    }
+                    None => {
+                        rows.set(
+                            Tbl::SnapshotDeltas,
+                            &landing.0[..],
+                            &hash_at_value(delta, at)[..],
+                        )?;
+                    }
+                }
+            }
+            IndexEntry::PlanSeal { landing, seal, at } => {
+                if rows.get(Tbl::PlanSeals, &landing.0[..])?.is_none() {
+                    rows.set(Tbl::PlanSeals, &landing.0[..], &hash_at_value(seal, at)[..])?;
+                }
+            }
+            IndexEntry::PlanDecision {
+                decision,
+                landing_at,
+                seal,
+                at,
+            } => {
+                let mut key = name_prefix(decision.as_str());
+                key.extend_from_slice(&loc_key(landing_at));
+                if rows.get(Tbl::PlanDecisions, &key[..])?.is_none() {
+                    rows.set(Tbl::PlanDecisions, &key[..], &hash_at_value(seal, at)[..])?;
+                }
+            }
+            IndexEntry::PlanProposal { proposal, plan, at } => {
+                if rows.get(Tbl::PlanProposals, &proposal.0[..])?.is_none() {
+                    rows.set(
+                        Tbl::PlanProposals,
+                        &proposal.0[..],
+                        &hash_at_value(plan, at)[..],
+                    )?;
+                }
+            }
+            IndexEntry::AssessmentProposal {
+                proposal,
+                assessment,
+                at,
+            } => {
+                rows.set(
+                    Tbl::AssessmentProposals,
+                    &version_at_key(proposal, at)[..],
+                    &assessment.0[..],
+                )?;
+            }
+            IndexEntry::DisputeLanding {
+                landing,
+                dispute,
+                at,
+            } => {
+                rows.set(
+                    Tbl::DisputeLandings,
+                    &hash_at_value(landing, at)[..],
+                    &dispute.0[..],
+                )?;
+            }
+            IndexEntry::DisputeResolved {
+                dispute,
+                resolution,
+                at,
+            } => {
+                rows.set(
+                    Tbl::DisputeResolutions,
+                    &hash_at_value(dispute, at)[..],
+                    &resolution.0[..],
+                )?;
+            }
+            IndexEntry::BriefedChange { at } => {
+                // the log is indexed in order, so the first one kept is the lowest
+                if rows
+                    .get(Tbl::Meta, FIRST_BRIEFED_CHANGE_KEY.as_bytes())?
+                    .is_none()
+                {
+                    rows.set(Tbl::Meta, FIRST_BRIEFED_CHANGE_KEY.as_bytes(), &enc(at)[..])?;
+                }
+            }
+            IndexEntry::DeferralAccept { block, cause, .. }
+            | IndexEntry::DeferralClear { block, cause, .. } => {
+                let key = pair_key(block, cause);
+                let row = match rows.get(Tbl::PlanDeferrals, &key[..])? {
+                    Some(v) => Some(deferral_from(&v)?),
+                    None => None,
+                };
+                if let Some(next) = crate::plan::reduce(row, e)
+                    && Some(next) != row
+                {
+                    rows.set(
+                        Tbl::PlanDeferrals,
+                        &key[..],
+                        &postcard::to_allocvec(&next).map_err(|e| {
+                            StoreError::Db(format!("a deferral row does not encode: {e}"))
+                        })?[..],
+                    )?;
+                }
+            }
+        }
+    }
+    if applied_removal {
+        rows.set(Tbl::Meta, ERASE_DUE_KEY.as_bytes(), &[1u8][..])?;
+    }
+    if add_objects > 0 || add_edges > 0 {
+        for (key, add) in [
+            (OBJECTS_COUNT_KEY, add_objects),
+            (EDGES_COUNT_KEY, add_edges),
+            (SNAPSHOT_OBJECTS_KEY, add_snapshots),
+            (SNAPSHOT_EDGES_KEY, add_snapshot_edges),
+            (STATE_EDGES_KEY, add_states),
+        ] {
+            // the feature's counts are written once they are not zero
+            if add == 0 && key != OBJECTS_COUNT_KEY && key != EDGES_COUNT_KEY {
+                continue;
+            }
+            let was = rows
+                .get(Tbl::HolderCounts, key)?
+                .map(|v| u64_from(&v))
+                .transpose()?
+                .unwrap_or(0);
+            rows.set(
+                Tbl::HolderCounts,
+                key,
+                &was.saturating_add(add).to_le_bytes()[..],
+            )?;
+        }
+    }
+    if let Some(upto) = upto {
+        rows.set(Tbl::Meta, b"indexed_upto", &enc(&upto)[..])?;
+        // the counts above are kept to `upto` in this same commit
+        rows.set(Tbl::Meta, COUNTS_UPTO_KEY.as_bytes(), &enc(&upto)[..])?;
+        // and so are the landed rows, by this rdy's rule
+        rows.set(Tbl::Meta, LANDED_UPTO_KEY.as_bytes(), &enc(&upto)[..])?;
     }
     Ok(())
 }
@@ -1565,6 +1968,8 @@ impl Index {
         Ok(())
     }
 
+    /// The write of [`Index::apply`]: the one row computation (`derive_rows`) over the write
+    /// transaction, which writes each change, then one commit.
     fn apply_with(
         &self,
         entries: &[IndexEntry],
@@ -1574,410 +1979,14 @@ impl Index {
         let mut w = self.db.begin_write().map_err(db)?;
         w.set_durability(durability).map_err(db)?;
         {
-            let mut objects = w.open_table(OBJECTS).map_err(db)?;
-            let mut typed = w.open_table(TYPED).map_err(db)?;
-            let mut producers = w.open_table(PRODUCERS).map_err(db)?;
-            let mut view_ops = w.open_table(VIEW_OPS).map_err(db)?;
-            let mut landed = w.open_table(LANDED).map_err(db)?;
-            // the landing and replay tables only for a batch with a landing, a replay or a
-            // canon move
-            let mut carries: Option<redb::Table<'_, &'static [u8], &'static [u8]>> = None;
-            let mut replays: Option<redb::Table<'_, &'static [u8], &'static [u8]>> = None;
-            let mut deleters = w.open_table(DELETERS).map_err(db)?;
-            let mut refs = w.open_table(REFS).map_err(db)?;
-            let mut open_proposals = w.open_table(OPEN_PROPOSALS).map_err(db)?;
-            let mut open_tensions = w.open_table(OPEN_TENSIONS).map_err(db)?;
-            let mut open_suspects = w.open_table(OPEN_SUSPECTS).map_err(db)?;
-            let mut meta = w.open_table(META).map_err(db)?;
-            // the redaction tables are opened only for a batch with a redaction record, and the
-            // signature table only for a batch with a signature
-            let mut redaction: Option<RedactionTables<'_>> = None;
-            let mut signatures: Option<redb::Table<'_, &'static [u8], &'static [u8]>> = None;
-            // the plan tables only for a batch with a plan entry, and the assessment table only
-            // for a batch with an assessment
-            let mut plans: Option<PlanTables<'_>> = None;
-            let mut assessments: Option<redb::Table<'_, &'static [u8], &'static [u8]>> = None;
-            // and the dispute tables only for a batch with a dispute or a resolution
-            let mut disputes: Option<redb::Table<'_, &'static [u8], &'static [u8]>> = None;
-            let mut resolutions: Option<redb::Table<'_, &'static [u8], &'static [u8]>> = None;
-            // and the snapshot delta table only for a batch with a delta
-            let mut deltas: Option<redb::Table<'_, &'static [u8], &'static [u8]>> = None;
-            // a redaction apply marks the index: its file may hold what the removal erases
-            let mut applied_removal = false;
-            // the capacity counts (TASK-2340): the keys whose frame just indexed was their first,
-            // until that frame's links are charged, and what this commit adds. A later frame of
-            // the same key removes its mark, so only the first frame's links are charged however
-            // the frames split across commits
-            let mut first: std::collections::HashSet<[u8; 33]> = std::collections::HashSet::new();
-            let (mut add_objects, mut add_edges) = (0u64, 0u64);
-            // what a holder under `snapshot_delta` takes back off (see [`HOLDER_COUNTS`])
-            let (mut add_snapshots, mut add_snapshot_edges, mut add_states) = (0u64, 0u64, 0u64);
-            let mut depths: Option<LandingDepthTables<'_>> = None;
-            for e in entries {
-                match e {
-                    IndexEntry::Object { kind, hash, loc } => {
-                        let at = enc(loc);
-                        let key = typed_key(*kind, hash);
-                        let new = typed.insert(&key[..], &at[..]).map_err(db)?.is_none();
-                        if new && crate::object_refs::is_portable(*kind) {
-                            add_objects += 1;
-                            add_snapshots += u64::from(*kind == kinds::SNAPSHOT);
-                            first.insert(key);
-                        } else {
-                            first.remove(&key);
-                        }
-                        // the untyped entry keeps the first frame written with this hash
-                        if objects.get(&hash.0[..]).map_err(db)?.is_none() {
-                            objects.insert(&hash.0[..], &at[..]).map_err(db)?;
-                        }
-                    }
-                    IndexEntry::Links { kind, hash, links } => {
-                        if first.remove(&typed_key(*kind, hash)) {
-                            add_edges += links;
-                            match *kind {
-                                kinds::SNAPSHOT => add_snapshot_edges += links,
-                                kinds::LANDING => add_states += 1,
-                                _ => {}
-                            }
-                        }
-                    }
-                    IndexEntry::LandingDepth { landing, prev } => {
-                        let t = match &mut depths {
-                            Some(t) => t,
-                            None => depths.insert(LandingDepthTables {
-                                depths: w.open_table(LANDING_DEPTHS).map_err(db)?,
-                                waits: w.open_table(LANDING_WAITS).map_err(db)?,
-                            }),
-                        };
-                        t.fold(landing, prev.as_ref())?;
-                    }
-                    IndexEntry::Producer { version, change } => {
-                        let mut key = [0u8; 64];
-                        key[..32].copy_from_slice(&version.0);
-                        key[32..].copy_from_slice(&change.0);
-                        producers.insert(&key[..], &[][..]).map_err(db)?;
-                    }
-                    IndexEntry::Ref(name, value) => {
-                        // canon's head before the move, read in this commit
-                        let was = match name.as_str() {
-                            CANON_REF => Some(
-                                refs.get(CANON_REF)
-                                    .map_err(db)?
-                                    .and_then(|v| canon_value(v.value())),
-                            ),
-                            _ => None,
-                        };
-                        refs.insert(name.as_str(), &value[..]).map_err(db)?;
-                        if name.starts_with(OPEN_PREFIX) {
-                            if value.is_empty() {
-                                open_proposals.remove(name.as_str()).map_err(db)?;
-                            } else {
-                                open_proposals
-                                    .insert(name.as_str(), &value[..])
-                                    .map_err(db)?;
-                            }
-                        }
-                        // a history completion (D-GGTYA): canon's rows were kept to the
-                        // frontier while the history was arriving; its records are held now,
-                        // so the rows are rebuilt over canon's whole chain
-                        let completes = completes_history(name, value);
-                        let moves = match was {
-                            Some(was) => Some((was, canon_value(value))),
-                            None if completes => {
-                                landed.retain(|_, _| false).map_err(db)?;
-                                let head = refs
-                                    .get(CANON_REF)
-                                    .map_err(db)?
-                                    .and_then(|v| canon_value(v.value()));
-                                Some((None, head))
-                            }
-                            None => None,
-                        };
-                        if let Some((was, now)) = moves {
-                            if carries.is_none() {
-                                carries = Some(w.open_table(LANDING_CARRIES).map_err(db)?);
-                            }
-                            if replays.is_none() {
-                                replays = Some(w.open_table(REPLAYS).map_err(db)?);
-                            }
-                            follow_canon(
-                                &mut landed,
-                                carries.as_ref().expect("opened above"),
-                                replays.as_ref().expect("opened above"),
-                                was,
-                                now,
-                            )?;
-                        }
-                    }
-                    IndexEntry::ViewOp { view, op } => {
-                        let mut key = name_prefix(view);
-                        key.extend_from_slice(&op.0);
-                        view_ops.insert(&key[..], &[][..]).map_err(db)?;
-                    }
-                    IndexEntry::Landed { change, landing } => {
-                        // the first landing that carried a change keeps it
-                        if landed.get(&change.0[..]).map_err(db)?.is_none() {
-                            landed.insert(&change.0[..], &landing.0[..]).map_err(db)?;
-                        }
-                    }
-                    IndexEntry::LandingCarries {
-                        landing,
-                        prev,
-                        changes,
-                    } => {
-                        let t = match &mut carries {
-                            Some(t) => t,
-                            None => carries.insert(w.open_table(LANDING_CARRIES).map_err(db)?),
-                        };
-                        // a later frame of the same landing names the same fields
-                        if t.get(&landing.0[..]).map_err(db)?.is_none() {
-                            t.insert(&landing.0[..], &carries_value(prev.as_ref(), changes)[..])
-                                .map_err(db)?;
-                            let mut all = w.open_table(CARRIERS).map_err(db)?;
-                            for c in changes {
-                                let mut key = Vec::with_capacity(64);
-                                key.extend_from_slice(&c.0);
-                                key.extend_from_slice(&landing.0);
-                                all.insert(&key[..], &[][..]).map_err(db)?;
-                            }
-                        }
-                    }
-                    IndexEntry::Replay { change, source } => {
-                        let t = match &mut replays {
-                            Some(t) => t,
-                            None => replays.insert(w.open_table(REPLAYS).map_err(db)?),
-                        };
-                        if t.get(&change.0[..]).map_err(db)?.is_none() {
-                            t.insert(&change.0[..], &source.0[..]).map_err(db)?;
-                        }
-                    }
-                    IndexEntry::Deleted { block, change } => {
-                        let mut key = name_prefix(block.as_str());
-                        key.extend_from_slice(&change.0);
-                        deleters.insert(&key[..], &[][..]).map_err(db)?;
-                    }
-                    IndexEntry::TensionOpen { id, record } => {
-                        open_tensions.insert(&id.0[..], &record.0[..]).map_err(db)?;
-                    }
-                    IndexEntry::TensionShut { id } => {
-                        open_tensions.remove(&id.0[..]).map_err(db)?;
-                    }
-                    IndexEntry::SuspectOpen { key, record } => {
-                        open_suspects
-                            .insert(&key.0[..], &record.0[..])
-                            .map_err(db)?;
-                    }
-                    IndexEntry::SuspectShut { key } => {
-                        open_suspects.remove(&key.0[..]).map_err(db)?;
-                    }
-                    IndexEntry::RedactionRequest {
-                        request,
-                        carrier,
-                        objects,
-                        spans,
-                    } => {
-                        let t = match &mut redaction {
-                            Some(t) => t,
-                            None => redaction.insert(RedactionTables::open(&w)?),
-                        };
-                        t.request(request, carrier, objects, spans)?;
-                    }
-                    IndexEntry::RedactionApply {
-                        apply,
-                        request,
-                        loc,
-                    } => {
-                        applied_removal = true;
-                        let t = match &mut redaction {
-                            Some(t) => t,
-                            None => redaction.insert(RedactionTables::open(&w)?),
-                        };
-                        t.apply(&self.redacted, apply, request, loc)?;
-                    }
-                    IndexEntry::RedactionCarried {
-                        carried,
-                        request,
-                        loc,
-                        spans,
-                    } => {
-                        let t = match &mut redaction {
-                            Some(t) => t,
-                            None => redaction.insert(RedactionTables::open(&w)?),
-                        };
-                        t.carried(&self.redacted, carried, request, loc, spans)?;
-                    }
-                    IndexEntry::Signature { subject, signature } => {
-                        let t = match &mut signatures {
-                            Some(t) => t,
-                            None => signatures.insert(w.open_table(SIGNATURES).map_err(db)?),
-                        };
-                        t.insert(&signature_key(subject, signature)[..], &[][..])
-                            .map_err(db)?;
-                    }
-                    IndexEntry::SnapshotDelta { landing, delta, at } => {
-                        let t = match &mut deltas {
-                            Some(t) => t,
-                            None => deltas.insert(w.open_table(SNAPSHOT_DELTAS).map_err(db)?),
-                        };
-                        let kept = match t.get(&landing.0[..]).map_err(db)? {
-                            Some(v) => Some(hash_at_from(v.value(), "snapshot delta entry")?.0),
-                            None => None,
-                        };
-                        match kept {
-                            // a repeated physical copy of the same delta is no second delta
-                            Some(k) if k == *delta => {}
-                            Some(_) => {
-                                return Err(StoreError::Decode(format!(
-                                    "landing {landing}: expected exactly one snapshot delta"
-                                )));
-                            }
-                            None => {
-                                t.insert(&landing.0[..], &hash_at_value(delta, at)[..])
-                                    .map_err(db)?;
-                            }
-                        }
-                    }
-                    IndexEntry::PlanSeal { landing, seal, at } => {
-                        if plans.is_none() {
-                            plans = Some(plan_tables(&w)?);
-                        }
-                        let t = &mut plans.as_mut().expect("opened")[0];
-                        if t.get(&landing.0[..]).map_err(db)?.is_none() {
-                            t.insert(&landing.0[..], &hash_at_value(seal, at)[..])
-                                .map_err(db)?;
-                        }
-                    }
-                    IndexEntry::PlanDecision {
-                        decision,
-                        landing_at,
-                        seal,
-                        at,
-                    } => {
-                        if plans.is_none() {
-                            plans = Some(plan_tables(&w)?);
-                        }
-                        let t = &mut plans.as_mut().expect("opened")[1];
-                        let mut key = name_prefix(decision.as_str());
-                        key.extend_from_slice(&loc_key(landing_at));
-                        if t.get(&key[..]).map_err(db)?.is_none() {
-                            t.insert(&key[..], &hash_at_value(seal, at)[..])
-                                .map_err(db)?;
-                        }
-                    }
-                    IndexEntry::PlanProposal { proposal, plan, at } => {
-                        if plans.is_none() {
-                            plans = Some(plan_tables(&w)?);
-                        }
-                        let t = &mut plans.as_mut().expect("opened")[3];
-                        if t.get(&proposal.0[..]).map_err(db)?.is_none() {
-                            t.insert(&proposal.0[..], &hash_at_value(plan, at)[..])
-                                .map_err(db)?;
-                        }
-                    }
-                    IndexEntry::AssessmentProposal {
-                        proposal,
-                        assessment,
-                        at,
-                    } => {
-                        let t = match &mut assessments {
-                            Some(t) => t,
-                            None => {
-                                assessments.insert(w.open_table(ASSESSMENT_PROPOSALS).map_err(db)?)
-                            }
-                        };
-                        t.insert(&version_at_key(proposal, at)[..], &assessment.0[..])
-                            .map_err(db)?;
-                    }
-                    IndexEntry::DisputeLanding {
-                        landing,
-                        dispute,
-                        at,
-                    } => {
-                        let t = match &mut disputes {
-                            Some(t) => t,
-                            None => disputes.insert(w.open_table(DISPUTE_LANDINGS).map_err(db)?),
-                        };
-                        t.insert(&hash_at_value(landing, at)[..], &dispute.0[..])
-                            .map_err(db)?;
-                    }
-                    IndexEntry::DisputeResolved {
-                        dispute,
-                        resolution,
-                        at,
-                    } => {
-                        let t = match &mut resolutions {
-                            Some(t) => t,
-                            None => {
-                                resolutions.insert(w.open_table(DISPUTE_RESOLUTIONS).map_err(db)?)
-                            }
-                        };
-                        t.insert(&hash_at_value(dispute, at)[..], &resolution.0[..])
-                            .map_err(db)?;
-                    }
-                    IndexEntry::BriefedChange { at } => {
-                        // the log is indexed in order, so the first one kept is the lowest
-                        if meta.get(FIRST_BRIEFED_CHANGE_KEY).map_err(db)?.is_none() {
-                            meta.insert(FIRST_BRIEFED_CHANGE_KEY, &enc(at)[..])
-                                .map_err(db)?;
-                        }
-                    }
-                    IndexEntry::DeferralAccept { block, cause, .. }
-                    | IndexEntry::DeferralClear { block, cause, .. } => {
-                        if plans.is_none() {
-                            plans = Some(plan_tables(&w)?);
-                        }
-                        let t = &mut plans.as_mut().expect("opened")[2];
-                        let key = pair_key(block, cause);
-                        let row = match t.get(&key[..]).map_err(db)? {
-                            Some(v) => Some(deferral_from(v.value())?),
-                            None => None,
-                        };
-                        if let Some(next) = crate::plan::reduce(row, e)
-                            && Some(next) != row
-                        {
-                            t.insert(
-                                &key[..],
-                                &postcard::to_allocvec(&next).map_err(|e| {
-                                    StoreError::Db(format!("a deferral row does not encode: {e}"))
-                                })?[..],
-                            )
-                            .map_err(db)?;
-                        }
-                    }
-                }
+            let mut rows = WriteRows::new(&w);
+            let mut effects = Effects::default();
+            let derived = derive_rows(&mut rows, entries, Some(upto), &mut effects);
+            // a mask row may be in this commit: its readers read the mask from now on
+            if effects.masks {
+                self.redacted.store(true, Ordering::Release);
             }
-            if applied_removal {
-                meta.insert(ERASE_DUE_KEY, &[1u8][..]).map_err(db)?;
-            }
-            if add_objects > 0 || add_edges > 0 {
-                let mut counts = w.open_table(HOLDER_COUNTS).map_err(db)?;
-                for (key, add) in [
-                    (OBJECTS_COUNT_KEY, add_objects),
-                    (EDGES_COUNT_KEY, add_edges),
-                    (SNAPSHOT_OBJECTS_KEY, add_snapshots),
-                    (SNAPSHOT_EDGES_KEY, add_snapshot_edges),
-                    (STATE_EDGES_KEY, add_states),
-                ] {
-                    // the feature's counts are written once they are not zero
-                    if add == 0 && key != OBJECTS_COUNT_KEY && key != EDGES_COUNT_KEY {
-                        continue;
-                    }
-                    let was = counts
-                        .get(key)
-                        .map_err(db)?
-                        .map(|v| u64_from(v.value()))
-                        .transpose()?
-                        .unwrap_or(0);
-                    counts
-                        .insert(key, &was.saturating_add(add).to_le_bytes()[..])
-                        .map_err(db)?;
-                }
-            }
-            meta.insert("indexed_upto", &enc(&upto)[..]).map_err(db)?;
-            // the counts above are kept to `upto` in this same commit
-            meta.insert(COUNTS_UPTO_KEY, &enc(&upto)[..]).map_err(db)?;
-            // and so are the landed rows, by this rdy's rule
-            meta.insert(LANDED_UPTO_KEY, &enc(&upto)[..]).map_err(db)?;
+            derived?;
         }
         w.commit().map_err(db)?;
         Ok(())
