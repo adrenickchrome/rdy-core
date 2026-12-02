@@ -181,6 +181,174 @@ fn moved(tip: Hash) -> Moved {
     Moved::Moved { tip }
 }
 
+// ---------------------------------------------------------------------------------------------
+// the oracle switch (D-ZNZZK "Tests"): with `overlay_check::both_paths` on for this thread, each
+// read of a checked push runs on the overlay and on the scratch oracle, and the two must agree
+
+/// Every `scc6_*`, `pql_*`, `pqt_*` and `hl1_*` scenario, for the overlay oracle test.
+pub(crate) const SCENARIOS: &[(&str, fn())] = &[
+    (
+        "scc6_adapter_only_consumer_uses_all_moves",
+        scc6_adapter_only_consumer_uses_all_moves,
+    ),
+    (
+        "scc6_extend_from_a_held_chain_with_no_new_batches",
+        scc6_extend_from_a_held_chain_with_no_new_batches,
+    ),
+    (
+        "scc6_quarantine_check_and_move_share_expected_state",
+        scc6_quarantine_check_and_move_share_expected_state,
+    ),
+    (
+        "scc6_minimum_before_after_and_preview_agree",
+        scc6_minimum_before_after_and_preview_agree,
+    ),
+    (
+        "scc6_view_heads_are_captured_and_never_rebased",
+        scc6_view_heads_are_captured_and_never_rebased,
+    ),
+    (
+        "scc6_check_landing_uses_prev_pack_and_settings",
+        scc6_check_landing_uses_prev_pack_and_settings,
+    ),
+    (
+        "scc6_check_landing_refuses_over_limit_module_rules",
+        scc6_check_landing_refuses_over_limit_module_rules,
+    ),
+    (
+        "scc6_check_landing_of_a_quarantined_push_before_intake",
+        scc6_check_landing_of_a_quarantined_push_before_intake,
+    ),
+    (
+        "scc6_check_landing_of_a_push_onto_a_tagged_base",
+        scc6_check_landing_of_a_push_onto_a_tagged_base,
+    ),
+    (
+        "scc6_check_landing_ignores_views_and_reports_digest_match",
+        scc6_check_landing_ignores_views_and_reports_digest_match,
+    ),
+    (
+        "scc6_render_inputs_include_tag_disagreements",
+        scc6_render_inputs_include_tag_disagreements,
+    ),
+    (
+        "scc6_removal_invalidates_captured_check",
+        scc6_removal_invalidates_captured_check,
+    ),
+    (
+        "scc6_contract_reports_sync_capabilities",
+        scc6_contract_reports_sync_capabilities,
+    ),
+    (
+        "scc6_removal_history_push_moves_with_its_removal",
+        scc6_removal_history_push_moves_with_its_removal,
+    ),
+    (
+        "scc6_canon_moves_take_carried_tags",
+        scc6_canon_moves_take_carried_tags,
+    ),
+    (
+        "scc6_held_chain_tags_land_with_its_extend",
+        scc6_held_chain_tags_land_with_its_extend,
+    ),
+    (
+        "scc6_replayed_source_tag_lands_with_its_push",
+        scc6_replayed_source_tag_lands_with_its_push,
+    ),
+    (
+        "scc6_replayed_source_tag_with_a_held_name_is_refused",
+        scc6_replayed_source_tag_with_a_held_name_is_refused,
+    ),
+    (
+        "scc6_seed_takes_the_tag_of_an_attachment_landing",
+        scc6_seed_takes_the_tag_of_an_attachment_landing,
+    ),
+    (
+        "scc6_held_attachment_landing_tag_lands_with_its_extend",
+        scc6_held_attachment_landing_tag_lands_with_its_extend,
+    ),
+    (
+        "scc6_retained_removal_tag_lands_with_its_push",
+        scc6_retained_removal_tag_lands_with_its_push,
+    ),
+    (
+        "scc6_retained_removal_tag_with_a_held_name_is_refused",
+        scc6_retained_removal_tag_with_a_held_name_is_refused,
+    ),
+    (
+        "scc6_plain_push_after_a_take_names_no_retained_tag",
+        scc6_plain_push_after_a_take_names_no_retained_tag,
+    ),
+    (
+        "pql_pushed_reads_equal_the_stored_reads_after_the_move",
+        pql_pushed_reads_equal_the_stored_reads_after_the_move,
+    ),
+    (
+        "pql_pushed_landings_mix_stored_and_pushed",
+        pql_pushed_landings_mix_stored_and_pushed,
+    ),
+    (
+        "hl1_stored_head_check_reads_its_held_chain_landings",
+        hl1_stored_head_check_reads_its_held_chain_landings,
+    ),
+    (
+        "pqt_pushed_tags_are_the_new_versions_with_their_landings",
+        pqt_pushed_tags_are_the_new_versions_with_their_landings,
+    ),
+    (
+        "pqt_pushed_tags_empty_and_held_chain",
+        pqt_pushed_tags_empty_and_held_chain,
+    ),
+    (
+        "pqt_pushed_tags_refuse_a_moved_version_and_another_snapshot",
+        pqt_pushed_tags_refuse_a_moved_version_and_another_snapshot,
+    ),
+];
+
+/// `read`, a read of push `q`, on both paths when the switch is on.
+fn read_pushed<T: PartialEq + std::fmt::Debug>(
+    q: &CheckedQuarantine,
+    read: impl Fn() -> Result<T, RdyError>,
+) -> Result<T, RdyError> {
+    if crate::overlay_check::both_paths() {
+        crate::overlay_check::agree(q, read)
+    } else {
+        read()
+    }
+}
+
+fn pushed_check(
+    s: &Snapshot,
+    q: &CheckedQuarantine,
+    landing: Hash,
+    inputs: &CheckInputs,
+) -> Result<LandingCheck, RdyError> {
+    read_pushed(q, || s.check_pushed_landing(q, landing, inputs))
+}
+
+fn tags_pushed(
+    s: &Snapshot,
+    q: &CheckedQuarantine,
+) -> Result<Vec<(Hash, rdy_adapter::Tag)>, RdyError> {
+    read_pushed(q, || s.pushed_tags(q))
+}
+
+fn landings_pushed(
+    s: &Snapshot,
+    q: &CheckedQuarantine,
+    hashes: &[Hash],
+) -> Result<Vec<rdy_adapter::history::LandingFacts>, RdyError> {
+    read_pushed(q, || s.pushed_landings(q, hashes))
+}
+
+fn context_pushed(
+    s: &Snapshot,
+    q: &CheckedQuarantine,
+    signature: &rdy_adapter::history::Signature,
+) -> Result<rdy_adapter::signatures::CheckContext, RdyError> {
+    read_pushed(q, || s.pushed_check_context(q, signature))
+}
+
 /// One world of pushes. Project P lands `p1` (view `w0`), then `p2` (view `w1`); Q, a copy of P
 /// at `p1`, lands `q2` (a sibling of `p2`). P keeps an open view `draft` with work in flight
 /// whose ops are `d1` and then `d2`.
@@ -425,10 +593,7 @@ fn scc6_extend_from_a_held_chain_with_no_new_batches() {
     let sibling = check(&s2, &[&w.eq]).unwrap();
     let inputs = inputs_of(&w.p());
     let want = oracle(&Rdy::open(&w.dir.path().join("q")).unwrap(), w.q2, &inputs);
-    assert_eq!(
-        s2.check_pushed_landing(&sibling, w.q2, &inputs).unwrap(),
-        want
-    );
+    assert_eq!(pushed_check(&s2, &sibling, w.q2, &inputs).unwrap(), want);
     assert!(holds_none(&h, &sibling.facts().objects));
     drop(sibling);
     assert_eq!(stored.facts().head, w.p2);
@@ -1124,21 +1289,12 @@ fn scc6_check_landing_of_a_quarantined_push_before_intake() {
         s0.check_landing(c.l2, &c.advisory).unwrap_err().code,
         "E_NOT_FOUND"
     );
-    assert_eq!(
-        s0.check_pushed_landing(&q, c.l2, &c.blocking).unwrap(),
-        want_blk
-    );
-    assert_eq!(
-        s0.check_pushed_landing(&q, c.l1, &c.blocking).unwrap(),
-        want_l1
-    );
-    assert_eq!(
-        s0.check_pushed_landing(&q, c.l2, &c.advisory).unwrap(),
-        want_adv
-    );
+    assert_eq!(pushed_check(&s0, &q, c.l2, &c.blocking).unwrap(), want_blk);
+    assert_eq!(pushed_check(&s0, &q, c.l1, &c.blocking).unwrap(), want_l1);
+    assert_eq!(pushed_check(&s0, &q, c.l2, &c.advisory).unwrap(), want_adv);
     // a landing neither the push nor the holder holds
     assert_eq!(
-        s0.check_pushed_landing(&q, Hash::of(b"no such landing"), &c.advisory)
+        pushed_check(&s0, &q, Hash::of(b"no such landing"), &c.advisory)
             .unwrap_err()
             .code,
         "E_NOT_FOUND"
@@ -1147,7 +1303,7 @@ fn scc6_check_landing_of_a_quarantined_push_before_intake() {
     let mut bad = c.advisory.clone();
     bad.coverage_target = 101;
     assert_eq!(
-        s0.check_pushed_landing(&q, c.l2, &bad).unwrap_err().code,
+        pushed_check(&s0, &q, c.l2, &bad).unwrap_err().code,
         "E_BAD_INPUT"
     );
     // the failing check stored nothing and moved no canon
@@ -1179,26 +1335,18 @@ fn scc6_check_landing_of_a_quarantined_push_before_intake() {
     let q2 = check(&s1, &[&next]).unwrap();
     // a quarantine checked on another snapshot is refused
     assert_eq!(
-        s1.check_pushed_landing(&q1, c.l1, &c.advisory)
-            .unwrap_err()
-            .code,
+        pushed_check(&s1, &q1, c.l1, &c.advisory).unwrap_err().code,
         "E_BAD_INPUT"
     );
     assert_eq!(
         s1.check_landing(c.l2, &c.blocking).unwrap_err().code,
         "E_NOT_FOUND"
     );
-    assert_eq!(
-        s1.check_pushed_landing(&q2, c.l2, &c.blocking).unwrap(),
-        want_blk
-    );
-    assert_eq!(
-        s1.check_pushed_landing(&q2, c.l2, &c.advisory).unwrap(),
-        want_adv
-    );
+    assert_eq!(pushed_check(&s1, &q2, c.l2, &c.blocking).unwrap(), want_blk);
+    assert_eq!(pushed_check(&s1, &q2, c.l2, &c.advisory).unwrap(), want_adv);
     // a landing the holder stores checks as the stored check does
     assert_eq!(
-        s1.check_pushed_landing(&q2, c.l1, &c.blocking).unwrap(),
+        pushed_check(&s1, &q2, c.l1, &c.blocking).unwrap(),
         s1.check_landing(c.l1, &c.blocking).unwrap()
     );
     assert_eq!(h.snapshot().unwrap().canon(), Some(c.l1));
@@ -1278,19 +1426,10 @@ fn scc6_check_landing_of_a_push_onto_a_tagged_base() {
     );
     // the hub's file is emptied after the check: the quarantine keeps its records
     std::fs::write(&next, b"").unwrap();
-    assert_eq!(
-        s0.check_pushed_landing(&q, c.l2, &c.blocking).unwrap(),
-        want_blk
-    );
-    assert_eq!(
-        s0.check_pushed_landing(&q, c.l2, &c.advisory).unwrap(),
-        want_adv
-    );
+    assert_eq!(pushed_check(&s0, &q, c.l2, &c.blocking).unwrap(), want_blk);
+    assert_eq!(pushed_check(&s0, &q, c.l2, &c.advisory).unwrap(), want_adv);
     // the tagged base checks as the stored check does
-    assert_eq!(
-        s0.check_pushed_landing(&q, c.l1, &c.blocking).unwrap(),
-        want_l1
-    );
+    assert_eq!(pushed_check(&s0, &q, c.l1, &c.blocking).unwrap(), want_l1);
     // the checks stored nothing and moved no canon
     assert_eq!(h.snapshot().unwrap().canon(), None);
     assert!(holds_none(
@@ -1488,7 +1627,8 @@ fn scc6_removal_invalidates_captured_check() {
     assert!(snap.canon_chain(&checked).is_ok());
     // the push's landing checks before any move
     assert!(
-        snap.check_pushed_landing(
+        pushed_check(
+            &snap,
             &checked,
             l1,
             &rdy_engine::landing_check::CheckInputs::of_state(&r.read())
@@ -1532,9 +1672,7 @@ fn scc6_removal_invalidates_captured_check() {
         "E_REDACTED_STATE"
     );
     assert_eq!(
-        snap.check_pushed_landing(&checked, l1, &inputs)
-            .unwrap_err()
-            .code,
+        pushed_check(&snap, &checked, l1, &inputs).unwrap_err().code,
         "E_REDACTED_STATE"
     );
     assert_eq!(snap.view_heads().unwrap_err().code, "E_REDACTED_STATE");
@@ -1670,7 +1808,7 @@ fn scc6_removal_history_push_moves_with_its_removal() {
     let inputs = rdy_engine::landing_check::CheckInputs::of_state(&r.read());
     drop(r);
     // the pushed landing checks before any move
-    assert!(s1.check_pushed_landing(&c2, l2, &inputs).is_ok());
+    assert!(pushed_check(&s1, &c2, l2, &inputs).is_ok());
 
     // behind: nothing is written, the removal included
     assert_eq!(
@@ -2520,7 +2658,7 @@ fn pql_pushed_reads_equal_the_stored_reads_after_the_move() {
     let q = check(&s0, &[&first]).unwrap();
     // the stored read does not see the quarantine
     assert_eq!(s0.landings(&[c.l2]).unwrap_err().code, "E_NOT_FOUND");
-    let got = s0.pushed_landings(&q, &[c.l2, c.l1, c.l2]).unwrap();
+    let got = landings_pushed(&s0, &q, &[c.l2, c.l1, c.l2]).unwrap();
     assert_eq!(
         got.iter().map(|f| f.hash).collect::<Vec<_>>(),
         vec![c.l2, c.l1]
@@ -2528,14 +2666,14 @@ fn pql_pushed_reads_equal_the_stored_reads_after_the_move() {
     assert_eq!(got[0].signatures.len(), 2);
     assert!(got[1].signatures.is_empty());
     assert_eq!(
-        s0.pushed_landings(&q, &[c.l1, c.l2]).unwrap(),
+        landings_pushed(&s0, &q, &[c.l1, c.l2]).unwrap(),
         vec![got[1].clone(), got[0].clone()]
     );
-    assert_eq!(s0.pushed_landings(&q, &[]).unwrap(), vec![]);
-    let pushed_unknown = s0.pushed_landings(&q, &[c.l1, unknown]).unwrap_err();
+    assert_eq!(landings_pushed(&s0, &q, &[]).unwrap(), vec![]);
+    let pushed_unknown = landings_pushed(&s0, &q, &[c.l1, unknown]).unwrap_err();
     let pushed_reports: Vec<_> = got
         .iter()
-        .map(|f| reports(f, |g| s0.pushed_check_context(&q, g)))
+        .map(|f| reports(f, |g| context_pushed(&s0, &q, g)))
         .collect();
     assert_eq!(pushed_reports[0].len(), 2);
     assert!(pushed_reports[1].is_empty());
@@ -2570,16 +2708,14 @@ fn pql_pushed_reads_equal_the_stored_reads_after_the_move() {
     assert_eq!(pushed_reports, stored_reports);
 
     // a quarantine checked on another snapshot is refused, as the landing check refuses it
-    let want = s1.check_pushed_landing(&q, c.l2, &c.advisory).unwrap_err();
+    let want = pushed_check(&s1, &q, c.l2, &c.advisory).unwrap_err();
     assert_eq!(want.code, "E_BAD_INPUT");
-    let e = s1.pushed_landings(&q, &[c.l2]).unwrap_err();
+    let e = landings_pushed(&s1, &q, &[c.l2]).unwrap_err();
     assert_eq!(
         (e.code, &e.message, &e.fix),
         (want.code, &want.message, &want.fix)
     );
-    let e = s1
-        .pushed_check_context(&q, &got[0].signatures[0].record)
-        .unwrap_err();
+    let e = context_pushed(&s1, &q, &got[0].signatures[0].record).unwrap_err();
     assert_eq!(
         (e.code, &e.message, &e.fix),
         (want.code, &want.message, &want.fix)
@@ -2588,15 +2724,13 @@ fn pql_pushed_reads_equal_the_stored_reads_after_the_move() {
     let other = tempfile::tempdir().unwrap();
     let h2 = StoreHandle::create_holder(other.path(), RepoId::new()).unwrap();
     let s2 = h2.snapshot().unwrap();
-    let want = s2.check_pushed_landing(&q, c.l2, &c.advisory).unwrap_err();
-    let e = s2.pushed_landings(&q, &[c.l2]).unwrap_err();
+    let want = pushed_check(&s2, &q, c.l2, &c.advisory).unwrap_err();
+    let e = landings_pushed(&s2, &q, &[c.l2]).unwrap_err();
     assert_eq!(
         (e.code, &e.message, &e.fix),
         (want.code, &want.message, &want.fix)
     );
-    let e = s2
-        .pushed_check_context(&q, &got[0].signatures[0].record)
-        .unwrap_err();
+    let e = context_pushed(&s2, &q, &got[0].signatures[0].record).unwrap_err();
     assert_eq!(
         (e.code, &e.message, &e.fix),
         (want.code, &want.message, &want.fix)
@@ -2629,11 +2763,11 @@ fn pql_pushed_landings_mix_stored_and_pushed() {
     );
     let s1 = h.snapshot().unwrap();
     let q2 = check(&s1, &[&next]).unwrap();
-    let got = s1.pushed_landings(&q2, &[c.l2, c.l1]).unwrap();
+    let got = landings_pushed(&s1, &q2, &[c.l2, c.l1]).unwrap();
     assert_eq!(got[1], s1.landings(&[c.l1]).unwrap()[0]);
     // a push-free input reads as the stored read
     assert_eq!(
-        s1.pushed_landings(&q2, &[c.l1]).unwrap(),
+        landings_pushed(&s1, &q2, &[c.l1]).unwrap(),
         s1.landings(&[c.l1]).unwrap()
     );
     assert_eq!(
@@ -2675,7 +2809,7 @@ fn hl1_stored_head_check_reads_its_held_chain_landings() {
     );
     let s2 = h.snapshot().unwrap();
     let stored = s2.check_stored_head(c.l2).unwrap();
-    let got = s2.pushed_landings(&stored, &[c.l2, c.l1]).unwrap();
+    let got = landings_pushed(&s2, &stored, &[c.l2, c.l1]).unwrap();
     assert_eq!(
         got.iter().map(|f| f.hash).collect::<Vec<_>>(),
         vec![c.l2, c.l1]
@@ -2721,13 +2855,13 @@ fn pqt_pushed_tags_are_the_new_versions_with_their_landings() {
     let s0 = a.snapshot().unwrap();
     let q = check(&s0, &[&whole]).unwrap();
     assert!(s0.tags().unwrap().is_empty());
-    let got = s0.pushed_tags(&q).unwrap();
+    let got = tags_pushed(&s0, &q).unwrap();
     assert_eq!(
         tag_rows(&got),
         [("v1.0.0".to_string(), w.p1), ("v2.0.0".to_string(), w.p2)]
     );
     // the read is stable
-    assert_eq!(s0.pushed_tags(&q).unwrap(), got);
+    assert_eq!(tags_pushed(&s0, &q).unwrap(), got);
     assert_eq!(
         a.move_canon(&q, CanonMove::Seed, None).unwrap(),
         moved(w.p2)
@@ -2742,7 +2876,7 @@ fn pqt_pushed_tags_are_the_new_versions_with_their_landings() {
     let s0 = b.snapshot().unwrap();
     let c1 = check(&s0, &[&w.e1]).unwrap();
     assert_eq!(
-        tag_rows(&s0.pushed_tags(&c1).unwrap()),
+        tag_rows(&tags_pushed(&s0, &c1).unwrap()),
         [("v1.0.0".to_string(), w.p1)]
     );
     assert_eq!(
@@ -2751,7 +2885,7 @@ fn pqt_pushed_tags_are_the_new_versions_with_their_landings() {
     );
     let s1 = b.snapshot().unwrap();
     let q = check(&s1, &[&whole]).unwrap();
-    let got = s1.pushed_tags(&q).unwrap();
+    let got = tags_pushed(&s1, &q).unwrap();
     assert_eq!(tag_rows(&got), [("v2.0.0".to_string(), w.p2)]);
     assert_eq!(
         b.move_canon(&q, CanonMove::Extend, Some(w.p1)).unwrap(),
@@ -2767,7 +2901,7 @@ fn pqt_pushed_tags_are_the_new_versions_with_their_landings() {
     assert_eq!(new, got);
     // a push that adds no version carries none: here the same history again
     let again = check(&s2, &[&whole]).unwrap();
-    assert_eq!(s2.pushed_tags(&again).unwrap(), vec![]);
+    assert_eq!(tags_pushed(&s2, &again).unwrap(), vec![]);
     drop((s0, c1, s1, q, s2, again));
     b.close().unwrap();
 }
@@ -2781,17 +2915,17 @@ fn pqt_pushed_tags_empty_and_held_chain() {
     let h = w.holder("hub");
     let s0 = h.snapshot().unwrap();
     let c1 = check(&s0, &[&w.e1]).unwrap();
-    assert_eq!(s0.pushed_tags(&c1).unwrap(), vec![]);
+    assert_eq!(tags_pushed(&s0, &c1).unwrap(), vec![]);
     assert_eq!(
         h.move_canon(&c1, CanonMove::Seed, None).unwrap(),
         moved(w.p1)
     );
     let s1 = h.snapshot().unwrap();
     let c2 = check(&s1, &[&w.e2]).unwrap();
-    assert_eq!(s1.pushed_tags(&c2).unwrap(), vec![]);
+    assert_eq!(tags_pushed(&s1, &c2).unwrap(), vec![]);
     // a view push carries none
     let v = check(&s1, &[&w.v1]).unwrap();
-    assert_eq!(s1.pushed_tags(&v).unwrap(), vec![]);
+    assert_eq!(tags_pushed(&s1, &v).unwrap(), vec![]);
     drop((s0, c1, s1, c2, v));
     h.close().unwrap();
 
@@ -2806,7 +2940,7 @@ fn pqt_pushed_tags_empty_and_held_chain() {
     let s1 = h.snapshot().unwrap();
     let c2 = check(&s1, &[&t.e2]).unwrap();
     assert_eq!(
-        tag_rows(&s1.pushed_tags(&c2).unwrap()),
+        tag_rows(&tags_pushed(&s1, &c2).unwrap()),
         [("v2.0.0".to_string(), t.p2)]
     );
     assert_eq!(
@@ -2815,7 +2949,7 @@ fn pqt_pushed_tags_empty_and_held_chain() {
     );
     let s2 = h.snapshot().unwrap();
     let stored = s2.check_stored_head(t.p2).unwrap();
-    let got = s2.pushed_tags(&stored).unwrap();
+    let got = tags_pushed(&s2, &stored).unwrap();
     assert_eq!(tag_rows(&got), [("v2.0.0".to_string(), t.p2)]);
     assert_eq!(
         h.move_canon(&stored, CanonMove::Extend, Some(t.p1))
@@ -2844,15 +2978,15 @@ fn pqt_pushed_tags_refuse_a_moved_version_and_another_snapshot() {
     let s2 = h.snapshot().unwrap();
     // Q's push names v2.0.0 at q2; the hub names it at p2
     let cq = check(&s2, &[&w.eq]).unwrap();
-    let e = s2.pushed_tags(&cq).unwrap_err();
+    let e = tags_pushed(&s2, &cq).unwrap_err();
     assert_eq!(e.code, "E_TAG_EXISTS", "{e:#?}");
     let m = h.move_canon(&cq, CanonMove::Force, Some(w.p2)).unwrap_err();
     assert_eq!((e.code, &e.message), (m.code, &m.message));
 
     // another snapshot of the same holder
-    let want = s2.pushed_landings(&c2, &[w.p2]).unwrap_err();
+    let want = landings_pushed(&s2, &c2, &[w.p2]).unwrap_err();
     assert_eq!(want.code, "E_BAD_INPUT");
-    let e = s2.pushed_tags(&c2).unwrap_err();
+    let e = tags_pushed(&s2, &c2).unwrap_err();
     assert_eq!(
         (e.code, &e.message, &e.fix),
         (want.code, &want.message, &want.fix)
@@ -2861,8 +2995,8 @@ fn pqt_pushed_tags_refuse_a_moved_version_and_another_snapshot() {
     let other = tempfile::tempdir().unwrap();
     let h2 = StoreHandle::create_holder(other.path(), RepoId::new()).unwrap();
     let s3 = h2.snapshot().unwrap();
-    let want = s3.pushed_landings(&cq, &[w.q2]).unwrap_err();
-    let e = s3.pushed_tags(&cq).unwrap_err();
+    let want = landings_pushed(&s3, &cq, &[w.q2]).unwrap_err();
+    let e = tags_pushed(&s3, &cq).unwrap_err();
     assert_eq!(
         (e.code, &e.message, &e.fix),
         (want.code, &want.message, &want.fix)

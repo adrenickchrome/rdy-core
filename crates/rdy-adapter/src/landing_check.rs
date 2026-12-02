@@ -58,13 +58,14 @@ impl Snapshot {
     /// the landing and its `prev` may be in the quarantine). `checked` must have been checked on
     /// this snapshot (`E_BAD_INPUT` otherwise), and the inputs are checked first. A landing the
     /// push's records do not hold is [`Snapshot::check_landing`]'s. A pushed landing is checked
-    /// by core's evaluator in a scratch holder: a private temporary holder loaded from a dump of
-    /// this snapshot's published state, so it holds every record the holder held (canon, tags,
-    /// `held/` chains and views), and then the push's checked records, by the same move. The
+    /// by core's evaluator on the holder as the push leaves it: the live holder under the
+    /// in-memory overlay of the push's move, which holds every record the holder held (canon,
+    /// tags, `held/` chains and views) and the push's checked records, as the move would write
+    /// them; for a push that carries a removal, a scratch holder (see [`crate::sync`]). The
     /// batch files are not read again. The holder itself stores nothing, and its canon does not
     /// move: the hub's [`StoreHandle::move_canon`](crate::StoreHandle::move_canon) still
-    /// compares the expected tip. The scratch is made at the first check of `checked` and kept
-    /// with it. A removal since the snapshot is `E_REDACTED_STATE`.
+    /// compares the expected tip. The overlay or the scratch is made at the first check of
+    /// `checked` and kept with it. A removal since the snapshot is `E_REDACTED_STATE`.
     pub fn check_pushed_landing(
         &self,
         checked: &CheckedQuarantine,
@@ -78,8 +79,7 @@ impl Snapshot {
         if !checked.pushes(&landing) {
             return self.check_landing(landing, inputs);
         }
-        let scratch = checked.scratch(self)?;
-        let out = scratch.snapshot().check_landing(landing, inputs)?;
+        let out = checked.read_pushed(self, |s| s.check_landing(landing, inputs))?;
         read.ensure_current_epoch()?;
         Ok(out)
     }

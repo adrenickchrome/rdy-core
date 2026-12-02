@@ -42,8 +42,8 @@ impl Snapshot {
     }
 
     /// [`Snapshot::check_context`] over this snapshot and the push `checked`, before the hub's
-    /// move: a signature whose subject is a landing the push's records hold is read in the
-    /// push's scratch holder, as [`Snapshot::check_pushed_landing`] reads it, and every other
+    /// move: a signature whose subject is a landing the push's records hold is read on the
+    /// holder as the push leaves it, as [`Snapshot::check_pushed_landing`] reads it, and every other
     /// signature as [`Snapshot::check_context`] reads it here. The context equals what
     /// [`Snapshot::check_context`] gives once the push has moved in, so `check_signature` of it
     /// gives the same report. `checked` must have been checked on this snapshot (`E_BAD_INPUT`
@@ -59,8 +59,7 @@ impl Snapshot {
         if !checked.pushes(&signature.subject) {
             return self.check_context(signature);
         }
-        let scratch = checked.scratch(self)?;
-        let out = scratch.snapshot().check_context(signature)?;
+        let out = checked.read_pushed(self, |s| s.check_context(signature))?;
         read.ensure_current_epoch()?;
         Ok(out)
     }

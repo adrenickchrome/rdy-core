@@ -10,7 +10,10 @@
 //! readiness on the landing's own `prev`. It reuses no stored assessment, and it writes nothing.
 //!
 //! The landing may be one the store holds, or a captured record whose changes and proposal the
-//! state's reader holds (a store's reader, or a reader over a checked quarantine). It runs the
+//! state's reader holds: a store's reader, the reader of a hub's pushed check (a reader under the
+//! in-memory overlay of the push's prepared move, `StoreReader::with_overlay`, read through
+//! `ReadState::over`), or, for a push that carries a removal, a scratch holder's reader, which is
+//! also the overlay's test oracle for one release. It runs the
 //! one readiness implementation ([`crate::readiness::assess`]) on the candidate's state
 //! (`ReadState::candidate_state_over`); no rule is copied here.
 //!

@@ -63,7 +63,7 @@ impl Snapshot {
     }
 
     /// [`Snapshot::landings`] over this snapshot and the push `checked`, before the hub's move: a
-    /// landing the push's records hold is read in the push's scratch holder, as
+    /// landing the push's records hold is read on the holder as the push leaves it, as
     /// [`Snapshot::check_pushed_landing`] reads it, and every other landing as
     /// [`Snapshot::landings`] reads it here. One per distinct hash, in the order each first
     /// occurs; each equals what [`Snapshot::landings`] gives once the push has moved in. A hash
@@ -97,11 +97,9 @@ impl Snapshot {
             .into_iter()
             .map(|f| (f.hash, f))
             .collect();
-        let scratch = checked.scratch(self)?;
         found.extend(
-            scratch
-                .snapshot()
-                .landings(&pushed)?
+            checked
+                .read_pushed(self, |s| s.landings(&pushed))?
                 .into_iter()
                 .map(|f| (f.hash, f)),
         );

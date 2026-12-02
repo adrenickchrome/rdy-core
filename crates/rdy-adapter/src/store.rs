@@ -14,8 +14,8 @@ use rdy_store::upgrade::UpgradeStep;
 use rdy_store::view::ViewHead;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 /// Who a store is (D-DAGNB, D-C8C70): its repo id and, for a clone, where it came from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,7 +28,14 @@ pub struct Identity {
 /// sealing and recovery apply unchanged) and is not `Clone`.
 pub struct StoreHandle {
     local: Local,
+    /// The directory a removal push's landing-check scratch is made in
+    /// ([`StoreHandle::set_check_dir`]), shared with the handle's snapshots.
+    check_dir: CheckDir,
 }
+
+/// The directory setting of [`StoreHandle::set_check_dir`]: none is the system's temporary
+/// directory.
+pub(crate) type CheckDir = Arc<Mutex<Option<PathBuf>>>;
 
 impl StoreHandle {
     /// Opens the project at `project`. A project that is open elsewhere is `E_LOCKED`. A store
@@ -39,6 +46,7 @@ impl StoreHandle {
     pub fn open(project: &Path) -> Result<Self, RdyError> {
         Ok(StoreHandle {
             local: Local::open_with_policy(project, OpenPolicy::RequireCurrent)?,
+            check_dir: CheckDir::default(),
         })
     }
 
@@ -58,6 +66,7 @@ impl StoreHandle {
                 OpenPolicy::RequireCurrent,
                 registry,
             )?),
+            check_dir: CheckDir::default(),
         })
     }
 
@@ -68,6 +77,7 @@ impl StoreHandle {
     pub fn create_holder(root: &Path, repo_id: RepoId) -> Result<Self, RdyError> {
         Ok(StoreHandle {
             local: Local::new(Rdy::create_holder(root, repo_id)?),
+            check_dir: CheckDir::default(),
         })
     }
 
@@ -81,6 +91,7 @@ impl StoreHandle {
                 root,
                 OpenPolicy::RequireCurrent,
             )?),
+            check_dir: CheckDir::default(),
         })
     }
 
@@ -131,7 +142,21 @@ impl StoreHandle {
     /// `view/*` and `held/*` ref and the store's minimum rdy, all taken together under the
     /// store's lock, so no write falls between them.
     pub fn snapshot(&self) -> Result<Snapshot, RdyError> {
-        self.local.inspect(|rdy| snapshot_of(rdy.read()))
+        let mut snap = self.local.inspect(|rdy| snapshot_of(rdy.read()))?;
+        snap.check_dir = Arc::clone(&self.check_dir);
+        Ok(snap)
+    }
+
+    /// Sets the directory where the landing check of a push that carries a removal makes its
+    /// scratch holder (D-ZNZZK, O3): a private `rdy-landing-check-*` directory, removed when
+    /// the checked quarantine drops. Every other push is checked in memory and writes no file
+    /// there, unless the holder moved since the snapshot that checked it (see [`crate::sync`]).
+    /// The default is the system's temporary directory. The setting holds for this
+    /// handle's snapshots, those taken before the call included, from their next scratch on.
+    /// The directory must exist when a scratch is made: a missing one fails that check with
+    /// `E_IO`.
+    pub fn set_check_dir(&self, dir: &Path) {
+        *self.check_dir.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir.to_path_buf());
     }
 
     /// Takes the batch files `batches` of one upload for the publication `target` into this
@@ -175,6 +200,7 @@ impl StoreHandle {
     pub(crate) fn from_rdy(rdy: Rdy) -> Self {
         StoreHandle {
             local: Local::new(rdy),
+            check_dir: CheckDir::default(),
         }
     }
 
@@ -248,6 +274,7 @@ pub(crate) fn snapshot_of(state: Arc<ReadState>) -> Result<Snapshot, RdyError> {
         held,
         replaced,
         features,
+        check_dir: CheckDir::default(),
     })
 }
 
@@ -267,6 +294,8 @@ pub struct Snapshot {
     replaced: Vec<Hash>,
     /// The store's features when the snapshot was taken: they give its minimum rdy (D-4XHPH).
     features: StoreFeatures,
+    /// Its handle's [`StoreHandle::set_check_dir`] setting.
+    check_dir: CheckDir,
 }
 
 impl Snapshot {
@@ -314,6 +343,17 @@ impl Snapshot {
     /// The published state the snapshot holds, shared.
     pub(crate) fn shared_state(&self) -> &Arc<ReadState> {
         &self.state
+    }
+
+    /// The directory a removal push's landing-check scratch is made in
+    /// ([`StoreHandle::set_check_dir`]): the system's temporary directory unless the handle
+    /// named one.
+    pub(crate) fn check_dir(&self) -> PathBuf {
+        self.check_dir
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or_else(std::env::temp_dir)
     }
 
     /// The captured tags by stored name.

@@ -1,5 +1,5 @@
 //! A hub's canon and view moves through the adapter (D-DZDB7, D-R80JP, D-47HVF, D-4XHPH,
-//! D-4E32E, D-WDKWQ).
+//! D-4E32E, D-WDKWQ, D-ZNZZK).
 //!
 //! A hub takes a push in two steps, as the publication take does:
 //!
@@ -23,16 +23,34 @@
 //! move; core checks the move it is given and never chooses between them. The view reads
 //! ([`Snapshot::view_heads`], [`Snapshot::view_head`]) give the heads the snapshot captured
 //! with its other refs: a later move never changes them, and a holder rebases no view.
+//!
+//! The four pushed reads, [`Snapshot::check_pushed_landing`], [`Snapshot::pushed_tags`],
+//! [`Snapshot::pushed_landings`] and [`Snapshot::pushed_check_context`], read the holder as it
+//! will be once the push has moved in, before the hub's move (D-ZNZZK "The reads"). They read
+//! the live holder of the snapshot under an in-memory overlay of the push's move
+//! ([`CheckedQuarantine::overlay`]): core prepares the move that the snapshot's canon makes of
+//! the push (a seed, an extend or a force) with no write, and a reader looks in the overlay
+//! first and then in the live store. The overlay is built once per checked quarantine and kept
+//! with it; its size follows the push, not the store, and the check writes nothing. A push
+//! that carries a removal has no overlay, because its move judges the removal over the log it
+//! writes (O3): its reads use a scratch holder, a load of the snapshot's published state with
+//! the push moved in, in a private `rdy-landing-check-*` directory under the directory
+//! [`StoreHandle::set_check_dir`] names (the system's temporary directory by default), removed
+//! when the quarantine drops. A holder that moved since the snapshot, or under a read, reads the
+//! scratch too. The scratch path is also the overlay's test oracle for one release
+//! ([`CheckedQuarantine::scratch_reads_for_test`]).
 
-use crate::store::{Snapshot, StoreHandle};
+use crate::store::{Snapshot, StoreHandle, snapshot_of};
 use rdy_engine::engine::with_writer_result;
 use rdy_engine::stream_error::to_rdy;
+use rdy_engine::stream_take::{move_error, move_tag_choice};
 use rdy_engine::{E_BAD_INPUT, E_INTERNAL, E_IO, RdyError, ReadState};
 use rdy_model::{Hash, LandingRecord, RepoId, Tag};
 use rdy_store::format::{FEATURE_HUB_CANON, StoreFeatures, registered_features};
 use rdy_store::hub_canon::{MoveBatch, MoveFacts};
 use rdy_store::kinds;
 use rdy_store::object_refs::ObjectKey;
+use rdy_store::overlay_reader::MoveOverlay;
 use rdy_store::stream_error::{Reason, StreamError};
 use rdy_store::sync_stream::{
     self, MAX_BATCH_FILES, MAX_HISTORY_DEPTH, StreamHeader, StreamPurpose, StreamRecord,
@@ -42,6 +60,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::File;
 use std::io::{BufReader, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub use rdy_engine::stream_check::{CheckedBatchFile, check_batch_file};
@@ -86,9 +105,16 @@ pub struct CheckedQuarantine {
     /// The pushed landings by hash, with their `prev`, for the chain facts.
     landings: BTreeMap<Hash, Option<Hash>>,
     facts: QuarantineFacts,
-    /// The scratch holder of [`Snapshot::check_pushed_landing`], made at the first check and
-    /// kept with the quarantine.
+    /// The move overlay of the pushed reads ([`CheckedQuarantine::overlay`]), prepared at the
+    /// first read and kept with the quarantine.
+    overlay: Mutex<Option<Arc<MoveOverlay>>>,
+    /// The live holder's snapshot under that overlay, built at the first read and kept.
+    overlaid: Mutex<Option<Arc<Snapshot>>>,
+    /// The scratch holder of the pushed reads of a push that carries a removal (and of the
+    /// oracle), made at the first such read and kept with the quarantine.
     scratch: Mutex<Option<Arc<Scratch>>>,
+    /// How many [`CheckedQuarantine::scratch_reads_for_test`] runs are on.
+    oracle: AtomicUsize,
 }
 
 impl std::fmt::Debug for CheckedQuarantine {
@@ -136,6 +162,117 @@ impl CheckedQuarantine {
             .then_some(self.facts.head)
     }
 
+    /// The overlay of this push's move over the live holder of `snap`, its snapshot (D-ZNZZK
+    /// "The reads"): the move [`StoreHandle::move_canon`] would make of it as the snapshot's
+    /// canon finds it (a seed when there is no canon, an extend when the pushed chain holds the
+    /// tip, else a force), prepared with no write ([`rdy_store::StoreReader::prepare_move_with`])
+    /// at the first call and kept with the quarantine. None for a push that carries a removal
+    /// (O3), and none while the live holder is not where the snapshot found it (it moved since
+    /// the snapshot, or since the overlay was prepared): the pushed reads then read the scratch
+    /// holder. A chain rule or a tag rule that refuses the move is its error, as the move's.
+    /// `snap` must be the snapshot that checked the push (`E_BAD_INPUT` otherwise).
+    #[doc(hidden)]
+    pub fn overlay(&self, snap: &Snapshot) -> Result<Option<Arc<MoveOverlay>>, RdyError> {
+        self.ensure_bound(snap)?;
+        if self.batch.carries_removal() {
+            return Ok(None);
+        }
+        let reader = snap.read_state().reader();
+        let live = reader.indexed_upto()?;
+        let mut slot = self.overlay.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            if live != snap.read_state().seq() {
+                return Ok(None);
+            }
+            let prepared = reader
+                .prepare_move_with(
+                    &self.batch,
+                    &move_kind(snap, self)?,
+                    snap.canon(),
+                    rdy_engine::now_ms(),
+                    move_tag_choice,
+                )
+                .map_err(move_error)?;
+            if !prepared.overlay_ready() {
+                return Ok(None);
+            }
+            *slot = Some(Arc::new(MoveOverlay::of(&prepared)?));
+        }
+        Ok(slot.as_ref().filter(|o| o.checked_at() == live).cloned())
+    }
+
+    /// The snapshot of the live holder of `snap` under this push's [`overlay`]: the holder as
+    /// it will be once the push has moved in. Built at the first call and kept. None when there
+    /// is no overlay, or while [`scratch_reads_for_test`] runs.
+    ///
+    /// [`overlay`]: CheckedQuarantine::overlay
+    /// [`scratch_reads_for_test`]: CheckedQuarantine::scratch_reads_for_test
+    fn overlaid(&self, snap: &Snapshot) -> Result<Option<Arc<Snapshot>>, RdyError> {
+        if self.oracle.load(Ordering::SeqCst) > 0 {
+            return Ok(None);
+        }
+        let Some(overlay) = self.overlay(snap)? else {
+            return Ok(None);
+        };
+        let mut slot = self.overlaid.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(view) = slot.as_ref() {
+            return Ok(Some(Arc::clone(view)));
+        }
+        let state = snap.read_state();
+        let reader = match state.reader().with_overlay(overlay) {
+            Ok(r) => r,
+            // the live holder moved since the overlay was read
+            Err(_) if !self.overlay_current(snap)? => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let view = Arc::new(snapshot_of(Arc::new(state.over(reader)?))?);
+        *slot = Some(Arc::clone(&view));
+        Ok(Some(view))
+    }
+
+    /// Whether the live holder of `snap` is still where this push's overlay was prepared.
+    fn overlay_current(&self, snap: &Snapshot) -> Result<bool, RdyError> {
+        let live = snap.read_state().reader().indexed_upto()?;
+        let slot = self.overlay.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(slot.as_ref().is_some_and(|o| o.checked_at() == live))
+    }
+
+    /// `read` of the holder of `snap` as it will be once this push has moved in: the snapshot
+    /// of the live holder under the push's overlay ([`CheckedQuarantine::overlay`]). A push
+    /// with no overlay, and a read that fails because the live holder moved under it, read the
+    /// scratch holder ([`Scratch`]). `snap` must be the snapshot that checked the push.
+    pub(crate) fn read_pushed<T>(
+        &self,
+        snap: &Snapshot,
+        read: impl Fn(&Snapshot) -> Result<T, RdyError>,
+    ) -> Result<T, RdyError> {
+        if let Some(view) = self.overlaid(snap)? {
+            match read(&view) {
+                // the holder moved under the read: the scratch reads the snapshot's holder
+                Err(_) if !self.overlay_current(snap)? => {}
+                out => return out,
+            }
+        }
+        read(self.scratch(snap)?.snapshot())
+    }
+
+    /// Test hook, the oracle of the overlay reads for one release (D-ZNZZK "Tests"): runs
+    /// `read` with every pushed read of this quarantine on the old path, the scratch holder,
+    /// as a push that carries a removal reads. No product path reaches it.
+    #[doc(hidden)]
+    pub fn scratch_reads_for_test<T>(&self, read: impl FnOnce() -> T) -> T {
+        /// Ends the oracle's run, a panic included.
+        struct Back<'a>(&'a AtomicUsize);
+        impl Drop for Back<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        self.oracle.fetch_add(1, Ordering::SeqCst);
+        let _back = Back(&self.oracle);
+        read()
+    }
+
     /// The scratch holder of this quarantine on `snap`, its snapshot: made at the first call
     /// ([`Scratch::make`]) and kept.
     pub(crate) fn scratch(&self, snap: &Snapshot) -> Result<Arc<Scratch>, RdyError> {
@@ -149,12 +286,13 @@ impl CheckedQuarantine {
     }
 }
 
-/// A holder in a private temporary directory that holds what the snapshot's holder held, and
-/// the push of a checked quarantine. It is a dump of the snapshot's published state, loaded as a
-/// holder: every record the holder held at the snapshot, through canon, a tag, a `held/` chain
-/// or a view, at the same log place. Then the quarantine's own checked records are moved in
-/// through the store's move, as on the holder. The landing check reads a quarantined landing
-/// there, so the holder itself stores nothing before the hub's move. The directory is removed
+/// A holder in a private directory that holds what the snapshot's holder held, and the push of
+/// a checked quarantine: the pushed reads of a push that carries a removal, of a holder that
+/// moved since the snapshot, and of the oracle read here (see the module docs). It is a dump of
+/// the snapshot's published state, loaded as a holder: every record the holder held at the
+/// snapshot, through canon, a tag, a `held/` chain or a view, at the same log place. Then the
+/// quarantine's own checked records are moved in through the store's move, as on the holder,
+/// so the holder itself stores nothing before the hub's move. The directory is removed
 /// when the scratch drops: the snapshot goes first, then the handle closes, then the directory
 /// guard (the last field) removes the tree.
 pub(crate) struct Scratch {
@@ -171,7 +309,7 @@ impl Scratch {
     /// a force. The records are the ones the quarantine checked: the batch files are not read
     /// again.
     fn make(snap: &Snapshot, checked: &CheckedQuarantine) -> Result<Scratch, RdyError> {
-        let mut out = Scratch::empty(private_scratch_dir(harden)?);
+        let mut out = Scratch::empty(private_scratch_dir(&snap.check_dir(), harden)?);
         out.copy_of(snap)?;
         out.move_in(snap, checked)?;
         Ok(out)
@@ -205,11 +343,7 @@ impl Scratch {
             .as_ref()
             .expect("a copied scratch has its holder");
         let tip = snap.canon();
-        let mv = match tip {
-            None => CanonMove::Seed,
-            Some(_) if snap.canon_chain(checked)?.holds_expected => CanonMove::Extend,
-            Some(_) => CanonMove::Force,
-        };
+        let mv = move_kind(snap, checked)?;
         match h.move_batch(None, Arc::clone(&checked.batch), mv, tip)? {
             Moved::Moved { .. } => {}
             Moved::Behind { tip } => {
@@ -240,20 +374,32 @@ impl Drop for Scratch {
     }
 }
 
+/// The move a pushed read reads `checked` in by, over `snap`'s canon: the seed when there is
+/// no canon, an extend when the pushed chain holds the tip, and else a force (never a hold).
+fn move_kind(snap: &Snapshot, checked: &CheckedQuarantine) -> Result<CanonMove, RdyError> {
+    Ok(match snap.canon() {
+        None => CanonMove::Seed,
+        Some(_) if snap.canon_chain(checked)?.holds_expected => CanonMove::Extend,
+        Some(_) => CanonMove::Force,
+    })
+}
+
 /// Hardens `path` as a private directory: the platform call of `rdy_store::pio`.
 fn harden(path: &Path) -> std::io::Result<()> {
     rdy_store::pio::make_private_dir(path)
 }
 
-/// A new random directory for a scratch holder, under the system's temporary directory, made
+/// A new random directory `rdy-landing-check-*` for a scratch holder, under `parent` (the
+/// directory [`StoreHandle::set_check_dir`] names, else the system's temporary directory), made
 /// private (through `harden`) and checked private before anything is written into it. A
 /// failure removes the still-empty directory.
 fn private_scratch_dir(
+    parent: &Path,
     harden: impl FnOnce(&Path) -> std::io::Result<()>,
 ) -> Result<tempfile::TempDir, RdyError> {
     let dir = tempfile::Builder::new()
         .prefix("rdy-landing-check-")
-        .tempdir()
+        .tempdir_in(parent)
         .map_err(io)?;
     let not_private = || {
         RdyError::new(
@@ -595,15 +741,19 @@ impl Snapshot {
             batch: Arc::new(batch),
             landings,
             facts,
+            overlay: Mutex::new(None),
+            overlaid: Mutex::new(None),
             scratch: Mutex::new(None),
+            oracle: AtomicUsize::new(0),
         })
     }
 
     /// The tags the push `checked` carries, before the hub's move: each version the move of the
     /// pushed chain to canon would name that this snapshot's holder does not name yet, as
     /// (tag hash, tag), with the landing the tag names in the pushed history. They are read in
-    /// the push's scratch holder, as [`Snapshot::check_pushed_landing`] reads a pushed landing,
-    /// where the push moves in as a seed, an extend or a force (never a hold), so a held chain's
+    /// the holder as the push leaves it (see the module docs), as
+    /// [`Snapshot::check_pushed_landing`] reads a pushed landing, where the push moves in as a
+    /// seed, an extend or a force (never a hold), so a held chain's
     /// tags are carried by the push that names its head. A version the holder already names at
     /// the same landing is not carried; one it names at another landing is never moved, and the
     /// read refuses that push with the move's own `E_TAG_EXISTS`. Oldest version first, as
@@ -619,10 +769,8 @@ impl Snapshot {
             return Ok(vec![]);
         }
         let named = self.captured_tags();
-        let scratch = checked.scratch(self)?;
-        let out = scratch
-            .snapshot()
-            .tags()?
+        let out = checked
+            .read_pushed(self, Snapshot::tags)?
             .into_iter()
             .filter(|(_, t)| !named.contains_key(&t.name))
             .collect();
@@ -841,6 +989,13 @@ fn dedup(features: Vec<rdy_store::format::StoreFeature>) -> Vec<rdy_store::forma
 #[cfg(test)]
 mod scratch_tests {
     use super::*;
+
+    /// A scratch directory under the system's temporary directory, the default check directory.
+    fn private_scratch_dir(
+        harden: impl FnOnce(&Path) -> std::io::Result<()>,
+    ) -> Result<tempfile::TempDir, RdyError> {
+        super::private_scratch_dir(&std::env::temp_dir(), harden)
+    }
 
     /// A holder in a fresh directory, with its snapshot.
     fn source() -> (tempfile::TempDir, StoreHandle) {
