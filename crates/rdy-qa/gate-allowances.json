@@ -245,6 +245,7 @@
       "rdy-qa/test/cli": 431,
       "rdy-qa/test/daemon": 243,
       "rdy-qa/test/io": 394,
+      "rdy-qa/test/mcp": 126,
       "rdy-qa/test/release": 286,
       "rdy-qa/test/store": 265,
       "rdy-qa/test/wc": 307,
@@ -271,8 +272,8 @@
       "tests": 268
     },
     "windows": {
-      "build": 270,
-      "tests": 258
+      "build": 140,
+      "tests": 388
     }
   },
   "nightly_only": {

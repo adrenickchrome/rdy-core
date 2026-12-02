@@ -1390,6 +1390,7 @@ mod tests {
             "rdy-qa/test/daemon",
             "rdy-qa/test/wc",
             "rdy-qa/test/release",
+            "rdy-qa/test/mcp",
             "rdy-mcp/test/windows_contract",
         ] {
             assert!(keys.contains(key), "the windows tier lacks {key}");
@@ -1403,5 +1404,21 @@ mod tests {
         }
         // every platform's stages fit 80 % of the gate line
         assert_eq!(a.stage_problems(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn r6404_windows_tier_runs_the_mcp_area() {
+        let a = Allowances::parse(&std::fs::read_to_string(allowances_path()).unwrap()).unwrap();
+        let keys = a.platform_tier(PlatformTier::Windows.name()).unwrap();
+        assert!(
+            keys.contains("rdy-qa/test/mcp"),
+            "the windows tier lacks the mcp area"
+        );
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(allowances_path()).unwrap()).unwrap();
+        let secs = raw["platforms"]["windows"]["rdy-qa/test/mcp"]
+            .as_u64()
+            .unwrap_or(0);
+        assert!(secs > 0, "the windows mcp allowance must be positive");
     }
 }
