@@ -528,12 +528,49 @@ fn pre3_cli_prints_the_guide_and_refuses_bad_arguments() {
         refused(flags(&bad), what);
     }
 
-    // A check failure exits 1 with its stage, and no report.
-    let out = install(&flags(&input));
+    // A check failure exits 1 with its stage and the input check that failed, and no report:
+    // here, on this machine's own target, a DOWNLOAD that does not exist.
+    let out = install(&flags(&native_input(
+        dir.path(),
+        dir.path().join("no download"),
+    )));
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert_eq!(
         String::from_utf8_lossy(&out.stderr),
-        "release install failed: input\n"
+        "release install failed: input\ninput check: download_folder\n"
+    );
+    assert!(out.stdout.is_empty());
+}
+
+/// An input for this machine's own release target, with its outputs under `dir` and DOWNLOAD at
+/// `download`: it passes the grammar and the machine checks, so the checker reaches its input
+/// checks.
+fn native_input(dir: &Path, download: PathBuf) -> InstallInput {
+    InstallInput {
+        download,
+        signer_line: ssh_key_line(),
+        version: "0.14.0".into(),
+        commit: COMMIT.into(),
+        target: platform::release_target()
+            .expect("this machine's release target")
+            .into(),
+        unpack: dir.join("unpack"),
+        prefix: dir.join("rdy-0.14.0"),
+        browser: false,
+    }
+}
+
+#[test]
+fn r6401_failed_input_names_its_check() {
+    // a DOWNLOAD that is a file, not a directory, fails the first input check by its name
+    let dir = tempfile::tempdir().expect("tempdir");
+    let download = dir.path().join("download");
+    fs::write(&download, b"not a folder\n").expect("write");
+    let out = install(&flags(&native_input(dir.path(), download)));
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "release install failed: input\ninput check: download_folder\n"
     );
     assert!(out.stdout.is_empty());
 }

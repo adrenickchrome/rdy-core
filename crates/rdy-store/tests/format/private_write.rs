@@ -445,6 +445,7 @@ fn hsa2_a_replacement_in_a_directory_handle_ignores_later_path_changes() {
 /// The privacy of a private object that rdy made: this account's, and no other account's.
 const PRIVATE: pio::Privacy = pio::Privacy {
     mine: true,
+    owner_admin: false,
     private: true,
     owner_only: true,
     shared_writable: false,

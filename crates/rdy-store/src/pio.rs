@@ -64,6 +64,9 @@ compile_error!("rdy_store::pio has no implementation for this platform");
 pub struct Privacy {
     /// This account owns it.
     pub mine: bool,
+    /// Its owner is SYSTEM or BUILTIN\Administrators: on Windows, an elevated account makes that
+    /// group the owner of what it creates. Always false on Unix.
+    pub owner_admin: bool,
     /// It is exactly as private as rdy makes a private file or directory: only its owner may use
     /// it. On Unix, a regular file of mode 0o600 or a directory of mode 0o700; any other kind
     /// of file is never private.

@@ -830,6 +830,9 @@ pub struct InstalledRelease {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InstallFailure {
     Input,
+    /// An input check of DOWNLOAD and the outputs failed: its closed name, which the message
+    /// names on its own line. Its stage is `input`.
+    InputCheck(&'static str),
     Signature,
     Checksums,
     Install,
@@ -845,7 +848,7 @@ impl InstallFailure {
     /// The stage's name in `release install failed: STAGE`.
     pub fn stage(self) -> &'static str {
         match self {
-            InstallFailure::Input => "input",
+            InstallFailure::Input | InstallFailure::InputCheck(_) => "input",
             InstallFailure::Signature => "signature",
             InstallFailure::Checksums => "checksums",
             InstallFailure::Install => "install",
@@ -858,9 +861,14 @@ impl InstallFailure {
         }
     }
 
-    /// The failure's line, without its LF.
+    /// The failure's text, without its final LF: `release install failed: STAGE`, and for an
+    /// input check a second line, `input check: NAME`.
     pub fn message(self) -> String {
-        format!("release install failed: {}", self.stage())
+        let line = format!("release install failed: {}", self.stage());
+        match self {
+            InstallFailure::InputCheck(name) => format!("{line}\ninput check: {name}"),
+            _ => line,
+        }
     }
 }
 
@@ -1911,10 +1919,8 @@ impl MadeDir {
         let dir = rdy_store::pio::open_dir_at(parent, name).ok()?;
         let meta = dir.metadata().ok()?;
         let who = rdy_store::pio::privacy(&dir).ok()?;
-        // On Windows an elevated account owns what it makes as the Administrators group, so a
-        // directory that no other account may use counts as this user's, as it does on Unix.
-        let mine = who.mine || (cfg!(windows) && who.owner_only);
-        (meta.is_dir() && mine && platform::is_empty_dir(&dir).unwrap_or(false)).then_some(())?;
+        (meta.is_dir() && this_users(&who) && platform::is_empty_dir(&dir).unwrap_or(false))
+            .then_some(())?;
         Some(MadeDir {
             parent: parent.try_clone().ok()?,
             name: name.to_os_string(),
@@ -2038,6 +2044,14 @@ fn open_regular_at(dir: &File, name: &str, max: u64) -> Option<File> {
     (meta.is_file() && (1..=max).contains(&meta.len())).then_some(file)
 }
 
+/// Whether a directory with privacy `who` is this user's: this account owns it, or SYSTEM or
+/// BUILTIN\Administrators owns it and no other account may use it. On Windows an elevated
+/// account makes the Administrators group the owner of what it creates, so the folder it made
+/// counts as this user's, as it does on Unix. Another account's directory never does.
+fn this_users(who: &rdy_store::pio::Privacy) -> bool {
+    who.mine || (who.owner_admin && who.owner_only)
+}
+
 /// Opens and reads the entry `name` of DOWNLOAD (see [`open_regular_at`]): all of its bytes,
 /// read through the handle.
 fn checked_at(dir: &File, name: &str, max: u64) -> Result<Checked, InstallFailure> {
@@ -2092,43 +2106,54 @@ fn canonical_entry(path: &Path) -> Option<PathBuf> {
 /// do not overlap once resolved; the signer file is absent; the manifest, the signature and the
 /// selected archive (and the other archive, when present) are regular files within their caps,
 /// each opened through DOWNLOAD's handle. Then it creates the signer file there. Every failure
-/// is [`InstallFailure::Input`].
+/// is [`InstallFailure::InputCheck`] with the name of the check.
 fn inspect(input: &InstallInput) -> Result<(Download, Owned), InstallFailure> {
-    use InstallFailure::Input;
-    let dir = platform::open_dir(&input.download).map_err(|_| Input)?;
-    let meta = dir.metadata().map_err(|_| Input)?;
-    let who = rdy_store::pio::privacy(&dir).map_err(|_| Input)?;
-    if !meta.is_dir() || !who.mine || who.shared_writable {
-        return Err(Input);
+    use InstallFailure::InputCheck;
+    let folder = InputCheck("download_folder");
+    let dir = platform::open_dir(&input.download).map_err(|_| folder)?;
+    let meta = dir.metadata().map_err(|_| folder)?;
+    if !meta.is_dir() {
+        return Err(folder);
+    }
+    let who = rdy_store::pio::privacy(&dir).map_err(|_| InputCheck("download_owner"))?;
+    if !this_users(&who) {
+        return Err(InputCheck("download_owner"));
+    }
+    if who.shared_writable {
+        return Err(InputCheck("download_shared"));
     }
     if !(absent(&input.unpack) && absent(&input.prefix)) {
-        return Err(Input);
+        return Err(InputCheck("outputs_exist"));
     }
+    let resolve = InputCheck("outputs_resolve");
     let resolved = [
-        fs::canonicalize(&input.download).map_err(|_| Input)?,
-        canonical_entry(&input.unpack).ok_or(Input)?,
-        canonical_entry(&input.prefix).ok_or(Input)?,
+        fs::canonicalize(&input.download).map_err(|_| resolve)?,
+        canonical_entry(&input.unpack).ok_or(resolve)?,
+        canonical_entry(&input.prefix).ok_or(resolve)?,
     ];
     if overlapping(&resolved) {
-        return Err(Input);
+        return Err(InputCheck("outputs_overlap"));
     }
     // the resolved parents, open, with nothing at the outputs' names in them
     let open_parent = |p: &Path| -> Result<File, InstallFailure> {
-        let (parent, name) = (p.parent().ok_or(Input)?, p.file_name().ok_or(Input)?);
-        let parent = platform::open_dir(parent).map_err(|_| Input)?;
+        let bad = InputCheck("outputs_parent");
+        let (parent, name) = (p.parent().ok_or(bad)?, p.file_name().ok_or(bad)?);
+        let parent = platform::open_dir(parent).map_err(|_| bad)?;
         if absent_at(&parent, name) {
             Ok(parent)
         } else {
-            Err(Input)
+            Err(bad)
         }
     };
     let unpack_parent = open_parent(&resolved[1])?;
     let prefix_parent = open_parent(&resolved[2])?;
     if !absent_at(&dir, OsStr::new(SIGNERS_FILE)) {
-        return Err(Input);
+        return Err(InputCheck("signers_file"));
     }
-    let manifest = checked_at(&dir, MANIFEST_FILE, MANIFEST_MAX)?;
-    let signature = checked_at(&dir, SIGNATURE_FILE, SIGNATURE_MAX)?;
+    let manifest =
+        checked_at(&dir, MANIFEST_FILE, MANIFEST_MAX).map_err(|_| InputCheck("manifest"))?;
+    let signature =
+        checked_at(&dir, SIGNATURE_FILE, SIGNATURE_MAX).map_err(|_| InputCheck("signature"))?;
     // the selected archive is never skipped: its absence fails here
     let mut archives = Vec::new();
     for target in MANIFEST_TARGETS {
@@ -2136,17 +2161,18 @@ fn inspect(input: &InstallInput) -> Result<(Download, Owned), InstallFailure> {
         if target != input.target && absent_at(&dir, name.as_ref()) {
             continue;
         }
-        let file = open_regular_at(&dir, &name, ARCHIVE_MAX).ok_or(Input)?;
+        let file = open_regular_at(&dir, &name, ARCHIVE_MAX).ok_or(InputCheck("archive"))?;
         archives.push((name, file));
     }
     // the sample is optional; one that is there is hashed with the archives
     if !absent_at(&dir, OsStr::new(SAMPLE_FILE)) {
-        let file = open_regular_at(&dir, SAMPLE_FILE, SAMPLE_MAX).ok_or(Input)?;
+        let file = open_regular_at(&dir, SAMPLE_FILE, SAMPLE_MAX).ok_or(InputCheck("sample"))?;
         archives.push((SAMPLE_FILE.to_string(), file));
     }
-    let signers = platform::create_new_at(&dir, OsStr::new(SIGNERS_FILE)).map_err(|_| Input)?;
+    let signers = platform::create_new_at(&dir, OsStr::new(SIGNERS_FILE))
+        .map_err(|_| InputCheck("signers_create"))?;
     let owned = Owned {
-        download: dir.try_clone().map_err(|_| Input)?,
+        download: dir.try_clone().map_err(|_| InputCheck("download_handle"))?,
         signers: Some(signers),
         unpack: None,
         prefix: None,
@@ -2674,6 +2700,46 @@ mod tests {
         assert!(
             section.contains("'/path/to/rdy-0.14.0/bin/rdy'"),
             "{section}"
+        );
+    }
+
+    /// r6401: DOWNLOAD and the guide's directories are this user's when this account owns them,
+    /// or when SYSTEM or BUILTIN\Administrators owns them (an elevated Windows account makes
+    /// that group the owner) and no other account may use them. Another account's private
+    /// directory is never this user's.
+    #[test]
+    fn r6401_owner_rule_accepts_only_this_account_or_the_admins() {
+        use rdy_store::pio::Privacy;
+        let base = Privacy {
+            mine: false,
+            owner_admin: false,
+            private: false,
+            owner_only: false,
+            shared_writable: false,
+            open_to_all: false,
+        };
+        assert!(this_users(&Privacy { mine: true, ..base }), "this account");
+        assert!(
+            this_users(&Privacy {
+                owner_admin: true,
+                owner_only: true,
+                ..base
+            }),
+            "the admins, and no other account"
+        );
+        assert!(
+            !this_users(&Privacy {
+                owner_admin: true,
+                ..base
+            }),
+            "the admins, and other accounts too"
+        );
+        assert!(
+            !this_users(&Privacy {
+                owner_only: true,
+                ..base
+            }),
+            "another account's private folder"
         );
     }
 

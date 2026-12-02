@@ -452,6 +452,10 @@ fn judge(sec: &Security, kind: ObjectKind, reparse: bool, me: &Sid) -> Privacy {
         !reparse && sec.protected && sec.dacl.as_deref() == Some(&[Ace::private(*me, kind)][..]);
     let mut p = Privacy {
         mine: sec.owner.as_ref() == Some(me),
+        owner_admin: sec
+            .owner
+            .as_ref()
+            .is_some_and(|owner| privileged().contains(owner)),
         private,
         owner_only: true,
         shared_writable: false,
@@ -1040,6 +1044,7 @@ mod tests {
 
     const PRIVATE: Privacy = Privacy {
         mine: true,
+        owner_admin: false,
         private: true,
         owner_only: true,
         shared_writable: false,
@@ -1567,6 +1572,42 @@ mod tests {
             ..mine(vec![allow(me, 0, all)])
         };
         assert!(!judge(&no_owner, file, false, &me).mine);
+    }
+
+    /// r6401: a folder that an elevated account made has BUILTIN\Administrators as its owner
+    /// and inherits SYSTEM, the Administrators and this account. It is not mine, but it is
+    /// owned by the admins and no other account may use it. Another account as the owner of
+    /// the same DACL is not the admins.
+    #[test]
+    fn r6401_admin_owned_inherited_folder_is_judged_admin_owned() {
+        let me = me();
+        let system = Sid::of(5, &[18]);
+        let admins = Sid::of(5, &[32, 544]);
+        let inherited = INHERITED_ACE | u32::from(DIR_ACE_FLAGS);
+        let all = FILE_ALL_ACCESS;
+        let dacl = vec![
+            allow(system, inherited, all),
+            allow(admins, inherited, all),
+            allow(me, inherited, all),
+        ];
+        let made = Security {
+            owner: Some(admins),
+            protected: false,
+            dacl: Some(dacl.clone()),
+        };
+        let p = judge(&made, ObjectKind::Dir, false, &me);
+        assert_eq!(
+            (p.mine, p.owner_admin, p.owner_only, p.shared_writable),
+            (false, true, true, false),
+            "{p:?}"
+        );
+        let theirs = Security {
+            owner: Some(Sid::of(5, &[21, 1, 2, 3, 1001])),
+            protected: false,
+            dacl: Some(dacl),
+        };
+        let p = judge(&theirs, ObjectKind::Dir, false, &me);
+        assert!(!p.owner_admin, "{p:?}");
     }
 
     #[test]

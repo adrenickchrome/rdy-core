@@ -117,6 +117,7 @@ pub fn privacy(f: &File) -> io::Result<Privacy> {
     };
     Ok(Privacy {
         mine: owner(&meta) == own_uid(),
+        owner_admin: false,
         private,
         owner_only: is_owner_only(&meta),
         shared_writable: is_shared_writable(&meta),
@@ -858,6 +859,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let mine = Privacy {
             mine: true,
+            owner_admin: false,
             private: true,
             owner_only: true,
             shared_writable: false,

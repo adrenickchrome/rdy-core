@@ -613,7 +613,7 @@ fn pre3_openssh_accepts_only_the_trusted_manifest() {
         spoil(&kit.download.join(SIGNATURE_FILE));
         assert_eq!(
             check_plain(&kit, &input).map(|_| ()),
-            Err(InstallFailure::Input),
+            Err(InstallFailure::InputCheck("signature")),
             "a {what} signature"
         );
         kit.assert_untouched(&input, what);
@@ -698,7 +698,7 @@ fn pre3_hash_failures_never_extract_or_execute() {
         (
             "the selected archive missing",
             |kit, _| fs::remove_file(kit.archive(kit.target)).expect("rm"),
-            InstallFailure::Input,
+            InstallFailure::InputCheck("archive"),
         ),
         (
             "a failed signature",
@@ -1415,7 +1415,12 @@ fn pre3_bounds_and_owned_cleanup() {
         (MANIFEST_FILE, MANIFEST_MAX),
         (SIGNATURE_FILE, SIGNATURE_MAX),
     ] {
-        for (len, want) in [(max, Signature), (max + 1, Input)] {
+        let check = if name == MANIFEST_FILE {
+            "manifest"
+        } else {
+            "signature"
+        };
+        for (len, want) in [(max, Signature), (max + 1, InputCheck(check))] {
             let kit = Kit::new(target);
             fs::write(kit.download.join(name), vec![b'x'; len as usize]).expect("write");
             let input = kit.input();
@@ -1427,7 +1432,10 @@ fn pre3_bounds_and_owned_cleanup() {
             kit.assert_untouched(&input, name);
         }
     }
-    for (len, want) in [(ARCHIVE_MAX, Signature), (ARCHIVE_MAX + 1, Input)] {
+    for (len, want) in [
+        (ARCHIVE_MAX, Signature),
+        (ARCHIVE_MAX + 1, InputCheck("archive")),
+    ] {
         let kit = Kit::new(target);
         fs::write(kit.download.join(SIGNATURE_FILE), b"bad\n").expect("write");
         let file = File::options()
@@ -1446,47 +1454,83 @@ fn pre3_bounds_and_owned_cleanup() {
 
     // Symlinks, a directory, a non-directory DOWNLOAD and a shared one.
     type Fs = fn(&Kit, &InstallInput);
-    let fs_cases: [(&str, Fs); 11] = [
-        ("a symlinked manifest", |k, _| {
-            link_in_place(&k.download.join(MANIFEST_FILE))
-        }),
-        ("a symlinked signature", |k, _| {
-            link_in_place(&k.download.join(SIGNATURE_FILE))
-        }),
-        ("a symlinked archive", |k, _| {
-            link_in_place(&k.archive(k.target))
-        }),
-        ("a symlinked other archive", |k, _| {
-            let other = TARGETS.iter().find(|t| **t != k.target).expect("other");
-            platform::symlink(&k.archive(k.target), &k.archive(other)).expect("symlink");
-        }),
-        ("an archive that is a directory", |k, _| {
-            let a = k.archive(k.target);
-            fs::remove_file(&a).expect("rm");
-            fs::create_dir(&a).expect("mkdir");
-        }),
-        ("a shared DOWNLOAD", |k, _| {
-            platform::set_mode(&k.download, 0o770).expect("chmod")
-        }),
-        ("an occupied signer file", |k, _| {
-            fs::write(k.download.join(SIGNERS_FILE), b"sentinel\n").expect("write");
-        }),
-        ("an occupied UNPACK", |_, i| {
-            fs::create_dir(&i.unpack).expect("mkdir");
-            fs::write(i.unpack.join("keep"), b"sentinel\n").expect("write");
-        }),
-        ("an occupied PREFIX", |_, i| {
-            fs::create_dir(&i.prefix).expect("mkdir");
-            fs::write(i.prefix.join("keep"), b"sentinel\n").expect("write");
-        }),
-        ("a dangling link at PREFIX", |k, i| {
-            platform::symlink(&k.dir.path().join("nowhere"), &i.prefix).expect("symlink");
-        }),
-        ("UNPACK under a link to DOWNLOAD", |k, _| {
-            platform::symlink(&k.download, &k.dir.path().join("link")).expect("symlink");
-        }),
+    let fs_cases: [(&str, Fs, &str); 11] = [
+        (
+            "a symlinked manifest",
+            |k, _| link_in_place(&k.download.join(MANIFEST_FILE)),
+            "manifest",
+        ),
+        (
+            "a symlinked signature",
+            |k, _| link_in_place(&k.download.join(SIGNATURE_FILE)),
+            "signature",
+        ),
+        (
+            "a symlinked archive",
+            |k, _| link_in_place(&k.archive(k.target)),
+            "archive",
+        ),
+        (
+            "a symlinked other archive",
+            |k, _| {
+                let other = TARGETS.iter().find(|t| **t != k.target).expect("other");
+                platform::symlink(&k.archive(k.target), &k.archive(other)).expect("symlink");
+            },
+            "archive",
+        ),
+        (
+            "an archive that is a directory",
+            |k, _| {
+                let a = k.archive(k.target);
+                fs::remove_file(&a).expect("rm");
+                fs::create_dir(&a).expect("mkdir");
+            },
+            "archive",
+        ),
+        (
+            "a shared DOWNLOAD",
+            |k, _| platform::set_mode(&k.download, 0o770).expect("chmod"),
+            "download_shared",
+        ),
+        (
+            "an occupied signer file",
+            |k, _| {
+                fs::write(k.download.join(SIGNERS_FILE), b"sentinel\n").expect("write");
+            },
+            "signers_file",
+        ),
+        (
+            "an occupied UNPACK",
+            |_, i| {
+                fs::create_dir(&i.unpack).expect("mkdir");
+                fs::write(i.unpack.join("keep"), b"sentinel\n").expect("write");
+            },
+            "outputs_exist",
+        ),
+        (
+            "an occupied PREFIX",
+            |_, i| {
+                fs::create_dir(&i.prefix).expect("mkdir");
+                fs::write(i.prefix.join("keep"), b"sentinel\n").expect("write");
+            },
+            "outputs_exist",
+        ),
+        (
+            "a dangling link at PREFIX",
+            |k, i| {
+                platform::symlink(&k.dir.path().join("nowhere"), &i.prefix).expect("symlink");
+            },
+            "outputs_exist",
+        ),
+        (
+            "UNPACK under a link to DOWNLOAD",
+            |k, _| {
+                platform::symlink(&k.download, &k.dir.path().join("link")).expect("symlink");
+            },
+            "outputs_overlap",
+        ),
     ];
-    for (what, prepare) in fs_cases {
+    for (what, prepare, check) in fs_cases {
         let kit = Kit::new(target);
         let mut input = kit.input();
         if what == "UNPACK under a link to DOWNLOAD" {
@@ -1496,7 +1540,11 @@ fn pre3_bounds_and_owned_cleanup() {
         let before = kit.download_state();
         let unpack_before = state_of(&input.unpack);
         let prefix_before = state_of(&input.prefix);
-        assert_eq!(check_plain(&kit, &input).map(|_| ()), Err(Input), "{what}");
+        assert_eq!(
+            check_plain(&kit, &input).map(|_| ()),
+            Err(InputCheck(check)),
+            "{what}"
+        );
         assert_eq!(
             kit.download_state(),
             before,
@@ -1519,14 +1567,14 @@ fn pre3_bounds_and_owned_cleanup() {
     input.unpack = kit.dir.path().join("no parent").join("x");
     assert_eq!(
         check_plain(&kit, &input).map(|_| ()),
-        Err(Input),
+        Err(InputCheck("outputs_resolve")),
         "UNPACK without a parent"
     );
     input = kit.input();
     input.download = kit.download.join(MANIFEST_FILE);
     assert_eq!(
         check_plain(&kit, &input).map(|_| ()),
-        Err(Input),
+        Err(InputCheck("download_folder")),
         "DOWNLOAD is a file"
     );
 
@@ -2226,12 +2274,12 @@ fn relc1_sample_hash_is_separate_from_six_install_checks() {
     let input = kit.input();
     assert_eq!(
         check_plain(&kit, &input).map(|_| ()),
-        Err(InstallFailure::Input)
+        Err(InstallFailure::InputCheck("sample"))
     );
     fs::remove_file(kit.download.join(SAMPLE_FILE)).expect("rm");
     fs::create_dir(kit.download.join(SAMPLE_FILE)).expect("mkdir");
     assert_eq!(
         check_plain(&kit, &input).map(|_| ()),
-        Err(InstallFailure::Input)
+        Err(InstallFailure::InputCheck("sample"))
     );
 }
