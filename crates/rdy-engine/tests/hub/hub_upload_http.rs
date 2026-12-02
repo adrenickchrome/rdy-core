@@ -1108,8 +1108,8 @@ fn hpb3_transport_failures_hide_tokens_and_raw_bodies() {
 /// [`UPLOAD_MIN_RATE`](rdy_engine::hub_http::UPLOAD_MIN_RATE) bytes of body and reply cap.
 #[test]
 fn r6503_write_steps_wait_longer_than_reads() {
-    assert_eq!(WRITE_REQUEST_TIMEOUT, Duration::from_secs(120));
-    assert_eq!(REQUEST_TIMEOUT, Duration::from_secs(30));
+    assert_eq!(WRITE_REQUEST_TIMEOUT.as_secs(), 120);
+    assert_eq!(REQUEST_TIMEOUT.as_secs(), 30);
     // The size term of a body and the 1 MiB reply cap at 128 KiB/s.
     for (body_len, size) in [(0, 8), (1_048_576, 16), (67_108_864, 520)] {
         for (write, base) in [(true, 120), (false, 30)] {
