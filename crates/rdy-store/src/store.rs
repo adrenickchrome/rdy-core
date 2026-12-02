@@ -4691,9 +4691,7 @@ impl StoreReader {
     /// Every table of the index as this reader reads it, by name, each with its rows in key
     /// order: `meta` and `diagrams` too (a test hook).
     #[doc(hidden)]
-    pub fn index_tables_for_tests(
-        &self,
-    ) -> Result<BTreeMap<String, Vec<(Vec<u8>, Vec<u8>)>>, StoreError> {
+    pub fn index_tables_for_tests(&self) -> Result<crate::index::IndexTables, StoreError> {
         self.index.tables_for_tests()
     }
 

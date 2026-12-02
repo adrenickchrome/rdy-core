@@ -561,6 +561,11 @@ pub(crate) enum Checked {
     Outdated(&'static str),
 }
 
+/// Every table of an index by name, each with its rows in key order (a test hook:
+/// `StoreReader::index_tables_for_tests`).
+#[doc(hidden)]
+pub type IndexTables = BTreeMap<String, Vec<(Vec<u8>, Vec<u8>)>>;
+
 /// Every table of an index as raw keys and values, for comparing two indexes (fsck2). `meta` and
 /// `diagrams` are left out: `meta` records how far the index has read, and `diagrams` holds
 /// drawings, which a rebuild starts empty.
@@ -2386,9 +2391,7 @@ impl Index {
     #[doc(hidden)]
     /// Every table, `meta` and `diagrams` too, by name, each with its rows in key order, read
     /// in one transaction under this handle's overlay (a test hook).
-    pub(crate) fn tables_for_tests(
-        &self,
-    ) -> Result<BTreeMap<String, Vec<(Vec<u8>, Vec<u8>)>>, StoreError> {
+    pub(crate) fn tables_for_tests(&self) -> Result<IndexTables, StoreError> {
         let r = self.view()?;
         let rows = |t: ViewTable<&'static [u8], &'static [u8]>| {
             let mut v = vec![];

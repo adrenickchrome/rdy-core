@@ -256,6 +256,8 @@ fn empty_bounds(lo: &Bound<Vec<u8>>, hi: &Bound<Vec<u8>>) -> bool {
     }
 }
 
+/// The overlay's rows of a range, in key order.
+type MemRange<'a> = btree_map::Range<'a, Vec<u8>, Option<Vec<u8>>>;
 /// A live row of a range.
 type LiveRow<K, V> = (AccessGuard<'static, K>, AccessGuard<'static, V>);
 /// An overlay row of a range: its key, and its value or a removal.
@@ -267,7 +269,7 @@ pub(crate) struct ViewRange<'a, K: Key + 'static, V: Value + 'static> {
     /// None when the overlay empties the table.
     live: Option<redb::Range<'static, K, V>>,
     /// None without an overlay (the live range alone); `Some(None)` for an empty range.
-    mem: Option<Option<btree_map::Range<'a, Vec<u8>, Option<Vec<u8>>>>>,
+    mem: Option<Option<MemRange<'a>>>,
     live_front: Option<LiveRow<K, V>>,
     live_back: Option<LiveRow<K, V>>,
     mem_front: Option<MemRow<'a>>,

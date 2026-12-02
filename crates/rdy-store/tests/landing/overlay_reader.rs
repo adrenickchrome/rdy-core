@@ -8,6 +8,7 @@
 //! build them, and copied frame by frame into a move batch.
 use rdy_model::*;
 use rdy_store::hub_canon::{CanonMove, Moved, PreparedMove};
+use rdy_store::index::IndexTables;
 use rdy_store::overlay_reader::MoveOverlay;
 use rdy_store::segment::Location;
 use rdy_store::{Store, StoreError, StoreReader, codec, kinds};
@@ -303,7 +304,7 @@ type Frame = (Location, u8, Hash, Vec<u8>, Location);
 /// the frames of the log in `from..upto`.
 #[derive(Debug, PartialEq)]
 struct Reads {
-    tables: BTreeMap<String, Vec<(Vec<u8>, Vec<u8>)>>,
+    tables: IndexTables,
     refs: Vec<(String, Vec<u8>)>,
     canon: Option<Hash>,
     landing: Option<LandingRecord>,
