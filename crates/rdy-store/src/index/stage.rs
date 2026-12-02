@@ -182,6 +182,16 @@ impl Tbl {
     }
 }
 
+/// Rows of one table in key order: each key with its value.
+pub(crate) type Rows = Vec<(Vec<u8>, Vec<u8>)>;
+
+/// An [`IndexDelta`]'s changes of one table in a key range, in key order: each key with the
+/// value set, or none for a removal.
+pub(crate) type DeltaRange<'a> = Vec<(&'a [u8], Option<&'a [u8]>)>;
+
+/// An [`IndexDelta`]'s changes of one table by key: the value set, or none for a removal.
+pub(crate) type DeltaRows = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
+
 /// A text table's key as text: every text key the apply writes comes from a `String`.
 pub(crate) fn text_key(key: &[u8]) -> Result<&str, StoreError> {
     std::str::from_utf8(key)
@@ -194,12 +204,7 @@ pub(crate) trait TableSource {
     /// The value of `key` in `t`.
     fn get(&mut self, t: Tbl, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError>;
     /// The rows of `t` with keys in `lo..hi`, in key order.
-    fn range(
-        &mut self,
-        t: Tbl,
-        lo: &[u8],
-        hi: &[u8],
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StoreError>;
+    fn range(&mut self, t: Tbl, lo: &[u8], hi: &[u8]) -> Result<Rows, StoreError>;
     /// How many rows `t` holds.
     fn len(&mut self, t: Tbl) -> Result<u64, StoreError>;
 }
@@ -221,7 +226,7 @@ struct TableDelta {
     /// Every row of the table before the delta is gone.
     cleared: bool,
     /// By key: the value set (`Some`) or a removal (`None`).
-    rows: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    rows: DeltaRows,
 }
 
 /// The index rows a batch of entries changes, computed over a read transaction without a write
@@ -284,12 +289,7 @@ impl IndexDelta {
     }
 
     /// The delta's rows of `t` in `lo..hi` (a removal as `None`), and whether `t` is cleared.
-    pub(crate) fn rows_in(
-        &self,
-        t: Tbl,
-        lo: &[u8],
-        hi: &[u8],
-    ) -> (bool, Vec<(&[u8], Option<&[u8]>)>) {
+    pub(crate) fn rows_in(&self, t: Tbl, lo: &[u8], hi: &[u8]) -> (bool, DeltaRange<'_>) {
         match self.tables.get(&t) {
             None => (false, vec![]),
             Some(d) => (
@@ -306,7 +306,7 @@ impl IndexDelta {
     }
 
     /// Every set row and removal of `t`, and whether `t` is cleared (for the merge of a view).
-    pub(crate) fn table(&self, t: Tbl) -> Option<(bool, &BTreeMap<Vec<u8>, Option<Vec<u8>>>)> {
+    pub(crate) fn table(&self, t: Tbl) -> Option<(bool, &DeltaRows)> {
         self.tables.get(&t).map(|d| (d.cleared, &d.rows))
     }
 
@@ -345,12 +345,7 @@ impl Base<'_> {
         })
     }
 
-    fn range(
-        &mut self,
-        t: Tbl,
-        lo: &[u8],
-        hi: &[u8],
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StoreError> {
+    fn range(&mut self, t: Tbl, lo: &[u8], hi: &[u8]) -> Result<Rows, StoreError> {
         let mut out = vec![];
         match t.def() {
             Def::Bytes(def) => {
@@ -412,12 +407,7 @@ impl TableSource for StageRows<'_> {
         }
     }
 
-    fn range(
-        &mut self,
-        t: Tbl,
-        lo: &[u8],
-        hi: &[u8],
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StoreError> {
+    fn range(&mut self, t: Tbl, lo: &[u8], hi: &[u8]) -> Result<Rows, StoreError> {
         let (cleared, mine) = self.delta.rows_in(t, lo, hi);
         let mut merged: BTreeMap<Vec<u8>, Vec<u8>> = if cleared {
             BTreeMap::new()

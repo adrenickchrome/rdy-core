@@ -1203,12 +1203,7 @@ impl TableSource for WriteRows<'_> {
         })
     }
 
-    fn range(
-        &mut self,
-        t: Tbl,
-        lo: &[u8],
-        hi: &[u8],
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StoreError> {
+    fn range(&mut self, t: Tbl, lo: &[u8], hi: &[u8]) -> Result<stage::Rows, StoreError> {
         let mut out = vec![];
         match t.def() {
             Def::Bytes(def) => {
