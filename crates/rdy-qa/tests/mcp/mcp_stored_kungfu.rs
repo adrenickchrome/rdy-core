@@ -25,9 +25,12 @@ use rdy_qa::fixtures::{land, write};
 use rdy_qa::instructions::{Authored, Dir, Set, World, author};
 use rdy_qa::mcp::{DEADLINE, McpClient};
 use rdy_qa::mcp_http::{Endpoint, LEGACY, call, legacy, pairs};
+use rdy_store::pio;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::OpenOptions;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -1157,18 +1160,40 @@ async fn r6205_limits_do_not_evict_functional_claims() {
     assert!(!marks.was_held(&room, &past));
 }
 
-/// Copies the tree at `from` into `to`.
+/// Copies the tree at `from` into `to`, every file and directory private to this account, as rdy
+/// makes them.
 fn copy(from: &Path, to: &Path) {
     for e in std::fs::read_dir(from).unwrap() {
         let path = e.unwrap().path();
         let dest = to.join(path.file_name().unwrap());
         if path.is_dir() {
-            std::fs::create_dir(&dest).unwrap();
+            pio::create_private_dir(&dest).unwrap();
             copy(&path, &dest);
         } else {
-            std::fs::copy(&path, &dest).unwrap();
+            let mut f = pio::open_no_follow(
+                pio::private_file(OpenOptions::new().write(true).create_new(true)),
+                &dest,
+            )
+            .unwrap();
+            f.write_all(&std::fs::read(&path).unwrap()).unwrap();
+            f.sync_all().unwrap();
         }
     }
+}
+
+#[test]
+fn r6403_copied_secret_is_private() {
+    let (s, _pa) = served_project();
+    let two = short_tempdir();
+    copy(s.dir.path(), two.path());
+    let rel = Path::new(".rdy/run").join(SECRET_NAME);
+    let copied = std::fs::File::open(two.path().join(&rel)).unwrap();
+    let who = pio::privacy(&copied).unwrap();
+    assert!(who.mine && who.private, "the copied secret is not private");
+    assert_eq!(
+        std::fs::read(two.path().join(&rel)).unwrap(),
+        std::fs::read(s.dir.path().join(&rel)).unwrap()
+    );
 }
 
 /// The rows of the built-in and project rulesets of `v`: what every transport of one project
