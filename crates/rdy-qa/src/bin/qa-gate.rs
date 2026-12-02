@@ -4,8 +4,8 @@ use rdy_qa::gate_steps::{
     Allowances, AreaEnv, BINARY_JOBS, BUILD_STEP, CEILING_FACTOR, ChildOutput, Clock, GateStep,
     SERIAL_AREAS, Stages, TestBinary, TestExe, UNBOUNDED, budget_row, build_steps, cargo,
     discover_command, fail_tail, fmt_step, gate_exit, heavy_jobs, is_heavy, launch_area,
-    list_guarded, not_started, on_real_disk, over_target_row, parse_test_binaries, probe_envs,
-    run_areas, run_areas_capped, run_bounded, run_stage, stale_units,
+    not_started, on_real_disk, over_target_row, parse_test_binaries, probe_envs, run_areas,
+    run_areas_capped, run_bounded, run_stage, stale_units, start_guarded_listing,
 };
 use rdy_qa::perf::{self, Baseline, Measure};
 use rdy_qa::report::{self, Area, Gate, Report, StageRecord, Timing};
@@ -885,6 +885,24 @@ fn main() {
         }
     }
 
+    // Each executable lists its own tests, run directly (no shell); its stdout is the listing.
+    // The listings run BINARY_JOBS at a time (gate_steps::list_guarded). The listing runs beside
+    // the test pool, because it needs only the built binaries.
+    let guarded_listing = (plan.guarded && discovery_ran).then(|| {
+        eprintln!("==> list guarded tests");
+        let exes: Vec<TestExe> = qa_exes
+            .iter()
+            .map(|b| TestExe {
+                name: b.name.clone(),
+                path: b.path.clone(),
+            })
+            .collect();
+        start_guarded_listing(exes, root().join("crates/rdy-qa"), |c| {
+            budget_spent("list guarded tests")
+                .unwrap_or_else(|| run_stage("list guarded tests", c, left()))
+        })
+    });
+
     // The hardening suite; each area reports as one row (an area of two binaries, `engine` and
     // `engine_read`, sums them, and each binary keeps its own evidence row). After a failed
     // discovery each binary is a skipped row instead, unless --all-stages. The rows and areas
@@ -1160,28 +1178,16 @@ fn main() {
         perf_tier(args.rebaseline, args.deep, &machine, &mut notes)
     };
 
-    // Each executable lists its own tests, run directly (no shell); its stdout is the listing.
-    // The listings run BINARY_JOBS at a time (gate_steps::list_guarded).
-    let guarded = if plan.guarded && discovery_ran {
-        eprintln!("==> list guarded tests");
-        let dir = root().join("crates/rdy-qa");
-        let exes: Vec<TestExe> = qa_exes
-            .iter()
-            .map(|b| TestExe {
-                name: b.name.clone(),
-                path: b.path.clone(),
-            })
-            .collect();
-        let (guarded, problems) = list_guarded(&exes, &dir, |c| {
-            budget_spent("list guarded tests")
-                .unwrap_or_else(|| run_stage("list guarded tests", c, left()))
-        });
-        for p in problems {
-            notes.push(format!("guarded-id listing failed: {p}"));
+    // The guarded listing started after discovery; its notes keep their place in the report.
+    let guarded = match guarded_listing {
+        Some(listing) => {
+            let (guarded, problems) = listing.finish();
+            for p in problems {
+                notes.push(format!("guarded-id listing failed: {p}"));
+            }
+            guarded
         }
-        guarded
-    } else {
-        BTreeMap::new()
+        None => BTreeMap::new(),
     };
 
     let dirty = git(&["status", "--porcelain"]).is_some_and(|s| !s.is_empty());

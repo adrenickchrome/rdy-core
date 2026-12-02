@@ -896,6 +896,64 @@ pub fn list_guarded(
     (guarded, problems)
 }
 
+/// A [`list_guarded`] run on its own thread, started by [`start_guarded_listing`].
+pub struct GuardedListing {
+    thread: std::thread::JoinHandle<(BTreeMap<String, BTreeSet<String>>, Vec<String>)>,
+    /// The text of the first listing child that panicked. The pool's own panic says only that a
+    /// worker panicked.
+    first_panic: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+}
+
+/// Starts [`list_guarded`] on one thread and returns at once, so the listing runs beside other
+/// work: it needs only the built executables, not any test result.
+pub fn start_guarded_listing(
+    exes: Vec<TestExe>,
+    dir: PathBuf,
+    run: impl Fn(Command) -> ChildOutput + Send + Sync + 'static,
+) -> GuardedListing {
+    let first_panic = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let seen = std::sync::Arc::clone(&first_panic);
+    let run = move |c: Command| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(c))).unwrap_or_else(|p| {
+            if let Ok(mut first) = seen.lock() {
+                first.get_or_insert_with(|| panic_text(p.as_ref()));
+            }
+            std::panic::resume_unwind(p)
+        })
+    };
+    GuardedListing {
+        thread: std::thread::spawn(move || list_guarded(&exes, &dir, run)),
+        first_panic,
+    }
+}
+
+impl GuardedListing {
+    /// Waits for the listing. A listing that panicked gives no ids and one problem line,
+    /// `guarded-id listing stopped: <panic text>`.
+    pub fn finish(self) -> (BTreeMap<String, BTreeSet<String>>, Vec<String>) {
+        self.thread.join().unwrap_or_else(|p| {
+            let text = self
+                .first_panic
+                .lock()
+                .ok()
+                .and_then(|first| first.clone())
+                .unwrap_or_else(|| panic_text(p.as_ref()));
+            (
+                BTreeMap::new(),
+                vec![format!("guarded-id listing stopped: {text}")],
+            )
+        })
+    }
+}
+
+/// The message of a panic payload.
+fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
+    p.downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| p.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "a panic without text".to_string())
+}
+
 /// The variables that point a test child's temporary files at `root`: `TMPDIR` (Unix) or `TEMP`
 /// and `TMP` (Windows), and [`crate::platform::SHORT_TMP_VAR`], which moves the short root of the
 /// daemon and swarm tests too.
@@ -2405,6 +2463,52 @@ not json at all
             .map(|(k, v)| (k.as_str(), v.iter().map(String::as_str).collect()))
             .collect();
         assert_eq!(listed, want);
+    }
+
+    #[test]
+    fn r6501_guarded_listing_runs_beside_other_work() {
+        use std::sync::{Arc, Barrier};
+        // The listing's one child waits on a barrier of two, and so does this thread. Run in
+        // turn, neither would pass it: the test ends only when both run at once.
+        let exes = vec![exe("engine_read"), exe("daemon")];
+        let fake = |c: &Command| match c.get_program().to_str().unwrap() {
+            "/t/daemon" => done(false, 101, ""),
+            _ => done(true, 0, "m::ord1_a: test\nm::plain: test\n"),
+        };
+        let barrier = Arc::new(Barrier::new(2));
+        let waits = Arc::clone(&barrier);
+        let listing = start_guarded_listing(exes.clone(), PathBuf::from("/w"), move |c| {
+            if c.get_program() == "/t/engine_read" {
+                waits.wait();
+            }
+            fake(&c)
+        });
+        barrier.wait();
+        let got = listing.finish();
+        let want = list_guarded(&exes, Path::new("/w"), |c| fake(&c));
+        assert_eq!(got, want);
+        assert_eq!(got.0["engine"].iter().collect::<Vec<_>>(), ["ord1"]);
+        assert_eq!(got.1.len(), 1, "{:?}", got.1);
+    }
+
+    #[test]
+    fn r6501_a_stopped_listing_is_one_problem_line() {
+        let listing = start_guarded_listing(
+            vec![exe("engine_read"), exe("cli")],
+            PathBuf::from("/w"),
+            |_| panic!("the child could not start"),
+        );
+        let (guarded, problems) = listing.finish();
+        assert!(guarded.is_empty(), "{guarded:?}");
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(
+            problems[0].starts_with("guarded-id listing stopped: "),
+            "{problems:?}"
+        );
+        assert!(
+            problems[0].contains("the child could not start"),
+            "{problems:?}"
+        );
     }
 
     #[test]
