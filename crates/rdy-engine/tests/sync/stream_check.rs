@@ -7,9 +7,15 @@
 //! It also pins the shared snapshot limits: the resource rules of a publication of the whole
 //! snapshot, checked by the take for every landing snapshot, give the same results and errors
 //! as Publications at N and N+1.
+//!
+//! r6605: under snapshot deltas the take's landing check charges each landing by its delta, and
+//! it gives the base check's verdict and first error (the base check, every landing's whole
+//! snapshot, stays as the oracle), for each limit crossed first at each landing in turn.
 use crate::common;
 
 use rdy_engine::publication::{self, IMPLICIT_ORG, Limits};
+use rdy_engine::render_inputs::capture;
+use rdy_engine::render_source::{self, RenderSource};
 use rdy_engine::stream_check::check_batch;
 use rdy_engine::*;
 use rdy_model::*;
@@ -1224,5 +1230,665 @@ fn harness_name(name: &str) -> String {
     match module_path!().split_once("::") {
         Some((_, module)) => format!("{module}::{name}"),
         None => name.to_string(),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// r6605: the landing check charges each landing by its delta. A landing's counted limits start
+// from the last checked snapshot's and move by the blocks that differ; the relational rules run
+// in full only when the structure changes. The base check (every landing's whole snapshot)
+// stays as the oracle: both give the same verdict and the same first error.
+
+/// The landing check of the tag history `bytes` by both paths, as a render reads it: the
+/// delta check, then the base check (the oracle), which must give the same verdict and error.
+/// Returns that result and how many landings the delta check handed to the base check (each
+/// one it refused: the base check gives the refusal its first error). A check that passes hands
+/// none, and one that refuses at most the one landing it stops at: the delta check never
+/// refuses a landing the base check passes.
+fn both_paths(r: &Rdy, bytes: &[u8]) -> (Result<(), RdyError>, u64) {
+    let read = |bytes: &[u8]| {
+        RenderSource::read(bytes, capture(&r.read()).unwrap())
+            .map(|_| ())
+            .map_err(|e| (serde_json::to_value(&e).unwrap(), e))
+    };
+    let rechecks = render_source::landing_rechecks_for_tests();
+    let delta = read(bytes);
+    let rechecked = render_source::landing_rechecks_for_tests() - rechecks;
+    let base = {
+        let _base = render_source::base_landing_check_for_tests();
+        read(bytes)
+    };
+    match (&delta, &base) {
+        (Ok(()), Ok(())) => {}
+        (Err((d, _)), Err((b, _))) => assert_eq!(d, b, "the same first error"),
+        _ => panic!(
+            "the same verdict: delta {:?}, base {:?}",
+            delta.as_ref().map_err(|e| &e.0),
+            base.as_ref().map_err(|e| &e.0)
+        ),
+    }
+    assert!(
+        rechecked <= u64::from(delta.is_err()),
+        "{rechecked} landings refused by the delta check: {:?}",
+        delta.as_ref().map_err(|e| &e.0)
+    );
+    (delta.map_err(|(_, e)| e), rechecked)
+}
+
+/// One closed limit row: its part and unit as the error names them, its default and how a test
+/// sets it.
+struct Row {
+    part: &'static str,
+    unit: &'static str,
+    default: u64,
+    set: fn(&mut Limits, u64),
+    /// A bound of one record, which the record check refuses before any landing is checked.
+    per_record: bool,
+}
+
+fn rows() -> Vec<Row> {
+    let d = Limits::default();
+    let row = |part, unit, default: usize, set: fn(&mut Limits, u64), per_record| Row {
+        part,
+        unit,
+        default: default as u64,
+        set,
+        per_record,
+    };
+    vec![
+        row(
+            "selection",
+            "blocks",
+            d.selection,
+            |l, n| l.selection = n as usize,
+            false,
+        ),
+        row(
+            "graph",
+            "edges",
+            d.graph,
+            |l, n| l.graph = n as usize,
+            false,
+        ),
+        row("text", "bytes", d.text, |l, n| l.text = n as usize, false),
+        row(
+            "references",
+            "occurrences",
+            d.references,
+            |l, n| l.references = n as usize,
+            false,
+        ),
+        row(
+            "attachments",
+            "rows",
+            d.attachments,
+            |l, n| l.attachments = n as usize,
+            false,
+        ),
+        row(
+            "assets",
+            "bytes",
+            d.assets as usize,
+            |l, n| l.assets = n,
+            false,
+        ),
+        row(
+            "reference location",
+            "bytes",
+            d.location,
+            |l, n| l.location = n as usize,
+            false,
+        ),
+        row(
+            "reference token",
+            "bytes",
+            d.token,
+            |l, n| l.token = n as usize,
+            false,
+        ),
+        row(
+            "selected path",
+            "bytes",
+            d.path,
+            |l, n| l.path = n as usize,
+            false,
+        ),
+        row(
+            "text value",
+            "bytes",
+            d.text_value,
+            |l, n| l.text_value = n as usize,
+            true,
+        ),
+        row(
+            "field depth",
+            "levels",
+            d.field_depth,
+            |l, n| l.field_depth = n as usize,
+            true,
+        ),
+        row("blob", "bytes", d.blob as usize, |l, n| l.blob = n, true),
+    ]
+}
+
+/// The default limits with `row` set to `n`.
+fn limits_at(row: &Row, n: u64) -> Limits {
+    let mut l = Limits::default();
+    (row.set)(&mut l, n);
+    l
+}
+
+/// The least value of `row` that `pass` accepts, by bisection between 0 and the default (which
+/// `pass` must accept).
+fn least_passing(row: &Row, mut pass: impl FnMut(Limits) -> bool) -> u64 {
+    let mut hi = row.default;
+    assert!(
+        pass(limits_at(row, hi)),
+        "{} passes at its default",
+        row.part
+    );
+    if pass(limits_at(row, 0)) {
+        return 0;
+    }
+    // `lo` fails and `hi` passes
+    let mut lo = 0u64;
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if pass(limits_at(row, mid)) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    hi
+}
+
+/// Every limit row of `bytes`, at the least value the base check passes and one below it: both
+/// paths agree, and the delta check hands a landing to the base check only when it refuses.
+fn sweep(r: &Rdy, bytes: &[u8], what: &str) {
+    let (ok, rechecked) = both_paths(r, bytes);
+    ok.unwrap_or_else(|e| panic!("{what}: {e}"));
+    assert_eq!(
+        rechecked, 0,
+        "{what}: a passing check is the delta check's alone"
+    );
+    for row in rows() {
+        let least = least_passing(&row, |l| {
+            let _g = publication::override_limits_for_tests(l);
+            let _base = render_source::base_landing_check_for_tests();
+            RenderSource::read(bytes, capture(&r.read()).unwrap()).is_ok()
+        });
+        for n in [least.checked_sub(1), Some(least)].into_iter().flatten() {
+            let _g = publication::override_limits_for_tests(limits_at(&row, n));
+            let (got, _) = both_paths(r, bytes);
+            assert_eq!(got.is_ok(), n == least, "{what}: {} at {n}", row.part);
+        }
+    }
+}
+
+/// A source project for forged histories: folder `top`, doc `d` under it with a prose block and a
+/// figure on a five-byte blob, landed and tagged `v1.0.0` (its one real landing). Forged
+/// landings and their deltas are written into its store off canon, each with the blocks it
+/// sets; a batch carries the tag's closure and the forged records.
+struct Forge {
+    _dir: tempfile::TempDir,
+    r: Rdy,
+    tag: Hash,
+    /// The tag's landing, its record, map and delta.
+    l0: Hash,
+    l0_rec: LandingRecord,
+    l0_map: BTreeMap<BlockId, Hash>,
+    l0_delta: Hash,
+    /// The top folder and the doc of the real landing.
+    top: BlockId,
+    doc: BlockId,
+    /// Every block a forged or real map names, by version.
+    blocks: BTreeMap<Hash, Block>,
+    /// The blob of each group, by group.
+    blobs: Vec<Hash>,
+    /// The tags forged so far.
+    tags: u32,
+}
+
+/// One landing of a forged history: its landing, its delta, its map.
+#[derive(Clone)]
+struct Forged {
+    landing: Hash,
+    delta: Hash,
+    map: BTreeMap<BlockId, Hash>,
+}
+
+impl Forge {
+    fn new() -> Forge {
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = Rdy::init(dir.path(), "rdy-standard").unwrap();
+        let l0_blob = r.store_mut().put_blob(b"fives").unwrap();
+        // group g's blob: 10 + 10 g bytes, each group's its own
+        let blobs: Vec<Hash> = (0..8u8)
+            .map(|g| {
+                r.store_mut()
+                    .put_blob(&vec![g; 10 + 10 * g as usize])
+                    .unwrap()
+            })
+            .collect();
+        let w = write(
+            &mut r,
+            json!([
+                {"op": "create", "type": "folder", "id": "$top", "fields": {"name": "top"}},
+                {"op": "create", "type": "doc", "id": "$d", "parent": "$top", "fields": {"name": "d", "title": "D", "doc_type": "page"}},
+                {"op": "create", "type": "prose", "id": "$p", "parent": "$d", "body": "x"},
+                {"op": "create", "type": "figure", "id": "$f", "parent": "$d",
+                 "fields": {"blob": l0_blob.to_string(), "media_type": "application/octet-stream", "alt": "f"}}
+            ]),
+        );
+        land(&mut r);
+        r.tag(&founder(), "v1.0.0", None, None).unwrap();
+        let tag = tag_hash(&r, "v1.0.0");
+        let l0 = r.store().read_tag(&tag).unwrap().landing;
+        let l0_rec = r.store().landing(&l0).unwrap();
+        let reader = r.store().reader();
+        let l0_map = reader.snapshot_at(&l0).unwrap().blocks;
+        let l0_delta = reader.snapshot_delta_of(&l0).unwrap().unwrap().0;
+        drop(reader);
+        let m = r.read().materialized(&Scope::Canon).unwrap();
+        let blocks = m
+            .iter()
+            .map(|b| (m.version_of(&b.id).unwrap(), b.clone()))
+            .collect();
+        Forge {
+            top: bid(&w.created["$top"]),
+            doc: bid(&w.created["$d"]),
+            _dir: dir,
+            r,
+            tag,
+            l0,
+            l0_rec,
+            l0_map,
+            l0_delta,
+            blocks,
+            blobs,
+            tags: 0,
+        }
+    }
+
+    /// The real landing as a forged history's landing.
+    fn l0(&self) -> Forged {
+        Forged {
+            landing: self.l0,
+            delta: self.l0_delta,
+            map: self.l0_map.clone(),
+        }
+    }
+
+    /// Writes block `b`; returns its version.
+    fn block(&mut self, b: Block) -> Hash {
+        let v = self.r.store_mut().put(kinds::BLOCK, &b).unwrap();
+        self.blocks.insert(v, b);
+        v
+    }
+
+    /// Group `g` under the top folder: a doc named `e` and `g` n's, a prose block that refers
+    /// to a missing key of 10 + g bytes, a prose block whose field key of 10 + g bytes holds a
+    /// reference to a missing block, and a figure on group g's blob. Each group is larger than
+    /// the one before it in every counted limit, and in its path, row token and row location.
+    fn group(&mut self, g: usize) -> Vec<(BlockId, Hash)> {
+        let n = 10_000 + g;
+        let doc = format!("d-{n:05}");
+        let blocks = vec![
+            named(
+                blk(&doc, "doc", Some(self.top.as_str()), "m"),
+                &format!("e{}", "n".repeat(g)),
+            ),
+            with_body(
+                blk(&format!("p-{n:05}"), "prose", Some(&doc), "a"),
+                &format!("{{{{{}}}}}", "k".repeat(10 + g)),
+            ),
+            with_field(
+                blk(&format!("p-{:05}", n + 100), "prose", Some(&doc), "b"),
+                "meta",
+                FieldValue::Map(BTreeMap::from([("m".repeat(10 + g), s("{{d-ELSE1}}"))])),
+            ),
+            with_field(
+                blk(&format!("fg-{n:05}"), "figure", Some(&doc), "c"),
+                "blob",
+                s(&self.blobs[g].to_string()),
+            ),
+        ];
+        blocks
+            .into_iter()
+            .map(|b| (b.id.clone(), self.block(b)))
+            .collect()
+    }
+
+    /// A forged landing on `prev` (None: a root) whose map is `map`, with its delta; it names
+    /// `rebased` as its `rebased_from`. Its approval time is the first from `at` whose landing
+    /// hash `order` accepts, so a test can place it among its siblings in the check's walk (by
+    /// hash).
+    fn landing(
+        &mut self,
+        prev: Option<&Forged>,
+        map: BTreeMap<BlockId, Hash>,
+        rebased: &[&Forged],
+        at: i64,
+        order: impl Fn(&Hash) -> bool,
+    ) -> Forged {
+        let mut rec = self.l0_rec.clone();
+        rec.read_identity = None;
+        rec.prev = prev.map(|p| p.landing);
+        rec.changes = vec![];
+        rec.rebased_from = rebased.iter().map(|f| f.landing).collect();
+        rec.state = StateSnapshot {
+            blocks: map.clone(),
+        }
+        .id();
+        rec.approved_by.at_ms = at;
+        while !order(&rec.id()) {
+            rec.approved_by.at_ms += 1;
+        }
+        let landing = self.r.store_mut().put(kinds::LANDING, &rec).unwrap();
+        assert_eq!(landing, rec.id());
+        let empty = BTreeMap::new();
+        let d = diff_snapshots(
+            landing,
+            prev.map(|p| p.delta),
+            prev.map_or(&empty, |p| &p.map),
+            &map,
+        );
+        self.r
+            .store_mut()
+            .write(vec![rdy_store::codec::item_new(kinds::SNAPSHOT_DELTA, &d)])
+            .unwrap();
+        Forged {
+            landing,
+            delta: d.id(),
+            map,
+        }
+    }
+
+    /// One batch of the whole history of a new tag naming forged landing `head`, as the export
+    /// writes it: the store's own closure, which takes the landings `head`'s chain names by
+    /// `prev` and `rebased_from`, their deltas, blocks and blobs.
+    fn batch(&mut self, head: &Forged) -> Vec<u8> {
+        self.tags += 1;
+        let tag = self
+            .r
+            .store_mut()
+            .put_tag(&Tag {
+                name: format!("v2.0.{}", self.tags),
+                landing: head.landing,
+                message: None,
+                tagged_by: self.l0_rec.approved_by.clone(),
+            })
+            .unwrap();
+        self.r.invalidate();
+        let reader = self.r.store().reader();
+        let c = closure::closure(&reader, tag, &BTreeSet::new()).unwrap();
+        let header = StreamHeader::tag_history(
+            reader.store_features().unwrap(),
+            repo(&self.r),
+            tag,
+            c.prerequisites,
+        );
+        let mut source = StoreSource {
+            reader: &reader,
+            end: END_OF_LOG,
+        };
+        closure::write_batch(&mut source, &header, &c.records, Vec::new())
+            .unwrap()
+            .0
+    }
+
+    /// The blocks of `map`.
+    fn snapshot(&self, map: &BTreeMap<BlockId, Hash>) -> Vec<Block> {
+        map.values().map(|v| self.blocks[v].clone()).collect()
+    }
+}
+
+/// `map` with `blocks` set.
+fn plus(map: &BTreeMap<BlockId, Hash>, blocks: &[(BlockId, Hash)]) -> BTreeMap<BlockId, Hash> {
+    let mut m = map.clone();
+    m.extend(blocks.iter().cloned());
+    m
+}
+
+/// The forged history every r6605 limit case walks, in the check's order: a second root `R`
+/// (the real landing and group 0), walked first; the real landing `L0`; `F1` and `F2` (groups 1
+/// and 2); `G`, a fork off `F2` with one small prose block, walked before its sibling; `F3`
+/// (group 3), the first landing after the fork; `F4` (group 4), the tagged head, which names
+/// `G` and `R` as rebased from so the tag's history holds them. With `orphan`, the landing of
+/// that name and the landings after it on its chain hold a prose block with no parent: an
+/// invalid tree.
+struct History {
+    bytes: Vec<u8>,
+    /// The landings by name, in the check's order, with their blocks.
+    order: Vec<(&'static str, Vec<Block>)>,
+}
+
+fn forged_history(f: &mut Forge, orphan: Option<&str>) -> History {
+    let orphan_block = blk("p-30000", "prose", None, "z");
+    let orphan_v = f.block(orphan_block.clone());
+    let with_orphan = |name: &str, map: BTreeMap<BlockId, Hash>| match orphan {
+        Some(at) if at == name => plus(&map, &[(orphan_block.id.clone(), orphan_v)]),
+        _ => map,
+    };
+    let l0 = f.l0();
+    let g0 = f.group(0);
+    let r_map = with_orphan("R", plus(&l0.map, &g0));
+    let r = f.landing(None, r_map, &[], 100, |h| *h < l0.landing);
+    let g1 = f.group(1);
+    let f1 = f.landing(Some(&l0), plus(&l0.map, &g1), &[], 200, |_| true);
+    let g2 = f.group(2);
+    let f2_map = with_orphan("F2", plus(&f1.map, &g2));
+    let f2 = f.landing(Some(&f1), f2_map, &[], 300, |_| true);
+    let g3 = f.group(3);
+    let f3_map = with_orphan("F3", plus(&f2.map, &g3));
+    let f3 = f.landing(Some(&f2), f3_map, &[], 400, |_| true);
+    let small = blk("p-20000", "prose", Some(f.doc.as_str()), "y");
+    let small = (small.id.clone(), f.block(with_body(small, "g")));
+    let g = f.landing(Some(&f2), plus(&f2.map, &[small]), &[], 500, |h| {
+        *h < f3.landing
+    });
+    let g4 = f.group(4);
+    let f4_map = with_orphan("F4", plus(&f3.map, &g4));
+    let f4 = f.landing(Some(&f3), f4_map, &[&g, &r], 600, |_| true);
+    let bytes = f.batch(&f4);
+    let order = [
+        ("R", &r),
+        ("L0", &l0),
+        ("F1", &f1),
+        ("F2", &f2),
+        ("G", &g),
+        ("F3", &f3),
+        ("F4", &f4),
+    ]
+    .into_iter()
+    .map(|(n, l)| (n, f.snapshot(&l.map)))
+    .collect();
+    History { bytes, order }
+}
+
+#[test]
+fn r6605_delta_check_equals_the_full_check() {
+    // the stream-check corpora: the source project, the long reference rows, a history of
+    // edits, deletes and renames on one chain, and the forged history with its forks, roots
+    // and invalid trees
+    let (_dir, r, tag) = source();
+    let (bytes, _) = batch_of(&r, tag, &BTreeSet::new());
+    sweep(&r, &bytes, "source");
+
+    let (_dir, r, tag) = long_rows();
+    let (bytes, _) = batch_of(&r, tag, &BTreeSet::new());
+    sweep(&r, &bytes, "long rows");
+
+    let (_dir, r, tag) = edits();
+    let mut bytes = Vec::new();
+    rdy_engine::stream_export::write(&r.read(), tag, &BTreeSet::new(), &mut bytes).unwrap();
+    sweep(&r, &bytes, "edits");
+
+    let mut f = Forge::new();
+    let h = forged_history(&mut f, None);
+    sweep(&f.r, &h.bytes, "forged");
+    for at in ["R", "F2", "F3", "F4"] {
+        let h = forged_history(&mut f, Some(at));
+        let (got, rechecked) = both_paths(&f.r, &h.bytes);
+        let e = got.unwrap_err();
+        assert_eq!(
+            e.message, "Publication selection has an invalid document tree.",
+            "{at}"
+        );
+        assert_eq!(rechecked, 1, "{at}");
+    }
+}
+
+/// `ha9_reference_rows_keep_publications_conditions`' project: a table whose row has a
+/// 1024-byte key holding a reference to its own doc, landed and tagged `v1.0.0`.
+fn long_rows() -> (tempfile::TempDir, Rdy, Hash) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut r = Rdy::init(dir.path(), "rdy-standard").unwrap();
+    let res = write(
+        &mut r,
+        json!([
+            {"op": "create", "type": "doc", "id": "$d", "fields": {"name": "guide", "title": "Guide", "doc_type": "page"}},
+            {"op": "create", "type": "section", "id": "$s", "parent": "$d", "fields": {"title": "Rows"}}
+        ]),
+    );
+    let d = res.created["$d"].clone();
+    write(
+        &mut r,
+        json!([{"op": "create", "type": "table", "parent": res.created["$s"].clone(),
+                "fields": {"columns": ["a"], "rows": long_key_rows(&d)}}]),
+    );
+    land(&mut r);
+    r.tag(&founder(), "v1.0.0", None, None).unwrap();
+    let tag = tag_hash(&r, "v1.0.0");
+    (dir, r, tag)
+}
+
+/// A history of one chain: a folder, a doc, prose and a figure; then a body edit; a new prose
+/// block that refers to another; a doc's new title; a delete; another body edit. Tagged
+/// `v1.0.0` at its head.
+fn edits() -> (tempfile::TempDir, Rdy, Hash) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut r = Rdy::init(dir.path(), "rdy-standard").unwrap();
+    let blob = r.store_mut().put_blob(b"figure bytes").unwrap();
+    let w = write(
+        &mut r,
+        json!([
+            {"op": "create", "type": "folder", "id": "$top", "fields": {"name": "top"}},
+            {"op": "create", "type": "doc", "id": "$d", "parent": "$top", "fields": {"name": "guide", "title": "Guide", "doc_type": "page"}},
+            {"op": "create", "type": "prose", "id": "$p", "parent": "$d", "body": "One."},
+            {"op": "create", "type": "prose", "id": "$q", "parent": "$d", "body": "Two."},
+            {"op": "create", "type": "figure", "id": "$f", "parent": "$d",
+             "fields": {"blob": blob.to_string(), "media_type": "application/octet-stream", "alt": "f"}}
+        ]),
+    );
+    land(&mut r);
+    let id = |k: &str| w.created[k].clone();
+    for ops in [
+        json!([{"op": "update", "id": id("$p"), "body": "One, again and longer."}]),
+        json!([{"op": "create", "type": "prose", "parent": id("$d"), "body": format!("See {{{{{}}}}}.", id("$p"))}]),
+        json!([{"op": "update", "id": id("$d"), "fields": {"title": "A guide"}}]),
+        json!([{"op": "delete", "id": id("$q")}]),
+        json!([{"op": "update", "id": id("$p"), "body": "One, a third time."}]),
+    ] {
+        write(&mut r, ops);
+        land(&mut r);
+    }
+    r.tag(&founder(), "v1.0.0", None, None).unwrap();
+    let tag = tag_hash(&r, "v1.0.0");
+    (dir, r, tag)
+}
+
+/// The rows the rule-6 read of a delta's versions charges (`SnapshotBudget`).
+const FRESH_ROWS: [&str; 4] = ["selection", "graph", "text", "references"];
+
+#[test]
+fn r6605_each_limit_crossed_at_each_landing() {
+    let mut f = Forge::new();
+    let h = forged_history(&mut f, None);
+    let manifests: BTreeMap<Hash, BlobManifest> = {
+        let reader = f.r.store().reader();
+        h.order
+            .iter()
+            .flat_map(|(_, blocks)| blocks.iter())
+            .filter_map(|b| b.field_str("blob").and_then(|t| t.parse::<Hash>().ok()))
+            .map(|b| (b, reader.get_typed(kinds::BLOB_MANIFEST, &b).unwrap()))
+            .collect()
+    };
+    let manifest =
+        |h: &Hash| -> Result<Option<BlobManifest>, RdyError> { Ok(manifests.get(h).cloned()) };
+    // each landing at R (the first walked), F2 (the middle), F3 (the first after the fork) and
+    // F4 (the last): the base check refuses there first, and the delta check with it
+    for row in rows() {
+        // what each landing's whole snapshot needs, by the shared snapshot check
+        let least: Vec<u64> = h
+            .order
+            .iter()
+            .map(|(_, blocks)| {
+                least_passing(&row, |l| {
+                    let _g = publication::override_limits_for_tests(l);
+                    publication::check_snapshot_limits_for_tests(blocks, &manifest).is_ok()
+                })
+            })
+            .collect();
+        if row.per_record {
+            // a record's own bound: the record check refuses it before any landing
+            for n in least.iter().flat_map(|n| [n.saturating_sub(1), *n]) {
+                let _g = publication::override_limits_for_tests(limits_at(&row, n));
+                let (_, rechecked) = both_paths(&f.r, &h.bytes);
+                assert_eq!(rechecked, 0, "{} at {n}", row.part);
+            }
+            continue;
+        }
+        for at in ["R", "F2", "F3", "F4"] {
+            let k = h.order.iter().position(|(n, _)| *n == at).unwrap();
+            let n = least[k] - 1;
+            assert!(
+                least[..k].iter().all(|m| *m <= n),
+                "{}: {at} is the first landing over {n}: {least:?}",
+                row.part
+            );
+            let _g = publication::override_limits_for_tests(limits_at(&row, n));
+            let (got, rechecked) = both_paths(&f.r, &h.bytes);
+            assert_eq!(
+                refusal(&got.unwrap_err()),
+                limit_text(row.part, n, row.unit),
+                "{} at {at}",
+                row.part
+            );
+            // the delta check refuses the landing itself, but for the root's counts the
+            // rule-6 read of its delta refuses first: that delta sets the root's whole map, and
+            // its reads are charged to one snapshot's budget before the landing is walked
+            let read_first = at == "R" && FRESH_ROWS.contains(&row.part);
+            assert_eq!(
+                rechecked,
+                u64::from(!read_first),
+                "{} at {at}: the landing check refuses it",
+                row.part
+            );
+            // at the landing's own need it passes
+            let _g = publication::override_limits_for_tests(limits_at(&row, least[k]));
+            both_paths(&f.r, &h.bytes);
+        }
+        // every value either side of every landing's need
+        for n in least.iter().flat_map(|n| [n.saturating_sub(1), *n]) {
+            let _g = publication::override_limits_for_tests(limits_at(&row, n));
+            both_paths(&f.r, &h.bytes);
+        }
+    }
+    // the tree, the relational rule with no bound: invalid first at each landing in turn
+    for at in ["R", "F2", "F3", "F4"] {
+        let h = forged_history(&mut f, Some(at));
+        let (got, rechecked) = both_paths(&f.r, &h.bytes);
+        assert_eq!(
+            refusal(&got.unwrap_err()),
+            (
+                E_BAD_INPUT,
+                "Publication selection has an invalid document tree.".to_string(),
+                "Run rdy fsck and fix the document tree.".to_string()
+            ),
+            "{at}"
+        );
+        assert_eq!(rechecked, 1, "{at}");
     }
 }

@@ -45,7 +45,10 @@
 //! from the scratch file only when a caller asks for them, checked chunk by chunk.
 use crate::Materialized;
 use crate::error::{E_IO, RdyError};
-use crate::publication::{self, PublicationSource, SnapshotBudget, check_snapshot_limits};
+use crate::publication::{
+    self, BlockCharge, PublicationSource, SnapshotBudget, SnapshotTally, check_snapshot_limits,
+    check_snapshot_rows, check_snapshot_shape,
+};
 use crate::read_state::ReadState;
 use crate::render_inputs::{RenderInputs, validate_inputs};
 use crate::signature_check::{
@@ -77,7 +80,7 @@ use rdy_store::take_batch::{UploadFacts, UploadTarget, check_input_bounds};
 use rdy_store::view::ViewOp;
 use rdy_store::{StoreError, StoreReader};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -1212,6 +1215,66 @@ fn at_object(e: RdyError, key: ObjectKey) -> RdyError {
     })
 }
 
+thread_local! {
+    static LANDING_CHARGES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static LANDING_RECHECKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(feature = "test-support")]
+thread_local! {
+    static BASE_LANDING_CHECK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Counts `n` blocks charged to a landing snapshot's limits.
+fn count_landing_charges(n: u64) {
+    LANDING_CHARGES.with(|c| c.set(c.get().wrapping_add(n)));
+}
+
+/// Tests only: how many blocks this thread has charged to a landing snapshot's limits (each
+/// block of each snapshot the base check reads, each new block of a landing the delta check
+/// reads).
+#[doc(hidden)]
+pub fn landing_charges_for_tests() -> u64 {
+    LANDING_CHARGES.with(std::cell::Cell::get)
+}
+
+/// Tests only: how many landings the delta check on this thread refused and handed to the base
+/// check, which gives the refusal its first error.
+#[doc(hidden)]
+pub fn landing_rechecks_for_tests() -> u64 {
+    LANDING_RECHECKS.with(std::cell::Cell::get)
+}
+
+/// Tests only (the `test-support` feature): checks every landing on this thread by the base
+/// check, its whole snapshot, until the guard drops: the oracle of the delta check.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub fn base_landing_check_for_tests() -> BaseLandingCheck {
+    BaseLandingCheck(BASE_LANDING_CHECK.with(|c| c.replace(true)))
+}
+
+/// Restores the landing check [`base_landing_check_for_tests`] replaced when dropped.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+#[must_use = "the base check runs only while the guard lives"]
+pub struct BaseLandingCheck(bool);
+
+#[cfg(feature = "test-support")]
+impl Drop for BaseLandingCheck {
+    fn drop(&mut self) {
+        BASE_LANDING_CHECK.with(|c| c.set(self.0));
+    }
+}
+
+/// Whether a test asked this thread for the base check ([`base_landing_check_for_tests`]).
+fn base_landing_check() -> bool {
+    #[cfg(feature = "test-support")]
+    if BASE_LANDING_CHECK.with(std::cell::Cell::get) {
+        return true;
+    }
+    false
+}
+
 /// Checks the snapshot of every landing of the upload that the receiver does not hold, by the
 /// chain checks every boundary shares (`rdy_store::snapshot::check_snapshot_chains`): under the
 /// upload's `snapshot_delta` feature, the six rules of each new landing's delta, walked oldest
@@ -1222,11 +1285,16 @@ fn at_object(e: RdyError, key: ObjectKey) -> RdyError {
 /// are kept for it, so a history whose landings share most blocks reads each shared version
 /// about once; nothing older is kept.
 ///
-/// Every block is charged to the snapshot's resource budget (`SnapshotBudget`: selection, text,
-/// references, graph) before it is kept, the kept ones from the last snapshot first, so the
-/// blocks held at any time are within the Publications limits of one snapshot, plus the one
-/// block being read: a snapshot past the limits is refused before it is materialized, and the
-/// memory a check holds follows the limits, not the upload.
+/// Without `snapshot_delta`, every block is charged to the snapshot's resource budget
+/// (`SnapshotBudget`: selection, text, references, graph) before it is kept, the kept ones from
+/// the last snapshot first, and the whole snapshot then keeps [`check_snapshot_limits`]
+/// ([`map_blocks`]). Under it, each landing is charged by its delta ([`DeltaCheck`]): its counted
+/// limits start from the snapshot checked before it and move by the blocks that differ, and its
+/// relational rules run in full only when its structure changed. A landing the delta check
+/// refuses is checked again by [`map_blocks`], so every refusal is the base check's, with its
+/// first error. Either way the blocks held at any time are within the Publications limits of one
+/// snapshot, plus the one block being read: a snapshot past the limits is refused before it is
+/// materialized, and the memory a check holds follows the limits, not the upload.
 ///
 /// With `keep`, a landing the receiver does not hold, a copy of that landing's snapshot and
 /// blocks is kept as this check built them and returned, keyed by the snapshot's hash
@@ -1274,6 +1342,9 @@ fn check_landings(
     // more than one snapshot may hold is refused here, with the error the map would have)
     let fresh: RefCell<BTreeMap<Hash, Block>> = RefCell::new(BTreeMap::new());
     let fresh_budget: RefCell<SnapshotBudget> = RefCell::new(SnapshotBudget::new());
+    // under deltas the landings are walked oldest first along their chains, so each one is
+    // charged by what differs from the snapshot checked before it; in hash order, each whole
+    let mut delta = (deltas && !base_landing_check()).then(DeltaCheck::default);
     let mut snapshots = RecordSnapshots::new(source);
     check_snapshot_chains(
         &mut snapshots,
@@ -1297,8 +1368,11 @@ fn check_landings(
             if !checked.insert(landing.state) {
                 return Ok(());
             }
-            let blocks = map_blocks(s.source(), &landing.state, map, &mut last, &mut fresh)
-                .map_err(ChainError::Rdy)?;
+            let blocks = match delta.as_mut() {
+                Some(d) => d.blocks(s.source(), &landing.state, map, &mut last, &mut fresh),
+                None => map_blocks(s.source(), &landing.state, map, &mut last, &mut fresh),
+            }
+            .map_err(ChainError::Rdy)?;
             if keep_state == Some(landing.state) {
                 kept = Some(CheckedSnapshot {
                     state: landing.state,
@@ -1395,6 +1469,7 @@ fn map_blocks(
     drop(named);
     let mut budget = SnapshotBudget::new();
     for b in last.values() {
+        count_landing_charges(1);
         budget.charge(b)?;
     }
     let mut blocks: BTreeMap<Hash, Block> = BTreeMap::new();
@@ -1414,6 +1489,7 @@ fn map_blocks(
             return Err(foreign_version(state, id, version, &block.id));
         }
         if !charged {
+            count_landing_charges(1);
             budget.charge(&block)?;
         }
         blocks.insert(*version, block);
@@ -1422,6 +1498,174 @@ fn map_blocks(
     fresh.clear();
     check_snapshot_limits(blocks.values(), |h| manifest(source, *h))?;
     Ok(blocks)
+}
+
+/// Where [`DeltaCheck::blocks`] took a block from, to give it back for the base check.
+#[derive(Clone, Copy)]
+enum Taken {
+    Last,
+    Fresh,
+    Read,
+}
+
+/// The delta check of [`check_landings`] under `snapshot_delta`: the counted limits of the
+/// snapshot checked last ([`SnapshotTally`]) and the charge of each of its blocks, by version.
+/// Its versions are those of `last`, the blocks [`check_landings`] keeps from that snapshot.
+/// Nothing is held before the first snapshot, or after a landing the delta check refused.
+#[derive(Default)]
+struct DeltaCheck {
+    held: Option<(HashMap<Hash, BlockCharge>, SnapshotTally)>,
+}
+
+impl DeltaCheck {
+    /// [`map_blocks`] of map `map` (snapshot `state`'s), with the same reads in the same order
+    /// and the same result, charged by its delta: the blocks of `last` it does not name are
+    /// uncharged first, the blocks of `last` it names are kept with their charges, and each other
+    /// block is charged ([`BlockCharge::of`]) as it is read, before it is kept. The counts only
+    /// grow while the blocks are read, so the first block that puts the snapshot over a counted
+    /// limit refuses it, and the blocks held stay within the limits of one snapshot, as
+    /// [`map_blocks`] keeps them. The relational steps ([`check_snapshot_shape`]) then run only
+    /// when the blocks that differ change the snapshot's structure
+    /// ([`BlockCharge::same_shape`]), and its reference rows ([`check_snapshot_rows`]) only for
+    /// blocks with an occurrence over a row bound. With nothing held, every block is charged and
+    /// every step runs.
+    ///
+    /// When a read, a block or a limit fails, every block taken is given back and [`map_blocks`]
+    /// checks the snapshot again, so a refusal and its first error are the base check's.
+    fn blocks(
+        &mut self,
+        source: &mut dyn ObjectSource,
+        state: &Hash,
+        map: &BTreeMap<BlockId, Hash>,
+        last: &mut BTreeMap<Hash, Block>,
+        fresh: &mut BTreeMap<Hash, Block>,
+    ) -> Result<BTreeMap<Hash, Block>, RdyError> {
+        let named: HashSet<&Hash> = map.values().collect();
+        let mut dropped: Vec<Hash> = Vec::new();
+        last.retain(|v, _| {
+            let keep = named.contains(v);
+            if !keep {
+                dropped.push(*v);
+            }
+            keep
+        });
+        drop(named);
+        let mut blocks: BTreeMap<Hash, Block> = BTreeMap::new();
+        let mut taken: Vec<(Hash, Taken)> = Vec::new();
+        if self.charge(source, map, last, fresh, &dropped, &mut blocks, &mut taken) {
+            return Ok(blocks);
+        }
+        // the base check of this snapshot, from what the base check would hold
+        self.held = None;
+        LANDING_RECHECKS.with(|c| c.set(c.get().wrapping_add(1)));
+        for (version, from) in taken {
+            let Some(b) = blocks.remove(&version) else {
+                continue;
+            };
+            match from {
+                Taken::Last => {
+                    last.insert(version, b);
+                }
+                Taken::Fresh => {
+                    fresh.insert(version, b);
+                }
+                Taken::Read => {}
+            }
+        }
+        map_blocks(source, state, map, last, fresh)
+    }
+
+    /// The reads and checks of [`DeltaCheck::blocks`]: each block of `map` taken into `blocks`
+    /// (noted in `taken`), the held tally moved from the snapshot checked last (`dropped` the
+    /// versions of `last` that `map` does not name) to this one. Whether the snapshot keeps every
+    /// limit; nothing is held after a refusal.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the reads of map_blocks, and what they took for a recheck"
+    )]
+    fn charge(
+        &mut self,
+        source: &mut dyn ObjectSource,
+        map: &BTreeMap<BlockId, Hash>,
+        last: &mut BTreeMap<Hash, Block>,
+        fresh: &mut BTreeMap<Hash, Block>,
+        dropped: &[Hash],
+        blocks: &mut BTreeMap<Hash, Block>,
+        taken: &mut Vec<(Hash, Taken)>,
+    ) -> bool {
+        let (mut charges, mut tally, whole) = match self.held.take() {
+            Some((charges, tally)) => (charges, tally, false),
+            None => (HashMap::new(), SnapshotTally::default(), true),
+        };
+        // the blocks the snapshot no longer holds first: the counts then only grow
+        let mut removed: Vec<BlockCharge> = Vec::new();
+        if !whole {
+            for v in dropped {
+                if let Some(c) = charges.remove(v) {
+                    tally.remove(&c);
+                    removed.push(c);
+                }
+            }
+        }
+        let mut added: Vec<Hash> = Vec::new();
+        for (id, version) in map {
+            let (block, from) = match last.remove(version) {
+                Some(b) => (b, Taken::Last),
+                None => match fresh.remove(version) {
+                    Some(b) => (b, Taken::Fresh),
+                    None => match read_block(source, *version) {
+                        Ok(Some(b)) => (b, Taken::Read),
+                        // a removed version no residue describes reads as nothing
+                        Ok(None) => continue,
+                        Err(_) => return false,
+                    },
+                },
+            };
+            // a kept block is charged already; one with no charge held is charged as new
+            let new = !matches!(from, Taken::Last) || !charges.contains_key(version);
+            let foreign = block.id != *id;
+            let charge = match new && !foreign {
+                true => {
+                    count_landing_charges(1);
+                    BlockCharge::of(&block, *version).ok()
+                }
+                false => None,
+            };
+            blocks.insert(*version, block);
+            taken.push((*version, from));
+            if foreign {
+                return false;
+            }
+            if let Some(c) = charge {
+                if tally.add(&c, &mut |h| manifest(source, *h)).is_err() || !tally.within() {
+                    return false;
+                }
+                charges.insert(*version, c);
+                added.push(*version);
+            } else if new {
+                return false;
+            }
+        }
+        let shaped = !whole && {
+            let removed: Vec<&BlockCharge> = removed.iter().collect();
+            let added: Vec<&BlockCharge> = added.iter().map(|v| &charges[v]).collect();
+            BlockCharge::same_shape(&removed, &added)
+        };
+        if !shaped && check_snapshot_shape(blocks.values()).is_err() {
+            return false;
+        }
+        if tally.has_long_rows() {
+            let long = blocks
+                .iter()
+                .filter(|(v, _)| charges.get(*v).is_some_and(BlockCharge::long_rows))
+                .map(|(_, b)| b);
+            if check_snapshot_rows(blocks.values(), long).is_err() {
+                return false;
+            }
+        }
+        self.held = Some((charges, tally));
+        true
+    }
 }
 
 /// The state of landing `landing`, read through `source` (a take's upload over its holder, with

@@ -1564,3 +1564,98 @@ fn hpb5_scratch_read_failure_is_the_scratch_error() {
         assert_eq!((Seen::get(&seen.opened), Seen::get(&seen.closed)), (1, 1));
     }
 }
+
+/// r6605: the landing check charges each landing's limits by its delta. A block a landing keeps
+/// from the snapshot checked before it is not charged again: over a chain of landings that each
+/// edit one block of many, the blocks charged are the sum of the deltas (the first landing's
+/// delta is its whole snapshot), not the sum of the snapshots, which the base check charges.
+/// Both give the same source.
+#[test]
+fn r6605_kept_blocks_are_not_charged_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut r = Rdy::init(dir.path(), "rdy-standard").unwrap();
+    let mut ops = vec![
+        json!({"op": "create", "type": "folder", "id": "$top", "fields": {"name": "top"}}),
+        json!({"op": "create", "type": "doc", "id": "$d", "parent": "$top", "fields": {"name": "plan", "title": "Plan", "doc_type": "page"}}),
+    ];
+    for i in 0..20 {
+        ops.push(json!({"op": "create", "type": "prose", "id": format!("$p{i}"), "parent": "$d", "body": format!("Prose {i}.")}));
+    }
+    let w = write(&mut r, Value::Array(ops));
+    let mut landings = vec![land(&mut r)];
+    for i in 0..10 {
+        write(
+            &mut r,
+            json!([{"op": "update", "id": w.created[&format!("$p{}", i % 20)], "body": format!("Edit {i}.")}]),
+        );
+        landings.push(land(&mut r));
+    }
+    let tag = tag(&mut r, "v1.0.0");
+    // what each landing's snapshot holds, and what it holds that the one before did not
+    let reader = r.store().reader();
+    let maps: Vec<BTreeMap<BlockId, Hash>> = landings
+        .iter()
+        .map(|l| reader.snapshot_at(l).unwrap().blocks)
+        .collect();
+    drop(reader);
+    let snapshots: u64 = maps.iter().map(|m| m.len() as u64).sum();
+    let deltas: u64 = maps
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            let before: BTreeSet<&Hash> = match i {
+                0 => BTreeSet::new(),
+                _ => maps[i - 1].values().collect(),
+            };
+            m.values().filter(|v| !before.contains(v)).count() as u64
+        })
+        .sum();
+    assert_eq!((snapshots, deltas), (22 * 11, 22 + 10));
+    let bytes = export(&r, tag);
+
+    let start = rdy_engine::render_source::landing_charges_for_tests();
+    let delta = render(&bytes, inputs(&r)).unwrap();
+    assert_eq!(
+        rdy_engine::render_source::landing_charges_for_tests() - start,
+        deltas,
+        "the delta check charges each landing's new blocks only"
+    );
+    let start = rdy_engine::render_source::landing_charges_for_tests();
+    let base = {
+        let _base = rdy_engine::render_source::base_landing_check_for_tests();
+        render(&bytes, inputs(&r)).unwrap()
+    };
+    assert_eq!(
+        rdy_engine::render_source::landing_charges_for_tests() - start,
+        snapshots,
+        "the base check charges every block of every snapshot"
+    );
+    assert_eq!(
+        delta.materialized().iter().collect::<Vec<_>>(),
+        base.materialized().iter().collect::<Vec<_>>()
+    );
+    assert_eq!(delta.tag_redacted(), base.tag_redacted());
+
+    // the seeded histories, a removal among them, check alike by both paths
+    let s = seeded();
+    for (name, bytes) in [
+        ("v0.1.0", export(&s.r, s.v0)),
+        ("v1.0.0", s.v1_before.clone()),
+        ("v2.0.0", export(&s.r, s.v2)),
+    ] {
+        let rechecks = rdy_engine::render_source::landing_rechecks_for_tests();
+        let delta = render(&bytes, inputs(&s.r)).map(|_| ());
+        assert_eq!(
+            rdy_engine::render_source::landing_rechecks_for_tests(),
+            rechecks,
+            "{name}"
+        );
+        let _base = rdy_engine::render_source::base_landing_check_for_tests();
+        let base = render(&bytes, inputs(&s.r)).map(|_| ());
+        assert_eq!(
+            delta.map_err(|e| serde_json::to_value(e).unwrap()),
+            base.map_err(|e| serde_json::to_value(e).unwrap()),
+            "{name}"
+        );
+    }
+}

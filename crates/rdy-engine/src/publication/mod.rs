@@ -81,14 +81,17 @@ pub use select::{
     load_source_assets, profile_at, profile_facts, resolve, resolve_inspection, resolve_revision,
     resolve_source, selection_resolutions_for_tests,
 };
-#[cfg(feature = "test-support")]
-pub use select::{
-    LimitsGuard, check_snapshot_limits_for_tests, override_limits_for_tests, resolve_in_for_tests,
-};
 #[allow(
     unused_imports,
     reason = "the holder take calls it for every landing snapshot it takes"
 )]
-pub(crate) use select::{SnapshotBudget, check_snapshot_limits};
+pub(crate) use select::{
+    BlockCharge, SnapshotBudget, SnapshotTally, check_snapshot_limits, check_snapshot_rows,
+    check_snapshot_shape,
+};
+#[cfg(feature = "test-support")]
+pub use select::{
+    LimitsGuard, check_snapshot_limits_for_tests, override_limits_for_tests, resolve_in_for_tests,
+};
 pub(crate) use select::{check_block_limits, limit};
 pub use source::{PublicationSource, ReadPublicationSource};

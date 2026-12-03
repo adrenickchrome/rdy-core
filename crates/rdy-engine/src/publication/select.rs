@@ -17,7 +17,7 @@ use rdy_schema::{Issue, Pack, Severity, TypeClass};
 use rdy_store::kinds::BlobManifest;
 use serde::Serialize;
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 /// The fixed bounds of one resolution and its asset load. Each is checked before the row,
@@ -1689,8 +1689,14 @@ pub(crate) fn check_snapshot_limits<'a>(
             blobs.insert(blob);
         }
     }
-    // paths name docs and folders only, and with the tree checked a doc's or folder's ancestors
-    // are folders: the docs and folders alone give every path
+    check_paths(&by_id, &l)?;
+    check_assets(&blobs, &mut manifest, &l)
+}
+
+/// The path bound of every doc and folder of `by_id`, a snapshot whose tree is checked: paths
+/// name docs and folders only, and with the tree checked a doc's or folder's ancestors are
+/// folders, so the docs and folders alone give every path.
+fn check_paths(by_id: &BTreeMap<&BlockId, &Block>, l: &Limits) -> Result<(), RdyError> {
     let tree_blocks: BTreeMap<BlockId, Block> = by_id
         .values()
         .filter(|b| tree::is_tree_type(&b.block_type))
@@ -1698,9 +1704,210 @@ pub(crate) fn check_snapshot_limits<'a>(
         .collect();
     let sel = Materialized::build(StateSnapshot::default(), tree_blocks);
     for b in sel.iter() {
-        check_path(&sel.path_of(&b.id).ok_or_else(invalid_tree)?, &l)?;
+        check_path(&sel.path_of(&b.id).ok_or_else(invalid_tree)?, l)?;
     }
-    check_assets(&blobs, &mut manifest, &l)
+    Ok(())
+}
+
+/// The blocks of one snapshot by id, and their ids: two records of one block are no tree.
+fn snapshot_ids<'a>(
+    blocks: impl IntoIterator<Item = &'a Block>,
+) -> Result<(BTreeMap<&'a BlockId, &'a Block>, BTreeSet<BlockId>), RdyError> {
+    let mut by_id: BTreeMap<&BlockId, &Block> = BTreeMap::new();
+    for b in blocks {
+        if by_id.insert(&b.id, b).is_some() {
+            return Err(invalid_tree());
+        }
+    }
+    let keep = by_id.keys().map(|id| (*id).clone()).collect();
+    Ok((by_id, keep))
+}
+
+/// The relational steps of [`check_snapshot_limits`] that read the snapshot's structure: the
+/// document tree, then the doc and folder paths, with their errors. They read each block's id,
+/// type and parent, and the docs and folders whole, so a snapshot that holds the same ids with
+/// the same types, parents and doc and folder versions as one that kept them keeps them too.
+pub(crate) fn check_snapshot_shape<'a>(
+    blocks: impl IntoIterator<Item = &'a Block>,
+) -> Result<(), RdyError> {
+    let l = limits();
+    let (by_id, keep) = snapshot_ids(blocks)?;
+    check_tree(&|id| by_id.get(id).copied(), &keep)?;
+    check_paths(&by_id, &l)
+}
+
+/// The reference rows of [`check_snapshot_limits`]: the occurrences of `scanned`, blocks of the
+/// snapshot `blocks`, whose targets the snapshot lacks, each within the row's location and
+/// token bounds. A block with no occurrence over those bounds has no row to refuse, so a caller
+/// passes the blocks that have one (see [`BlockCharge`]); the text and occurrence counts of a
+/// part of a snapshot within the limits are within them too.
+pub(crate) fn check_snapshot_rows<'a>(
+    blocks: impl IntoIterator<Item = &'a Block>,
+    scanned: impl IntoIterator<Item = &'a Block>,
+) -> Result<(), RdyError> {
+    let l = limits();
+    let (by_id, keep) = snapshot_ids(blocks)?;
+    references::scan(scanned, None, &by_id, &keep, Audience::Org, &l).map(|_| ())
+}
+
+/// The structure of one block that [`check_snapshot_shape`] reads: a doc's or folder's whole
+/// version, another block's type and parent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Shape {
+    Tree(Hash),
+    Placed(Option<BlockId>, String),
+}
+
+/// What one block version adds to a snapshot's counted limits, read once (by
+/// [`BlockCharge::of`]) and kept while a snapshot holds the version: one block, its text and
+/// occurrences, its graph edges, its attachment rows' blobs, whether it has a reference
+/// occurrence over a row bound, and its [`Shape`].
+pub(crate) struct BlockCharge {
+    id: BlockId,
+    shape: Shape,
+    text: usize,
+    occurrences: usize,
+    edges: usize,
+    blobs: Vec<Hash>,
+    long_rows: bool,
+}
+
+impl BlockCharge {
+    /// The charge of block `b`, version `version`. Refused when `b` is over a bound of one
+    /// value (text value, field depth): every snapshot that holds it is.
+    pub(crate) fn of(b: &Block, version: Hash) -> Result<BlockCharge, RdyError> {
+        let l = limits();
+        let load = references::block_load(b, &l)?;
+        let shape = if tree::is_tree_type(&b.block_type) {
+            Shape::Tree(version)
+        } else {
+            Shape::Placed(b.parent.clone(), b.block_type.clone())
+        };
+        Ok(BlockCharge {
+            id: b.id.clone(),
+            shape,
+            text: load.text,
+            occurrences: load.occurrences,
+            edges: rdy_graph::edges_of(b).len() + usize::from(b.parent.is_some()),
+            blobs: attachment_blobs(b).into_iter().map(|(_, h)| h).collect(),
+            long_rows: load.long_rows,
+        })
+    }
+
+    /// Whether this block has a reference occurrence over a row bound.
+    pub(crate) fn long_rows(&self) -> bool {
+        self.long_rows
+    }
+
+    /// Whether the blocks `added` give a snapshot the structure the blocks `removed` gave it:
+    /// the same ids, each with the same [`Shape`]. Then [`check_snapshot_shape`] gives the same
+    /// result for both.
+    pub(crate) fn same_shape(removed: &[&BlockCharge], added: &[&BlockCharge]) -> bool {
+        let shapes = |cs: &[&BlockCharge]| -> BTreeMap<BlockId, Shape> {
+            cs.iter().map(|c| (c.id.clone(), c.shape.clone())).collect()
+        };
+        removed.len() == added.len() && shapes(removed) == shapes(added)
+    }
+}
+
+/// The counted limits of one snapshot, moved block by block: the blocks, text, occurrences,
+/// graph edges and attachment rows of [`check_snapshot_limits`], summed over its blocks'
+/// [`BlockCharge`]s, and its distinct attachment blobs, each counted by reference with its
+/// manifest's length. A snapshot is within these limits ([`SnapshotTally::within`]) exactly
+/// when [`check_snapshot_limits`] passes its selection, text, reference count, graph,
+/// attachment row and asset bounds: each of them is a bound on a sum that only grows as it is
+/// checked, so the order of the blocks does not change whether it holds.
+#[derive(Default)]
+pub(crate) struct SnapshotTally {
+    blocks: usize,
+    text: usize,
+    occurrences: usize,
+    edges: usize,
+    rows: usize,
+    /// The blocks with a reference occurrence over a row bound.
+    long_rows: usize,
+    /// Each distinct blob: the rows that name it and its manifest's length (None: missing).
+    blobs: HashMap<Hash, (usize, Option<u64>)>,
+    /// The lengths of the distinct blobs' manifests together.
+    assets: u128,
+    /// The distinct blobs whose manifests are over the one-blob bound.
+    over_blob: usize,
+}
+
+impl SnapshotTally {
+    /// Counts `c`, one more block of the snapshot; a blob the snapshot did not name yet has its
+    /// manifest read through `manifest`.
+    pub(crate) fn add(
+        &mut self,
+        c: &BlockCharge,
+        manifest: &mut dyn FnMut(&Hash) -> Result<Option<BlobManifest>, RdyError>,
+    ) -> Result<(), RdyError> {
+        let l = limits();
+        self.blocks += 1;
+        self.text += c.text;
+        self.occurrences += c.occurrences;
+        self.edges += c.edges;
+        self.rows += c.blobs.len();
+        self.long_rows += usize::from(c.long_rows);
+        for h in &c.blobs {
+            if let Some((refs, _)) = self.blobs.get_mut(h) {
+                *refs += 1;
+                continue;
+            }
+            let len = manifest(h)?.map(|m| m.len);
+            if let Some(len) = len {
+                self.assets += u128::from(len);
+                self.over_blob += usize::from(len > l.blob);
+            }
+            self.blobs.insert(*h, (1, len));
+        }
+        Ok(())
+    }
+
+    /// Uncounts `c`, a block [`SnapshotTally::add`] counted.
+    pub(crate) fn remove(&mut self, c: &BlockCharge) {
+        let l = limits();
+        self.blocks -= 1;
+        self.text -= c.text;
+        self.occurrences -= c.occurrences;
+        self.edges -= c.edges;
+        self.rows -= c.blobs.len();
+        self.long_rows -= usize::from(c.long_rows);
+        for h in &c.blobs {
+            let Some((refs, len)) = self.blobs.get_mut(h) else {
+                continue;
+            };
+            *refs -= 1;
+            if *refs > 0 {
+                continue;
+            }
+            if let Some(len) = *len {
+                self.assets -= u128::from(len);
+                self.over_blob -= usize::from(len > l.blob);
+            }
+            self.blobs.remove(h);
+        }
+    }
+
+    /// Whether the snapshot is within its counted limits.
+    pub(crate) fn within(&self) -> bool {
+        let l = limits();
+        // the asset total saturates as `check_assets` adds it
+        let assets = u64::try_from(self.assets).unwrap_or(u64::MAX);
+        self.blocks <= l.selection
+            && self.text <= l.text
+            && self.occurrences <= l.references
+            && self.edges <= l.graph
+            && self.rows <= l.attachments
+            && self.over_blob == 0
+            && assets <= l.assets
+    }
+
+    /// Whether a block of the snapshot has a reference occurrence over a row bound, so its
+    /// reference rows need [`check_snapshot_rows`].
+    pub(crate) fn has_long_rows(&self) -> bool {
+        self.long_rows > 0
+    }
 }
 
 /// The resources of one snapshot counted block by block while its blocks are read, before each

@@ -525,6 +525,66 @@ impl ResourceMeter {
     }
 }
 
+/// What one block adds to a state's text and reference counts ([`block_load`]).
+pub(crate) struct BlockLoad {
+    /// UTF-8 bytes of its body and string field values.
+    pub(crate) text: usize,
+    /// Its reference and link occurrences.
+    pub(crate) occurrences: usize,
+    /// Whether one of its occurrences is over a reference row's location or token bound: a row
+    /// it would be refused as when the state lacks its target.
+    pub(crate) long_rows: bool,
+}
+
+/// The walk of [`block_load`]: the bounds of one value, with the totals counted and unbounded.
+struct Load {
+    budget: Budget,
+    long_rows: bool,
+}
+
+impl Visit for Load {
+    fn budget(&mut self) -> &mut Budget {
+        &mut self.budget
+    }
+
+    fn occur(
+        &mut self,
+        _: &Block,
+        token: &str,
+        _: bool,
+        at: &dyn Fn() -> String,
+    ) -> Result<(), RdyError> {
+        self.budget.occurrence()?;
+        if !self.long_rows
+            && (token.len() > self.budget.l.token || at().len() > self.budget.l.location)
+        {
+            self.long_rows = true;
+        }
+        Ok(())
+    }
+}
+
+/// What block `b` adds to the counts a scan of a state that holds it makes ([`BlockLoad`]),
+/// walked as every scan walks it: the sums are the scan's text and occurrence counts for `b`.
+/// Refused only for a bound of one value (text value, field depth), which puts every state that
+/// holds `b` over that bound; the totals are the caller's to bound.
+pub(crate) fn block_load(b: &Block, l: &Limits) -> Result<BlockLoad, RdyError> {
+    let mut v = Load {
+        budget: Budget::new(&Limits {
+            text: usize::MAX,
+            references: usize::MAX,
+            ..*l
+        }),
+        long_rows: false,
+    };
+    walk_block(&mut v, b)?;
+    Ok(BlockLoad {
+        text: v.budget.text,
+        occurrences: v.budget.occurrences,
+        long_rows: v.long_rows,
+    })
+}
+
 /// The text and reference bounds of `blocks` together that need no other block, in the order a
 /// scan checks them: each text value, all text, the reference occurrences and the field depth.
 /// A scan counts every occurrence whatever its target, so blocks over these bounds are over
