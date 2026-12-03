@@ -25,8 +25,8 @@ sha2.workspace = true
 # Tests of the nightly tier only (`cargo qa --tier nightly`): `mod nightly` in a test file. The
 # release tier builds without them.
 nightly-tests = []
-# Counts the render entry points and the preparations (see `probe`); on for the adapter's and
-# the daemon's tests, off otherwise.
+# Counts the render entry points, the preparations and the sites built (see `probe`); on for the
+# adapter's, the daemon's and rdy-qa's tests, off otherwise.
 probe = []
 
 [dev-dependencies]

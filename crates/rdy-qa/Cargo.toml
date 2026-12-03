@@ -39,6 +39,8 @@ windows-sys = { workspace = true, features = ["Win32_Security_Authorization", "W
 
 [dev-dependencies]
 rdy-graph.workspace = true
+# The count of the sites a render builds (`probe`).
+rdy-render = { workspace = true, features = ["probe"] }
 ssh-key.workspace = true
 
 [lints]

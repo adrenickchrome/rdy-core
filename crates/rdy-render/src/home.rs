@@ -6,6 +6,7 @@ use crate::page::SiteFacts;
 use crate::review::{DocChange, Mark, Review};
 use crate::site::{Site, rel};
 use rdy_engine::reader::labels;
+use rdy_engine::reader::shape::Shape;
 use rdy_engine::{Materialized, VersionInfo};
 use rdy_model::{Block, BlockId, RefMode, tree};
 use serde::Serialize;
@@ -145,21 +146,12 @@ pub fn build(
     }
 }
 
-/// The changed docs of a draft in reading order, then its removed pages.
-pub(crate) fn changes(site: &Site, review: &Review) -> Vec<ChangeRow> {
-    changes_with(site, review, None)
-}
-
-/// [`changes`], with a named profile's old selected site `old` (D-CWC91): a removed page's
-/// title reads its references through it, never through `site`.
+/// The changed docs of a draft in reading order, then its removed pages. `old` is a named
+/// profile's old selected site (D-CWC91): a removed page's title reads its references through
+/// it, never through `site`.
 pub(crate) fn changes_with(site: &Site, review: &Review, old: Option<&Site>) -> Vec<ChangeRow> {
-    let mut rows: Vec<ChangeRow> = site
-        .tree_pages()
-        .filter_map(|id| {
-            let change = review.doc(id)?;
-            let b = site.m.get(id)?;
-            Some(doc_row(site, b, change))
-        })
+    let mut rows: Vec<ChangeRow> = changed_docs(site.m, site.tree_pages(), review)
+        .map(|(b, change)| doc_row(site, b, change))
         .collect();
     rows.extend(
         review
@@ -168,6 +160,23 @@ pub(crate) fn changes_with(site: &Site, review: &Review, old: Option<&Site>) -> 
             .map(|b| removed_row(b, old.unwrap_or(site).label(b))),
     );
     rows
+}
+
+/// The docs among `pages`, the folders and docs of `m` that have a page, that `review` changes,
+/// each with what it changes in it, in the order of `pages`.
+fn changed_docs<'a>(
+    m: &'a Materialized,
+    pages: impl Iterator<Item = &'a BlockId>,
+    review: &'a Review,
+) -> impl Iterator<Item = (&'a Block, &'a DocChange)> {
+    pages.filter_map(move |id| Some((m.get(id)?, review.doc(id)?)))
+}
+
+/// The number of rows [`changes_with`] lists on the site of `m`, read from the site's shape
+/// alone: counting makes no [`Site`].
+pub(crate) fn change_count(m: &Materialized, review: &Review) -> usize {
+    let shape = Shape::build(m);
+    changed_docs(m, shape.tree().iter(), review).count() + review.removed_pages().len()
 }
 
 /// The row of doc `b`, which `site` holds, with what the draft changes in it.

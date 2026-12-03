@@ -26,6 +26,12 @@ pub fn preparations() -> u64 {
     PREPARATIONS.get()
 }
 
+/// How many sites (the shape, anchors and labels of one state's pages) this thread has built so
+/// far.
+pub fn site_builds() -> u64 {
+    crate::site::site_builds()
+}
+
 /// Records one preparation of a source or a profile. Called first in each preparation.
 #[inline]
 pub(crate) fn prepared() {

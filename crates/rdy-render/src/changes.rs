@@ -16,8 +16,8 @@
 //!    names) is read from the two sides: on both it is Edited, only in `to` New, only in `from`
 //!    Removed. Those follow the others, in `to`'s reading order, then `from`'s.
 //! 2. **The doc list.** For a view or proposal, the rows of the home page's list
-//!    ([`home::changes`], O12). For the since page, the docs of its entries, read from the two
-//!    states it compares and never from the home page's rows: each doc that holds an entry (in
+//!    ([`home::changes_with`], O12). For the since page, the docs of its entries, read from the
+//!    two states it compares and never from the home page's rows: each doc that holds an entry (in
 //!    `to`, else in `from`), once, in the order of its first entry, so in the block diff's
 //!    order. A doc `to` holds reads as the home page builds its row; a doc only `from` held is
 //!    Removed, titled as `from` held it, so a removed folder keeps a row for each of its docs.

@@ -12,7 +12,6 @@
 //! below.
 use crate::live::{LiveBuild, rev};
 use crate::page::Crumb;
-use crate::site::Site;
 use crate::{assets, env, home, render_page, review, version};
 use rdy_engine::publication::{self, IMPLICIT_ORG, ResolvedProfile};
 use rdy_engine::site_scope::{ScopeRef, tag_name_ok};
@@ -414,9 +413,7 @@ pub fn docs_changed(st: &ReadState, scope: &Scope) -> Result<usize, RdyError> {
         return Ok(0);
     };
     let m = st.materialized(scope)?;
-    let name = st.project_name();
-    let site = Site::new(&m, st.pack(), &name);
-    Ok(home::changes(&site, &review).len())
+    Ok(home::change_count(&m, &review))
 }
 
 /// A hash input: every field after its length, so no two inputs share bytes.

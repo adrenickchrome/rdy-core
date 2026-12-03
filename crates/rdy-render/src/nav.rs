@@ -4,6 +4,7 @@ use crate::review::{Mark, Review};
 use crate::site::Site;
 use rdy_model::{Block, BlockId, tree};
 use serde::Serialize;
+use std::collections::BTreeMap;
 
 /// The most entries a list shows; the rest are one "+N more" entry that leads to the folder page.
 const CAP: usize = 50;
@@ -58,8 +59,10 @@ pub struct NavEntry {
 pub fn build(site: &Site, current: Option<&BlockId>, from: &str, facts: SiteFacts) -> Nav {
     let review = facts.review;
     let chain = current.map(|c| site.chain(c)).unwrap_or_default();
+    let top = site.nav_top.get_or_init(|| Top::of(site));
     let ctx = Ctx {
         site,
+        top,
         from,
         current,
         chain: &chain,
@@ -81,12 +84,12 @@ pub fn build(site: &Site, current: Option<&BlockId>, from: &str, facts: SiteFact
         ..NavGroup::default()
     });
     fills.push(Fill::Rest);
-    for folder in site.top_folders() {
-        let Some(href) = site.page(&folder.id).map(|p| relative(from, &p)) else {
+    for (folder, label) in site.top_folders().iter().zip(&top.headings) {
+        let Some(href) = site.page_path(&folder.id).map(|p| relative(from, p)) else {
             continue;
         };
         groups.push(NavGroup {
-            label: Some(site.label(folder)),
+            label: Some(label.clone()),
             current: current == Some(&folder.id),
             change: review.and_then(|r| r.page_mark(&folder.id)),
             entries: ctx.list(Some(&folder.id), href.clone()),
@@ -229,24 +232,72 @@ fn apply_cut(entries: &mut [NavEntry], seq: &mut usize, cut: &[bool]) {
 /// The shortest link from page `from` to page `to`, both site-relative: a sibling is its bare
 /// file name, a page in another folder goes up only as far as the folders differ.
 pub fn relative(from: &str, to: &str) -> String {
-    let from_dirs: Vec<&str> = from.split('/').collect();
-    let from_dirs = &from_dirs[..from_dirs.len() - 1];
-    let to_parts: Vec<&str> = to.split('/').collect();
-    let common = from_dirs
-        .iter()
-        .zip(&to_parts[..to_parts.len() - 1])
-        .take_while(|(a, b)| a == b)
-        .count();
-    format!(
-        "{}{}",
-        "../".repeat(from_dirs.len() - common),
-        to_parts[common..].join("/")
-    )
+    // what is left of each path after the folders both start with
+    let (mut from, mut to) = (from, to);
+    while let (Some((a, from_rest)), Some((b, to_rest))) =
+        (from.split_once('/'), to.split_once('/'))
+    {
+        if a != b {
+            break;
+        }
+        (from, to) = (from_rest, to_rest);
+    }
+    // one step up for each folder `from` still has
+    let up = from.bytes().filter(|&b| b == b'/').count();
+    let mut out = String::with_capacity(3 * up + to.len());
+    for _ in 0..up {
+        out.push_str("../");
+    }
+    out.push_str(to);
+    out
+}
+
+/// What the navigation of every page of one site starts from, made once per site: the words of
+/// the entries of the top-level lists, which every page shows. A page adds its own links, its
+/// current and open marks, the words a draft gives, and the caps.
+#[derive(Debug)]
+pub(crate) struct Top {
+    /// The heading of each top-level folder, in step with [`Site::top_folders`].
+    headings: Vec<String>,
+    /// The entries of the top-level docs' list (under `None`) and of each top-level folder's.
+    lists: BTreeMap<Option<BlockId>, Vec<Made>>,
+}
+
+/// One entry of a top-level list.
+#[derive(Debug)]
+struct Made {
+    label: String,
+    /// For a folder: the labels of the first level its closed form shows, at most [`CAP`].
+    first: Vec<String>,
+}
+
+impl Top {
+    fn of(site: &Site) -> Top {
+        let made = |b: &&Block| Made {
+            label: site.label(b),
+            first: if b.block_type == tree::FOLDER {
+                let list = site.nav_list(Some(&b.id));
+                list.iter().take(CAP).map(|c| site.label(c)).collect()
+            } else {
+                vec![]
+            },
+        };
+        let folders = site.top_folders();
+        let lists = std::iter::once(None)
+            .chain(folders.iter().map(|f| Some(&f.id)))
+            .map(|p| (p.cloned(), site.nav_list(p).iter().map(made).collect()))
+            .collect();
+        Top {
+            headings: folders.iter().map(|f| site.label(f)).collect(),
+            lists,
+        }
+    }
 }
 
 /// What building one page's navigation reads.
 struct Ctx<'a> {
     site: &'a Site<'a>,
+    top: &'a Top,
     from: &'a str,
     current: Option<&'a BlockId>,
     /// The folders and doc from the top level down to the current page.
@@ -256,34 +307,36 @@ struct Ctx<'a> {
 }
 
 impl Ctx<'_> {
-    /// The entry of a folder or doc. A folder on the path is open down to the page. Any other
-    /// folder of the neighbourhood is closed and holds its first level only: its children are
-    /// plain page links, and a folder among them is not extended.
-    fn entry(&self, b: &Block) -> NavEntry {
+    /// The entry of a folder or doc; `made` is its entry in a top-level list, when it is in one.
+    /// A folder on the path is open down to the page. Any other folder of the neighbourhood is
+    /// closed and holds its first level only: its children are plain page links, and a folder
+    /// among them is not extended.
+    fn entry(&self, b: &Block, made: Option<&Made>) -> NavEntry {
         let current = self.current == Some(&b.id);
         let on_path = !current && self.chain.contains(&b.id);
-        let mut e = self.plain(b, current, on_path);
+        let label = made.map_or_else(|| self.site.label(b), |m| m.label.clone());
+        let mut e = self.plain(b, label, current, on_path);
         if b.block_type == tree::FOLDER {
             e.folder = true;
             e.children = if current || on_path {
                 self.list(Some(&b.id), e.href.clone())
             } else {
-                self.first_level(&b.id, e.href.clone())
+                self.first_level(&b.id, e.href.clone(), made.map(|m| m.first.as_slice()))
             };
         }
         e
     }
 
-    /// The entry of a folder or doc, without children.
-    fn plain(&self, b: &Block, current: bool, on_path: bool) -> NavEntry {
+    /// The entry of a folder or doc labelled `label`, without children.
+    fn plain(&self, b: &Block, label: String, current: bool, on_path: bool) -> NavEntry {
         let href = self
             .site
-            .page(&b.id)
-            .map(|p| relative(self.from, &p))
+            .page_path(&b.id)
+            .map(|p| relative(self.from, p))
             .unwrap_or_default();
         let change = self.review.and_then(|r| r.page_mark(&b.id));
         NavEntry {
-            label: self.site.label(b),
+            label,
             href,
             current,
             on_path,
@@ -293,19 +346,25 @@ impl Ctx<'_> {
     }
 
     /// The first level of a folder off the path, cut to [`CAP`] from its start: page links only.
-    fn first_level(&self, folder: &BlockId, folder_href: String) -> Vec<NavEntry> {
-        let list = self.site.nav_list(Some(folder));
+    /// `made` holds their labels, when the folder is in a top-level list.
+    fn first_level(
+        &self,
+        folder: &BlockId,
+        folder_href: String,
+        made: Option<&[String]>,
+    ) -> Vec<NavEntry> {
         // no entry is on the path here: a capped list shows its first entries
-        let (start, capped) = match window(list.len(), None) {
-            None => (0, false),
-            Some(start) => (start, true),
-        };
-        let end = if capped { start + CAP } else { list.len() };
-        let mut out: Vec<NavEntry> = list[start..end]
+        let list = self.site.nav_list(Some(folder));
+        let mut out: Vec<NavEntry> = list
             .iter()
-            .map(|b| self.plain(b, false, false))
+            .take(CAP)
+            .enumerate()
+            .map(|(i, b)| {
+                let label = made.map_or_else(|| self.site.label(b), |m| m[i].clone());
+                self.plain(b, label, false, false)
+            })
             .collect();
-        if capped {
+        if list.len() > CAP {
             out.push(more(list.len(), folder_href));
         }
         out
@@ -327,13 +386,12 @@ impl Ctx<'_> {
             })
             .and_then(|c| self.site.nav_pos(c))
             .filter(|&i| list.get(i).is_some_and(|b| self.chain.contains(&b.id)));
+        let made = self.top.lists.get(&parent.cloned());
+        let entry = |i: usize| self.entry(list[i], made.map(|m| &m[i]));
         match window(list.len(), at) {
-            None => list.iter().map(|b| self.entry(b)).collect(),
+            None => (0..list.len()).map(entry).collect(),
             Some(start) => {
-                let mut shown: Vec<NavEntry> = list[start..start + CAP]
-                    .iter()
-                    .map(|b| self.entry(b))
-                    .collect();
+                let mut shown: Vec<NavEntry> = (start..start + CAP).map(entry).collect();
                 shown.push(more(list.len(), folder_href));
                 shown
             }
@@ -385,6 +443,59 @@ mod tests {
         assert_eq!(relative("index.html", "a/one.html"), "a/one.html");
         assert_eq!(relative("a/one.html", "a/one.html"), "one.html");
         assert_eq!(relative("go/x.html", "a/one.html"), "../a/one.html");
+    }
+
+    /// [`relative`] as it was first written, through a vector of each page's parts: the oracle.
+    fn base_relative(from: &str, to: &str) -> String {
+        let from_dirs: Vec<&str> = from.split('/').collect();
+        let from_dirs = &from_dirs[..from_dirs.len() - 1];
+        let to_parts: Vec<&str> = to.split('/').collect();
+        let common = from_dirs
+            .iter()
+            .zip(&to_parts[..to_parts.len() - 1])
+            .take_while(|(a, b)| a == b)
+            .count();
+        format!(
+            "{}{}",
+            "../".repeat(from_dirs.len() - common),
+            to_parts[common..].join("/")
+        )
+    }
+
+    #[test]
+    fn r66014_relative_equals_the_base() {
+        let pages = [
+            "",
+            "index.html",
+            "intro.html",
+            "a/index.html",
+            "a/one.html",
+            "a/two.html",
+            "a",
+            "ab/one.html",
+            "b/index.html",
+            "b/c/index.html",
+            "b/c/three.html",
+            "b/c/d/e/f/g/deep.html",
+            "b/c/d/e/f/h/deep.html",
+            "x/c/three.html",
+            "a/a/a/a.html",
+            "a/a.html",
+            "go/x.html",
+            "über/ß/ü.html",
+            "über/index.html",
+            "a//b.html",
+            "/a.html",
+            "a/",
+        ];
+        for from in pages {
+            for to in pages {
+                let got = relative(from, to);
+                assert_eq!(got, base_relative(from, to), "{from:?} to {to:?}");
+                // the link is written into one string of its own size
+                assert_eq!(got.capacity(), got.len(), "{from:?} to {to:?}");
+            }
+        }
     }
 
     fn entries(n: usize, on: Option<usize>) -> Vec<NavEntry> {

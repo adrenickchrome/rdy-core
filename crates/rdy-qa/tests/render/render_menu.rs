@@ -1,7 +1,7 @@
 //! sr8: the version menu of the live site (D-2F29G; RULING F4, F5; D-BMX8P, O9): the versions,
 //! then the open proposals, then the open views, each with a reader's words and the number of
 //! docs it changes; nothing on it acts or waits on a person (D-X61DT, k-BA85X, k-N0EJF).
-use rdy_engine::{ProposalInfo, Rdy};
+use rdy_engine::{ProposalInfo, Rdy, Scope};
 use rdy_qa::golden::{FIXTURE_DIR, Ids, approver, fixture_clock, land, write, writer};
 use rdy_render::menu::{MenuRow, build_versions, docs_changed, menu, menu_key};
 use serde_json::json;
@@ -710,4 +710,161 @@ fn sr8_the_menu_script_survives_failed_refreshes_overlaps_and_a_new_pill() {
     );
     assert_eq!(e["open"], false, "{v}");
     assert_eq!(e["streams"], json!([]), "{v}");
+}
+
+/// A project with a view of each kind the count has to read: edited, new and removed docs, a
+/// removed folder, a top-level doc the generated glossary hides, and changes on no page. Some are
+/// proposed, one of them before anything landed.
+fn many_views() -> (tempfile::TempDir, Rdy) {
+    let _clock = fixture_clock();
+    let dir = tempfile::tempdir().unwrap();
+    let mut r = Rdy::init(dir.path(), "rdy-standard").unwrap();
+    write(
+        &mut r,
+        "early",
+        json!([
+            {"op": "create", "type": "doc", "id": "$e", "fields": {"name": "early", "title": "Early", "doc_type": "page"}},
+            {"op": "create", "type": "prose", "parent": "$e", "body": "Before anything landed."}
+        ]),
+    )
+    .unwrap();
+    r.propose(&writer(), "early", "Early", None).unwrap();
+    let ids = write(
+        &mut r,
+        "base",
+        json!([
+            {"op": "create", "type": "folder", "id": "$f", "fields": {"name": "f", "title": "F"}},
+            {"op": "create", "type": "doc", "id": "$a", "parent": "$f", "fields": {"name": "a", "title": "A", "doc_type": "page"}},
+            {"op": "create", "type": "prose", "id": "$ap", "parent": "$a", "body": "A words."},
+            {"op": "create", "type": "doc", "id": "$b", "parent": "$f", "fields": {"name": "b", "title": "B", "doc_type": "page"}},
+            {"op": "create", "type": "prose", "id": "$bp", "parent": "$b", "body": "B words."},
+            {"op": "create", "type": "doc", "id": "$c", "fields": {"name": "c", "title": "C", "doc_type": "page"}},
+            {"op": "create", "type": "prose", "id": "$cp", "parent": "$c", "body": "C words."},
+            {"op": "create", "type": "folder", "id": "$g", "fields": {"name": "g", "title": "G"}},
+            {"op": "create", "type": "doc", "id": "$d", "parent": "$g", "fields": {"name": "d", "title": "D", "doc_type": "page"}},
+            {"op": "create", "type": "prose", "id": "$dp", "parent": "$d", "body": "D words."},
+            {"op": "create", "type": "doc", "id": "$gl", "fields": {"name": "glossary", "title": "Glossary", "doc_type": "page"}},
+            {"op": "create", "type": "term", "id": "$t", "parent": "$gl", "fields": {"name": "Ledger"}, "body": "Balances."}
+        ]),
+    )
+    .unwrap()
+    .created;
+    land(&mut r, "base").unwrap();
+    let id = |k: &str| ids[k].clone();
+    let edit = |k: &str| json!({"op": "update", "id": id(k), "body": "Other words."});
+    let delete = |k: &str| json!({"op": "delete", "id": id(k)});
+    let new_doc = json!({"op": "create", "type": "doc", "parent": id("$f"), "fields": {"name": "n", "title": "N", "doc_type": "page"}});
+    for (view, ops) in [
+        ("edit", json!([edit("$ap"), edit("$bp")])),
+        ("add", json!([new_doc])),
+        ("drop-doc", json!([delete("$cp"), delete("$c")])),
+        (
+            "drop-folder",
+            json!([delete("$dp"), delete("$d"), delete("$g")]),
+        ),
+        (
+            "mixed",
+            json!([edit("$ap"), new_doc, delete("$cp"), delete("$c")]),
+        ),
+        ("hidden", json!([edit("$t")])),
+        (
+            "folder-only",
+            json!([{"op": "update", "id": id("$f"), "fields": {"title": "F renamed"}}]),
+        ),
+    ] {
+        write(&mut r, view, ops).unwrap_or_else(|e| panic!("{view}: {e:?}"));
+    }
+    for view in ["edit", "drop-folder", "mixed"] {
+        r.propose(&writer(), view, view, None).unwrap();
+    }
+    (dir, r)
+}
+
+/// Every view and proposal the versions page of `r` counts, by name: its scope.
+fn counted_scopes(r: &Rdy) -> Vec<(String, Scope)> {
+    let st = r.read();
+    let proposals = st
+        .open_proposals()
+        .unwrap()
+        .into_iter()
+        .map(|(r, p)| (format!("proposal {}", p.title), Scope::Proposal(r.version)));
+    let views = st
+        .view_names()
+        .into_iter()
+        .filter(|v| st.view_head(v).is_some_and(|h| !h.closed) && !st.included(v).is_empty())
+        .map(|v| (format!("view {v}"), Scope::View(v)));
+    let mut out: Vec<_> = proposals.chain(views).collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// The rows of the list of changes on the home page of `scope`'s site, which the base counted:
+/// the site's own list, read from a built site.
+fn home_rows(r: &Rdy, scope: &Scope) -> usize {
+    let st = r.read();
+    let out = tempfile::tempdir().unwrap();
+    rdy_render::render_site(&st, scope, out.path()).unwrap();
+    let h = std::fs::read_to_string(out.path().join("index.html")).unwrap();
+    h.split_once("<ul class=\"changes\">")
+        .map_or(0, |(_, rest)| {
+            rest.split_once("</ul>").unwrap().0.matches("<li>").count()
+        })
+}
+
+#[test]
+fn r66014_changed_doc_count_equals_the_base() {
+    let (_a, golden, _p) = proposed();
+    let (_b, many) = many_views();
+    for (r, want) in [
+        (
+            &golden,
+            &[("proposal Tighten the tutorial", 1), ("view editing", 1)][..],
+        ),
+        (
+            &many,
+            &[
+                ("proposal Early", 1),
+                ("proposal drop-folder", 1),
+                ("proposal edit", 2),
+                ("proposal mixed", 3),
+                ("view add", 1),
+                ("view drop-doc", 1),
+                ("view drop-folder", 1),
+                ("view early", 1),
+                ("view edit", 2),
+                ("view folder-only", 0),
+                ("view hidden", 0),
+                ("view mixed", 3),
+            ][..],
+        ),
+    ] {
+        let mut got = vec![];
+        for (name, scope) in counted_scopes(r) {
+            let n = docs_changed(&r.read(), &scope).unwrap();
+            assert_eq!(n, home_rows(r, &scope), "{name}");
+            got.push((name, n));
+        }
+        let got: Vec<(&str, usize)> = got.iter().map(|(s, n)| (s.as_str(), *n)).collect();
+        assert_eq!(got, want);
+    }
+}
+
+/// The versions page counts each view's and proposal's changed docs without building its site.
+#[test]
+fn r66014_one_site_for_the_versions_page() {
+    let (_d, r) = many_views();
+    let scopes = counted_scopes(&r);
+    assert!(scopes.len() > 5, "{}", scopes.len());
+    // the counter counts a site that is built
+    let before = rdy_render::probe::site_builds();
+    home_rows(&r, &Scope::Canon);
+    assert_eq!(rdy_render::probe::site_builds() - before, 1);
+    let before = rdy_render::probe::site_builds();
+    let page = page_of(&r);
+    assert!(page.contains("3 docs changed"), "{page}");
+    assert_eq!(
+        rdy_render::probe::site_builds() - before,
+        0,
+        "no site per view or proposal"
+    );
 }

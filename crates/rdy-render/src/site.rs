@@ -9,7 +9,7 @@ use rdy_engine::{Materialized, RdyError};
 use rdy_model::{Block, BlockId, RefMode, decision, tree};
 use rdy_schema::Pack;
 use regex::Regex;
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::LazyLock;
 
@@ -164,14 +164,14 @@ pub struct OutsideQuestions {
     pub questions: Vec<BlockId>,
 }
 
-// The sites built on this thread (see `site_builds`); test builds only.
-#[cfg(test)]
+// The sites built on this thread (see `site_builds`); test and probe builds only.
+#[cfg(any(test, feature = "probe"))]
 thread_local! {
     static SITE_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// How many [`Site`]s this thread made so far. Tests count the sites an output builds with it.
-#[cfg(test)]
+#[cfg(any(test, feature = "probe"))]
 pub(crate) fn site_builds() -> u64 {
     SITE_BUILDS.get()
 }
@@ -181,6 +181,10 @@ pub struct Site<'a> {
     /// The site's shape: pages, reading order, numbers and path clashes
     /// ([`rdy_engine::reader::shape`]).
     shape: Shape<'a>,
+    /// The page of every folder and doc that has one, worked out once ([`Site::page_path`]).
+    pages: BTreeMap<BlockId, String>,
+    /// What the navigation of every page starts from, made by the first page that asks.
+    pub(crate) nav_top: OnceCell<crate::nav::Top>,
     /// Every block inside a doc that has a page, by the anchor it has on that page.
     pub anchors: BTreeMap<BlockId, String>,
     /// Every doc in reading order: depth-first, siblings by their order.
@@ -274,7 +278,7 @@ impl<'a> Site<'a> {
         unavailable: Option<&'static str>,
         dropped_decisions: BTreeSet<BlockId>,
     ) -> Site<'a> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "probe"))]
         SITE_BUILDS.set(SITE_BUILDS.get() + 1);
         let shape = Shape::build(m);
         let order = shape.docs().to_vec();
@@ -320,9 +324,15 @@ impl<'a> Site<'a> {
             list.push(b);
         }
         let glossary_doc_dropped = !shape.glossary_docs().is_empty();
+        let pages = tree_order
+            .iter()
+            .filter_map(|id| Some((id.clone(), shape.page(id)?)))
+            .collect();
         let mut site = Site {
             m,
             shape,
+            pages,
+            nav_top: OnceCell::new(),
             anchors: BTreeMap::new(),
             order,
             governs: BTreeMap::new(),
@@ -706,7 +716,12 @@ impl<'a> Site<'a> {
 
     /// The page of a folder or doc.
     pub fn page(&self, id: &BlockId) -> Option<String> {
-        self.shape.page(id)
+        self.page_path(id).map(str::to_string)
+    }
+
+    /// [`Site::page`], borrowed.
+    pub(crate) fn page_path(&self, id: &BlockId) -> Option<&str> {
+        self.pages.get(id).map(String::as_str)
     }
 
     /// The folders and docs with a page that the navigation lists under `parent` (a folder), or
