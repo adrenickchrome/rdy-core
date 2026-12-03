@@ -3,7 +3,8 @@
 //! live holder under the overlay of the push's prepared move. Each read equals the old scratch
 //! holder's read (`CheckedQuarantine::scratch_reads_for_test`, the oracle for one release), the
 //! check writes nothing into the holder and no file anywhere, and only a push that carries a
-//! removal makes a scratch, in the directory `StoreHandle::set_check_dir` names.
+//! removal, or a holder that moved after the check's snapshot, makes a scratch, in the directory
+//! `StoreHandle::set_check_dir` names.
 //!
 //! The source projects are built with core calls and closed before an adapter handle opens a
 //! store. Every hub read and write goes through the adapter.
@@ -305,6 +306,54 @@ fn r6505_each_move_kind_reads_the_same() {
     let s = h.snapshot().unwrap();
     let q = s.check_stored_head(k.q2).unwrap();
     kind_agrees(&s, &q, &all, &k.inputs, Some(k.p2), false);
+}
+
+// ---------------------------------------------------------------------------------------------
+// a holder that moved after the snapshot
+
+/// A push checked on a snapshot, and another take that moves the holder before the first read:
+/// the push has no overlay, its four reads equal the oracle's and are of the snapshot's holder,
+/// and they share one scratch, made in the directory `set_check_dir` names.
+#[test]
+fn r66013_a_moved_holder_uses_the_scratch() {
+    let _clock = rdy_engine::pin_clock(AT);
+    let k = kinds();
+    let cd = k.dir.path().join("check");
+    std::fs::create_dir(&cd).unwrap();
+    let h = k.holder("moved");
+    h.set_check_dir(&cd);
+    push(&h, &k.e1, CanonMove::Seed, None, k.p1);
+    let s = h.snapshot().unwrap();
+    let q = check(&s, &[&k.e2]).unwrap();
+    // another take: Q's tagged chain, held beside canon
+    push(&h, &k.eq, CanonMove::Hold, Some(k.p1), k.q2);
+    assert!(
+        q.overlay(&s).unwrap().is_none(),
+        "a holder that moved has no overlay"
+    );
+    assert!(entries(&cd).is_empty());
+
+    s.check_pushed_landing(&q, k.p2, &k.inputs).unwrap();
+    let made = entries(&cd);
+    assert_eq!(made.len(), 1, "{made:?}");
+    assert!(made[0].starts_with("rdy-landing-check-"), "{made:?}");
+    reads_agree(&s, &q, &[k.p1, k.p2], &k.inputs);
+    // the other take's tag is not in the snapshot's holder
+    let carried: Vec<String> = s
+        .pushed_tags(&q)
+        .unwrap()
+        .into_iter()
+        .map(|(_, t)| t.name)
+        .collect();
+    assert_eq!(carried, ["v2.0.0"]);
+    assert_eq!(entries(&cd), made, "the scratch is made once");
+    drop(q);
+    assert!(
+        entries(&cd).is_empty(),
+        "the scratch goes with the quarantine"
+    );
+    drop(s);
+    h.close().unwrap();
 }
 
 // ---------------------------------------------------------------------------------------------

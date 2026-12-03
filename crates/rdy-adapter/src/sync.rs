@@ -31,13 +31,21 @@
 //! ([`CheckedQuarantine::overlay`]): core prepares the move that the snapshot's canon makes of
 //! the push (a seed, an extend or a force) with no write, and a reader looks in the overlay
 //! first and then in the live store. The overlay is built once per checked quarantine and kept
-//! with it; its size follows the push, not the store, and the check writes nothing. A push
-//! that carries a removal has no overlay, because its move judges the removal over the log it
-//! writes (O3): its reads use a scratch holder, a load of the snapshot's published state with
-//! the push moved in, in a private `rdy-landing-check-*` directory under the directory
-//! [`StoreHandle::set_check_dir`] names (the system's temporary directory by default), removed
-//! when the quarantine drops. A holder that moved since the snapshot, or under a read, reads the
-//! scratch too. The scratch path is also the overlay's test oracle for one release
+//! with it; its size follows the push, not the store, and the check writes nothing.
+//!
+//! Two cases read a scratch holder instead, a load of the snapshot's published state with the
+//! push moved in:
+//!
+//! - A push that carries a removal. It has no overlay, because its move judges the removal over
+//!   the log it writes (O3).
+//! - A holder that moved after the check's snapshot, whether before the first pushed read,
+//!   between two reads or under one. The overlay lies over the live holder, which is then no
+//!   longer where the push's check found it.
+//!
+//! The scratch is made at the first read that needs it and kept with the quarantine, in a
+//! private `rdy-landing-check-*` directory under the directory [`StoreHandle::set_check_dir`]
+//! names (the system's temporary directory by default), removed when the quarantine drops. The
+//! scratch path is also the overlay's test oracle for one release
 //! ([`CheckedQuarantine::scratch_reads_for_test`]).
 
 use crate::store::{Snapshot, StoreHandle, snapshot_of};
