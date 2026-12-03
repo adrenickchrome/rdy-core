@@ -498,6 +498,15 @@ fn triple(e: rdy_engine::RdyError) -> (&'static str, String, String) {
     (e.code, e.message, e.fix)
 }
 
+/// The id, scope, depth, detail and budget of one trace call.
+type TraceCase<'a> = (
+    &'a str,
+    Option<&'a str>,
+    Option<i64>,
+    Option<bool>,
+    Option<usize>,
+);
+
 #[test]
 fn r65011_library_reads_equal_the_mcp_tools() {
     let mut w = linked();
@@ -543,7 +552,7 @@ fn r65011_library_reads_equal_the_mcp_tools() {
 
     // trace: whole, with detail, cut, and under a pin
     let pinned = format!("{}@v1.0.0", w.claim);
-    let traces: Vec<(&str, Option<&str>, Option<i64>, Option<bool>, Option<usize>)> = vec![
+    let traces: Vec<TraceCase> = vec![
         (&w.claim, Some("canon"), None, None, None),
         (&w.claim, Some("tag:v1.0.0"), Some(1), Some(true), None),
         (
