@@ -1,4 +1,4 @@
-//! The replies of `rdy_read`, `rdy_search` and `rdy_overview`, built from a read state, a scope
+//! The replies of `rdy_read`, `rdy_search`, `rdy_overview` and `rdy_query`, built from a read state, a scope
 //! and the parameters (rpl38). The MCP tools keep the session, the session view, the cursor
 //! cache, brief registration and the facts of their process; the adapter calls the same builders,
 //! so a reply is one value whichever door asks for it. A reply here carries no transport
@@ -11,6 +11,7 @@ use crate::error::{
     E_BAD_INPUT, E_INTERNAL, E_LIMIT, E_NOT_FOUND, E_REDACTION_BUDGET, E_UNKNOWN_BLOCK,
     REDACTION_BUDGET_MESSAGE,
 };
+use crate::filter::QUERY_DEFAULT_TOKENS;
 use crate::search::{DEFAULT_SEARCH_TOKENS, SearchInput, SearchQuery};
 use crate::{
     Coverage, RdyError, ReadState, Scope, TreeNode, block_to_yaml, code_lines, compact_summary,
@@ -955,6 +956,59 @@ pub fn overview_reply_at(
         out["uncovered_warnings"] = w;
     }
     Ok(out)
+}
+
+/// A reply and its cursor apart: the host that keeps reads adds `next`, and a host that cannot
+/// continue a read leaves it out.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Paged {
+    /// The reply without `next`.
+    pub reply: Value,
+    pub next: Option<String>,
+}
+
+/// What `rdy_query` takes, less its scope.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct QueryInput<'a> {
+    /// The filter expression.
+    pub filter: &'a str,
+    /// `next` from the previous page.
+    pub page: Option<&'a str>,
+    pub max_tokens: Option<usize>,
+}
+
+/// The reply of `rdy_query` on `scope` as a read call names it ([`scope_of`], with `view` the
+/// session view, the scope when none is named).
+pub fn query_reply(
+    read: &ReadState,
+    view: &str,
+    scope: &Option<String>,
+    input: &QueryInput<'_>,
+) -> Result<Paged, RdyError> {
+    let resolved = scope_of(view, read, scope)?;
+    query_reply_at(read, &resolved, scope.as_deref().unwrap_or(view), input)
+}
+
+/// [`query_reply`] on a scope the caller resolved itself; `scope_text` is the text it resolved,
+/// which the page cursor is bound to.
+pub fn query_reply_at(
+    st_: &ReadState,
+    scope: &Scope,
+    scope_text: &str,
+    input: &QueryInput<'_>,
+) -> Result<Paged, RdyError> {
+    let mut reply = st_.query_page(
+        scope,
+        scope_text,
+        input.filter,
+        input.page,
+        input.max_tokens.unwrap_or(QUERY_DEFAULT_TOKENS),
+    )?;
+    let next = reply.next.take();
+    Ok(Paged {
+        reply: serde_json::to_value(reply).expect("query json"),
+        next,
+    })
 }
 
 /// msrch1: the reply of `rdy_search` on `scope`: one page of hits, and with `brief` a briefing over

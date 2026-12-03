@@ -1,7 +1,7 @@
 //! rdy_query: the blocks a filter selects (D-HZYK0).
 
 use super::*;
-use rdy_engine::filter::QUERY_DEFAULT_TOKENS;
+use rdy_engine::tool_reads::{Paged, QueryInput, query_reply};
 use rdy_engine::*;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -26,14 +26,18 @@ pub fn rdy_query(st: &mut McpState, p: QueryParams) -> Result<Value, RdyError> {
     check_tokens(p.max_tokens)?;
     session(st)?;
     let st_ = st.engine.read();
-    let scope = scope_of(&st.view, &st_, &p.scope)?;
-    let scope_text = p.scope.clone().unwrap_or_else(|| st.view.clone());
-    let reply = st_.query_page(
-        &scope,
-        &scope_text,
-        &p.filter,
-        p.page.as_deref(),
-        p.max_tokens.unwrap_or(QUERY_DEFAULT_TOKENS),
+    let Paged { mut reply, next } = query_reply(
+        &st_,
+        &st.view,
+        &p.scope,
+        &QueryInput {
+            filter: &p.filter,
+            page: p.page.as_deref(),
+            max_tokens: p.max_tokens,
+        },
     )?;
-    Ok(serde_json::to_value(reply).expect("query json"))
+    if let Some(next) = next {
+        reply["next"] = Value::String(next);
+    }
+    Ok(reply)
 }
