@@ -1670,6 +1670,7 @@ mod tests {
                 println!("stuck line {n}");
             }
             eprintln!("last words");
+            // test-hygiene: allow wait the stub must outlive the deadline, and ends if nothing stops it
             std::thread::sleep(std::time::Duration::from_secs(60));
         }
     "#;
@@ -1712,6 +1713,7 @@ mod tests {
             args: &args,
             envs: &envs,
             tmp_root: None,
+            // test-hygiene: allow wait the deadline under test; the stub writes at once and never ends in it
             unbudgeted: Duration::from_secs(5),
         };
         let (out, _) = launch.run(&bin, "rdy-qa mcp");
@@ -1740,11 +1742,11 @@ mod tests {
 
     #[test]
     fn r65017_a_budget_keeps_the_clock_as_the_deadline() {
-        let fixed = Duration::from_secs(5);
+        let fixed = Duration::from_secs(600);
         assert_eq!(binary_deadline(UNBOUNDED, fixed), fixed);
         for left in [
             Duration::ZERO,
-            Duration::from_secs(1),
+            Duration::from_secs(60),
             Duration::from_secs(7200),
         ] {
             assert_eq!(binary_deadline(left, fixed), left);
