@@ -472,6 +472,19 @@ impl Allowances {
             .ok_or_else(|| format!("gate-allowances.json has no `{name}` list: no {name} tier"))
     }
 
+    /// The keys of the workspace's test binaries, rdy-qa's aside, that the tier of `keys` leaves
+    /// to the nightly run. The `macos` list names every binary of a whole-workspace build, so it
+    /// also names the ones a tier does not build.
+    pub fn workspace_outside_tier(&self, keys: &BTreeSet<String>) -> Vec<String> {
+        self.platforms
+            .get("macos")
+            .into_iter()
+            .flat_map(|list| list.keys())
+            .filter(|k| !k.starts_with("rdy-qa/") && !keys.contains(*k))
+            .cloned()
+            .collect()
+    }
+
     /// The rdy-qa area binaries of `files` that the tier of `keys` runs, and the keys of the
     /// ones it leaves to the nightly run. With no tier, every area runs.
     pub fn split_tier_areas(
@@ -764,10 +777,48 @@ pub struct TestExe {
     pub path: PathBuf,
 }
 
-/// The gate's one build ([`report::WORKSPACE_TEST_ARGS`]): it builds every test of the
-/// workspace, rdy-qa's included, and prints one JSON record per artifact.
-pub fn discover_command() -> Command {
-    let mut c = cargo(&report::WORKSPACE_TEST_ARGS);
+/// The Cargo selection of a platform tier whose binary keys (`<package>/<kind>/<name>`) are
+/// `keys`: the packages of the keys, their libraries and binaries, and the test targets the keys
+/// name. A `--test <name>` selects that name in every selected package, and a selected package's
+/// library and binary unit tests are built whether or not the tier lists them.
+pub fn tier_build_args(keys: &BTreeSet<String>) -> Vec<String> {
+    let mut packages = BTreeSet::new();
+    let mut tests = BTreeSet::new();
+    for key in keys {
+        let mut parts = key.splitn(3, '/');
+        let package = parts.next().unwrap_or_default();
+        packages.insert(package);
+        if let (Some("test"), Some(name)) = (parts.next(), parts.next()) {
+            tests.insert(name);
+        }
+    }
+    let mut args = vec![];
+    for package in packages {
+        args.extend(["-p", package].map(String::from));
+    }
+    args.extend(["--lib", "--bins"].map(String::from));
+    for name in tests {
+        args.extend(["--test", name].map(String::from));
+    }
+    args
+}
+
+/// The gate's one build, which the fresh check runs again: every test of the workspace, rdy-qa's
+/// included ([`report::WORKSPACE_TEST_ARGS`]), or, with the binary keys of a platform tier, the
+/// tier's selection ([`tier_build_args`]) with the same other arguments. It prints one JSON
+/// record per artifact.
+pub fn discover_command(tier: Option<&BTreeSet<String>>) -> Command {
+    let mut c = match tier {
+        None => cargo(&report::WORKSPACE_TEST_ARGS),
+        Some(keys) => {
+            let selection = tier_build_args(keys);
+            let mut args = vec!["test"];
+            args.extend(selection.iter().map(String::as_str));
+            // after `test --workspace`
+            args.extend(&report::WORKSPACE_TEST_ARGS[2..]);
+            cargo(&args)
+        }
+    };
     c.args(tier_feature_args());
     c
 }
@@ -1054,7 +1105,9 @@ pub const SERIAL_AREAS: &[&str] = &[];
 /// release profile at `opt-level = 1`, with debug assertions and overflow checks on.
 pub const GATE_PROFILE: &str = "gate";
 
-/// The gate's one build step: the `rdy` binary, every crate's tests and every rdy-qa binary.
+/// The gate's one build step: the `rdy` binary, every crate's tests and every rdy-qa binary. A
+/// platform tier builds only its own selection ([`discover_command`]) under the same row name,
+/// which a retry and the budget rows read.
 pub const BUILD_STEP: &str = "cargo test --workspace --profile gate --no-run";
 
 /// One test executable of the gate's build: its package, target kind (`lib`, `bin`, `test`) and
@@ -1215,14 +1268,15 @@ pub fn runner_record(exe: &str) -> String {
     v.to_string()
 }
 
-/// The command that runs every test target of the gate's build once through the probe runner
-/// `probe`, which writes each binary's record into `dir`. It builds nothing new: the selection is
-/// the build's, in the profile this process was built in (the gate profile under `cargo qa`).
-pub fn probe_command(probe: &Path, dir: &Path, triple: &str, targets: &[&str]) -> Command {
-    let mut args: Vec<String> = ["test", "--workspace"].map(String::from).to_vec();
+/// The command that runs the test targets of `selection` (Cargo's package and target arguments)
+/// once through the probe runner `probe`, which writes each binary's record into `dir`. With the
+/// gate build's selection ([`probe_selection`]) it builds nothing new: it runs in the profile
+/// this process was built in (the gate profile under `cargo qa`).
+pub fn probe_command(probe: &Path, dir: &Path, triple: &str, selection: &[String]) -> Command {
+    let mut args = vec!["test".to_string()];
+    args.extend_from_slice(selection);
     args.extend(own_profile_args());
     args.extend(["--locked", "--no-fail-fast"].map(String::from));
-    args.extend(targets.iter().map(|t| t.to_string()));
     args.extend(tier_feature_args().into_iter().map(String::from));
     let mut c = cargo(&args.iter().map(String::as_str).collect::<Vec<_>>());
     c.env(runner_var(triple), probe).env(RUNNER_PROBE_VAR, dir);
@@ -1254,23 +1308,51 @@ pub fn read_runner_records(dir: &Path, triple: &str) -> Result<BTreeMap<PathBuf,
 }
 
 /// Asks Cargo for the working directory and environment it gives each test binary of the gate's
-/// build: Cargo runs every test target through the probe runner (built beside this gate), which
-/// records them. `run` runs the command (the caller sets the working directory).
+/// build: Cargo runs each test target of the build ([`probe_selection`] of `tier`) through the
+/// probe runner (built beside this gate), which records them. `run` runs the command (the caller
+/// sets the working directory).
 pub fn probe_envs(
+    tier: Option<&BTreeSet<String>>,
     run: impl FnOnce(Command) -> ChildOutput,
 ) -> Result<BTreeMap<PathBuf, AreaEnv>, String> {
-    probe_envs_of(&PROBE_TARGETS, run)
+    probe_selected(&probe_selection(tier), run)
 }
 
-/// The target filters of the gate's probe: every test binary.
+/// The target filters of the probe of a run with no tier: every test binary.
 pub const PROBE_TARGETS: [&str; 3] = ["--lib", "--bins", "--tests"];
 
-/// [`probe_envs`] for the test targets that `targets` selects (Cargo's filters, such as
-/// `--test model`). A test that probes while other test binaries run probes only its own
+/// The selection of the gate's probe: the whole workspace with [`PROBE_TARGETS`], or the build's
+/// own selection of a platform tier ([`tier_build_args`]), whose target filters already name
+/// every binary the build made.
+pub fn probe_selection(tier: Option<&BTreeSet<String>>) -> Vec<String> {
+    match tier {
+        None => workspace_selection(&PROBE_TARGETS),
+        Some(keys) => tier_build_args(keys),
+    }
+}
+
+/// The whole workspace, narrowed to Cargo's target filters `targets`.
+fn workspace_selection(targets: &[&str]) -> Vec<String> {
+    std::iter::once(&"--workspace")
+        .chain(targets)
+        .map(|a| a.to_string())
+        .collect()
+}
+
+/// [`probe_envs`] for the workspace's test targets that `targets` selects (Cargo's filters, such
+/// as `--test model`). A test that probes while other test binaries run probes only its own
 /// target: a probe of every target makes Cargo link each binary of the workspace again, `rdy`
 /// too, and a test that starts `rdy` at that moment finds no file.
 pub fn probe_envs_of(
     targets: &[&str],
+    run: impl FnOnce(Command) -> ChildOutput,
+) -> Result<BTreeMap<PathBuf, AreaEnv>, String> {
+    probe_selected(&workspace_selection(targets), run)
+}
+
+/// Runs [`probe_command`] of `selection` and reads what the probe runner recorded.
+fn probe_selected(
+    selection: &[String],
     run: impl FnOnce(Command) -> ChildOutput,
 ) -> Result<BTreeMap<PathBuf, AreaEnv>, String> {
     let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
@@ -1294,7 +1376,7 @@ pub fn probe_envs_of(
         return Err(format!("the probe runner {} is missing", probe.display()));
     }
     let dir = tempfile::tempdir().map_err(|e| format!("env probe: {e}"))?;
-    let out = run(probe_command(&probe, dir.path(), &triple, targets));
+    let out = run(probe_command(&probe, dir.path(), &triple, selection));
     if !out.ok {
         return Err(format!(
             "the env probe exited with {}: {}",
@@ -1559,9 +1641,11 @@ pub fn prerequisite_steps() -> [GateStep; 2] {
 /// Runs the prerequisite steps ([`prerequisite_steps`]) through `run` (label, command and
 /// deadline in, success and output back), and returns their rows and the build's output (Cargo's
 /// JSON artifact records). A failed step is a failed gate row, and its errors go to stderr; a
-/// failed fetch skips the build unless `stages` runs every stage.
+/// failed fetch skips the build unless `stages` runs every stage. `tier` holds the binary keys
+/// of a platform tier, which narrow the build ([`discover_command`]).
 pub fn build_steps(
     stages: &mut Stages,
+    tier: Option<&BTreeSet<String>>,
     mut run: impl FnMut(&str, Command, Duration) -> (bool, String),
 ) -> (Vec<Gate>, String) {
     let [fetch, build] = prerequisite_steps();
@@ -1573,11 +1657,7 @@ pub fn build_steps(
             "fetch locked dependencies",
             cargo(&["fetch", "--locked"]),
         ),
-        (&build, "build", {
-            let mut c = cargo(&report::WORKSPACE_TEST_ARGS);
-            c.args(tier_feature_args());
-            c
-        }),
+        (&build, "build", discover_command(tier)),
     ] {
         if let Some(root) = stages.blocked(step) {
             gates.push(stages.skip(step, root));
@@ -1990,7 +2070,7 @@ mod tests {
     #[test]
     fn plz3_fetch_precedes_build() {
         let mut seen: Vec<(String, Vec<String>)> = vec![];
-        let (gates, out) = build_steps(&mut Stages::new(false), |label, cmd, _| {
+        let (gates, out) = build_steps(&mut Stages::new(false), None, |label, cmd, _| {
             seen.push((label.to_string(), args_of(&cmd)));
             (true, format!("{label} output"))
         });
@@ -2017,11 +2097,182 @@ mod tests {
         assert_eq!(out, "build output");
     }
 
+    fn keys_of(keys: &[&str]) -> BTreeSet<String> {
+        keys.iter().map(|k| k.to_string()).collect()
+    }
+
+    /// The `windows` list of gate-allowances.json, and the file's allowances.
+    fn windows_tier() -> (Allowances, BTreeSet<String>) {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("gate-allowances.json");
+        let a = Allowances::parse(&std::fs::read_to_string(file).unwrap()).unwrap();
+        let keys = a.platform_tier("windows").unwrap();
+        (a, keys)
+    }
+
+    #[test]
+    fn r66020_tier_build_args_select_the_tier() {
+        let keys = keys_of(&["b/test/t1", "a/test/t2", "b/bin/b", "a/test/t1", "a/lib/a"]);
+        assert_eq!(
+            tier_build_args(&keys),
+            [
+                "-p", "a", "-p", "b", "--lib", "--bins", "--test", "t1", "--test", "t2"
+            ]
+        );
+        // with no tier, the build is today's
+        let today: Vec<&str> = report::WORKSPACE_TEST_ARGS
+            .into_iter()
+            .chain(tier_feature_args())
+            .collect();
+        let mut built = vec![];
+        build_steps(&mut Stages::new(false), None, |label, cmd, _| {
+            if label == "build" {
+                built = args_of(&cmd);
+            }
+            (true, String::new())
+        });
+        assert_eq!(built, today);
+        assert_eq!(args_of(&discover_command(None)), today);
+    }
+
+    #[test]
+    fn r66020_build_probe_and_fresh_check_share_the_selection() {
+        let keys = keys_of(&["a/lib/a", "a/test/t1", "b/bin/b", "b/test/t2"]);
+        let mut head = vec!["test".to_string()];
+        head.extend(tier_build_args(&keys));
+        let mut build = vec![];
+        build_steps(&mut Stages::new(false), Some(&keys), |label, cmd, _| {
+            if label == "build" {
+                build = args_of(&cmd);
+            }
+            (true, String::new())
+        });
+        let mut want = head.clone();
+        want.extend(
+            report::WORKSPACE_TEST_ARGS[2..]
+                .iter()
+                .map(|a| a.to_string()),
+        );
+        want.extend(tier_feature_args().into_iter().map(String::from));
+        assert_eq!(build, want);
+        assert_eq!(args_of(&discover_command(Some(&keys))), want);
+        let probe = args_of(&probe_command(
+            Path::new("probe"),
+            Path::new("records"),
+            "x86_64-pc-windows-msvc",
+            &probe_selection(Some(&keys)),
+        ));
+        assert_eq!(probe[..head.len()], head[..], "{probe:?}");
+        for args in [&build, &probe] {
+            assert!(
+                !args.iter().any(|a| a == "--tests" || a == "--workspace"),
+                "{args:?}"
+            );
+        }
+        // the probe names no target filter beyond the selection's
+        let filters = |args: &[String]| args.iter().filter(|a| *a == "--test").count();
+        assert_eq!(filters(&probe), filters(&build));
+        // with no tier the probe runs every test target, as before
+        assert_eq!(
+            probe_selection(None),
+            ["--workspace", "--lib", "--bins", "--tests"]
+        );
+    }
+
+    /// The test executables that the Windows tier's selection builds and its list does not run.
+    const WINDOWS_TIER_EXTRAS: &[&str] = &[
+        "rdy-mcp/lib/rdy_mcp",
+        "rdy-qa/bin/qa-env-probe",
+        "rdy-qa/bin/qa-follower",
+        "rdy-qa/bin/qa-gate",
+        "rdy-qa/bin/qa-perf",
+        "rdy-qa/bin/qa-release-install",
+        "rdy-qa/bin/qa-release-package",
+        "rdy-qa/bin/qa-release-readme",
+        "rdy-qa/bin/qa-release-sample",
+        "rdy-qa/bin/qa-release-sources",
+        "rdy-qa/bin/qa-release-trust",
+        "rdy-qa/lib/rdy_qa",
+    ];
+
+    #[test]
+    fn r66020_windows_tier_builds_its_binaries_and_named_extras() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut metadata = cargo(&[
+            "metadata",
+            "--no-deps",
+            "--offline",
+            "--format-version",
+            "1",
+        ]);
+        metadata.current_dir(root);
+        let out = metadata.output().expect("cargo metadata");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let meta: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let (_, windows) = windows_tier();
+        let args = tier_build_args(&windows);
+        let values = |flag: &str| -> BTreeSet<&str> {
+            args.windows(2)
+                .filter(|w| w[0] == flag)
+                .map(|w| w[1].as_str())
+                .collect()
+        };
+        let (packages, names) = (values("-p"), values("--test"));
+        assert!(args.iter().any(|a| a == "--lib") && args.iter().any(|a| a == "--bins"));
+        let mut selected = BTreeSet::new();
+        for p in meta["packages"].as_array().unwrap() {
+            let package = p["name"].as_str().unwrap();
+            if !packages.contains(package) {
+                continue;
+            }
+            for t in p["targets"].as_array().unwrap() {
+                let (kind, name) = (t["kind"][0].as_str().unwrap(), t["name"].as_str().unwrap());
+                if kind == "lib" || kind == "bin" || (kind == "test" && names.contains(name)) {
+                    selected.insert(format!("{package}/{kind}/{name}"));
+                }
+            }
+        }
+        let missing: Vec<&String> = windows.difference(&selected).collect();
+        assert!(missing.is_empty(), "not built: {missing:?}");
+        let extras: Vec<&str> = selected.difference(&windows).map(String::as_str).collect();
+        assert_eq!(
+            extras, WINDOWS_TIER_EXTRAS,
+            "a new test binary in a selected package: add a `windows` key or name it here"
+        );
+    }
+
+    #[test]
+    fn r66020_the_report_names_the_binaries_a_tier_does_not_build() {
+        let a = Allowances::parse(
+            r#"{"schema": 1, "platforms": {
+                "macos": {"a/lib/a": 1, "a/test/t1": 1, "c/test/t3": 1, "rdy-qa/test/cli": 1},
+                "windows": {"a/test/t1": 1}}}"#,
+        )
+        .unwrap();
+        // every binary of the whole-workspace list that the tier leaves out, rdy-qa's aside: the
+        // gate names those from its plan
+        assert_eq!(
+            a.workspace_outside_tier(&keys_of(&["a/test/t1"])),
+            ["a/lib/a", "c/test/t3"]
+        );
+        let (a, windows) = windows_tier();
+        let outside = a.workspace_outside_tier(&windows);
+        assert!(outside.contains(&"rdy-engine/lib/rdy_engine".to_string()));
+        assert!(outside.contains(&"rdy-daemon/test/history_fetch".to_string()));
+        assert!(
+            include_str!("bin/qa-gate.rs").contains("workspace_outside_tier("),
+            "the gate's report names them"
+        );
+    }
+
     #[test]
     fn plz3_fetch_failure_remains_a_failed_gate() {
         // a failed fetch skips the build, which needs it
         let mut labels: Vec<String> = vec![];
-        let (gates, _) = build_steps(&mut Stages::new(false), |label, _, _| {
+        let (gates, _) = build_steps(&mut Stages::new(false), None, |label, _, _| {
             labels.push(label.to_string());
             (false, "locked fetch failed".to_string())
         });
@@ -2039,7 +2290,7 @@ mod tests {
         assert!(!report::overall(&gates, &[], true));
         // with every stage, both run
         let mut labels: Vec<String> = vec![];
-        let (gates, _) = build_steps(&mut Stages::new(true), |label, _, _| {
+        let (gates, _) = build_steps(&mut Stages::new(true), None, |label, _, _| {
             labels.push(label.to_string());
             if label == "fetch locked dependencies" {
                 (false, "locked fetch failed".to_string())
@@ -2348,7 +2599,7 @@ not json at all
         let c = list_command(Path::new("/t/engine_read-1"), Path::new("/w"));
         assert_eq!(c.get_program(), "/t/engine_read-1");
         assert_eq!(args_of(&c), ["--list"]);
-        let d = discover_command();
+        let d = discover_command(None);
         assert_ne!(d.get_program(), "sh");
         let args = args_of(&d);
         assert!(args.contains(&"--no-run".to_string()));

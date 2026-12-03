@@ -304,9 +304,11 @@ pub fn binary_failure_sections(failures: &[BinaryFailure], suffix: &str) -> Stri
     s
 }
 
-/// The cargo arguments of the gate's one build: every test of the workspace, rdy-qa's included,
-/// and the `rdy` binary, in the gate profile, with one JSON record per artifact. The gate then
-/// starts every test binary itself, so every binary runs whatever another one did.
+/// The cargo arguments of the gate's one build in a run with no platform tier: every test of the
+/// workspace, rdy-qa's included, and the `rdy` binary, in the gate profile, with one JSON record
+/// per artifact. The gate then starts every test binary itself, so every binary runs whatever
+/// another one did. A platform tier replaces `--workspace` with its own selection
+/// ([`crate::gate_steps::discover_command`]).
 pub const WORKSPACE_TEST_ARGS: [&str; 7] = [
     "test",
     "--workspace",

@@ -507,7 +507,13 @@ fn retry_links(args: &Args) -> Result<BTreeMap<String, String>, String> {
 /// `--retry-failed`: runs the failed test binaries of the first run's report once more, one at
 /// a time, on the clock's time left, and writes the report with both results: the first run's
 /// files are kept beside it as `report.first.json` and `report.first.md`. Returns the exit code.
-fn retry(args: &Args, path: &Path, first: &serde_json::Value, tmp_root: Option<&Path>) -> i32 {
+fn retry(
+    args: &Args,
+    path: &Path,
+    first: &serde_json::Value,
+    tmp_root: Option<&Path>,
+    tier_keys: Option<&BTreeSet<String>>,
+) -> i32 {
     use rdy_qa::retry::{Retried, apply, apply_failures, markdown_with_failures, targets};
     let spent = || CLOCK.get().is_some_and(Clock::spent);
     let links = match retry_links(args) {
@@ -526,22 +532,23 @@ fn retry(args: &Args, path: &Path, first: &serde_json::Value, tmp_root: Option<&
     };
     eprintln!("==> retry: {}", targets.join(", "));
     let mut stages = Stages::new(false);
-    let (gates, out) = build_steps(&mut stages, |l, c, _| step(l, c, left()));
+    let (gates, out) = build_steps(&mut stages, tier_keys, |l, c, _| step(l, c, left()));
     if let Some(g) = gates.iter().find(|g| !g.pass) {
         eprintln!("--retry-failed: {} failed: {}", g.name, g.detail);
         return gate_exit(false, spent());
     }
     let binaries = parse_test_binaries(&out);
-    let envs: BTreeMap<PathBuf, AreaEnv> = match probe_envs(|c| step_out("env probe", c, left())) {
-        Ok(found) => found
-            .into_iter()
-            .map(|(exe, env)| (canonical(&exe), env))
-            .collect(),
-        Err(e) => {
-            eprintln!("--retry-failed: {e}");
-            return gate_exit(false, spent());
-        }
-    };
+    let envs: BTreeMap<PathBuf, AreaEnv> =
+        match probe_envs(tier_keys, |c| step_out("env probe", c, left())) {
+            Ok(found) => found
+                .into_iter()
+                .map(|(exe, env)| (canonical(&exe), env))
+                .collect(),
+            Err(e) => {
+                eprintln!("--retry-failed: {e}");
+                return gate_exit(false, spent());
+            }
+        };
     let launch = Launch {
         args,
         envs: &envs,
@@ -751,7 +758,13 @@ fn main() {
         },
     };
     if let (Some(path), Some(report)) = (&args.retry_failed, &first) {
-        std::process::exit(retry(&args, path, report, tmp_root.as_deref()));
+        std::process::exit(retry(
+            &args,
+            path,
+            report,
+            tmp_root.as_deref(),
+            tier_keys.as_ref(),
+        ));
     }
     if now > start {
         record("qa-gate build", (now - start).as_secs_f64(), true);
@@ -806,8 +819,10 @@ fn main() {
         gates.push(Gate::ran("gate allowances", false, e));
     }
     // the one build: the `rdy` binary, every crate's tests and every rdy-qa binary, in the
-    // gate profile
-    let (prerequisites, build_out) = build_steps(&mut stages, |l, c, _| step(l, c, left()));
+    // gate profile; a platform tier builds only the test targets it runs
+    let (prerequisites, build_out) = build_steps(&mut stages, tier_keys.as_ref(), |l, c, _| {
+        step(l, c, left())
+    });
     gates.extend(prerequisites);
     let build_ok = !gates.iter().any(|g| g.name == BUILD_STEP && !g.pass);
     let binaries = if build_ok {
@@ -889,7 +904,7 @@ fn main() {
         match stages.blocked(&env_step) {
             Some(root) => gates.push(stages.skip(&env_step, root)),
             None => {
-                let probed = probe_envs(|c| step_out("env probe", c, left()));
+                let probed = probe_envs(tier_keys.as_ref(), |c| step_out("env probe", c, left()));
                 let ok = probed.is_ok();
                 match probed {
                     Ok(found) => {
@@ -931,6 +946,10 @@ fn main() {
                     } else {
                         outside_tier.push(b.key());
                     }
+                }
+                // and the ones the tier's build does not make
+                if let (Some(keys), Some(a)) = (&tier_keys, ALLOWANCES.get()) {
+                    outside_tier.extend(a.workspace_outside_tier(keys));
                 }
             }
         }
@@ -1152,6 +1171,7 @@ fn main() {
     failed_binaries.sort();
     if !outside_tier.is_empty() {
         outside_tier.sort();
+        outside_tier.dedup();
         notes.push(format!(
             "{} test binaries are outside the {} tier and did not run (the nightly run runs them): {}",
             outside_tier.len(),
@@ -1254,7 +1274,7 @@ fn main() {
 
     // The tests must not have changed the build: a second build of the same command is fresh.
     if build_ok && (plan.checks || !plan.files.is_empty()) {
-        let out = step_out("fresh check", discover_command(), left());
+        let out = step_out("fresh check", discover_command(tier_keys.as_ref()), left());
         let stale = if out.ok {
             stale_units(&out.stdout)
         } else {
