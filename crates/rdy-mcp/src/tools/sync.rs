@@ -21,17 +21,15 @@
 //!   quote.
 //! - **Status.** [`sync_status`] is the sync state `rdy status` and the overview show.
 use super::*;
+use rdy_engine::Session;
 use rdy_engine::engine::SyncCall;
 use rdy_engine::hub_config::HubConfig;
 use rdy_engine::hub_credentials::require_user_file;
 use rdy_engine::hub_sync_wire::check_view_names;
 use rdy_engine::*;
-use rdy_engine::{ReadState, Session};
-/// A pending or upload ref of a view write (`rdy_store::sync_state::KIND_VIEW`).
-const KIND_VIEW: u8 = 1;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 /// The most views one push or pull names (D-47HVF).
 pub const MAX_SYNC_VIEWS: usize = 256;
@@ -493,57 +491,4 @@ pub fn rdy_pull(st: &mut McpState, p: PullParams) -> Result<Value, RdyError> {
     )
 }
 
-/// The sync state of every remote that has some, for `rdy status` and the overview: what was
-/// fetched and applied, a held landing request, a write that has no reply yet, an upload that
-/// was not sent, and the landings and view ops not sent. `None` when no remote has state.
-pub fn sync_status(read: &ReadState) -> Result<Option<Value>, RdyError> {
-    let reader = read.reader();
-    let remotes = reader.sync_remotes()?;
-    if remotes.is_empty() {
-        return Ok(None);
-    }
-    let hex = |h: &Option<rdy_model::Hash>| h.map(|h| h.to_string());
-    let mut rows = Vec::new();
-    for name in remotes {
-        let canon = reader.sync_canon(&name)?;
-        let (unsent, held_count, views_unsent) = match reader.sync_unsent(&name)? {
-            Some(u) => u.counts(),
-            None => (0, 0, Default::default()),
-        };
-        let views: Vec<Value> = reader
-            .sync_views(&name)?
-            .into_iter()
-            .map(|(view, v)| {
-                json!({
-                    "view": view,
-                    "fetched": hex(&v.fetched),
-                    "applied": hex(&v.applied),
-                    "unsent": views_unsent.get(&view).copied().unwrap_or(0),
-                })
-            })
-            .collect();
-        rows.push(json!({
-            "remote": name,
-            "fetched": canon.as_ref().and_then(|c| hex(&c.fetched)),
-            "applied": canon.as_ref().and_then(|c| hex(&c.applied)),
-            "held": canon.as_ref().and_then(|c| c.held.as_ref()).map(|h| json!({
-                "head": h.head.to_string(), "request": h.request, "push": h.push,
-            })),
-            "pending": reader.sync_pending(&name)?.map(|p| json!({
-                "push": p.push,
-                "kind": if p.kind == KIND_VIEW { "view" } else { "canon" },
-                "view": p.view,
-                "head": p.head.to_string(),
-            })),
-            "upload": reader.sync_upload(&name)?.map(|u| json!({
-                "push": u.push,
-                "kind": if u.kind == KIND_VIEW { "view" } else { "canon" },
-                "view": u.view,
-            })),
-            "unsent": unsent,
-            "held_landings": held_count,
-            "views": views,
-        }));
-    }
-    Ok(Some(Value::Array(rows)))
-}
+pub use rdy_engine::tool_reads::sync_status;

@@ -1,17 +1,23 @@
-//! The read and search replies of `rdy_read` and `rdy_search`, built from a read state, a resolved
-//! scope and the parameters (rpl38). The MCP tools keep the session, the session view, the cursor
-//! cache and brief registration; the adapter calls the same builders, so a reply is one value
-//! whichever door asks for it. A reply here carries no transport `reminder`.
+//! The replies of `rdy_read`, `rdy_search` and `rdy_overview`, built from a read state, a scope
+//! and the parameters (rpl38). The MCP tools keep the session, the session view, the cursor
+//! cache, brief registration and the facts of their process; the adapter calls the same builders,
+//! so a reply is one value whichever door asks for it. A reply here carries no transport
+//! `reminder`.
 
 pub mod markdown;
 
 use crate::brief::BriefRegistry;
-use crate::error::{E_BAD_INPUT, E_INTERNAL, E_LIMIT, E_NOT_FOUND, E_UNKNOWN_BLOCK};
+use crate::error::{
+    E_BAD_INPUT, E_INTERNAL, E_LIMIT, E_NOT_FOUND, E_REDACTION_BUDGET, E_UNKNOWN_BLOCK,
+    REDACTION_BUDGET_MESSAGE,
+};
 use crate::search::{DEFAULT_SEARCH_TOKENS, SearchInput, SearchQuery};
 use crate::{
-    Coverage, RdyError, ReadState, Scope, block_to_yaml, code_lines, compact_summary, proposal_text,
+    Coverage, RdyError, ReadState, Scope, TreeNode, block_to_yaml, code_lines, compact_summary,
+    proposal_text,
 };
 use rdy_model::BlockId;
+use rdy_store::sync_state::KIND_VIEW;
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -689,6 +695,266 @@ pub fn budget(v: Value, max_tokens: Option<usize>) -> Value {
     obj.insert("truncated".into(), json!(true));
     obj.insert("omitted".into(), json!(full.len() - lo));
     v
+}
+
+/// What `rdy_overview` says of the process that asks it. A library read has no session and no
+/// daemon: with the default, `session` and `open_report` are left out and `daemon` is null.
+#[derive(Clone, Debug, Default)]
+pub struct OverviewHost {
+    /// The session's actor and view.
+    pub session: Option<(String, String)>,
+    /// `rdy <version> build <build>` of the daemon that serves the call.
+    pub daemon: Option<String>,
+    /// What opening the store did ([`crate::engine::open_report_json`]).
+    pub open_report: Option<Value>,
+    /// The facts of MCP over HTTP at the daemon.
+    pub mcp_http: Option<Value>,
+    /// The tokens of what the host adds to the reply after it: whole, and outside the fit.
+    pub outside_tokens: usize,
+}
+
+fn depth_of(nodes: &[TreeNode]) -> usize {
+    nodes
+        .iter()
+        .map(|n| 1 + depth_of(&n.children))
+        .max()
+        .unwrap_or(0)
+}
+
+fn count_nodes(ns: &[TreeNode]) -> usize {
+    ns.iter()
+        .map(|n| 1 + n.collapsed + count_nodes(&n.children))
+        .sum()
+}
+
+/// Replaces the children of every node `level` levels down with a count.
+fn collapse_at(nodes: &mut [TreeNode], level: usize) {
+    for n in nodes {
+        if level == 0 {
+            if !n.children.is_empty() {
+                n.collapsed += count_nodes(&n.children);
+                n.children.clear();
+            }
+        } else {
+            collapse_at(&mut n.children, level - 1);
+        }
+    }
+}
+
+/// Collapses the deepest levels first until the tree fits in `max_tokens` (or only roots remain).
+fn fit_tree(mut nodes: Vec<TreeNode>, max_tokens: usize) -> Vec<TreeNode> {
+    let size = |n: &Vec<TreeNode>| serde_json::to_string(n).map(|s| s.len() / 4).unwrap_or(0);
+    let mut depth = depth_of(&nodes);
+    while depth > 1 && size(&nodes) > max_tokens {
+        depth -= 1;
+        collapse_at(&mut nodes, depth - 1);
+    }
+    nodes
+}
+
+/// The sync state of every remote that has some, for `rdy status` and the overview: what was
+/// fetched and applied, a held landing request, a write that has no reply yet, an upload that
+/// was not sent, and the landings and view ops not sent. `None` when no remote has state.
+pub fn sync_status(read: &ReadState) -> Result<Option<Value>, RdyError> {
+    let reader = read.reader();
+    let remotes = reader.sync_remotes()?;
+    if remotes.is_empty() {
+        return Ok(None);
+    }
+    let hex = |h: &Option<rdy_model::Hash>| h.map(|h| h.to_string());
+    let mut rows = Vec::new();
+    for name in remotes {
+        let canon = reader.sync_canon(&name)?;
+        let (unsent, held_count, views_unsent) = match reader.sync_unsent(&name)? {
+            Some(u) => u.counts(),
+            None => (0, 0, Default::default()),
+        };
+        let views: Vec<Value> = reader
+            .sync_views(&name)?
+            .into_iter()
+            .map(|(view, v)| {
+                json!({
+                    "view": view,
+                    "fetched": hex(&v.fetched),
+                    "applied": hex(&v.applied),
+                    "unsent": views_unsent.get(&view).copied().unwrap_or(0),
+                })
+            })
+            .collect();
+        rows.push(json!({
+            "remote": name,
+            "fetched": canon.as_ref().and_then(|c| hex(&c.fetched)),
+            "applied": canon.as_ref().and_then(|c| hex(&c.applied)),
+            "held": canon.as_ref().and_then(|c| c.held.as_ref()).map(|h| json!({
+                "head": h.head.to_string(), "request": h.request, "push": h.push,
+            })),
+            "pending": reader.sync_pending(&name)?.map(|p| json!({
+                "push": p.push,
+                "kind": if p.kind == KIND_VIEW { "view" } else { "canon" },
+                "view": p.view,
+                "head": p.head.to_string(),
+            })),
+            "upload": reader.sync_upload(&name)?.map(|u| json!({
+                "push": u.push,
+                "kind": if u.kind == KIND_VIEW { "view" } else { "canon" },
+                "view": u.view,
+            })),
+            "unsent": unsent,
+            "held_landings": held_count,
+            "views": views,
+        }));
+    }
+    Ok(Some(Value::Array(rows)))
+}
+
+/// The reply of `rdy_overview` on `scope` as a read call names it ([`scope_of`], with `view` the
+/// session view).
+pub fn overview_reply(
+    read: &ReadState,
+    view: &str,
+    scope: &Option<String>,
+    max_tokens: Option<usize>,
+    host: &OverviewHost,
+) -> Result<Value, RdyError> {
+    let scope = scope_of(view, read, scope)?;
+    overview_reply_at(read, &scope, max_tokens, host)
+}
+
+/// [`overview_reply`] on a scope the caller resolved itself.
+pub fn overview_reply_at(
+    st_: &ReadState,
+    scope: &Scope,
+    max_tokens: Option<usize>,
+    host: &OverviewHost,
+) -> Result<Value, RdyError> {
+    let position = st_.version_position(scope)?;
+    let max = max_tokens.unwrap_or(4000);
+    // cc6 (FW-H7): coverage is for the current state only; at a past landing or in a proposal
+    // version (ls8) the overview leaves it out, as briefings, search hits and fact sheets do
+    let past = st_.coverage_left_out(scope);
+    // cc15 (FW-CH3a): the score, its dimensions, the issue count and the kinds, from the
+    // memoised summary; the pages, areas and issues are `rdy_coverage`'s. A coverage read error
+    // never fails the overview: `coverage_error` says why the coverage is left out.
+    let (coverage, coverage_error) = if past {
+        (None, None)
+    } else {
+        let cov_scope = st_.coverage_scope(scope)?;
+        match st_.coverage_summary(&cov_scope) {
+            Ok(s) => (Some(json!(&*s)), None),
+            Err(e) => (None, Some(json!(crate::coverage::coverage_error_text(&e)))),
+        }
+    };
+    // a carried removal this store does not repeat is part of the current store, whatever the
+    // content scope: its serialized size is reserved first and no part of it is dropped
+    let carried = st_.carried_warnings()?;
+    let carried_json = (!carried.is_empty()).then(|| json!(carried));
+    let carried_tokens = carried_json.as_ref().map_or(0, tokens_of);
+    // the sync state of each remote and the uncovered-removal warnings (D-3RSCW, D-47HVF): local
+    // facts of the current store, whole and outside the fit, as the carried warnings are
+    let sync_json = sync_status(st_)?;
+    let uncovered = st_.uncovered_warnings()?;
+    let uncovered_json = (!uncovered.is_empty()).then(|| json!(uncovered));
+    let sync_tokens =
+        sync_json.as_ref().map_or(0, tokens_of) + uncovered_json.as_ref().map_or(0, tokens_of);
+    // what the host adds after the reply is whole and outside the fit, as the carried ones
+    let outside_tokens = host.outside_tokens;
+    // MCP over HTTP: the setting, the endpoint while it serves, and what it does now (never the
+    // token). Its serialized cost is reserved with the other fixed parts, against the effective
+    // budget: the default counts when the call gives none.
+    let mcp_http = host.mcp_http.clone();
+    let mcp_http_tokens = mcp_http.as_ref().map_or(0, tokens_of);
+    if carried_tokens > 0 && carried_tokens + 300 > max {
+        return Err(RdyError::new(
+            E_REDACTION_BUDGET,
+            REDACTION_BUDGET_MESSAGE,
+            crate::carried_warning::CARRIED_WARNING_BUDGET_FIX,
+        ));
+    }
+    // the tree gets what the fixed parts (coverage included) leave
+    let reserve = 300
+        + sync_tokens
+        + carried_tokens
+        + outside_tokens
+        + host.daemon.as_ref().map_or(0, |d| d.len().div_ceil(4))
+        + mcp_http_tokens
+        + coverage.as_ref().map_or(0, tokens_of)
+        + coverage_error.as_ref().map_or(0, tokens_of);
+    let tree = fit_tree(st_.tree(scope, None, None)?, max.saturating_sub(reserve));
+    let views: Vec<Value> = st_
+        .views_with_changes()
+        .into_iter()
+        .map(|(name, n)| json!({"name": name, "changes": n}))
+        .collect();
+    let landings = st_.landings()?.len();
+    // ec10 (D-KQ4CA): the repo id, and the origin of a clone or a fork, as `rdy status` shows them
+    let mut project = json!({"name": st_.project_name(), "description": st_.project_description()});
+    if let Some(p) = project.as_object_mut() {
+        p.extend(crate::repo::repo_json(st_)?);
+    }
+    let mut out = json!({
+        "pack": st_.pack().name, "daemon": host.daemon,
+        "project": project,
+        "canon": {"landings": landings},
+        "views": views, "tree": tree, "version_position": position,
+    });
+    if let Some((actor, view)) = &host.session {
+        out["session"] = json!({"actor": actor, "view": view});
+    }
+    if let Some(r) = &host.open_report {
+        out["open_report"] = r.clone();
+    }
+    if let Some(h) = mcp_http {
+        out["mcp_http"] = h;
+    }
+    if let Some(c) = coverage {
+        out["coverage"] = c;
+    }
+    if let Some(e) = coverage_error {
+        out["coverage_error"] = e;
+    }
+    // malt1: a session in a member view of an open set sees the set and its other members
+    if let Some((_, view)) = &host.session
+        && let Some((stable, version, set)) = st_.alt_of_view(view)?
+    {
+        let info = st_.alt_info(stable, version, &set)?;
+        out["alternatives"] = json!({
+            "set": info.id,
+            "title": info.title,
+            "question": info.question,
+            "members": info.members.iter().map(|m| json!({
+                "label": m.label, "view": m.view, "owner": m.owner,
+                "changes": m.changes, "mine": m.view == *view,
+            })).collect::<Vec<_>>(),
+        });
+    }
+    // repo links: the live links with their state and the pins behind; left out when the project
+    // has none. A read error never fails the overview. rdy_links has the whole reading.
+    if !past
+        && let Ok(list) = st_.links()
+        && (!list.links.is_empty() || !list.unlinked.is_empty())
+    {
+        out["links"] = json!({
+            "links": list.links.iter().map(|l| json!({
+                "alias": l.alias, "state": l.state, "pins_behind": l.pins_behind,
+            })).collect::<Vec<_>>(),
+            "unlinked": list.unlinked.len(),
+        });
+    }
+    // the rest of the reply fits what the warnings leave; the warnings are added whole
+    let mut out = budget(
+        out,
+        Some(max.saturating_sub(carried_tokens + sync_tokens + outside_tokens)),
+    );
+    if let Some(w) = carried_json {
+        out["redaction_warnings"] = w;
+    }
+    if let Some(sync) = sync_json {
+        out["sync"] = sync;
+    }
+    if let Some(w) = uncovered_json {
+        out["uncovered_warnings"] = w;
+    }
+    Ok(out)
 }
 
 /// msrch1: the reply of `rdy_search` on `scope`: one page of hits, and with `brief` a briefing over

@@ -3,6 +3,7 @@
 use super::*;
 use rdy_engine::engine::open_report_json;
 use rdy_engine::pending::PendingQuery;
+use rdy_engine::tool_reads::{OverviewHost, overview_reply};
 use rdy_engine::*;
 use rdy_model::Role;
 use schemars::JsonSchema;
@@ -30,45 +31,6 @@ pub struct SessionParams {
 /// The role of a session that names none (D-4PHYQ).
 fn writer() -> String {
     "writer".into()
-}
-
-fn depth_of(nodes: &[TreeNode]) -> usize {
-    nodes
-        .iter()
-        .map(|n| 1 + depth_of(&n.children))
-        .max()
-        .unwrap_or(0)
-}
-
-fn count_nodes(ns: &[TreeNode]) -> usize {
-    ns.iter()
-        .map(|n| 1 + n.collapsed + count_nodes(&n.children))
-        .sum()
-}
-
-/// Replaces the children of every node `level` levels down with a count.
-fn collapse_at(nodes: &mut [TreeNode], level: usize) {
-    for n in nodes {
-        if level == 0 {
-            if !n.children.is_empty() {
-                n.collapsed += count_nodes(&n.children);
-                n.children.clear();
-            }
-        } else {
-            collapse_at(&mut n.children, level - 1);
-        }
-    }
-}
-
-/// Collapses the deepest levels first until the tree fits in `max_tokens` (or only roots remain).
-fn fit_tree(mut nodes: Vec<TreeNode>, max_tokens: usize) -> Vec<TreeNode> {
-    let size = |n: &Vec<TreeNode>| serde_json::to_string(n).map(|s| s.len() / 4).unwrap_or(0);
-    let mut depth = depth_of(&nodes);
-    while depth > 1 && size(&nodes) > max_tokens {
-        depth -= 1;
-        collapse_at(&mut nodes, depth - 1);
-    }
-    nodes
 }
 
 /// The fix of an agent session's human claim over MCP (D-ME2C0): the CLI's names RDY_ACTOR.
@@ -210,39 +172,6 @@ pub fn rdy_overview(st: &mut McpState, p: ScopeParams) -> Result<Value, RdyError
     check_tokens(p.max_tokens)?;
     let s = session(st)?;
     let st_ = st.engine.read();
-    let scope = scope_of(&st.view, &st_, &p.scope)?;
-    let position = st_.version_position(&scope)?;
-    let max = p.max_tokens.unwrap_or(4000);
-    // cc6 (FW-H7): coverage is for the current state only; at a past landing or in a proposal
-    // version (ls8) the overview leaves it out, as briefings, search hits and fact sheets do
-    let past = st_.coverage_left_out(&scope);
-    // cc15 (FW-CH3a): the score, its dimensions, the issue count and the kinds, from the
-    // memoised summary; the pages, areas and issues are `rdy_coverage`'s. A coverage read error
-    // never fails the overview: `coverage_error` says why the coverage is left out.
-    let (coverage, coverage_error) = if past {
-        (None, None)
-    } else {
-        let cov_scope = st_.coverage_scope(&scope)?;
-        match st_.coverage_summary(&cov_scope) {
-            Ok(s) => (Some(json!(&*s)), None),
-            Err(e) => (
-                None,
-                Some(json!(rdy_engine::coverage::coverage_error_text(&e))),
-            ),
-        }
-    };
-    // a carried removal this store does not repeat is part of the current store, whatever the
-    // content scope: its serialized size is reserved first and no part of it is dropped
-    let carried = st_.carried_warnings()?;
-    let carried_json = (!carried.is_empty()).then(|| json!(carried));
-    let carried_tokens = carried_json.as_ref().map_or(0, tokens_of);
-    // the sync state of each remote and the uncovered-removal warnings (D-3RSCW, D-47HVF): local
-    // facts of the current store, whole and outside the fit, as the carried warnings are
-    let sync_json = super::sync_status(&st_)?;
-    let uncovered = st_.uncovered_warnings()?;
-    let uncovered_json = (!uncovered.is_empty()).then(|| json!(uncovered));
-    let sync_tokens =
-        sync_json.as_ref().map_or(0, tokens_of) + uncovered_json.as_ref().map_or(0, tokens_of);
     // a build warning this reply will carry is whole and outside the fit, as the carried ones
     let warning_tokens = st
         .build_warning_due
@@ -254,100 +183,17 @@ pub fn rdy_overview(st: &mut McpState, p: ScopeParams) -> Result<Value, RdyError
     } else {
         0
     };
-    let daemon = st
-        .engine
-        .daemon_identity()
-        .map(|(v, b)| format!("rdy {v} build {b}"));
-    // MCP over HTTP: the setting, the endpoint while it serves, and what it does now (never the
-    // token). Its serialized cost is reserved with the other fixed parts, against the effective
-    // budget: the default counts when the call gives none.
-    let mcp_http = st.engine.mcp_http().map(|h| h.to_json());
-    let mcp_http_tokens = mcp_http.as_ref().map_or(0, tokens_of);
-    if carried_tokens > 0 && carried_tokens + 300 > max {
-        return Err(RdyError::new(
-            E_REDACTION_BUDGET,
-            REDACTION_BUDGET_MESSAGE,
-            rdy_engine::carried_warning::CARRIED_WARNING_BUDGET_FIX,
-        ));
-    }
-    // the tree gets what the fixed parts (coverage included) leave
-    let reserve = 300
-        + sync_tokens
-        + carried_tokens
-        + warning_tokens
-        + reminder_tokens
-        + daemon.as_ref().map_or(0, |d| d.len().div_ceil(4))
-        + mcp_http_tokens
-        + coverage.as_ref().map_or(0, tokens_of)
-        + coverage_error.as_ref().map_or(0, tokens_of);
-    let tree = fit_tree(st_.tree(&scope, None, None)?, max.saturating_sub(reserve));
-    let views: Vec<Value> = st_
-        .views_with_changes()
-        .into_iter()
-        .map(|(name, n)| json!({"name": name, "changes": n}))
-        .collect();
-    let landings = st_.landings()?.len();
-    // ec10 (D-KQ4CA): the repo id, and the origin of a clone or a fork, as `rdy status` shows them
-    let mut project = json!({"name": st_.project_name(), "description": st_.project_description()});
-    if let Some(p) = project.as_object_mut() {
-        p.extend(rdy_engine::repo::repo_json(&st_)?);
-    }
-    let mut out = json!({
-        "pack": st_.pack().name, "daemon": daemon, "session": {"actor": s.actor, "view": st.view},
-        "project": project,
-        "canon": {"landings": landings},
-        "open_report": open_report_json(&st.engine.open_report()),
-        "views": views, "tree": tree, "version_position": position,
-    });
-    if let Some(h) = mcp_http {
-        out["mcp_http"] = h;
-    }
-    if let Some(c) = coverage {
-        out["coverage"] = c;
-    }
-    if let Some(e) = coverage_error {
-        out["coverage_error"] = e;
-    }
-    // malt1: a session in a member view of an open set sees the set and its other members
-    if let Some((stable, version, set)) = st_.alt_of_view(&st.view)? {
-        let info = st_.alt_info(stable, version, &set)?;
-        out["alternatives"] = json!({
-            "set": info.id,
-            "title": info.title,
-            "question": info.question,
-            "members": info.members.iter().map(|m| json!({
-                "label": m.label, "view": m.view, "owner": m.owner,
-                "changes": m.changes, "mine": m.view == st.view,
-            })).collect::<Vec<_>>(),
-        });
-    }
-    // repo links: the live links with their state and the pins behind; left out when the project
-    // has none. A read error never fails the overview. rdy_links has the whole reading.
-    if !past
-        && let Ok(list) = st_.links()
-        && (!list.links.is_empty() || !list.unlinked.is_empty())
-    {
-        out["links"] = json!({
-            "links": list.links.iter().map(|l| json!({
-                "alias": l.alias, "state": l.state, "pins_behind": l.pins_behind,
-            })).collect::<Vec<_>>(),
-            "unlinked": list.unlinked.len(),
-        });
-    }
-    // the rest of the reply fits what the warnings leave; the warnings are added whole
-    let mut out = budget(
-        out,
-        Some(max.saturating_sub(carried_tokens + sync_tokens + warning_tokens + reminder_tokens)),
-    );
-    if let Some(w) = carried_json {
-        out["redaction_warnings"] = w;
-    }
-    if let Some(sync) = sync_json {
-        out["sync"] = sync;
-    }
-    if let Some(w) = uncovered_json {
-        out["uncovered_warnings"] = w;
-    }
+    let host = OverviewHost {
+        session: Some((s.actor.clone(), st.view.clone())),
+        daemon: st
+            .engine
+            .daemon_identity()
+            .map(|(v, b)| format!("rdy {v} build {b}")),
+        open_report: Some(open_report_json(&st.engine.open_report())),
+        mcp_http: st.engine.mcp_http().map(|h| h.to_json()),
+        outside_tokens: warning_tokens + reminder_tokens,
+    };
+    let mut out = overview_reply(&st_, &st.view, &p.scope, p.max_tokens, &host)?;
     // D-CRXNA: each upgrade backup beside the store with its size, as `rdy status` lists them;
     // a local fact added whole, like the warnings. None, no member
     if let Some(b) = rdy_engine::maintenance::backups_json(&st.engine.root()) {
