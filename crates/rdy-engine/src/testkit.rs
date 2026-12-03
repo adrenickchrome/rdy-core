@@ -183,8 +183,8 @@ const DENSE_ID_SEED: u64 = 0x4445_4e53_4546_5831;
 /// Each of the `docs` docs holds `blocks_per_doc` blocks (four requirements to each prose
 /// block), and its share of the `entities` entities and of the decisions. Each requirement and
 /// prose block `describes` one, two or three entities, in turn. Each entity is affected by
-/// `decisions_per_entity` accepted decisions, and each decision affects up to
-/// [`DENSE_AFFECTS`] entities. Returns the doc paths.
+/// `decisions_per_entity` accepted decisions, and each decision affects up to 18 entities.
+/// Returns the doc paths.
 ///
 /// The same arguments give the same log on every run: the work runs on a thread of its own with
 /// a pinned clock and seeded block ids, so the caller's clock and ids stay as they were.
