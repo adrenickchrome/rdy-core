@@ -1,4 +1,4 @@
-//! The replies of `rdy_read`, `rdy_search`, `rdy_overview`, `rdy_query` and `rdy_tags`, built from a read state, a scope
+//! The replies of `rdy_read`, `rdy_search`, `rdy_overview`, `rdy_query`, `rdy_tags` and `rdy_log`, built from a read state, a scope
 //! and the parameters (rpl38). The MCP tools keep the session, the session view, the cursor
 //! cache, brief registration and the facts of their process; the adapter calls the same builders,
 //! so a reply is one value whichever door asks for it. A reply here carries no transport
@@ -7,17 +7,19 @@
 pub mod markdown;
 
 use crate::brief::BriefRegistry;
+use crate::diff_request::DIFF_DEFAULT_TOKENS;
 use crate::error::{
     E_BAD_INPUT, E_INTERNAL, E_LIMIT, E_NOT_FOUND, E_REDACTION_BUDGET, E_UNKNOWN_BLOCK,
     REDACTION_BUDGET_MESSAGE,
 };
 use crate::filter::QUERY_DEFAULT_TOKENS;
+use crate::landing_check::CheckInputs;
 use crate::search::{DEFAULT_SEARCH_TOKENS, SearchInput, SearchQuery};
 use crate::{
     Coverage, RdyError, ReadState, Scope, TreeNode, block_to_yaml, code_lines, compact_summary,
     proposal_text,
 };
-use rdy_model::BlockId;
+use rdy_model::{BlockId, Hash};
 use rdy_store::sync_state::KIND_VIEW;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -1021,6 +1023,162 @@ pub fn tags_reply(read: &ReadState, scope: &Option<String>) -> Result<Value, Rdy
     let versions = read.versions()?;
     let current = versions.last().map(|v| v.name.clone());
     Ok(json!({"versions": versions, "current": current}))
+}
+
+/// What `rdy_log` takes, less its scope.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LogInput<'a> {
+    /// Only landings after this one.
+    pub since: Option<&'a str>,
+    /// At most this many landings.
+    pub limit: Option<usize>,
+    pub max_tokens: Option<usize>,
+    /// Read this landing's row and its change list.
+    pub landing: Option<&'a str>,
+    /// With `landing`: `next` from the previous page.
+    pub page: Option<&'a str>,
+    /// Refused here: a verified log reads the project's configured trust file, so the host that
+    /// has one answers it (`signing_read::verified_log`).
+    pub verify: bool,
+}
+
+/// The reply of `rdy_log` on `scope` as a read call names it; None is canon's history as the
+/// state holds it, which is what `rdy_log` reads. The reply of one landing has its cursor at
+/// `diff.next` in `rdy_log`; here it is [`Paged::next`].
+pub fn log_reply(
+    read: &ReadState,
+    scope: &Option<String>,
+    input: &LogInput<'_>,
+) -> Result<Paged, RdyError> {
+    let resolved = match scope {
+        None => Scope::Canon,
+        Some(_) => scope_of("canon", read, scope)?,
+    };
+    log_reply_at(read, &resolved, input)
+}
+
+/// [`log_reply`] on a scope the caller resolved itself: canon, or one landing. The log lists the
+/// chain that ends at the scope's landing, newest first, and `since` and `landing` name landings
+/// of that chain.
+pub fn log_reply_at(
+    read: &ReadState,
+    scope: &Scope,
+    input: &LogInput<'_>,
+) -> Result<Paged, RdyError> {
+    match scope {
+        Scope::Canon => log_of(read, input),
+        Scope::At(h) if read.canon_head() == Some(*h) => log_of(read, input),
+        Scope::At(h) => {
+            read.ensure_current_epoch()?;
+            // the state whose canon ends at the landing: it reads records only, and is never
+            // published
+            let chain = read.candidate_state(Some(*h), "", &[], &CheckInputs::of_state(read));
+            if input.landing.is_none() {
+                check_since_in_chain(&chain, input.since)?;
+            }
+            let out = log_of(&chain, input)?;
+            read.ensure_current_epoch()?;
+            Ok(out)
+        }
+        _ => Err(RdyError::new(
+            E_BAD_INPUT,
+            "the log lists the landings that end at canon or at one landing",
+            "use canon, tag:<version> or landing:<id>",
+        )),
+    }
+}
+
+/// A `since` tag off the chain a scope ends is refused as a landing id off it is: the walk would
+/// never meet it, and would list the whole chain as the landings after it.
+fn check_since_in_chain(chain: &ReadState, since: Option<&str>) -> Result<(), RdyError> {
+    if let Some(text) = since
+        && text.starts_with("tag:")
+        && let Scope::At(h) = chain.resolve_scope(text)?
+    {
+        let ids: Vec<Hash> = chain.landings()?.into_iter().map(|(h, _)| h).collect();
+        crate::version::match_prefix(&ids, &h.to_string())?;
+    }
+    Ok(())
+}
+
+/// The log of the state's canon.
+fn log_of(st_: &ReadState, input: &LogInput<'_>) -> Result<Paged, RdyError> {
+    if let Some(text) = input.landing {
+        return landing_log(st_, text, input);
+    }
+    if input.page.is_some() {
+        return Err(RdyError::new(
+            E_BAD_INPUT,
+            "page continues one landing's change list",
+            "pass landing with page",
+        ));
+    }
+    if input.verify {
+        return Err(RdyError::new(
+            E_BAD_INPUT,
+            "verify reads the project's configured trust file: this read has none",
+            "omit verify",
+        ));
+    }
+    let rows = serde_json::to_value(st_.log_page(input.since, input.limit)?).map_err(|e| {
+        RdyError::new(
+            E_INTERNAL,
+            format!("the log did not serialize: {e}"),
+            "report this as a bug in rdy",
+        )
+    })?;
+    // the log stops at an incomplete history's frontier and says so once
+    let rows = match st_.history_warning()? {
+        Some(w) => json!({
+            "items": rows,
+            "warnings": [{"code": w.code, "message": w.message, "fix": w.fix}],
+        }),
+        None => rows,
+    };
+    Ok(Paged {
+        reply: budget(rows, input.max_tokens),
+        next: None,
+    })
+}
+
+/// `rdy_log {landing}` (O15): one landing's row and its compact change list. The row is never cut;
+/// the engine fits the whole reply to `max_tokens` (default 4,000).
+fn landing_log(st_: &ReadState, text: &str, input: &LogInput<'_>) -> Result<Paged, RdyError> {
+    if input.since.is_some() || input.limit.is_some() || input.verify {
+        return Err(RdyError::new(
+            E_BAD_INPUT,
+            "landing takes no since, limit or verify",
+            "drop since, limit and verify, or drop landing to page the log",
+        ));
+    }
+    let id = if text.starts_with("tag:") {
+        match st_.resolve_scope(text)? {
+            Scope::At(h) => h,
+            _ => {
+                return Err(RdyError::new(
+                    E_INTERNAL,
+                    format!("{text:?} did not resolve to a landing"),
+                    "report this as a bug in rdy",
+                ));
+            }
+        }
+    } else {
+        st_.resolve_landing(text.strip_prefix("landing:").unwrap_or(text))?
+    };
+    let mut shown = st_.landing_show(
+        &id,
+        input.page,
+        Some(input.max_tokens.unwrap_or(DIFF_DEFAULT_TOKENS)),
+    )?;
+    let next = shown.diff.next.take();
+    let reply = serde_json::to_value(shown).map_err(|e| {
+        RdyError::new(
+            E_INTERNAL,
+            format!("the landing did not serialize: {e}"),
+            "report this as a bug in rdy",
+        )
+    })?;
+    Ok(Paged { reply, next })
 }
 
 /// msrch1: the reply of `rdy_search` on `scope`: one page of hits, and with `brief` a briefing over

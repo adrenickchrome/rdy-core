@@ -3,6 +3,7 @@
 //! views paragraph of `rdy_schema`, and `rdy_log`. The request itself is run by
 //! `rdy_engine::view_api::run_view`, the dispatcher the daemon's `view` op shares.
 use crate::tools::{McpState, budget, check_tokens, session};
+use rdy_engine::tool_reads::{LogInput, Paged, log_reply};
 use rdy_engine::view_api::{OwnerInput, ViewRequest, run_view};
 use rdy_engine::*;
 use schemars::JsonSchema;
@@ -156,17 +157,10 @@ pub fn rdy_view(st: &mut McpState, p: ViewParams) -> Result<Value, RdyError> {
 pub fn rdy_log(st: &mut McpState, p: LogParams) -> Result<Value, RdyError> {
     check_tokens(p.max_tokens)?;
     session(st)?;
-    if let Some(text) = &p.landing {
-        return landing_log(st, text, &p);
-    }
-    if p.page.is_some() {
-        return Err(RdyError::new(
-            E_BAD_INPUT,
-            "page continues one landing's change list",
-            "pass landing with page",
-        ));
-    }
-    if p.verify == Some(true) {
+    let verify = p.verify == Some(true);
+    // the trust file is the project's: the verified log is answered here; with landing or page
+    // the shared builder gives the refusal
+    if verify && p.landing.is_none() && p.page.is_none() {
         let trust = rdy_engine::signing_read::configured_trust(&st.engine.root())?;
         let rows = rdy_engine::signing_read::verified_log(
             &st.engine.read(),
@@ -176,65 +170,23 @@ pub fn rdy_log(st: &mut McpState, p: LogParams) -> Result<Value, RdyError> {
         )?;
         return verified_budget(rows, p.max_tokens);
     }
-    let st_ = st.engine.read();
-    let rows = serde_json::to_value(st_.log_page(p.since.as_deref(), p.limit)?).map_err(|e| {
-        RdyError::new(
-            E_INTERNAL,
-            format!("the log did not serialize: {e}"),
-            "report this as a bug in rdy",
-        )
-    })?;
-    // the log stops at an incomplete history's frontier and says so once
-    let rows = match st_.history_warning()? {
-        Some(w) => serde_json::json!({
-            "items": rows,
-            "warnings": [{"code": w.code, "message": w.message, "fix": w.fix}],
-        }),
-        None => rows,
-    };
-    Ok(budget(rows, p.max_tokens))
-}
-
-/// `rdy_log {landing}` (O15): one landing's row and its compact change list. The row is never cut;
-/// the engine fits the whole reply to `max_tokens` (default 4,000).
-fn landing_log(st: &McpState, text: &str, p: &LogParams) -> Result<Value, RdyError> {
-    if p.since.is_some() || p.limit.is_some() || p.verify == Some(true) {
-        return Err(RdyError::new(
-            E_BAD_INPUT,
-            "landing takes no since, limit or verify",
-            "drop since, limit and verify, or drop landing to page the log",
-        ));
-    }
-    let st_ = st.engine.read();
-    let id = if text.starts_with("tag:") {
-        match st_.resolve_scope(text)? {
-            Scope::At(h) => h,
-            _ => {
-                return Err(RdyError::new(
-                    E_INTERNAL,
-                    format!("{text:?} did not resolve to a landing"),
-                    "report this as a bug in rdy",
-                ));
-            }
-        }
-    } else {
-        st_.resolve_landing(text.strip_prefix("landing:").unwrap_or(text))?
-    };
-    let shown = st_.landing_show(
-        &id,
-        p.page.as_deref(),
-        Some(
-            p.max_tokens
-                .unwrap_or(rdy_engine::diff_request::DIFF_DEFAULT_TOKENS),
-        ),
+    let Paged { mut reply, next } = log_reply(
+        &st.engine.read(),
+        &None,
+        &LogInput {
+            since: p.since.as_deref(),
+            limit: p.limit,
+            max_tokens: p.max_tokens,
+            landing: p.landing.as_deref(),
+            page: p.page.as_deref(),
+            verify,
+        },
     )?;
-    serde_json::to_value(shown).map_err(|e| {
-        RdyError::new(
-            E_INTERNAL,
-            format!("the landing did not serialize: {e}"),
-            "report this as a bug in rdy",
-        )
-    })
+    // one landing's cursor is its change list's
+    if let Some(next) = next {
+        reply["diff"]["next"] = Value::String(next);
+    }
+    Ok(reply)
 }
 
 /// The budget of a verified log: `budget` cuts whole rows only, so no signature report is ever
