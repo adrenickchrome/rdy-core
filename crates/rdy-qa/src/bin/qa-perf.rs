@@ -56,6 +56,8 @@ fn main() {
         PerfMode::Gate => {
             // the two sync rows run only here, never in `run_workload`; an absent or wrong
             // input fails the run, it never skips the rows
+            // a closure, not the function: a source test of this arm reads the call
+            #[allow(clippy::redundant_closure)]
             let (rows, failure) = gate_mode(
                 rdy_qa::sync_perf::check_config,
                 || rdy_qa::perf::run_workload(),
