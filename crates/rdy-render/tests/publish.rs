@@ -294,6 +294,12 @@ fn scenario() -> Scenario {
         artifact_bytes: 201_326_592,
         artifact_files: 32_000,
         zstd: false,
+        core_features: Some(
+            rdy_store::format::registered_features()
+                .into_iter()
+                .map(|f| f.name)
+                .collect(),
+        ),
     };
     state.profile = Some(ProfileIdentity {
         id: site.clone(),

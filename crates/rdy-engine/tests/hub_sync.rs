@@ -16,7 +16,7 @@ use hub_tls::{Reply, Server};
 use rdy_engine::hub_http::HttpHubTransport;
 use rdy_engine::hub_publish::{PublishRenderer, RenderedUpload};
 use rdy_engine::hub_publish_stream::{
-    UploadProbe, with_upload_probe_for_tests, with_upload_worker_setup_for_tests,
+    PreparedHistory, UploadProbe, with_upload_probe_for_tests, with_upload_worker_setup_for_tests,
 };
 use rdy_engine::hub_publish_wire::{SYNC_MEDIA_TYPE, UploadContext};
 use rdy_engine::hub_sync::{
@@ -5641,4 +5641,247 @@ fn r59019_full_check_runs_off_the_writer() {
     }
     assert!(seen.iter().all(|(_, busy)| !busy), "{seen:?}");
     engine.inner.close().unwrap();
+}
+
+/// An env with one landing, then a landing whose proposal sealed a plan: an edit of a claim that
+/// another claim builds on opens a plan item, answered once. The new PLAN versions are framed as
+/// PLAN 2, so a push of the new landing needs `neighbor_plan`. Its landings are both, oldest
+/// first.
+fn planned_env() -> Env {
+    let mut e = env(0);
+    let landings = rdy_engine::engine::with_writer_result(&e.engine, |r| {
+        let write = |r: &mut Rdy, view: &str, ops: serde_json::Value| {
+            r.write(
+                &writer(),
+                WriteRequest {
+                    view: view.into(),
+                    ops: serde_json::from_value(ops).unwrap(),
+                    justification: None,
+                    message: "r6508".into(),
+                },
+            )
+            .unwrap()
+        };
+        let w = write(
+            r,
+            "work",
+            serde_json::json!([
+                {"op": "create", "type": "doc", "id": "$d", "fields": {"name": "rules", "title": "Rules", "doc_type": "page"}},
+                {"op": "create", "type": "claim", "id": "$a", "parent": "$d", "body": "A holds 30 days."},
+                {"op": "create", "type": "claim", "id": "$b", "parent": "$d", "body": "B builds on {{$a}}."}
+            ]),
+        );
+        let claim = w.created["$a"].clone();
+        let p = r
+            .propose(&writer(), "work", "work", Some(common::TEST_SUMMARY))
+            .unwrap();
+        common::confirm_exceptions(r, &founder(), &p);
+        let first: Hash = r.land(&founder(), &p.id).unwrap().parse().unwrap();
+        write(
+            r,
+            "w-plan",
+            serde_json::json!([{"op": "update", "id": claim, "body": "A holds 40 days."}]),
+        );
+        let answers: Vec<rdy_engine::plan::PlanAnswerInput> = r
+            .read()
+            .view_plan("w-plan")
+            .unwrap()
+            .items
+            .iter()
+            .filter_map(|row| match row {
+                rdy_engine::plan::api::PlanRow::Live(i) => Some(rdy_engine::plan::PlanAnswerInput {
+                    item: i.id.clone(),
+                    act: rdy_model::plan::PlanAct::Confirm,
+                    reason: Some("it still holds".into()),
+                }),
+                _ => None,
+            })
+            .collect();
+        assert!(!answers.is_empty(), "the edit opens a plan item");
+        r.answer_plan(&writer(), "w-plan", &answers).unwrap();
+        let p = r
+            .propose(&writer(), "w-plan", "w-plan", Some(common::TEST_SUMMARY))
+            .unwrap();
+        common::confirm_exceptions(r, &founder(), &p);
+        let second: Hash = r.land(&founder(), &p.id).unwrap().parse().unwrap();
+        Ok(vec![first, second])
+    })
+    .unwrap();
+    e.landings = landings;
+    e
+}
+
+/// What a refused push must leave as it was: the log's end, canon, and the remote's sync refs.
+fn push_marks(
+    e: &Env,
+) -> (
+    rdy_store::segment::Location,
+    Option<Hash>,
+    Option<rdy_store::sync_state::SyncUpload>,
+    Option<rdy_store::sync_state::SyncPending>,
+    Option<rdy_store::sync_state::SyncCanon>,
+) {
+    let read = e.engine.read();
+    (
+        read.seq(),
+        read.canon_head(),
+        upload_of(e, "shared"),
+        pending_of(e, "shared"),
+        canon_of(e, "shared"),
+    )
+}
+
+/// The floor stop's error for `feature` on a hub that runs `rdy`, in D-NS20R's words.
+fn floor_stop(rdy: &str, feature: &str, required: &str) -> (&'static str, String, String) {
+    (
+        E_STORE_FORMAT,
+        format!(
+            "hub repo acme/docs runs rdy {rdy}, which does not know store feature {feature} \
+             (rdy {required})"
+        ),
+        "ask the hub's owner to upgrade the hub; your work stays in the local project".into(),
+    )
+}
+
+/// D-NS20R rules 1 and 2: a push that needs a store feature the hub's core does not list stops
+/// after the state step, before any put or write, and changes nothing here.
+#[test]
+fn r6508_a_push_above_the_floor_sends_nothing() {
+    let e = planned_env();
+    // the new landing's PLAN is framed as PLAN 2, so the push needs neighbor_plan
+    let read = e.engine.read();
+    let needs = PreparedHistory::canon(Arc::clone(&read), e.landings[1], None).unwrap();
+    drop(read);
+    assert!(
+        needs
+            .features()
+            .features
+            .iter()
+            .any(|f| f.name == "neighbor_plan")
+    );
+    drop(needs);
+    let listed: Vec<String> = known_features()
+        .into_iter()
+        .filter(|n| n != "neighbor_plan")
+        .collect();
+    let hub = Hub::new().with_state(|s| {
+        s.rdy = "0.64.0".into();
+        s.core_features = Some(listed);
+    });
+    let before = push_marks(&e);
+    let x = err(push(&e, &hub, None));
+    assert_eq!(
+        (x.code, x.message.clone(), x.fix.clone()),
+        floor_stop("0.64.0", "neighbor_plan", "0.61.0")
+    );
+    assert_eq!(hub.steps(), ["discovery", "state"]);
+    assert!(hub.puts.lock().unwrap().is_empty());
+    assert!(hub.writes().is_empty());
+    assert_eq!(push_marks(&e), before);
+
+    // a hub that already holds history: the stop comes before the known step too
+    let e = env(2);
+    let hub = Hub::new().with_state(|s| {
+        s.canon = Some(e.landings[0]);
+        s.core_features = Some(vec![]);
+    });
+    let before = push_marks(&e);
+    let x = err(push(&e, &hub, None));
+    assert_eq!(x.code, E_STORE_FORMAT);
+    assert_eq!(hub.steps(), ["discovery", "state"]);
+    assert!(hub.writes().is_empty());
+    assert_eq!(push_marks(&e), before);
+}
+
+/// A state reply without `core_features` takes the floor from the hub's `rdy`: each needed
+/// feature's `required_rdy` must be at or below it.
+#[test]
+fn r6508_no_core_features_uses_the_hub_rdy() {
+    let e = planned_env();
+    let hub = Hub::new().with_state(|s| {
+        s.rdy = "0.60.0".into();
+        s.core_features = None;
+    });
+    let before = push_marks(&e);
+    let x = err(push(&e, &hub, None));
+    assert_eq!(
+        (x.code, x.message.clone(), x.fix.clone()),
+        floor_stop("0.60.0", "neighbor_plan", "0.61.0")
+    );
+    assert_eq!(hub.steps(), ["discovery", "state"]);
+    assert!(hub.puts.lock().unwrap().is_empty());
+    assert!(hub.writes().is_empty());
+    assert_eq!(push_marks(&e), before);
+
+    let hub = Hub::new().with_state(|s| {
+        s.rdy = "0.61.0".into();
+        s.core_features = None;
+    });
+    let out = push(&e, &hub, None).unwrap();
+    let (_, _, pushed, ..) = taken(&out);
+    assert_eq!(pushed, e.landings[1]);
+    assert_eq!(hub.steps(), ["discovery", "state", "put", "write"]);
+}
+
+/// A list that holds every need lets the push run as at the base, whatever the hub's `rdy`.
+#[test]
+fn r6508_a_known_feature_pushes() {
+    let e = planned_env();
+    let head = e.landings[1];
+    let read = e.engine.read();
+    let needs: Vec<String> = PreparedHistory::canon(Arc::clone(&read), head, None)
+        .unwrap()
+        .features()
+        .features
+        .iter()
+        .map(|f| f.name.clone())
+        .collect();
+    drop(read);
+    let hub = Hub::new().with_state(|s| {
+        s.rdy = "0.1.0".into();
+        s.core_features = Some(needs);
+    });
+    let out = push(&e, &hub, None).unwrap();
+    let (_, base, pushed, tip, resumed, _) = taken(&out);
+    assert_eq!((base, pushed, tip, resumed), (None, head, head, false));
+    assert_eq!(hub.steps(), ["discovery", "state", "put", "write"]);
+    let sent: BTreeSet<ObjectKey> = hub.sent_keys().into_iter().collect();
+    assert_eq!(sent, closure(&e, head, None));
+}
+
+/// A view whose history needs a feature the hub's core does not know is refused alone, before
+/// its first put; canon's end stands and nothing is recorded for the view.
+#[test]
+fn r6508_a_view_above_the_floor_is_refused_alone() {
+    let e = env(1);
+    let head = e.landings[0];
+    write_in(&e.engine, "beta", "b1");
+    let hub = Hub::new().with_state(|s| {
+        s.canon = Some(head);
+        s.core_features = Some(vec![]);
+    });
+    *hub.held.lock().unwrap() = closure(&e, head, None);
+    let before = push_marks(&e);
+    let out = Sync::new(&e, &hub)
+        .push(PushRequest {
+            views: names(&["beta"]),
+            ..PushRequest::default()
+        })
+        .unwrap();
+    assert_eq!(up_to_date(&out), Some(head));
+    let [(name, WriteEnd::Refused { push: None, error })] = &out.views[..] else {
+        panic!("{:?}", out.views);
+    };
+    assert_eq!(name, "beta");
+    assert_eq!(error.code, E_STORE_FORMAT);
+    assert!(
+        error
+            .message
+            .starts_with("hub repo acme/docs runs rdy 0.53.0, which does not know store feature "),
+        "{error:?}"
+    );
+    assert_eq!(hub.steps(), ["discovery", "state"]);
+    assert!(hub.puts.lock().unwrap().is_empty());
+    assert!(hub.writes().is_empty());
+    assert_eq!(push_marks(&e), before);
 }

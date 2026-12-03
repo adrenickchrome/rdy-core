@@ -325,6 +325,12 @@ pub const SYNC_REMOTE_MODE_FIX: &str = "set its mode to share, or choose a share
 pub const SYNC_MIN_RDY_MESSAGE: &str = "hub repo <name> needs rdy <version>";
 /// The fix of `E_STORE_FORMAT` when the hub repo's `min_rdy` is above this rdy.
 pub const SYNC_MIN_RDY_FIX: &str = "update rdy to <version> or later";
+/// The message of `E_STORE_FORMAT` when a push needs a store feature that the hub's core does
+/// not know (D-NS20R).
+pub const HUB_FLOOR_MESSAGE: &str = "hub repo <name> runs rdy <hub rdy>, which does not know store feature <feature> (rdy <required_rdy>)";
+/// The fix of `HUB_FLOOR_MESSAGE`.
+pub const HUB_FLOOR_FIX: &str =
+    "ask the hub's owner to upgrade the hub; your work stays in the local project";
 /// The message of `E_BAD_INPUT` when a URL clone meets a hub repo with no canon (D-D5J18).
 pub const CLONE_NO_CANON_MESSAGE: &str = "hub repo <url> has no canon to clone";
 /// The fix of `CLONE_NO_CANON_MESSAGE`.

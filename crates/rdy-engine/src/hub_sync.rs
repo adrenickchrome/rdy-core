@@ -1483,6 +1483,16 @@ impl<'a> SyncService<'a> {
                     continue;
                 }
                 let history = PreparedHistory::view(Arc::clone(&read), plan.head, plan.base)?;
+                // a view the hub's core cannot read is refused alone, before its first put; the
+                // canon write before it stands (D-NS20R)
+                if let Err(error) = crate::hub_floor::check_state_push(
+                    &state,
+                    history.features(),
+                    &repo_name(&t.url),
+                ) {
+                    views.push((name, WriteEnd::Refused { push: None, error }));
+                    continue;
+                }
                 let at_tip = plan.base == Some(plan.head);
                 let resumed = match self.slot(engine, t, &request.views)? {
                     Slot::View(v, p) if v == name => Some(p),
@@ -1648,6 +1658,9 @@ impl<'a> SyncService<'a> {
         capture: &Capture,
         job: Job,
     ) -> Result<WriteEnd, RdyError> {
+        // the floor of this step's state reply: a need the hub's core does not know stops the
+        // push before its first request after state, so nothing is sent or recorded (D-NS20R)
+        crate::hub_floor::check_state_push(state, job.history.features(), &repo_name(&t.url))?;
         let repo_id = read.repo_id()?;
         let keys = job.history.keys();
         let was_resumed = job.resumed.is_some();

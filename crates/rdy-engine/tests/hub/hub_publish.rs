@@ -537,6 +537,12 @@ fn base_state() -> PublishState {
         artifact_bytes: 201_326_592,
         artifact_files: 32_000,
         zstd: false,
+        core_features: Some(
+            rdy_store::format::registered_features()
+                .into_iter()
+                .map(|f| f.name)
+                .collect(),
+        ),
     }
 }
 
@@ -2373,4 +2379,84 @@ fn upfast_a_bad_record_gives_a_new_push_id_and_the_record_is_private() {
         assert_ne!(next, last, "{case}");
         last = next;
     }
+}
+
+/// D-NS20R: a publish upload whose tagged history needs a store feature the hub's core does not
+/// know stops after the state step, before its first put, and writes nothing here.
+#[test]
+fn r6508_publish_checks_the_floor_first() {
+    let e = env();
+    RemoteService::new(&e.project, &e.user_file)
+        .add(
+            "second",
+            &second_remote(),
+            RemoteMode::Publish,
+            RemoteLevel::Project,
+        )
+        .unwrap();
+    let needs =
+        rdy_engine::hub_publish_stream::PreparedHistory::capture(&e.r.read(), e.tag_hash).unwrap();
+    assert!(
+        needs
+            .features()
+            .features
+            .iter()
+            .any(|f| f.name == "neighbor_plan")
+    );
+    drop(needs);
+    let floor_stop = |rdy: &str| {
+        (
+            E_STORE_FORMAT.to_string(),
+            format!(
+                "hub repo second runs rdy {rdy}, which does not know store feature \
+                 neighbor_plan (rdy 0.61.0)"
+            ),
+            "ask the hub's owner to upgrade the hub; your work stays in the local project"
+                .to_string(),
+        )
+    };
+    let setups: Vec<(&str, Box<dyn FnOnce(&mut PublishState)>)> = vec![
+        (
+            "listed",
+            Box::new(|s: &mut PublishState| {
+                s.rdy = "0.64.0".into();
+                s.core_features = s
+                    .core_features
+                    .take()
+                    .map(|l| l.into_iter().filter(|n| n != "neighbor_plan").collect());
+            }),
+        ),
+        (
+            "from rdy",
+            Box::new(|s: &mut PublishState| {
+                s.rdy = "0.60.0".into();
+                s.core_features = None;
+            }),
+        ),
+    ];
+    for (name, setup) in setups {
+        let rdy = if name == "listed" { "0.64.0" } else { "0.60.0" };
+        let before = tree(&e.project);
+        let wire = Wire::new().with_state(setup);
+        let x = run(&e, &wire, request("v1.0.0", "second", SITE)).unwrap_err();
+        let want = floor_stop(rdy);
+        assert_eq!(
+            triple(&x),
+            (want.0.as_str(), want.1.as_str(), want.2.as_str()),
+            "{name}"
+        );
+        assert_eq!(wire.steps(), ["discovery", "state"], "{name}");
+        assert!(wire.batches.lock().unwrap().is_empty(), "{name}");
+        assert!(wire.files.lock().unwrap().is_empty(), "{name}");
+        assert!(wire.published.lock().unwrap().is_empty(), "{name}");
+        assert_eq!(tree(&e.project), before, "{name}: nothing written");
+    }
+
+    // a hub core at 0.61.0 knows every need: the upload goes
+    let wire = Wire::new().with_state(|s| {
+        s.rdy = "0.61.0".into();
+        s.core_features = None;
+    });
+    run(&e, &wire, request("v1.0.0", "second", SITE)).unwrap();
+    assert!(!wire.batches.lock().unwrap().is_empty());
 }

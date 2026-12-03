@@ -853,6 +853,13 @@ impl<'a> PublishService<'a> {
         // 9. the tagged history and one push id: a stopped publish's, when it was of the same
         // tag to the same remote and repo at the same epoch; recorded before the first known
         let mut history = PreparedHistory::capture(read, u.tag_hash)?;
+        // the floor of the state reply: a need the hub's core does not know stops the upload
+        // before its first put and before the push id is recorded (D-NS20R)
+        crate::hub_floor::check_state_push(
+            &state,
+            history.features(),
+            &crate::hub_sync::repo_name(&t.url),
+        )?;
         let resume = resume_path(&self.project);
         let target = ResumeRecord {
             remote: t.url.clone(),

@@ -286,6 +286,11 @@ pub struct PublishState {
     /// (rdyhub D-2TDK5). Optional: absent is false.
     #[serde(default)]
     pub zstd: bool,
+    /// The store features the hub's core knows, by name (rdyhub D-CPCZH; D-NS20R). Optional:
+    /// absent is none, and the floor then comes from `rdy`. `null` is refused. The names are
+    /// not checked.
+    #[serde(default, deserialize_with = "present")]
+    pub core_features: Option<Vec<String>>,
 }
 
 /// An objects/put reply: the push quarantine's distinct records and bytes.
@@ -641,6 +646,11 @@ pub(crate) fn nullable<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     d: D,
 ) -> Result<Option<T>, D::Error> {
     Option::<T>::deserialize(d)
+}
+
+/// A member that may be absent (with `#[serde(default)]`) but is never `null`.
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
 }
 
 fn nullable_hash<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Hash>, D::Error> {
@@ -2171,6 +2181,59 @@ mod tests {
                 encoding: BodyEncoding::Identity,
             });
             assert_eq!(request.write, write);
+        }
+    }
+
+    /// `core_features` is optional: absent is none, a list of any strings is kept as given, and
+    /// `null` is refused as any other wrong type is (D-NS20R).
+    #[test]
+    fn r6508_core_features_is_optional() {
+        let base = serde_json::json!({
+            "canon": null,
+            "repo_id": null,
+            "rdy": "0.61.0",
+            "stream_read": [2, 4],
+            "stream_write": [2, 4],
+            "features": [],
+            "min_rdy": null,
+            "batch_bytes": 1,
+            "batch_records": 1,
+            "quarantine_seconds": 1,
+            "profile": null,
+            "audience": null,
+            "artifact_bytes": 1,
+            "artifact_files": 1,
+        });
+        let parse = |v: &serde_json::Value| serde_json::from_value::<PublishState>(v.clone());
+        let mut st = parse(&base).unwrap();
+        assert_eq!(st.core_features, None);
+        assert!(check_state_with(&mut st, &|_| true, None));
+
+        let mut with = base.clone();
+        with["core_features"] = serde_json::json!(["neighbor_plan", "Not A Name!", ""]);
+        let mut st = parse(&with).unwrap();
+        assert_eq!(
+            st.core_features,
+            Some(vec![
+                "neighbor_plan".to_string(),
+                "Not A Name!".to_string(),
+                String::new()
+            ])
+        );
+        // the names are not checked
+        assert!(check_state_with(&mut st, &|_| true, None));
+        with["core_features"] = serde_json::json!([]);
+        assert_eq!(parse(&with).unwrap().core_features, Some(vec![]));
+
+        for wrong in [
+            serde_json::Value::Null,
+            serde_json::json!("neighbor_plan"),
+            serde_json::json!([1]),
+            serde_json::json!({}),
+        ] {
+            let mut bad = base.clone();
+            bad["core_features"] = wrong.clone();
+            assert!(parse(&bad).is_err(), "{wrong}");
         }
     }
 

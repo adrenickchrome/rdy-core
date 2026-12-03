@@ -483,6 +483,12 @@ impl PreparedHistory {
         self.order.len() - self.externals
     }
 
+    /// The source store's features that every batch's header names: what the push needs the
+    /// receiver's core to know.
+    pub fn features(&self) -> &rdy_store::format::StoreFeatures {
+        &self.features
+    }
+
     /// The history's record keys in key order.
     pub fn keys(&self) -> Vec<ObjectKey> {
         match &self.source {

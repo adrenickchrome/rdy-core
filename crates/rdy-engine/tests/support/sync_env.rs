@@ -407,7 +407,16 @@ pub fn base_state() -> PublishState {
         artifact_bytes: 201_326_592,
         artifact_files: 32_000,
         zstd: false,
+        core_features: Some(known_features()),
     }
+}
+
+/// Every store feature this rdy registers, by name: a hub core that knows all of them.
+pub fn known_features() -> Vec<String> {
+    rdy_store::format::registered_features()
+        .into_iter()
+        .map(|f| f.name)
+        .collect()
 }
 
 impl Hub {
