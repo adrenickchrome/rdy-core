@@ -436,6 +436,7 @@ mod tests {
             role: "writer".into(),
             view: None,
             areas: None,
+            harness_session: None,
         };
         let out = server.run("rdy_session", Ok(p), tools::rdy_session).await;
         assert_ne!(out.is_error, Some(true), "{out:?}");

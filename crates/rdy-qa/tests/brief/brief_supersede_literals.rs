@@ -1623,6 +1623,7 @@ fn sdc5_mcp_and_cli_show_the_same_evidence() {
             role: "writer".into(),
             view: None,
             areas: None,
+            harness_session: None,
         },
     )
     .unwrap();
