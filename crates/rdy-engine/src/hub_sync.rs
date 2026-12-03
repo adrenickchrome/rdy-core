@@ -1128,7 +1128,7 @@ impl<'a> SyncService<'a> {
         let state = self.wire.state(&cx, &request)?;
         drop(cx);
         // the floor of this state step, recorded for `rdy status` (D-EJ93S)
-        crate::hub_floor::record_state(&self.project, &t.name, &state);
+        crate::hub_floor::record_state(&self.project, &t.name, &t.url, &state);
         check_minimum(&state, &repo_name(&t.url))?;
         let repo_id = read.repo_id()?;
         if state.repo_id.is_some_and(|r| r != repo_id) {

@@ -472,7 +472,8 @@ fn r65012_status_lists_each_hub_floor() {
     let record = |remote: &str, rdy: &str, known: Value| {
         std::fs::create_dir_all(&floors).unwrap();
         let file = serde_json::json!({
-            "rdy": rdy, "core_features": known, "at": "2026-12-02T10:00:00Z"
+            "rdy": rdy, "core_features": known, "at": "2026-12-02T10:00:00Z",
+            "url": "https://hub.invalid/acme/docs"
         });
         std::fs::write(floors.join(format!("{remote}.json")), file.to_string()).unwrap();
     };
@@ -513,5 +514,53 @@ fn r65012_status_lists_each_hub_floor() {
     assert_eq!(
         hub_lines(),
         ["hub shared: rdy 999.0.0; features above it: none"]
+    );
+}
+
+/// D-EJ93S: a floor record belongs to the URL of its state step. After the remote's URL changes,
+/// `rdy status` lists no floor for it, and neither does a record that names no URL.
+#[test]
+fn r66011_status_ignores_a_floor_of_another_url() {
+    let (dir, _) = project_with_term();
+    let old = "https://hub.invalid/acme/docs";
+    let new = "https://hub.invalid/acme/handbook";
+    let add = |url: &str| {
+        json(
+            dir.path(),
+            &["remote", "add", "shared", url, "--mode", "share"],
+        );
+    };
+    add(old);
+    let floors = dir.path().join(".rdy/run/hub-floor");
+    std::fs::create_dir_all(&floors).unwrap();
+    let record = |url: Option<&str>| {
+        let mut file = serde_json::json!({
+            "rdy": "999.0.0", "core_features": null, "at": "2026-12-03T10:00:00Z"
+        });
+        if let Some(url) = url {
+            file["url"] = url.into();
+        }
+        std::fs::write(floors.join("shared.json"), file.to_string()).unwrap();
+    };
+    let listed = || json(dir.path(), &["status"]).get("hub_floors").cloned();
+
+    record(Some(old));
+    assert_eq!(listed().expect("the URL's floor")[0]["remote"], "shared");
+
+    // the same name now names another hub repo
+    json(dir.path(), &["remote", "rm", "shared"]);
+    add(new);
+    assert_eq!(listed(), None);
+    let (ok, text, err) = rdy(dir.path(), &["status"]);
+    assert!(ok, "{err}");
+    assert!(!text.lines().any(|l| l.starts_with("hub ")), "{text}");
+
+    record(None);
+    assert_eq!(listed(), None);
+
+    record(Some(new));
+    assert_eq!(
+        listed().expect("the new URL's floor")[0]["remote"],
+        "shared"
     );
 }

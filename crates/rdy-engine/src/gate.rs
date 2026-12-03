@@ -3012,6 +3012,7 @@ impl Rdy {
             ));
         }
         let st = self.read();
+        let from = st.seq();
         crate::views::check_view_op(&st, s, view, Action::Propose)?;
         // D-K0SS1 (R2): a closed view takes no proposal
         if st.view_head(view).is_some_and(|h| h.closed) {
@@ -3513,6 +3514,11 @@ impl Rdy {
         // D-JQD5X: the rule warnings join the warnings, in their existing shape
         issues.extend(assessed.readiness.warnings.iter().cloned());
         let (blocking_omitted, warnings_omitted) = assessed.readiness.checks_omitted;
+        issues.extend(crate::hub_floor::write_warning(
+            &self.read(),
+            from,
+            &self.root,
+        ));
         Ok(ProposalInfo {
             id: id.to_string(),
             stable: stable.to_string(),
@@ -4582,7 +4588,7 @@ impl Rdy {
             summary,
             changes,
             view,
-            issues,
+            mut issues,
             landed_ops,
             requests,
             chosen,
@@ -4602,6 +4608,7 @@ impl Rdy {
             ));
         }
         let pid = pref.version;
+        let from = self.read().seq();
         let out = match self.store.commit_land(store, signatures) {
             Ok(out) => out,
             Err(e) => return Err(approver_stale(e, &view)),
@@ -4631,6 +4638,11 @@ impl Rdy {
             .assurance
             .as_str()
             .to_string();
+        issues.extend(crate::hub_floor::write_warning(
+            &self.read(),
+            from,
+            &self.root,
+        ));
         Ok(LandInfo {
             landing: out.landing.to_string(),
             approved: pref.to_string(),

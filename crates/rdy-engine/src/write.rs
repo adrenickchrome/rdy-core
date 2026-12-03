@@ -3678,6 +3678,8 @@ impl Rdy {
         if req.ops.is_empty() {
             return Err(bad("no ops given", "pass at least one op"));
         }
+        // where the log ends before the write: what it appends is read for `W_HUB_FLOOR`
+        let from = self.read().seq();
         let scope = Scope::View(req.view.clone());
         let st = self.read();
         check_view_access(&st, &req.view, session, views::Action::Commit)?;
@@ -3858,6 +3860,11 @@ impl Rdy {
                 ));
             }
         }
+        warnings.extend(crate::hub_floor::write_warning(
+            &self.read(),
+            from,
+            &self.root,
+        ));
         Ok(WriteResult {
             change: id.to_string(),
             created,

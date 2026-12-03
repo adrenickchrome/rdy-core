@@ -331,6 +331,11 @@ pub const HUB_FLOOR_MESSAGE: &str = "hub repo <name> runs rdy <hub rdy>, which d
 /// The fix of `HUB_FLOOR_MESSAGE`.
 pub const HUB_FLOOR_FIX: &str =
     "ask the hub's owner to upgrade the hub; your work stays in the local project";
+/// A write whose new records need a store feature that a hub remote's recorded floor does not
+/// know and no older encoding holds (D-NS20R "Feature kinds"): a warning; the write runs.
+pub const W_HUB_FLOOR: &str = "W_HUB_FLOOR";
+/// The message of `W_HUB_FLOOR`.
+pub const HUB_FLOOR_WRITE_MESSAGE: &str = "hub remote <remote> runs rdy <hub rdy>, which does not know store feature <feature>; a push of this work to it will stop until the hub is upgraded";
 /// The message of `E_BAD_INPUT` when a URL clone meets a hub repo with no canon (D-D5J18).
 pub const CLONE_NO_CANON_MESSAGE: &str = "hub repo <url> has no canon to clone";
 /// The fix of `CLONE_NO_CANON_MESSAGE`.
@@ -1391,6 +1396,21 @@ pub fn upstream_handle_changed(old: &str, new: &str) -> Issue {
         block: None,
         message: format!("the hub handle changed from {old} to {new}"),
         fix: format!("use human:{new} for this install"),
+    }
+}
+
+/// `W_HUB_FLOOR` for `feature`, which remote `remote`'s hub at `rdy` does not know, as a warning
+/// issue; the fix is the push refusal's.
+pub fn hub_floor_warning(remote: &str, rdy: &str, feature: &str) -> Issue {
+    Issue {
+        severity: rdy_schema::Severity::Warning,
+        code: W_HUB_FLOOR,
+        block: None,
+        message: HUB_FLOOR_WRITE_MESSAGE
+            .replace("<remote>", remote)
+            .replace("<hub rdy>", rdy)
+            .replace("<feature>", feature),
+        fix: HUB_FLOOR_FIX.to_string(),
     }
 }
 

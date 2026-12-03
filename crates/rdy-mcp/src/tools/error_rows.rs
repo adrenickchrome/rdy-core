@@ -547,6 +547,11 @@ pub const ERROR_ROWS: &[(&str, &str, &str)] = &[
         "follow the warning's own fix",
     ),
     (
+        W_HUB_FLOOR,
+        "a write, propose or approval whose new records need a store feature that a hub remote's recorded floor does not know; it still runs",
+        "ask the hub's owner to upgrade the hub; your work stays in the local project",
+    ),
+    (
         W_KUNGFU,
         "A call or an instructions reply lacks the current value of a ruleset, or a ruleset that covers the call is not loaded. The call still runs. The warning names the ruleset to load again.",
         "Call rdy_instructions and load the ruleset named by the warning.",

@@ -831,7 +831,7 @@ impl<'a> PublishService<'a> {
             .state(&cx, &StateRequest::new(&cx.claim, u.site))?;
         drop(cx);
         // the floor of this state step, recorded for the remote (D-EJ93S)
-        crate::hub_floor::record_state(&self.project, &t.name, &state);
+        crate::hub_floor::record_state(&self.project, &t.name, &t.url, &state);
 
         // 5. stream support and repo identity
         check_streams(&state)?;

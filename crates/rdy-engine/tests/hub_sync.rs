@@ -5647,58 +5647,66 @@ fn r59019_full_check_runs_off_the_writer() {
 /// another claim builds on opens a plan item, answered once. The new PLAN versions are framed as
 /// PLAN 2, so a push of the new landing needs `neighbor_plan`. Its landings are both, oldest
 /// first.
+/// Lands a doc whose claim `b` builds on claim `a`, then edits `a` in view `w-plan` and confirms
+/// the plan items the edit opens: that view's propose and landing seal a plan. Returns the first
+/// landing.
+fn plan_to_seal(r: &mut Rdy) -> Hash {
+    let write = |r: &mut Rdy, view: &str, ops: serde_json::Value| {
+        r.write(
+            &writer(),
+            WriteRequest {
+                view: view.into(),
+                ops: serde_json::from_value(ops).unwrap(),
+                justification: None,
+                message: "r6508".into(),
+            },
+        )
+        .unwrap()
+    };
+    let w = write(
+        r,
+        "work",
+        serde_json::json!([
+            {"op": "create", "type": "doc", "id": "$d", "fields": {"name": "rules", "title": "Rules", "doc_type": "page"}},
+            {"op": "create", "type": "claim", "id": "$a", "parent": "$d", "body": "A holds 30 days."},
+            {"op": "create", "type": "claim", "id": "$b", "parent": "$d", "body": "B builds on {{$a}}."}
+        ]),
+    );
+    let claim = w.created["$a"].clone();
+    let p = r
+        .propose(&writer(), "work", "work", Some(common::TEST_SUMMARY))
+        .unwrap();
+    common::confirm_exceptions(r, &founder(), &p);
+    let first: Hash = r.land(&founder(), &p.id).unwrap().parse().unwrap();
+    write(
+        r,
+        "w-plan",
+        serde_json::json!([{"op": "update", "id": claim, "body": "A holds 40 days."}]),
+    );
+    let answers: Vec<rdy_engine::plan::PlanAnswerInput> = r
+        .read()
+        .view_plan("w-plan")
+        .unwrap()
+        .items
+        .iter()
+        .filter_map(|row| match row {
+            rdy_engine::plan::api::PlanRow::Live(i) => Some(rdy_engine::plan::PlanAnswerInput {
+                item: i.id.clone(),
+                act: rdy_model::plan::PlanAct::Confirm,
+                reason: Some("it still holds".into()),
+            }),
+            _ => None,
+        })
+        .collect();
+    assert!(!answers.is_empty(), "the edit opens a plan item");
+    r.answer_plan(&writer(), "w-plan", &answers).unwrap();
+    first
+}
+
 fn planned_env() -> Env {
     let mut e = env(0);
     let landings = rdy_engine::engine::with_writer_result(&e.engine, |r| {
-        let write = |r: &mut Rdy, view: &str, ops: serde_json::Value| {
-            r.write(
-                &writer(),
-                WriteRequest {
-                    view: view.into(),
-                    ops: serde_json::from_value(ops).unwrap(),
-                    justification: None,
-                    message: "r6508".into(),
-                },
-            )
-            .unwrap()
-        };
-        let w = write(
-            r,
-            "work",
-            serde_json::json!([
-                {"op": "create", "type": "doc", "id": "$d", "fields": {"name": "rules", "title": "Rules", "doc_type": "page"}},
-                {"op": "create", "type": "claim", "id": "$a", "parent": "$d", "body": "A holds 30 days."},
-                {"op": "create", "type": "claim", "id": "$b", "parent": "$d", "body": "B builds on {{$a}}."}
-            ]),
-        );
-        let claim = w.created["$a"].clone();
-        let p = r
-            .propose(&writer(), "work", "work", Some(common::TEST_SUMMARY))
-            .unwrap();
-        common::confirm_exceptions(r, &founder(), &p);
-        let first: Hash = r.land(&founder(), &p.id).unwrap().parse().unwrap();
-        write(
-            r,
-            "w-plan",
-            serde_json::json!([{"op": "update", "id": claim, "body": "A holds 40 days."}]),
-        );
-        let answers: Vec<rdy_engine::plan::PlanAnswerInput> = r
-            .read()
-            .view_plan("w-plan")
-            .unwrap()
-            .items
-            .iter()
-            .filter_map(|row| match row {
-                rdy_engine::plan::api::PlanRow::Live(i) => Some(rdy_engine::plan::PlanAnswerInput {
-                    item: i.id.clone(),
-                    act: rdy_model::plan::PlanAct::Confirm,
-                    reason: Some("it still holds".into()),
-                }),
-                _ => None,
-            })
-            .collect();
-        assert!(!answers.is_empty(), "the edit opens a plan item");
-        r.answer_plan(&writer(), "w-plan", &answers).unwrap();
+        let first = plan_to_seal(r);
         let p = r
             .propose(&writer(), "w-plan", "w-plan", Some(common::TEST_SUMMARY))
             .unwrap();
@@ -5926,7 +5934,10 @@ fn r65012_the_floor_is_recorded_outside_the_store() {
     let e = env(2);
     let head = e.landings[1];
     let rdy_dir = e.project.join(".rdy");
-    assert_eq!(rdy_engine::hub_floor::read(&rdy_dir, "shared"), None);
+    assert_eq!(
+        rdy_engine::hub_floor::read(&rdy_dir, "shared", &e.url),
+        None
+    );
     let listed = known_features();
     let hub = Hub::new().with_state(|s| {
         s.rdy = "0.64.0".into();
@@ -5946,7 +5957,8 @@ fn r65012_the_floor_is_recorded_outside_the_store() {
         at.len() == 20 && at.ends_with('Z') && at.as_bytes()[10] == b'T',
         "{at}"
     );
-    assert_eq!(file.as_object().unwrap().len(), 3, "{file}");
+    assert_eq!(file["url"], e.url.as_str());
+    assert_eq!(file.as_object().unwrap().len(), 4, "{file}");
     let path = rdy_dir.join("run/hub-floor/shared.json");
     let private = rdy_store::pio::privacy(&std::fs::File::open(&path).unwrap()).unwrap();
     assert!(private.mine && private.private);
@@ -5955,7 +5967,7 @@ fn r65012_the_floor_is_recorded_outside_the_store() {
         rdy_store::pio::mode_of(&std::fs::metadata(&path).unwrap()),
         0o600
     );
-    let floor = rdy_engine::hub_floor::read(&rdy_dir, "shared").unwrap();
+    let floor = rdy_engine::hub_floor::read(&rdy_dir, "shared", &e.url).unwrap();
     assert_eq!(floor.rdy().to_string(), "0.64.0");
     assert!(listed.iter().all(|n| floor.knows(n)));
     assert!(!floor.knows("a_later_feature"));
@@ -5990,14 +6002,17 @@ fn r65012_the_floor_is_recorded_outside_the_store() {
 
     // an unreadable file is no floor, and the next state step writes it again
     std::fs::write(&path, b"{\"rdy\":").unwrap();
-    assert_eq!(rdy_engine::hub_floor::read(&rdy_dir, "shared"), None);
+    assert_eq!(
+        rdy_engine::hub_floor::read(&rdy_dir, "shared", &e.url),
+        None
+    );
     let hub = Hub::new().with_state(|s| {
         s.canon = Some(head);
         s.rdy = "0.66.0".into();
     });
     hub.serve(e.engine.read());
     Sync::new(&e, &hub).pull(PullRequest::default()).unwrap();
-    let floor = rdy_engine::hub_floor::read(&rdy_dir, "shared").unwrap();
+    let floor = rdy_engine::hub_floor::read(&rdy_dir, "shared", &e.url).unwrap();
     assert_eq!(floor.rdy().to_string(), "0.66.0");
     let entries: Vec<_> = std::fs::read_dir(rdy_dir.join("run/hub-floor"))
         .unwrap()
@@ -6011,5 +6026,135 @@ fn r65012_the_floor_is_recorded_outside_the_store() {
     let hub = Hub::new().with_state(|s| s.canon = Some(head));
     *hub.held.lock().unwrap() = closure(&e, head, None);
     assert_eq!(up_to_date(&push(&e, &hub, None).unwrap()), Some(head));
-    assert_eq!(rdy_engine::hub_floor::read(&rdy_dir, "shared"), None);
+    assert_eq!(
+        rdy_engine::hub_floor::read(&rdy_dir, "shared", &e.url),
+        None
+    );
+}
+
+/// A floor record of remote `remote` as the state step of an exchange with `url` lays it out:
+/// the hub runs `rdy`, with the feature list `known` or none.
+fn put_floor(
+    project: &std::path::Path,
+    remote: &str,
+    url: &str,
+    rdy: &str,
+    known: Option<&[&str]>,
+) {
+    let dir = project.join(".rdy/run/hub-floor");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = serde_json::json!({
+        "rdy": rdy, "core_features": known, "at": "2026-12-03T10:00:00Z", "url": url
+    });
+    std::fs::write(dir.join(format!("{remote}.json")), file.to_string()).unwrap();
+}
+
+/// The `W_HUB_FLOOR` warnings of `warnings`, as their messages.
+#[track_caller]
+fn floor_warnings(warnings: &[rdy_schema::Issue]) -> Vec<String> {
+    warnings
+        .iter()
+        .filter(|w| w.code == "W_HUB_FLOOR")
+        .map(|w| {
+            assert_eq!(w.severity, rdy_schema::Severity::Warning);
+            assert_eq!(
+                w.fix,
+                "ask the hub's owner to upgrade the hub; your work stays in the local project"
+            );
+            w.message.clone()
+        })
+        .collect()
+}
+
+/// `W_HUB_FLOOR`'s message.
+fn above_floor(remote: &str, rdy: &str, feature: &str) -> String {
+    format!(
+        "hub remote {remote} runs rdy {rdy}, which does not know store feature {feature}; \
+         a push of this work to it will stop until the hub is upgraded"
+    )
+}
+
+/// D-NS20R "The floor at write time": a write whose new records need a capability feature that a
+/// hub remote's recorded floor does not know gets one warning, and runs. The floor is the cache
+/// file of the remote's current URL alone: no file, or another URL's, warns nothing.
+#[test]
+fn r66011_a_write_above_the_floor_warns() {
+    let e = env(0);
+    let (project, url) = (e.project.clone(), e.url.clone());
+    let write = |r: &mut Rdy, view: &str, name: &str| {
+        r.write(
+            &writer(),
+            WriteRequest {
+                view: view.into(),
+                ops: serde_json::from_value(serde_json::json!([
+                    {"op": "create", "type": "doc", "fields": {"name": name, "title": name, "doc_type": "page"}}
+                ]))
+                .unwrap(),
+                justification: None,
+                message: "r66011".into(),
+            },
+        )
+        .unwrap()
+    };
+    let propose = |r: &mut Rdy, view: &str| {
+        r.propose(&writer(), view, view, Some(common::TEST_SUMMARY))
+            .unwrap()
+    };
+    rdy_engine::engine::with_writer_result(&e.engine, move |r| {
+        let none = Vec::<String>::new();
+        // no floor file: no warning
+        assert_eq!(floor_warnings(&write(r, "v0", "d0").warnings), none);
+        let p = propose(r, "v0");
+        assert_eq!(floor_warnings(&p.warnings), none);
+        common::confirm_exceptions(r, &founder(), &p);
+        let info = r.land_report(&founder(), &p.id).unwrap();
+        assert_eq!(floor_warnings(&info.warnings), none);
+
+        // the hub's rdy alone is its floor: a change needs nothing above it, a plan does
+        plan_to_seal(r);
+        put_floor(&project, "shared", &url, "0.60.0", None);
+        assert_eq!(floor_warnings(&write(r, "v1", "d1").warnings), none);
+        let want = vec![above_floor("shared", "0.60.0", "neighbor_plan")];
+        let p = propose(r, "w-plan");
+        assert_eq!(floor_warnings(&p.warnings), want);
+        assert!(p.ready, "the warning stops nothing: {:?}", p.issues);
+        common::confirm_exceptions(r, &founder(), &p);
+        let info = r.land_report(&founder(), &p.id).unwrap();
+        assert_eq!(floor_warnings(&info.warnings), want);
+        assert_eq!(r.read().canon_head().unwrap().to_string(), info.landing);
+
+        // a list that knows nothing: the change itself is above it
+        put_floor(&project, "shared", &url, "0.1.0", Some(&[]));
+        let w = write(r, "v2", "d2");
+        let got = floor_warnings(&w.warnings);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(
+            got[0].starts_with(
+                "hub remote shared runs rdy 0.1.0, which does not know store feature "
+            ),
+            "{got:?}"
+        );
+
+        // two remotes lack the feature: one warning, of the lowest floor
+        put_floor(&project, "shared", &url, "0.60.0", None);
+        put_floor(&project, "hub", &url, "0.59.0", None);
+        assert_eq!(
+            floor_warnings(&propose(r, "v2").warnings),
+            [above_floor("hub", "0.59.0", "neighbor_plan")]
+        );
+
+        // a floor that knows every need, and a floor of another URL: no warning
+        put_floor(&project, "shared", &url, "999.0.0", None);
+        put_floor(
+            &project,
+            "hub",
+            "https://hub.invalid/other/repo",
+            "0.1.0",
+            Some(&[]),
+        );
+        assert_eq!(floor_warnings(&write(r, "v3", "d3").warnings), none);
+        assert_eq!(floor_warnings(&propose(r, "v3").warnings), none);
+        Ok(())
+    })
+    .unwrap();
 }

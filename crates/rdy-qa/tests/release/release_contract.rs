@@ -3023,8 +3023,9 @@ fn cli_hub_floor_probes(seen: &mut Seen, env: &[(String, String)]) {
     let floors = dir.path().join(".rdy/run/hub-floor");
     std::fs::create_dir_all(&floors).expect("the floor directory");
     for (rdy, core_features) in [("0.64.0", json!([])), ("0.1.0", Value::Null)] {
-        let record =
-            json!({"rdy": rdy, "core_features": core_features, "at": "2026-12-02T10:00:00Z"});
+        let record = json!({
+            "rdy": rdy, "core_features": core_features, "at": "2026-12-02T10:00:00Z", "url": url
+        });
         std::fs::write(floors.join("shared.json"), record.to_string()).expect("the floor record");
         let (code, out, err) = rdy_in(dir.path(), env, &["--json", "status"]);
         assert_eq!(code, 0, "{err}");
