@@ -5711,16 +5711,17 @@ fn planned_env() -> Env {
     e
 }
 
-/// What a refused push must leave as it was: the log's end, canon, and the remote's sync refs.
-fn push_marks(
-    e: &Env,
-) -> (
+/// The log's end, canon's head, and the share remote's upload, pending and canon refs.
+type PushMarks = (
     rdy_store::segment::Location,
     Option<Hash>,
     Option<rdy_store::sync_state::SyncUpload>,
     Option<rdy_store::sync_state::SyncPending>,
     Option<rdy_store::sync_state::SyncCanon>,
-) {
+);
+
+/// What a refused push must leave as it was: the log's end, canon, and the remote's sync refs.
+fn push_marks(e: &Env) -> PushMarks {
     let read = e.engine.read();
     (
         read.seq(),

@@ -2415,27 +2415,21 @@ fn r6508_publish_checks_the_floor_first() {
                 .to_string(),
         )
     };
-    let setups: Vec<(&str, Box<dyn FnOnce(&mut PublishState)>)> = vec![
-        (
-            "listed",
-            Box::new(|s: &mut PublishState| {
-                s.rdy = "0.64.0".into();
-                s.core_features = s
-                    .core_features
-                    .take()
-                    .map(|l| l.into_iter().filter(|n| n != "neighbor_plan").collect());
-            }),
-        ),
-        (
-            "from rdy",
-            Box::new(|s: &mut PublishState| {
-                s.rdy = "0.60.0".into();
-                s.core_features = None;
-            }),
-        ),
-    ];
-    for (name, setup) in setups {
-        let rdy = if name == "listed" { "0.64.0" } else { "0.60.0" };
+    let listed: Vec<String> = base_state()
+        .core_features
+        .unwrap()
+        .into_iter()
+        .filter(|n| n != "neighbor_plan")
+        .collect();
+    // a listed floor without neighbor_plan, then no list on a hub core at 0.60.0
+    for (name, rdy, core_features) in [
+        ("listed", "0.64.0", Some(listed)),
+        ("from rdy", "0.60.0", None),
+    ] {
+        let setup = |s: &mut PublishState| {
+            s.rdy = rdy.into();
+            s.core_features = core_features;
+        };
         let before = tree(&e.project);
         let wire = Wire::new().with_state(setup);
         let x = run(&e, &wire, request("v1.0.0", "second", SITE)).unwrap_err();
