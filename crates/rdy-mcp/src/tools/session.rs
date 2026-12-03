@@ -3,7 +3,7 @@
 use super::*;
 use rdy_engine::engine::open_report_json;
 use rdy_engine::pending::PendingQuery;
-use rdy_engine::tool_reads::{OverviewHost, overview_reply};
+use rdy_engine::tool_reads::{OverviewHost, overview_reply, tags_reply};
 use rdy_engine::*;
 use rdy_model::Role;
 use schemars::JsonSchema;
@@ -220,8 +220,5 @@ pub struct TagsParams {}
 
 pub fn rdy_tags(st: &mut McpState, _p: TagsParams) -> Result<Value, RdyError> {
     session(st)?;
-    let st_ = st.engine.read();
-    let versions = st_.versions()?;
-    let current = versions.last().map(|v| v.name.clone());
-    Ok(json!({"versions": versions, "current": current}))
+    tags_reply(&st.engine.read(), &None)
 }

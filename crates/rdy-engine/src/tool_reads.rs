@@ -1,4 +1,4 @@
-//! The replies of `rdy_read`, `rdy_search`, `rdy_overview` and `rdy_query`, built from a read state, a scope
+//! The replies of `rdy_read`, `rdy_search`, `rdy_overview`, `rdy_query` and `rdy_tags`, built from a read state, a scope
 //! and the parameters (rpl38). The MCP tools keep the session, the session view, the cursor
 //! cache, brief registration and the facts of their process; the adapter calls the same builders,
 //! so a reply is one value whichever door asks for it. A reply here carries no transport
@@ -1009,6 +1009,18 @@ pub fn query_reply_at(
         reply: serde_json::to_value(reply).expect("query json"),
         next,
     })
+}
+
+/// The reply of `rdy_tags`: every version the state holds, oldest first, and the current one.
+/// `rdy_tags` takes no scope; a host that names one has it resolved, and the versions are the
+/// same at every scope.
+pub fn tags_reply(read: &ReadState, scope: &Option<String>) -> Result<Value, RdyError> {
+    if scope.is_some() {
+        scope_of("canon", read, scope)?;
+    }
+    let versions = read.versions()?;
+    let current = versions.last().map(|v| v.name.clone());
+    Ok(json!({"versions": versions, "current": current}))
 }
 
 /// msrch1: the reply of `rdy_search` on `scope`: one page of hits, and with `brief` a briefing over
