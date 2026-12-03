@@ -3711,6 +3711,29 @@
             "warnings": []
           }
         },
+        "status hub floors": {
+          "exits": [
+            0
+          ],
+          "hub_floors": [
+            {
+              "above": [
+                "string"
+              ],
+              "known": "string",
+              "rdy": "string",
+              "remote": "string"
+            }
+          ],
+          "known": [
+            "from_rdy",
+            "listed"
+          ],
+          "lines": [
+            "hub shared: rdy 0.1.0; features above it: content_hash_v2, dedup_spans, object_encoding, snapshot_delta",
+            "hub shared: rdy 0.64.0; features above it: content_hash_v2, dedup_spans, object_encoding, snapshot_delta"
+          ]
+        },
         "suspects": {
           "exits": [
             0
@@ -22187,6 +22210,37 @@
         "message": "request rq-000000000000 is no longer current: a side changed, landed or left every view"
       }
     },
+    "claim_meta": {
+      "harness_session": {
+        "accepted": true,
+        "empty": {
+          "code": "E_BAD_INPUT",
+          "fix": "pass the harness session id that the rules hook printed",
+          "message": "_meta: rdy/harness_session is empty"
+        },
+        "misspelt": {
+          "code": "E_BAD_INPUT",
+          "fix": "did you mean \"rdy/harness_session\"? the parameters here are rdy/actor, rdy/dedupe, rdy/harness_session, rdy/role, rdy/run",
+          "message": "_meta: unknown parameter \"rdy/harness_sesion\""
+        },
+        "not_a_string": {
+          "code": "E_BAD_INPUT",
+          "fix": "pass \"rdy/harness_session\" as a string",
+          "message": "_meta: parameter \"rdy/harness_session\" must be a string, not a number"
+        }
+      },
+      "keys": [
+        "rdy/actor",
+        "rdy/dedupe",
+        "rdy/harness_session",
+        "rdy/role",
+        "rdy/run"
+      ],
+      "sources": [
+        "rdy_mcp::claims",
+        "tools/call with _meta against a fresh project"
+      ]
+    },
     "kungfu_counts": {
       "overview": {
         "kungfu": "kungfu: 4 not loaded, 3 lost, 1 wrong, in 3 sessions.",
@@ -31939,6 +31993,40 @@
           "governed": 2
         }
       }
+    },
+    "instruction_selectors": {
+      "accepted": [
+        {
+          "issues": [],
+          "selector": "path:src/**"
+        },
+        {
+          "issues": [],
+          "selector": "command:git push"
+        }
+      ],
+      "refused": [
+        {
+          "issues": [
+            [
+              "E_VALIDATION",
+              "instruction ai-A1111 has invalid selector path:",
+              "use all, area:<name>, type:<name>, or act:<write|decide|propose|relay|review|publish|redact>"
+            ]
+          ],
+          "selector": "path:"
+        },
+        {
+          "issues": [
+            [
+              "E_VALIDATION",
+              "instruction ai-A1111 has invalid selector command:",
+              "use all, area:<name>, type:<name>, or act:<write|decide|propose|relay|review|publish|redact>"
+            ]
+          ],
+          "selector": "command:"
+        }
+      ]
     },
     "limits": {
       "max_glob_len": 256,
