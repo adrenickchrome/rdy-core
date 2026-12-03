@@ -3004,6 +3004,47 @@ fn cli_hook_probes(seen: &mut Seen) {
     );
 }
 
+/// D-NS20R, D-EJ93S: `rdy status` in a project whose share remote has a recorded floor: the
+/// shape of its `hub_floors` rows, both words of their `known` and their text lines. The first
+/// floor is an empty list from the hub, the second its rdy alone; each leaves the project's
+/// features above it. The record is written as the state step of an exchange lays it out, so the
+/// probe reaches no hub.
+fn cli_hub_floor_probes(seen: &mut Seen, env: &[(String, String)]) {
+    const LABEL: &str = "status hub floors";
+    let (dir, r) = project();
+    drop(r);
+    let url = "https://hub.invalid/acme/docs";
+    let (code, _, err) = rdy_in(
+        dir.path(),
+        env,
+        &["remote", "add", "shared", url, "--mode", "share"],
+    );
+    assert_eq!(code, 0, "{err}");
+    let floors = dir.path().join(".rdy/run/hub-floor");
+    std::fs::create_dir_all(&floors).expect("the floor directory");
+    for (rdy, core_features) in [("0.64.0", json!([])), ("0.1.0", Value::Null)] {
+        let record =
+            json!({"rdy": rdy, "core_features": core_features, "at": "2026-12-02T10:00:00Z"});
+        std::fs::write(floors.join("shared.json"), record.to_string()).expect("the floor record");
+        let (code, out, err) = rdy_in(dir.path(), env, &["--json", "status"]);
+        assert_eq!(code, 0, "{err}");
+        let status: Value = serde_json::from_str(out.trim()).expect("status JSON");
+        let rows = &status["hub_floors"];
+        assert!(
+            rows[0]["above"][0].is_string(),
+            "a feature is above: {status}"
+        );
+        seen.add_to_set(LABEL, "exits", json!(code));
+        seen.note(LABEL, "hub_floors", shape(rows));
+        seen.add_to_set(LABEL, "known", rows[0]["known"].clone());
+        let (code, text, err) = rdy_in(dir.path(), env, &["status"]);
+        assert_eq!(code, 0, "{err}");
+        for line in text.lines().filter(|l| l.starts_with("hub ")) {
+            seen.add_to_set(LABEL, "lines", json!(line));
+        }
+    }
+}
+
 /// The facts of the release binary: exit values and the merged JSON field sets of read, write,
 /// answer and review commands run against the seeded project.
 fn cli_runtime() -> Value {
@@ -3217,6 +3258,7 @@ fn cli_runtime() -> Value {
     cli_port_probes(&mut seen, &env);
     cli_vector_probes(&mut seen, &env);
     cli_search_mode_probes(&mut seen, &env);
+    cli_hub_floor_probes(&mut seen, &env);
     check_loop(&mut seen, dir, &env, &b.spec.a);
     let (code, out, _) = rdy_in(dir, &env, &["--version"]);
     let version = out.trim().replace(env!("CARGO_PKG_VERSION"), "<version>");
@@ -4767,6 +4809,40 @@ fn kungfu_counts_row() -> Value {
     })
 }
 
+/// D-4PHYQ, D-CDC9J: the claim keys of `_meta`, and what the harness session key takes. A call
+/// that states a string runs; an empty string and another kind are refused by the key's name; a
+/// misspelt key is refused with the nearest key of the closed set.
+fn claim_meta_row() -> Value {
+    use rdy_mcp::claims;
+    let (dir, r) = project();
+    drop(r);
+    let mut c = isolated_mcp(dir.path());
+    let mut call = |key: &str, id: Value| {
+        let mut meta = json!({claims::ACTOR: "agent:hm", claims::RUN: "hm"});
+        meta[key] = id;
+        c.try_call_meta("rdy_overview", json!({}), &meta)
+            .expect("a reply")
+    };
+    let accepted = call(claims::HARNESS_SESSION, json!("contract-probe"));
+    assert!(accepted.is_ok(), "{accepted:?}");
+    json!({
+        "sources": ["rdy_mcp::claims", "tools/call with _meta against a fresh project"],
+        "keys": [
+            claims::ACTOR,
+            claims::DEDUPE,
+            claims::HARNESS_SESSION,
+            claims::ROLE,
+            claims::RUN,
+        ],
+        "harness_session": {
+            "accepted": accepted.is_ok(),
+            "empty": refusal_of(call(claims::HARNESS_SESSION, json!(""))),
+            "not_a_string": refusal_of(call(claims::HARNESS_SESSION, json!(1))),
+            "misspelt": refusal_of(call("rdy/harness_sesion", json!("contract-probe"))),
+        },
+    })
+}
+
 /// The publication check over the chat tool, as the CLI probes run it.
 fn mcp_publication_probes(seen: &mut Seen) {
     let dir = publication_project();
@@ -5643,6 +5719,7 @@ fn mcp_row() -> Value {
         "ops_not_probed": ops_not_probed,
         "carried_value_refusals": refusals,
         "kungfu_counts": kungfu_counts_row(),
+        "claim_meta": claim_meta_row(),
         "refusal_envelope": refusal,
         "refusal_error_rows": rdy_mcp::tools::ERROR_ROWS.iter().map(|(c, _, _)| *c).collect::<Vec<_>>(),
     })
@@ -6091,6 +6168,50 @@ fn packs_row() -> Value {
     };
     let dark = || Some(rdy_model::FieldValue::Str("b".repeat(64)));
     let (module_structure, module_refusals) = module_rule_probes();
+    // D-CDC9J "Selector forms": an instruction that selects by `path:` or `command:`, and each
+    // of the two with nothing after the colon
+    let selector_probe = |selector: &str| -> Value {
+        let field = |k: &str, v: &str| (k.to_string(), rdy_model::FieldValue::Str(v.to_string()));
+        let doc = rdy_model::Block {
+            id: BlockId::parse("d-D0C11").expect("a doc id"),
+            block_type: "doc".to_string(),
+            parent: None,
+            order: "V".to_string(),
+            fields: [
+                field("name", "plan"),
+                field("title", "Plan"),
+                field("doc_type", "page"),
+            ]
+            .into_iter()
+            .collect(),
+            body: String::new(),
+            links: Default::default(),
+            pins: Default::default(),
+            foreign: Default::default(),
+            read_identity: None,
+        };
+        let mut instruction = doc.clone();
+        instruction.id = BlockId::parse("ai-A1111").expect("an instruction id");
+        instruction.block_type = rdy_schema::instruction::INSTRUCTION.to_string();
+        instruction.parent = Some(doc.id.clone());
+        instruction.fields = [(
+            rdy_schema::instruction::APPLIES_TO.to_string(),
+            rdy_model::FieldValue::List(vec![rdy_model::FieldValue::Str(selector.to_string())]),
+        )]
+        .into_iter()
+        .collect();
+        instruction.body = "Say what you changed.".to_string();
+        let issues: Vec<Value> = rdy_schema::validate_block(&std_pack, &instruction, Some(&doc))
+            .into_iter()
+            .filter(|i| i.message.contains("selector"))
+            .map(|i| json!([i.code, i.message, i.fix]))
+            .collect();
+        json!({"selector": selector, "issues": issues})
+    };
+    let instruction_selectors = json!({
+        "accepted": [selector_probe("path:src/**"), selector_probe("command:git push")],
+        "refused": [selector_probe("path:"), selector_probe("command:")],
+    });
     json!({
         "sources": ["rdy_schema::Pack", "rdy_schema::PackSet", "crates/rdy-schema/packs"],
         "manifest_keys": pack_keys,
@@ -6114,6 +6235,7 @@ fn packs_row() -> Value {
             "max_path_segments": rdy_schema::MAX_PATH_SEGMENTS,
         },
         "module_rules": module_structure,
+        "instruction_selectors": instruction_selectors,
         "coverage_settings": {
             "pack": coverage_pack.coverage,
             "max_docs_per_level_default": std_pack.max_docs_per_level(),

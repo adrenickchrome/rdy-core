@@ -217,13 +217,14 @@ fn delta(was: &str, now: &str) -> BTreeMap<String, (String, Value)> {
 ///   feature the hub's core does not know.
 /// - Task 10, the rules hook: the kind `rules` of `rdy hook install` and `remove`, the hidden
 ///   command `rdy hook run-rules` with the fields of its `SessionStart` reply,
-///   `rdy setup --rules-hook`, and the `harness_session` parameter of `rdy_session`.
-/// - Task 13, the coverage note: `rdy hook check --kind rules`.
+///   `rdy setup --rules-hook`, the `harness_session` parameter of `rdy_session` and the claim
+///   keys of `_meta`, with `rdy/harness_session` among them.
+/// - Task 12, the recorded floor: the `hub_floors` rows and lines of `rdy status`.
+/// - Task 13, the coverage note: `rdy hook check --kind rules`, and the `path:` and `command:`
+///   selectors of an instruction.
 ///
-/// The capture holds no leaf for the `_meta` key `rdy/harness_session`, the `hub_floors` member
-/// of `rdy status` (present only with a recorded floor), the `path:` and `command:` selector
-/// forms or the check lines of the install checker.
-const RELEASE_DELTA: [&str; 10] = [
+/// The release contract captures no check line of the install checker.
+const RELEASE_DELTA: [&str; 13] = [
     // Tasks 10 and 13
     "changed /cli/tree/subcommands/name=hook/subcommands/name=check/args/id=kind/choices",
     // Task 10
@@ -244,6 +245,12 @@ const RELEASE_DELTA: [&str; 10] = [
     "added /errors_warnings/templates/HUB_FLOOR_MESSAGE",
     // Task 10
     "added /mcp/tools/rdy_session/input_schema/properties/harness_session",
+    // Task 10
+    "added /mcp/claim_meta",
+    // Task 12
+    "added /cli/runtime/probes/status hub floors",
+    // Task 13
+    "added /schema_packs/instruction_selectors",
 ];
 
 /// The value at a `/`-separated path of a keyed fixture, if it is there.
@@ -338,6 +345,38 @@ fn r65014_contract_0650_matches_the_build() {
             Some(format!("\"{text}\"").as_str()),
             "{name} is the text of this build"
         );
+    }
+    let meta = &now["mcp"]["claim_meta"];
+    assert!(
+        meta["keys"]
+            .as_array()
+            .is_some_and(|k| k.contains(&Value::from(rdy_mcp::claims::HARNESS_SESSION))),
+        "the claim keys hold the harness session: {meta}"
+    );
+    assert_eq!(meta["harness_session"]["accepted"], true, "{meta}");
+    assert_eq!(meta["harness_session"]["empty"]["code"], "E_BAD_INPUT");
+    let floors = &now["cli"]["runtime"]["probes"]["status hub floors"];
+    assert_eq!(floors["known"], serde_json::json!(["from_rdy", "listed"]));
+    for member in ["above", "known", "rdy", "remote"] {
+        assert!(
+            !floors["hub_floors"][0][member].is_null(),
+            "a hub_floors row holds {member}: {floors}"
+        );
+    }
+    let selectors = &now["schema_packs"]["instruction_selectors"];
+    for (list, want, refused) in [
+        ("accepted", ["path:src/**", "command:git push"], false),
+        ("refused", ["path:", "command:"], true),
+    ] {
+        for (i, selector) in want.into_iter().enumerate() {
+            let row = &selectors[list][i];
+            assert_eq!(row["selector"], selector, "{selectors}");
+            assert_eq!(
+                row["issues"][0][0] == "E_VALIDATION",
+                refused,
+                "{selector}: {row}"
+            );
+        }
     }
     let (Value::Object(was), Value::Object(now)) = (read(PREDECESSOR), now) else {
         panic!("the fixtures are objects");
