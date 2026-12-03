@@ -6,10 +6,14 @@
 //! - **Preflight before any connection.** In order: the install, the inputs' bounds and the
 //!   request claim, the destination, the bearer or OAuth token form, the encoded body, then the
 //!   CA bundle. A failure there is [`HubFailure::Local`] and nothing is sent.
-//! - **One request, never retried.** Each exchange builds a fresh agent with no idle
-//!   connection, no proxy, no cookie, no compression and no redirect. A failure before the
-//!   connection and its TLS handshake complete is `Transport {may_have_sent: false}`; any later
-//!   loss is `Transport {may_have_sent: true}`. A redirect is a contract mismatch.
+//! - **One request, never retried.** Read steps of one transport may reuse one connection. A
+//!   write step always uses a fresh connection and is never retried. A write step and each
+//!   sign-in and key exchange build a fresh agent with no idle connection; the read steps of one
+//!   transport share one agent that keeps at most one idle connection per host. No agent has a
+//!   proxy, a cookie, compression or a redirect. A failure before the request has a connection
+//!   whose TLS handshake is complete is `Transport {may_have_sent: false}`; any later loss is
+//!   `Transport {may_have_sent: true}`. The marker is per request, on a reused connection too.
+//!   A redirect is a contract mismatch.
 //! - **Bounded replies.** At most 64 header fields and 32768 header bytes, a body of at most
 //!   1048576 bytes, and JSON of depth 32 with 4096 members and elements in total, no duplicate
 //!   key and valid UTF-8. These bounds cover the whole reply. A member the client does not know
@@ -53,19 +57,21 @@ use crate::identity;
 use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use ssh_encoding::base64::{Base64, Encoding};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::fmt;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
-use ureq::SendBody;
 use ureq::http::{self, HeaderName, HeaderValue, Method};
 use ureq::tls::{Certificate, PemItem, RootCerts, TlsConfig, TlsProvider};
 use ureq::unversioned::resolver::DefaultResolver;
-use ureq::unversioned::transport::{ConnectionDetails, Connector, DefaultConnector, Transport};
+use ureq::unversioned::transport::{
+    Buffers, ConnectionDetails, Connector, DefaultConnector, NextTimeout, Transport,
+};
+use ureq::{AsSendBody, SendBody};
 
 /// The longest wait for a connection and its TLS handshake.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -286,6 +292,14 @@ pub struct HttpHubTransport {
     fence: OriginFence,
     /// The platform's trusted roots, read once when the transport is built.
     native: Arc<Vec<Certificate<'static>>>,
+    /// The agent of the read steps, built on the first one and again when the roots change.
+    reads: Mutex<Option<ReadAgent>>,
+}
+
+/// The agent the read steps of one transport share, and the roots it trusts.
+struct ReadAgent {
+    roots: Vec<Certificate<'static>>,
+    agent: ureq::Agent,
 }
 
 impl fmt::Debug for HttpHubTransport {
@@ -311,7 +325,39 @@ impl HttpHubTransport {
         Ok(HttpHubTransport {
             fence,
             native: Arc::new(native),
+            reads: Mutex::new(None),
         })
+    }
+
+    /// How an upload step reaches the hub: a read step on this transport's read agent, a write
+    /// step on a fresh agent.
+    fn sender(&self, write: bool, roots: Vec<Certificate<'static>>) -> Sender {
+        if write {
+            return Sender::Fresh(roots);
+        }
+        let mut held = self.reads.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(reads) = held.as_ref()
+            && same_roots(&reads.roots, &roots)
+        {
+            return Sender::Reads(reads.agent.clone());
+        }
+        let agent = ureq::Agent::with_parts(
+            agent_config(
+                roots.clone(),
+                READ_IDLE_CONNECTIONS,
+                READ_IDLE_PER_HOST,
+                REQUEST_TIMEOUT,
+            ),
+            MarkedPerRequest {
+                inner: DefaultConnector::new(),
+            },
+            DefaultResolver::default(),
+        );
+        *held = Some(ReadAgent {
+            roots,
+            agent: agent.clone(),
+        });
+        Sender::Reads(agent)
     }
 
     /// The origin fence of this transport's install.
@@ -407,7 +453,7 @@ impl HubTransport for HttpHubTransport {
     fn exchange(&self, call: HubCall) -> Result<HubReply, HubFailure> {
         let prepared = self.prepare(&call)?;
         let roots = self.roots(call.ca_file.as_deref())?;
-        let (status, body, _) = send(prepared, roots, None)?;
+        let (status, body, _) = send(prepared, Sender::Fresh(roots), None)?;
         decode(&call, status, &body)
     }
 }
@@ -430,9 +476,10 @@ impl HttpHubTransport {
         bearer: &Secret,
         request: UploadHttpRequest<'_>,
     ) -> Result<(u16, Vec<u8>), HubFailure> {
+        let write = request.write;
         let prepared = self.prepare_upload(install, claim, bearer, request)?;
         let roots = self.roots(ca_file)?;
-        send(prepared, roots, None).map(|(status, body, _)| (status, body))
+        send(prepared, self.sender(write, roots), None).map(|(status, body, _)| (status, body))
     }
 
     /// [`upload`](Self::upload), with the reply of the status `sink.status` written to
@@ -457,6 +504,7 @@ impl HttpHubTransport {
         request: UploadHttpRequest<'_>,
         sink: ReplySink<'_>,
     ) -> Result<(u16, Vec<u8>, u64), HubFailure> {
+        let write = request.write;
         let mut prepared = self.prepare_upload(install, claim, bearer, request)?;
         // a slow link gets time in proportion to the bytes the sink may take
         prepared.timeout = prepared
@@ -469,7 +517,7 @@ impl HttpHubTransport {
             ));
         }
         let roots = self.roots(ca_file)?;
-        send(prepared, roots, Some(sink))
+        send(prepared, self.sender(write, roots), Some(sink))
     }
 
     /// Every check of an upload before a connection, in the contract's order.
@@ -1049,6 +1097,101 @@ impl Connector<()> for Marked {
     }
 }
 
+thread_local! {
+    /// The `connected` marker of the read request this thread is sending on a shared agent. The
+    /// client is blocking: a request's connector and its connection's writes run on the thread
+    /// that sends it.
+    static SENDING: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
+
+/// Marks the read request this thread is sending: it has a connection whose TLS handshake is
+/// complete.
+fn mark_sending() {
+    SENDING.with(|s| {
+        if let Some(connected) = s.borrow().as_ref() {
+            connected.store(true, Ordering::SeqCst);
+        }
+    });
+}
+
+/// Holds one request's marker as this thread's [`SENDING`] marker until it is dropped.
+struct Sending;
+
+impl Sending {
+    fn enter(connected: Arc<AtomicBool>) -> Sending {
+        SENDING.with(|s| *s.borrow_mut() = Some(connected));
+        Sending
+    }
+}
+
+impl Drop for Sending {
+    fn drop(&mut self) {
+        SENDING.with(|s| *s.borrow_mut() = None);
+    }
+}
+
+/// The read agent's connector chain: [`Marked`]'s rule for the request being sent, not for the
+/// agent. A new connection marks its request once its TLS handshake is complete; a connection
+/// taken from the idle pool skips the connector, so [`Ready`] marks the request that writes on
+/// it.
+struct MarkedPerRequest {
+    inner: DefaultConnector,
+}
+
+impl fmt::Debug for MarkedPerRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("MarkedPerRequest")
+    }
+}
+
+impl Connector<()> for MarkedPerRequest {
+    type Out = Box<dyn Transport>;
+
+    fn connect(
+        &self,
+        details: &ConnectionDetails,
+        chained: Option<()>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
+        let out = self.inner.connect(details, chained)?;
+        Ok(out.map(|t| {
+            mark_sending();
+            Box::new(Ready(t)) as Box<dyn Transport>
+        }))
+    }
+}
+
+/// A connection of the read agent: it marks the request that writes on it before the first byte
+/// goes out, so a request on a reused connection is marked as one on a new connection is.
+#[derive(Debug)]
+struct Ready(Box<dyn Transport>);
+
+impl Transport for Ready {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        self.0.buffers()
+    }
+
+    fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
+        mark_sending();
+        self.0.transmit_output(amount, timeout)
+    }
+
+    fn maybe_await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
+        self.0.maybe_await_input(timeout)
+    }
+
+    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
+        self.0.await_input(timeout)
+    }
+
+    fn is_open(&mut self) -> bool {
+        self.0.is_open()
+    }
+
+    fn is_tls(&self) -> bool {
+        self.0.is_tls()
+    }
+}
+
 /// A request body read to exactly `remaining` more bytes through one copying buffer. Each fill
 /// that reaches the end first checks that the source has ended, so the bytes that would
 /// complete the request are held back from a body that runs long. A short, long or failed
@@ -1129,40 +1272,88 @@ fn at_end(r: &mut dyn Read) -> bool {
     matches!(read_some(r, &mut probe), Ok(0))
 }
 
-/// Sends one request on a fresh agent and reads the bounded reply: its status and body, or, for
-/// the status of `sink`, the bytes it streamed there.
-fn send(
-    p: Prepared<'_>,
+/// The idle connections the read agent keeps per host: the install and each pinned origin.
+const READ_IDLE_PER_HOST: usize = 1;
+/// The idle connections the read agent keeps in all.
+const READ_IDLE_CONNECTIONS: usize = 4;
+
+/// How one request reaches the hub.
+enum Sender {
+    /// A fresh agent trusting these roots, with no idle connection, dropped after the request.
+    Fresh(Vec<Certificate<'static>>),
+    /// The transport's read agent, which may send on a connection an earlier read left idle.
+    Reads(ureq::Agent),
+}
+
+/// The settings of every agent: `idle` connections kept in all and `per_host` for each host,
+/// and `timeout` for a whole exchange unless the request sets its own.
+fn agent_config(
     roots: Vec<Certificate<'static>>,
-    sink: Option<ReplySink<'_>>,
-) -> Result<(u16, Vec<u8>, u64), HubFailure> {
-    let config = ureq::Agent::config_builder()
+    idle: usize,
+    per_host: usize,
+    timeout: Duration,
+) -> ureq::config::Config {
+    ureq::Agent::config_builder()
         .http_status_as_error(false)
         .https_only(true)
         .proxy(None)
         .max_redirects(0)
         .max_response_header_size(MAX_HEADER_BYTES)
         .input_buffer_size(MAX_HEADER_BYTES)
-        .max_idle_connections(0)
-        .max_idle_connections_per_host(0)
+        .max_idle_connections(idle)
+        .max_idle_connections_per_host(per_host)
         .timeout_connect(Some(CONNECT_TIMEOUT))
-        .timeout_global(Some(p.timeout))
+        .timeout_global(Some(timeout))
         .tls_config(
             TlsConfig::builder()
                 .provider(TlsProvider::Rustls)
                 .root_certs(RootCerts::Specific(Arc::new(roots)))
                 .build(),
         )
+        .build()
+}
+
+/// Whether two root lists hold the same certificates in the same order.
+fn same_roots(a: &[Certificate<'static>], b: &[Certificate<'static>]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.der() == y.der())
+}
+
+/// Runs `request` on `agent` within `timeout` for the whole exchange.
+fn run<B: AsSendBody>(
+    agent: &ureq::Agent,
+    timeout: Duration,
+    request: http::Request<B>,
+) -> Result<http::Response<ureq::Body>, ureq::Error> {
+    let request = agent
+        .configure_request(request)
+        .timeout_global(Some(timeout))
         .build();
+    agent.run(request)
+}
+
+/// Sends one request through `sender` and reads the bounded reply: its status and body, or, for
+/// the status of `sink`, the bytes it streamed there.
+fn send(
+    p: Prepared<'_>,
+    sender: Sender,
+    sink: Option<ReplySink<'_>>,
+) -> Result<(u16, Vec<u8>, u64), HubFailure> {
     let connected = Arc::new(AtomicBool::new(false));
-    let agent = ureq::Agent::with_parts(
-        config,
-        Marked {
-            inner: DefaultConnector::new(),
-            connected: Arc::clone(&connected),
-        },
-        DefaultResolver::default(),
-    );
+    let (agent, _sending) = match sender {
+        Sender::Fresh(roots) => {
+            let agent = ureq::Agent::with_parts(
+                agent_config(roots, 0, 0, p.timeout),
+                Marked {
+                    inner: DefaultConnector::new(),
+                    connected: Arc::clone(&connected),
+                },
+                DefaultResolver::default(),
+            );
+            (agent, None)
+        }
+        Sender::Reads(agent) => (agent, Some(Sending::enter(Arc::clone(&connected)))),
+    };
+    let timeout = p.timeout;
     let mut builder = http::Request::builder()
         .method(p.method.clone())
         .uri(p.url.as_str());
@@ -1172,12 +1363,12 @@ fn send(
     // A GET has no body. A POST without one sends `content-length: 0`; an empty `()` body
     // would be sent chunked. A streamed body's length is already in the headers.
     let result = match p.body {
-        Payload::Empty => builder.body(()).map(|r| agent.run(r)),
-        Payload::Bytes(body) => builder.body(body).map(|r| agent.run(r)),
+        Payload::Empty => builder.body(()).map(|r| run(&agent, timeout, r)),
+        Payload::Bytes(body) => builder.body(body).map(|r| run(&agent, timeout, r)),
         Payload::Stream(mut exact) => {
             let result = builder
                 .body(SendBody::from_reader(&mut exact))
-                .map(|r| agent.run(r));
+                .map(|r| run(&agent, timeout, r));
             // The request was never completed: nothing reached the hub as a request.
             if exact.refused {
                 return Err(HubFailure::Local(upload_body()));

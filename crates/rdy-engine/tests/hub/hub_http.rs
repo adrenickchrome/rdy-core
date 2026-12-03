@@ -3175,3 +3175,296 @@ fn harness_name(name: &str) -> String {
         None => name.to_string(),
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Connection reuse of read steps
+// ---------------------------------------------------------------------------------------------
+
+const SYNC_JSON: &str = "application/vnd.rdy.sync+json";
+const READ_REPLY: &str = r#"{"records":1,"bytes":5}"#;
+
+/// A JSON reply with a length and no `connection: close`: a client may keep the connection.
+fn held_reply() -> Reply {
+    Reply::with_headers(
+        200,
+        &[
+            "content-type: application/json".to_string(),
+            format!("content-length: {}", READ_REPLY.len()),
+        ],
+        READ_REPLY.as_bytes(),
+    )
+}
+
+/// A read step's request: `GET <url>`, as a sync or publish read sends it.
+fn read_step(url: &str) -> rdy_engine::hub_http::UploadHttpRequest<'_> {
+    rdy_engine::hub_http::UploadHttpRequest {
+        method: rdy_engine::hub_http::UploadMethod::Get,
+        destination: url,
+        content_type: SYNC_JSON,
+        body: None,
+        body_len: 0,
+        reply_limit: 1_048_576,
+        encoding: rdy_engine::hub_http::BodyEncoding::Identity,
+        write: false,
+    }
+}
+
+/// A write step's request: `POST <url>` with the JSON body `body`.
+fn write_step<'a>(
+    url: &'a str,
+    body: &'a mut std::io::Cursor<&'static [u8]>,
+) -> rdy_engine::hub_http::UploadHttpRequest<'a> {
+    let len = body.get_ref().len() as u64;
+    rdy_engine::hub_http::UploadHttpRequest {
+        method: rdy_engine::hub_http::UploadMethod::Post,
+        destination: url,
+        content_type: SYNC_JSON,
+        body: Some(body),
+        body_len: len,
+        reply_limit: 1_048_576,
+        encoding: rdy_engine::hub_http::BodyEncoding::Identity,
+        write: true,
+    }
+}
+
+/// One transport fenced to `origin`, with a CA bundle trusting `server`.
+struct Steps {
+    install: Origin,
+    ca: PathBuf,
+    url: String,
+    transport: HttpHubTransport,
+    _dir: tempfile::TempDir,
+}
+
+impl Steps {
+    fn new(origin: &str, server: &Server) -> Steps {
+        let install = Origin::parse(origin).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let ca = dir.path().join("ca.pem");
+        std::fs::write(&ca, server.ca_pem()).unwrap();
+        let url = install.join(&["sync", "v1", "read"]).unwrap();
+        let transport =
+            HttpHubTransport::new(OriginFence::new(install.clone(), []).unwrap()).unwrap();
+        Steps {
+            install,
+            ca,
+            url,
+            transport,
+            _dir: dir,
+        }
+    }
+
+    fn read(&self) -> Result<(u16, Vec<u8>), HubFailure> {
+        self.transport.upload(
+            &self.install,
+            Some(&self.ca),
+            &agent_claim(),
+            &Secret::new(ACCESS),
+            read_step(&self.url),
+        )
+    }
+
+    fn write(&self) -> Result<(u16, Vec<u8>), HubFailure> {
+        let mut body = std::io::Cursor::new(&b"{\"write\":1}"[..]);
+        self.transport.upload(
+            &self.install,
+            Some(&self.ca),
+            &agent_claim(),
+            &Secret::new(ACCESS),
+            write_step(&self.url, &mut body),
+        )
+    }
+}
+
+/// The connection of each request the fixture read, in order.
+fn conns(server: &Server) -> Vec<usize> {
+    server.requests().iter().map(|r| r.conn).collect()
+}
+
+/// Five read steps on one transport go on one connection: the fixture holds it open, and the
+/// transport keeps it idle between them.
+#[test]
+fn r66010_reads_reuse_one_connection() {
+    let mut server = Server::keep_alive();
+    let steps = Steps::new(server.origin(), &server);
+    for _ in 0..5 {
+        server.reply(held_reply());
+    }
+    server.accept_n(1);
+    for i in 0..5 {
+        let r = steps.read();
+        assert_eq!(r.as_ref().map(|r| r.0).ok(), Some(200), "read {i}: {r:?}");
+        assert_eq!(conns(&server), vec![0; i + 1], "read {i}");
+    }
+    assert_eq!(server.accepted(), 1, "five reads open one connection");
+    // The idle connection lives with the transport and closes with it.
+    drop(steps);
+    server.wait_closed(0);
+    assert_eq!(server.finish(), 0);
+}
+
+/// A read, a write, a read: the write opens its own connection and closes it after its reply,
+/// and the second read goes on the first read's connection. A write whose reply is lost is
+/// `Transport {may_have_sent: true}` as at the base, on a connection of its own.
+#[test]
+fn r66010_writes_never_reuse() {
+    let mut server = Server::keep_alive();
+    let steps = Steps::new(server.origin(), &server);
+    for _ in 0..3 {
+        server.reply(held_reply());
+    }
+    server.reply(Reply::Close);
+    server.reply(held_reply());
+    server.accept_n(3);
+
+    let r = steps.read();
+    assert!(r.is_ok(), "first read: {r:?}");
+    let w = steps.write();
+    assert!(w.is_ok(), "write: {w:?}");
+    assert_eq!(
+        conns(&server),
+        vec![0, 1],
+        "the write opens its own connection"
+    );
+    // The fixture never ends a held connection: the client closed the write's.
+    server.wait_closed(1);
+    let r = steps.read();
+    assert!(r.is_ok(), "second read: {r:?}");
+    assert_eq!(
+        conns(&server),
+        vec![0, 1, 0],
+        "the read reuses the read connection"
+    );
+
+    // A lost write reply: the write was sent on a fresh connection, so it may have acted.
+    let lost = steps.write().map(|r| r.0);
+    assert_eq!(
+        lost.map_err(|f| kind(&f)),
+        Err("Transport(true)".to_string())
+    );
+    assert_eq!(
+        conns(&server),
+        vec![0, 1, 0, 2],
+        "the lost write had its own connection"
+    );
+    let r = steps.read();
+    assert!(r.is_ok(), "third read: {r:?}");
+    assert_eq!(conns(&server), vec![0, 1, 0, 2, 0]);
+    assert_eq!(server.accepted(), 3);
+    drop(steps);
+    server.wait_closed(0);
+    assert_eq!(server.finish(), 0);
+}
+
+/// A loopback TCP relay in front of a fixture: it serves `n` connections, each relayed to the
+/// fixture on a connection of its own, and can cut one at both ends.
+struct Relay {
+    origin: String,
+    conns: std::sync::Arc<std::sync::Mutex<Vec<(std::net::TcpStream, std::net::TcpStream)>>>,
+}
+
+impl Relay {
+    fn start(upstream: &str, n: usize) -> Relay {
+        let upstream = upstream.trim_start_matches("https://").to_string();
+        let listener = std::net::TcpListener::bind((hub_tls::LOOPBACK, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let conns = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let held = std::sync::Arc::clone(&conns);
+        std::thread::spawn(move || {
+            for _ in 0..n {
+                let (client, _) = listener.accept().expect("relay accept");
+                let up = std::net::TcpStream::connect(&upstream).expect("relay connect");
+                held.lock()
+                    .unwrap()
+                    .push((client.try_clone().unwrap(), up.try_clone().unwrap()));
+                let (c2, u2) = (client.try_clone().unwrap(), up.try_clone().unwrap());
+                std::thread::spawn(move || pipe(client, up));
+                std::thread::spawn(move || pipe(u2, c2));
+            }
+        });
+        Relay {
+            origin: format!("https://{}:{port}", hub_tls::LOOPBACK),
+            conns,
+        }
+    }
+
+    /// Closes relayed connection `i` at both ends, as a hub or a middlebox ending an idle one.
+    fn cut(&self, i: usize) {
+        let conns = self.conns.lock().unwrap();
+        let (client, up) = &conns[i];
+        let _ = client.shutdown(std::net::Shutdown::Both);
+        let _ = up.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+/// Copies `from` to `to` until `from` ends, then ends `to`'s writing half.
+fn pipe(mut from: std::net::TcpStream, mut to: std::net::TcpStream) {
+    let _ = std::io::copy(&mut from, &mut to);
+    let _ = to.shutdown(std::net::Shutdown::Write);
+}
+
+/// The hub ends the idle read connection. The next read either finds it closed and opens a new
+/// connection, or fails once as a transport error with no second request: a read step maps any
+/// transport failure to a transport error, never to an uncertain outcome. Either way the read
+/// after that goes on a new connection. A read whose reply is lost on a reused connection is
+/// marked as sent, as on a new one.
+#[test]
+fn r66010_a_stale_pooled_read_fails_as_a_transport_error() {
+    let mut server = Server::keep_alive();
+    let relay = Relay::start(server.origin(), 2);
+    let steps = Steps::new(&relay.origin, &server);
+    for _ in 0..3 {
+        server.reply(held_reply());
+    }
+    server.accept_n(2);
+
+    // Two reads on one held connection: it is pooled.
+    for i in 0..2 {
+        let r = steps.read();
+        assert!(r.is_ok(), "read {i}: {r:?}");
+    }
+    assert_eq!(
+        conns(&server),
+        vec![0, 0],
+        "the pooled connection is reused"
+    );
+
+    relay.cut(0);
+    server.wait_closed(0);
+    match steps.read() {
+        Ok((status, _)) => assert_eq!(status, 200),
+        Err(f) => {
+            assert!(
+                matches!(f, HubFailure::Transport { .. }),
+                "a stale read is a transport failure: {}",
+                kind(&f)
+            );
+            // Not retried: the failed read sent nothing that reached the hub, and opened nothing.
+            assert_eq!(conns(&server), vec![0, 0]);
+            assert_eq!(server.accepted(), 1, "no second request after the failure");
+            let r = steps.read();
+            assert!(r.is_ok(), "the read after a stale failure: {r:?}");
+        }
+    }
+    assert_eq!(
+        conns(&server),
+        vec![0, 0, 1],
+        "the next read goes on a new connection"
+    );
+
+    // The marker is per request: a read on the reused connection whose reply is lost was sent.
+    server.reply(Reply::Close);
+    let lost = steps.read().map(|r| r.0);
+    assert_eq!(
+        lost.map_err(|f| kind(&f)),
+        Err("Transport(true)".to_string())
+    );
+    assert_eq!(
+        conns(&server),
+        vec![0, 0, 1, 1],
+        "the lost read reused the connection"
+    );
+    server.wait_closed(1);
+    drop(steps);
+    assert_eq!(server.finish(), 0);
+}
