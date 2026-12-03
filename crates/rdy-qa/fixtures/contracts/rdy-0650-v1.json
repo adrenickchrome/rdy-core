@@ -736,6 +736,17 @@
             }
           }
         },
+        "hook run-rules": {
+          "exits": [
+            0
+          ],
+          "stdout": {
+            "hookSpecificOutput": {
+              "additionalContext": "string",
+              "hookEventName": "string"
+            }
+          }
+        },
         "impact": {
           "exits": [
             0
