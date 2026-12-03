@@ -25,10 +25,18 @@
 //! project's. An overview here has no `session`, `open_report`, `mcp_http`, `upgrade_backups`,
 //! `kungfu` or `alternatives`, which describe a session or the process that serves one, and its
 //! `daemon` is null. A cut query has fewer `matches` than `total`.
+//!
+//! [`Snapshot::links`], [`Snapshot::trace`] and [`Snapshot::brief`] do the same for `rdy_links`,
+//! `rdy_trace` and `rdy_brief`, with those scopes and the same refusals. `links` reads the
+//! `repo_link` blocks of the scope's state, beside what the store's foreign log holds now.
+//! `trace` takes an id that pins a version, which reads under that version. `brief` registers
+//! nothing: its reply has no token and no cursor, and a cut briefing is narrowed, not paged.
 
 use crate::store::Snapshot;
 use rdy_engine::search::{SearchFilters, SearchQuery};
-use rdy_engine::tool_reads::{self, LogInput, OverviewHost, QueryInput, check_tokens};
+use rdy_engine::tool_reads::{
+    self, BriefInput, LinksInput, LogInput, OverviewHost, QueryInput, TraceInput, check_tokens,
+};
 use rdy_engine::{E_BAD_INPUT, E_NOT_FOUND, RdyError, ReadState, Scope, is_proposal_ref};
 use rdy_model::Hash;
 use rdy_store::StoreError;
@@ -125,6 +133,54 @@ pub struct LogRequest {
     pub verify: Option<bool>,
     /// A landing id, `landing:<id>` or `tag:<version>`: that landing's row and its change list.
     pub landing: Option<String>,
+    /// Refused: a cursor belongs to a session.
+    pub page: Option<String>,
+}
+
+/// What `rdy_links` takes and a scope. `page` is refused.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinksRequest {
+    /// `list` (the default), `show` or `refs`.
+    pub op: Option<String>,
+    /// The alias of a repo link: required by `show`, optional with `refs`, refused with `list`.
+    pub alias: Option<String>,
+    /// `canon` (the default), `tag:<version>` or `landing:<id>`.
+    pub scope: Option<String>,
+    /// Refused: a cursor belongs to a session.
+    pub page: Option<String>,
+}
+
+/// What `rdy_trace` takes. `page` is refused.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TraceRequest {
+    /// A block id or a path; also `id@version` or a whole ref line, read under that version.
+    pub id: String,
+    /// `canon` (the default), `tag:<version>` or `landing:<id>`.
+    pub scope: Option<String>,
+    /// How many steps of lineage to walk, 1 to 8 (default 3).
+    pub depth: Option<i64>,
+    /// Add the recorded evidence.
+    pub detail: Option<bool>,
+    pub max_tokens: Option<usize>,
+    /// Refused: a cursor belongs to a session.
+    pub page: Option<String>,
+}
+
+/// What `rdy_brief` takes, less the session's `page`, which is refused.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BriefRequest {
+    /// Block ids, keys or paths; `<doc>#<heading-slug>` covers that section.
+    pub ids: Option<Vec<String>>,
+    /// A doc or folder path, or `<doc>#<heading-slug>`: every block under it.
+    pub path: Option<String>,
+    /// A file in a code repo the project links. Not with `ids` or `path`.
+    pub code_path: Option<String>,
+    /// `canon` (the default), `tag:<version>` or `landing:<id>`.
+    pub scope: Option<String>,
+    pub max_tokens: Option<usize>,
     /// Refused: a cursor belongs to a session.
     pub page: Option<String>,
 }
@@ -312,7 +368,7 @@ impl Snapshot {
         Err(unreached(hash))
     }
 
-    /// The scope of an overview, query, tags or log read: `canon` (the default), `tag:<version>`
+    /// The scope of an overview, query, tags, log, links, trace or brief read: `canon` (the default), `tag:<version>`
     /// or `landing:<id>`, a full landing hash by D-Y32MN's reach; every other text is
     /// `E_BAD_INPUT`. Canon is the engine's to give or refuse, so a store with a canon reads it
     /// and one without needs a tag or a landing.
@@ -393,6 +449,61 @@ impl Snapshot {
             },
         )?;
         Ok(paged.reply)
+    }
+
+    /// The reply `rdy_links` gives for `req` on this snapshot, read on the scope's state,
+    /// without `reminder`.
+    pub fn links(&self, req: LinksRequest) -> Result<Value, RdyError> {
+        check_page(&req.page)?;
+        let scope = self.landed_scope(&req.scope)?;
+        tool_reads::links_reply_at(
+            self.read_state(),
+            &scope,
+            &LinksInput {
+                op: req.op.as_deref(),
+                alias: req.alias.as_deref(),
+            },
+        )
+    }
+
+    /// The reply `rdy_trace` gives for `req` on this snapshot, without `reminder`.
+    pub fn trace(&self, req: TraceRequest) -> Result<Value, RdyError> {
+        let input = TraceInput {
+            id: &req.id,
+            depth: req.depth,
+            detail: req.detail,
+            max_tokens: req.max_tokens,
+        };
+        let options = tool_reads::trace_options(input.depth, input.detail, input.max_tokens)?;
+        check_page(&req.page)?;
+        // an id that pins a version names the scope
+        let (target, pinned) = tool_reads::pinned_target(input.id, &req.scope)?;
+        let scope = self.landed_scope(&pinned)?;
+        let state = self.read_state();
+        let id = state
+            .resolve_id(&scope, &target)
+            .map_err(tool_reads::trace_root_error)?;
+        tool_reads::trace_reply_at(state, &scope, &id, options)
+    }
+
+    /// The reply `rdy_brief` gives for `req` on this snapshot, without `reminder`, the briefing
+    /// token and the cursor: nothing is registered.
+    pub fn brief(&self, req: BriefRequest) -> Result<Value, RdyError> {
+        check_tokens(req.max_tokens)?;
+        check_page(&req.page)?;
+        let scope = self.landed_scope(&req.scope)?;
+        tool_reads::brief_reply_at(
+            self.read_state(),
+            &scope,
+            &BriefInput {
+                ids: req.ids.as_deref(),
+                path: req.path.as_deref(),
+                code_path: req.code_path.as_deref(),
+                page: None,
+                max_tokens: req.max_tokens,
+            },
+            None,
+        )
     }
 
     /// The reply `rdy_read` gives for `req` on this snapshot, without `reminder` and `next`.

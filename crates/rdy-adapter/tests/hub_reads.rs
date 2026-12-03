@@ -8,11 +8,16 @@ use rdy_adapter::stream::{BatchReport, KeyPage, ObjectKey, StreamPurpose, check_
 use rdy_adapter::sync::{CanonMove, Moved};
 use rdy_adapter::take::UploadTarget;
 use rdy_adapter::{
-    FeatureClass, Hash, LogRequest, OverviewRequest, QueryRequest, RdyError, ReadRequest, RepoId,
-    Snapshot, StoreFeature, StoreFeatures, StoreHandle, TagsRequest,
+    BriefRequest, FeatureClass, Hash, LinksRequest, LogRequest, OverviewRequest, QueryRequest,
+    RdyError, ReadRequest, RepoId, Snapshot, StoreFeature, StoreFeatures, StoreHandle, TagsRequest,
+    TraceRequest,
 };
 use rdy_engine::{Rdy, Session, SessionKind, WriteRequest, stream_export, tool_reads};
-use rdy_model::{Provenance, Role};
+use rdy_model::foreign::{
+    ForeignDerived, ForeignEntry, ForeignEvent, ForeignPublication, ForeignSource, ForeignVersion,
+    selection_identity,
+};
+use rdy_model::{Block, BlockId, FieldValue, Provenance, Role};
 use rdy_store::kinds;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -712,12 +717,19 @@ impl Tagged {
 }
 
 fn tagged_holder() -> Tagged {
+    tagged_holder_with(|_, _| {})
+}
+
+/// [`tagged_holder`] with `extra` run on the project before the document of view `w<step>` is
+/// written, so what it writes in that view lands with it.
+fn tagged_holder_with(mut extra: impl FnMut(&mut Rdy, usize)) -> Tagged {
     let dir = tempfile::tempdir().unwrap();
     let pd = dir.path().join("p");
     std::fs::create_dir_all(&pd).unwrap();
     drop(Rdy::init(&pd, "rdy-standard").unwrap());
     let mut r = Rdy::open(&pd).unwrap();
     let repo = r.store().reader().repo_id().unwrap().unwrap();
+    extra(&mut r, 0);
     doc(&mut r, "w0", "First", "The first release.");
     let proposed = r
         .propose(&session(Role::Writer), "w0", "w0", Some("test summary"))
@@ -729,8 +741,10 @@ fn tagged_holder() -> Tagged {
         .unwrap();
     let t1 = tag(&mut r, "v1.0.0");
     let mut exports = vec![("v1.0.0", t1, l1)];
+    extra(&mut r, 1);
     doc(&mut r, "w1", "Second", "Between the releases.");
     let l2 = land(&mut r, "w1");
+    extra(&mut r, 2);
     doc(&mut r, "w2", "Third", "The second release.");
     let l3 = land(&mut r, "w2");
     let t2 = tag(&mut r, "v2.0.0");
@@ -1113,4 +1127,527 @@ fn r6509_library_reads_write_nothing() {
     drop(snap);
     h.close().unwrap();
     assert_eq!(holder_state(&w.holder()), before);
+}
+
+/// The repo that the cited fixture's link `core` reads.
+const CITED: RepoId = RepoId([7; 16]);
+
+fn ops(r: &mut Rdy, view: &str, ops: Value) -> Value {
+    let written = r
+        .write(
+            &session(Role::Writer),
+            WriteRequest {
+                view: view.into(),
+                ops: serde_json::from_value(ops).unwrap(),
+                justification: None,
+                message: "r65011".into(),
+            },
+        )
+        .unwrap();
+    serde_json::to_value(written).unwrap()["created"].clone()
+}
+
+/// Delivers one accepted decision to the link `link`, written straight to the store.
+fn deliver(r: &mut Rdy, link: &str) {
+    let block = Block {
+        id: BlockId::parse("d-FRGNX").unwrap(),
+        block_type: "decision".into(),
+        parent: None,
+        order: "V".into(),
+        fields: [("statement", "Use X."), ("status", "accepted")]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), FieldValue::Str(v.into())))
+            .collect(),
+        body: String::new(),
+        links: Default::default(),
+        pins: Default::default(),
+        foreign: Default::default(),
+        read_identity: None,
+    };
+    let version = block.version_hash();
+    let selection = std::collections::BTreeMap::from([(block.id.clone(), version)]);
+    let entry = ForeignEntry {
+        repo: CITED,
+        source: ForeignSource::Link {
+            link: link.into(),
+            site: "hub.example".into(),
+            at_ms: AT,
+        },
+        event: ForeignEvent::Delivery {
+            prev: None,
+            publication: ForeignPublication {
+                tag: "v1".into(),
+                profile: "pf-AGNT1".into(),
+                profile_version: None,
+            },
+            set: None,
+            added: vec![ForeignVersion {
+                id: block.id.clone(),
+                version,
+                content: Hash::of(b"the cited content"),
+                encoding: 0,
+                derived: ForeignDerived::default(),
+            }],
+            changed: vec![],
+            removed: vec![],
+            shells: vec![],
+            selection: selection_identity(selection.iter()).unwrap(),
+        },
+    };
+    r.store_mut()
+        .put_foreign(&entry, std::slice::from_ref(&block))
+        .unwrap();
+    r.publish_after_foreign_for_tests().unwrap();
+}
+
+/// [`tagged_holder`] with a decision and a claim it decides at `v1.0.0`, a repo link at the
+/// second landing, and a claim that cites the link's delivery at `v2.0.0`.
+struct Cited {
+    w: Tagged,
+    claim: String,
+    decision: String,
+    citing: String,
+}
+
+fn cited_holder() -> Cited {
+    let mut made = Value::Null;
+    let (mut link, mut citing) = (String::new(), String::new());
+    let w = tagged_holder_with(|r, step| match step {
+        0 => {
+            made = ops(
+                r,
+                "w0",
+                json!([
+                    {"op": "create", "type": "doc", "id": "$doc", "fields": {"title": "Guide", "doc_type": "page"}},
+                    {"op": "create", "type": "section", "id": "$s", "parent": "$doc", "fields": {"title": "Rules"}},
+                    {"op": "create", "type": "decision", "id": "$d", "parent": "$s",
+                     "fields": {"statement": "Keep a ledger.", "status": "proposed"}},
+                    {"op": "create", "type": "claim", "id": "$c", "parent": "$s", "body": "The ledger is kept.",
+                     "links": {"decided_by": ["$d"]}}
+                ]),
+            );
+        }
+        1 => {
+            let created = ops(
+                r,
+                "w1",
+                json!([{"op": "create", "type": "repo_link", "id": "$core", "parent": made["$doc"],
+                        "fields": {"alias": "core", "repo": CITED.to_string(), "profile": "pf-AGNT1"}}]),
+            );
+            link = created["$core"].as_str().unwrap().to_string();
+        }
+        _ => {
+            deliver(r, &link);
+            let created = ops(
+                r,
+                "w2",
+                json!([{"op": "create", "type": "claim", "id": "$f", "parent": made["$s"],
+                        "body": "Follow {{core:d-FRGNX}}."}]),
+            );
+            citing = created["$f"].as_str().unwrap().to_string();
+        }
+    });
+    let id = |name: &str| made[name].as_str().unwrap().to_string();
+    Cited {
+        claim: id("$c"),
+        decision: id("$d"),
+        citing,
+        w,
+    }
+}
+
+fn links(scope: &str) -> LinksRequest {
+    LinksRequest {
+        scope: Some(scope.into()),
+        ..Default::default()
+    }
+}
+
+fn trace(id: &str, scope: &str) -> TraceRequest {
+    TraceRequest {
+        id: id.into(),
+        scope: Some(scope.into()),
+        ..Default::default()
+    }
+}
+
+fn brief(id: &str, scope: &str) -> BriefRequest {
+    BriefRequest {
+        ids: Some(vec![id.into()]),
+        scope: Some(scope.into()),
+        ..Default::default()
+    }
+}
+
+/// A library briefing carries no token and no cursor.
+fn assert_tokenless(b: &Value) {
+    assert!(b["base"]["blocks"].is_array(), "{b:#}");
+    assert!(b["base"].get("token").is_none(), "{b:#}");
+    for absent in ["next", "reminder"] {
+        assert!(b.get(absent).is_none(), "{absent}: {b:#}");
+    }
+}
+
+#[test]
+fn r65011_holder_reads_at_tag_and_landing_scope() {
+    let c = cited_holder();
+    let h = StoreHandle::open_holder(&c.w.holder()).unwrap();
+    let snap = h.snapshot().unwrap();
+    let [l1, l2, l3] = c.w.landings;
+    // each scope with what its state holds: the repo link, and the claim that cites it
+    let scopes: [(String, bool, bool); 6] = [
+        ("tag:v1.0.0".into(), false, false),
+        ("tag:v2.0.0".into(), true, true),
+        (format!("landing:{l1}"), false, false),
+        (format!("landing:{l2}"), true, false),
+        (format!("landing:{l3}"), true, true),
+        (format!("landing:{}", &l2.to_string()[..12]), true, false),
+    ];
+    for (scope, linked, cites) in &scopes {
+        let list = snap.links(links(scope)).unwrap();
+        let aliases: Vec<&str> = list["links"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{scope} {list:#}"))
+            .iter()
+            .map(|l| l["alias"].as_str().unwrap())
+            .collect();
+        let want: &[&str] = if *linked { &["core"] } else { &[] };
+        assert_eq!(aliases, want, "{scope} {list:#}");
+        let op = |op: &str, alias: Option<&str>| {
+            snap.links(LinksRequest {
+                op: Some(op.into()),
+                alias: alias.map(String::from),
+                ..links(scope)
+            })
+        };
+        let refs = op("refs", None).unwrap();
+        assert_eq!(
+            refs.get("repos").is_some_and(|r| r[0].is_object()),
+            *cites,
+            "{scope} {refs:#}"
+        );
+        let shown = op("show", Some("core"));
+        if *linked {
+            assert_eq!(shown.unwrap()["link"]["alias"], json!("core"), "{scope}");
+        } else {
+            assert_eq!(shown.unwrap_err().code, "E_NOT_FOUND", "{scope}");
+        }
+
+        let t = snap.trace(trace(&c.claim, scope)).unwrap();
+        assert_eq!(t["id"], json!(c.claim), "{scope} {t:#}");
+        assert!(t.to_string().contains(&c.decision), "{scope} {t:#}");
+        assert!(t.get("next").is_none() && t.get("reminder").is_none());
+
+        let b = snap.brief(brief(&c.claim, scope)).unwrap();
+        assert_tokenless(&b);
+        assert_eq!(b["covers"], json!(1), "{scope} {b:#}");
+        assert!(b.to_string().contains(&c.decision), "{scope} {b:#}");
+
+        let t = snap.trace(trace(&c.citing, scope));
+        let b = snap.brief(brief(&c.citing, scope));
+        if *cites {
+            assert_eq!(t.unwrap()["id"], json!(c.citing), "{scope}");
+            let b = b.unwrap();
+            assert_tokenless(&b);
+            assert_eq!(b["links"][0]["alias"], json!("core"), "{scope} {b:#}");
+        } else {
+            let e = t.unwrap_err();
+            assert_eq!(e.code, "E_UNKNOWN_BLOCK", "{scope} {e:#?}");
+            assert_eq!(e.fix, "check the id with rdy_search", "{scope}");
+            assert_eq!(b.unwrap_err().code, "E_UNKNOWN_BLOCK", "{scope}");
+        }
+    }
+
+    // a pinned id reads under its version, with no scope or the same one
+    let pinned = format!("{}@v1.0.0", c.claim);
+    let want = snap.trace(trace(&c.claim, "tag:v1.0.0")).unwrap();
+    assert_eq!(
+        snap.trace(TraceRequest {
+            id: pinned.clone(),
+            ..Default::default()
+        })
+        .unwrap(),
+        want
+    );
+    assert_eq!(snap.trace(trace(&pinned, "tag:v1.0.0")).unwrap(), want);
+    let e = snap.trace(trace(&pinned, "tag:v2.0.0")).unwrap_err();
+    assert_eq!(e.code, "E_BAD_INPUT", "{e:#?}");
+
+    // a cut briefing keeps its budget and carries no cursor
+    let whole = snap
+        .brief(BriefRequest {
+            ids: None,
+            path: Some(c.claim.clone()),
+            ..brief(&c.claim, "tag:v2.0.0")
+        })
+        .unwrap();
+    assert!(whole.get("truncated").is_none(), "{whole:#}");
+    let cut = snap
+        .brief(BriefRequest {
+            ids: Some(vec![c.claim.clone(), c.citing.clone(), c.decision.clone()]),
+            max_tokens: Some(150),
+            ..brief(&c.claim, "tag:v2.0.0")
+        })
+        .unwrap();
+    assert_eq!(cut["truncated"], json!(true), "{cut:#}");
+    assert_tokenless(&cut);
+    let e = snap
+        .brief(BriefRequest {
+            max_tokens: Some(100_001),
+            ..brief(&c.claim, "tag:v2.0.0")
+        })
+        .unwrap_err();
+    assert_eq!(e.code, "E_LIMIT", "{e:#?}");
+
+    // a view scope, a proposal scope and page are refused as read refuses them
+    let read = |scope: Option<&str>, page: Option<&str>| {
+        triple(
+            snap.read(ReadRequest {
+                id: "x".into(),
+                scope: scope.map(String::from),
+                page: page.map(String::from),
+                ..Default::default()
+            })
+            .unwrap_err(),
+        )
+    };
+    let proposal = format!("proposal:{}", c.w.proposal);
+    for scope in ["work", "view:work", "inflight", proposal.as_str()] {
+        let refused = [
+            snap.links(links(scope)).map(drop),
+            snap.trace(trace(&c.claim, scope)).map(drop),
+            snap.brief(brief(&c.claim, scope)).map(drop),
+        ];
+        for got in refused {
+            let e = got.unwrap_err();
+            assert_eq!(e.code, "E_BAD_INPUT", "{scope} {e:#?}");
+            if scope != proposal {
+                assert_eq!(e.message, read(Some(scope), None).1, "{scope}");
+            }
+        }
+    }
+    // a holder has no canon, named or by default
+    for scope in [Some("canon"), None] {
+        let want = read(scope, None);
+        let scope = scope.map(String::from);
+        let refused = [
+            snap.links(LinksRequest {
+                scope: scope.clone(),
+                ..Default::default()
+            })
+            .map(drop),
+            snap.trace(TraceRequest {
+                scope: scope.clone(),
+                ..trace(&c.claim, "canon")
+            })
+            .map(drop),
+            snap.brief(BriefRequest {
+                scope: scope.clone(),
+                ..brief(&c.claim, "canon")
+            })
+            .map(drop),
+        ];
+        for got in refused {
+            assert_eq!(triple(got.unwrap_err()), want, "{scope:?}");
+        }
+    }
+    let cursor = format!("{}:1", "ab".repeat(32));
+    let want = read(Some("tag:v1.0.0"), Some(&cursor));
+    let page = Some(cursor.clone());
+    let refused = [
+        snap.links(LinksRequest {
+            page: page.clone(),
+            ..links("tag:v1.0.0")
+        })
+        .map(drop),
+        snap.trace(TraceRequest {
+            page: page.clone(),
+            ..trace(&c.claim, "tag:v1.0.0")
+        })
+        .map(drop),
+        snap.brief(BriefRequest {
+            page: page.clone(),
+            ..brief(&c.claim, "tag:v1.0.0")
+        })
+        .map(drop),
+    ];
+    for got in refused {
+        assert_eq!(triple(got.unwrap_err()), want);
+    }
+    // a request refuses a key it does not know
+    assert!(serde_json::from_value::<LinksRequest>(json!({"brief": true})).is_err());
+    assert!(serde_json::from_value::<TraceRequest>(json!({"id": "x", "brief": true})).is_err());
+    assert!(serde_json::from_value::<BriefRequest>(json!({"brief": true})).is_err());
+    drop(snap);
+    h.close().unwrap();
+}
+
+/// On a project each entry gives the engine builder's reply on the same state.
+#[test]
+fn r65011_canon_reads_equal_the_builders() {
+    let w = world();
+    let r = Rdy::open(&w.path()).unwrap();
+    let state = r.read();
+    let links_want = tool_reads::links_reply(&state, &None, &Default::default()).unwrap();
+    let root = state
+        .materialized(&rdy_engine::Scope::Canon)
+        .unwrap()
+        .ids()
+        .next()
+        .unwrap()
+        .to_string();
+    let trace_want = tool_reads::trace_reply(
+        &state,
+        "canon",
+        &None,
+        &tool_reads::TraceInput {
+            id: &root,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ids = [root.clone()];
+    let brief_want = tool_reads::brief_reply(
+        &state,
+        "canon",
+        &None,
+        &tool_reads::BriefInput {
+            ids: Some(&ids),
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    drop(state);
+    r.close().unwrap();
+    let h = StoreHandle::open(&w.path()).unwrap();
+    let snap = h.snapshot().unwrap();
+    assert_eq!(snap.links(LinksRequest::default()).unwrap(), links_want);
+    assert_eq!(
+        snap.trace(TraceRequest {
+            id: root.clone(),
+            ..Default::default()
+        })
+        .unwrap(),
+        trace_want
+    );
+    let got = snap
+        .brief(BriefRequest {
+            ids: Some(vec![root]),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_tokenless(&got);
+    assert_eq!(got, brief_want);
+    drop(snap);
+    h.close().unwrap();
+}
+
+/// Every file under `dir`, by path relative to it.
+fn files_under(dir: &Path) -> BTreeSet<PathBuf> {
+    let mut out = BTreeSet::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for entry in std::fs::read_dir(&d).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                todo.push(path.clone());
+            }
+            out.insert(path.strip_prefix(dir).unwrap().to_path_buf());
+        }
+    }
+    out
+}
+
+#[test]
+fn r65011_library_brief_registers_no_token() {
+    let c = cited_holder();
+    // the token the briefing of these blocks has, from the engine itself
+    let r = Rdy::open_holder(&c.w.holder()).unwrap();
+    let state = r.read();
+    let scope = state.resolve_scope("tag:v2.0.0").unwrap();
+    let token = state
+        .brief(
+            &scope,
+            &rdy_engine::Coverage {
+                ids: vec![c.claim.clone()],
+                path: None,
+            },
+            None,
+        )
+        .unwrap()
+        .base
+        .token;
+    drop(state);
+    r.close().unwrap();
+    let plain = || {
+        let h = StoreHandle::open_holder(&c.w.holder()).unwrap();
+        drop(h.snapshot().unwrap());
+        h.close().unwrap();
+    };
+    plain();
+    let before = files_under(&c.w.holder());
+
+    let h = StoreHandle::open_holder(&c.w.holder()).unwrap();
+    let snap = h.snapshot().unwrap();
+    let b = snap.brief(brief(&c.claim, "tag:v2.0.0")).unwrap();
+    assert_tokenless(&b);
+    assert!(!b.to_string().contains(&token), "{b:#}");
+    drop(snap);
+    h.close().unwrap();
+
+    let after = files_under(&c.w.holder());
+    assert_eq!(after, before);
+    assert!(
+        !after
+            .iter()
+            .any(|p| p.to_string_lossy().contains("session")),
+        "{after:?}"
+    );
+}
+
+#[test]
+fn r65011_library_reads_write_nothing() {
+    let c = cited_holder();
+    let before = holder_state(&c.w.holder());
+    assert!(!before.2.is_empty());
+    let h = StoreHandle::open_holder(&c.w.holder()).unwrap();
+    let snap = h.snapshot().unwrap();
+    let [_, l2, _] = c.w.landings;
+    for scope in ["tag:v2.0.0".to_string(), format!("landing:{l2}")] {
+        snap.links(links(&scope)).unwrap();
+        for (op, alias) in [("show", Some("core")), ("refs", None)] {
+            snap.links(LinksRequest {
+                op: Some(op.into()),
+                alias: alias.map(String::from),
+                ..links(&scope)
+            })
+            .unwrap();
+        }
+        snap.trace(TraceRequest {
+            detail: Some(true),
+            ..trace(&c.claim, &scope)
+        })
+        .unwrap();
+        snap.brief(brief(&c.claim, &scope)).unwrap();
+    }
+    snap.brief(brief(&c.citing, "tag:v2.0.0")).unwrap();
+    snap.links(links("canon")).unwrap_err();
+    drop(snap);
+    h.close().unwrap();
+    assert_eq!(holder_state(&c.w.holder()), before);
+}
+
+/// A holder has no canon, so the `links` rows of a briefing there come from the scope's own
+/// state: a block that cites a linked project briefs at its tag.
+#[test]
+fn r65011_holder_briefs_a_block_that_cites_a_link() {
+    let c = cited_holder();
+    let h = StoreHandle::open_holder(&c.w.holder()).unwrap();
+    let snap = h.snapshot().unwrap();
+    let b = snap.brief(brief(&c.citing, "tag:v2.0.0")).unwrap();
+    assert_eq!(b["links"].as_array().map(Vec::len), Some(1), "{b:#}");
+    assert_eq!(b["links"][0]["alias"], json!("core"), "{b:#}");
+    drop(snap);
+    h.close().unwrap();
 }

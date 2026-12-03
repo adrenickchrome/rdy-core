@@ -32,6 +32,7 @@ use rdy_model::foreign::{ForeignEvent, ForeignId, ForeignPin, ForeignSource};
 use rdy_model::reference::ForeignRef;
 use rdy_model::{Block, BlockId, Hash, RepoId, decision};
 use rdy_store::foreign::{HeldVersion, LINK_REF_PREFIX, SourceView};
+use rdy_store::holder::StoreMode;
 use serde::Serialize;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -276,7 +277,11 @@ struct Cut<'a> {
 
 impl<'a> Cut<'a> {
     fn new(st: &'a ReadState) -> Result<Cut<'a>, RdyError> {
-        let m = st.materialized(&Scope::Canon)?;
+        Cut::over(st, st.materialized(&Scope::Canon)?)
+    }
+
+    /// The same facts with the blocks of `m` in canon's place.
+    fn over(st: &'a ReadState, m: std::sync::Arc<Materialized>) -> Result<Cut<'a>, RdyError> {
         let links = RepoLinks::of_view(&m);
         Ok(Cut {
             st,
@@ -346,7 +351,10 @@ impl<'a> Cut<'a> {
 impl ReadState {
     /// The repo links of canon with their state, and the delivered repos no live link names.
     pub fn links(&self) -> Result<LinksList, RdyError> {
-        let cut = Cut::new(self)?;
+        self.links_of(Cut::new(self)?)
+    }
+
+    fn links_of(&self, cut: Cut<'_>) -> Result<LinksList, RdyError> {
         let pins = cut.pins();
         let mut links = vec![];
         for (alias, row) in cut.links.rows() {
@@ -833,10 +841,11 @@ fn statement_of(b: &Block) -> String {
 
 /// The `links` rows of a briefing: one for each repo that covered blocks cite, in alias order,
 /// with the state `rdy_links` gives. A repo a live link names shows as its first alias; any
-/// other as its first 12 hex digits. At most [`BRIEF_LINKS_CAP`] rows, and how many more.
+/// other as its first 12 hex digits. At most [`BRIEF_LINKS_CAP`] rows, and how many more. The
+/// state is canon's; a holder with no canon reads the briefing's own blocks, `m`, instead.
 pub(crate) fn brief_links(
     st: &ReadState,
-    m: &Materialized,
+    m: &std::sync::Arc<Materialized>,
     ids: &BTreeSet<BlockId>,
 ) -> Result<(Vec<BriefLink>, usize), RdyError> {
     let mut repos: BTreeSet<RepoId> = BTreeSet::new();
@@ -859,7 +868,11 @@ pub(crate) fn brief_links(
     if repos.is_empty() {
         return Ok((vec![], 0));
     }
-    let list = st.links()?;
+    let list = if st.canon_head().is_none() && st.reader().mode()? == StoreMode::Holder {
+        st.links_of(Cut::over(st, std::sync::Arc::clone(m))?)?
+    } else {
+        st.links()?
+    };
     let mut rows: Vec<BriefLink> = vec![];
     for repo in repos {
         let hex = repo.to_string();

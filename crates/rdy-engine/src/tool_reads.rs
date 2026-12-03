@@ -1,12 +1,14 @@
-//! The replies of `rdy_read`, `rdy_search`, `rdy_overview`, `rdy_query`, `rdy_tags` and
-//! `rdy_log`, built from a read state, a scope and the parameters (rpl38). The MCP tools keep the
+//! The replies of `rdy_read`, `rdy_search`, `rdy_overview`, `rdy_query`, `rdy_tags`,
+//! `rdy_log`, `rdy_links`, `rdy_trace` and `rdy_brief`, built from a read state, a scope and the
+//! parameters (rpl38). The MCP tools keep the
 //! session, the session view, the cursor cache, brief registration and the facts of their
 //! process; the adapter calls the same builders, so a reply is one value whichever door asks for
 //! it. A reply here carries no transport `reminder`.
 
 pub mod markdown;
 
-use crate::brief::BriefRegistry;
+use crate::brief::{BriefRegistry, Briefing, e_page_alone};
+use crate::code_brief::e_code_path_alone;
 use crate::diff_request::DIFF_DEFAULT_TOKENS;
 use crate::error::{
     E_BAD_INPUT, E_INTERNAL, E_LIMIT, E_NOT_FOUND, E_REDACTION_BUDGET, E_UNKNOWN_BLOCK,
@@ -15,6 +17,7 @@ use crate::error::{
 use crate::filter::QUERY_DEFAULT_TOKENS;
 use crate::landing_check::CheckInputs;
 use crate::search::{DEFAULT_SEARCH_TOKENS, SearchInput, SearchQuery};
+use crate::trace::{TRACE_DEFAULT_DEPTH, TRACE_DEFAULT_TOKENS, TraceOptions, check_depth};
 use crate::{
     Coverage, RdyError, ReadState, Scope, TreeNode, block_to_yaml, code_lines, compact_summary,
     proposal_text,
@@ -67,17 +70,28 @@ pub fn read_target(
     id: &str,
     scope: &Option<String>,
 ) -> Result<(Scope, BlockId), RdyError> {
+    let (target, pinned) = pinned_target(id, scope)?;
+    let scope = match pinned {
+        Some(text) => read.resolve_read_scope(&text, Some(view))?,
+        None => scope_of(view, read, scope)?,
+    };
+    let bid = read.resolve_id(&scope, &target)?;
+    Ok((scope, bid))
+}
+
+/// The block text of a read call's `id`, and the scope text it reads under: `tag:<version>` for
+/// a pinned version, else `scope` as given. An explicit scope that differs from the pin is
+/// refused.
+pub fn pinned_target(
+    id: &str,
+    scope: &Option<String>,
+) -> Result<(String, Option<String>), RdyError> {
     let t = rdy_model::reference::parse_target(id)
         .map_err(|m| RdyError::new(E_BAD_INPUT, m, rdy_model::reference::BAD_REF_FIX))?;
     let pinned = t
         .scope_text(scope.as_deref())
         .map_err(|m| RdyError::new(E_BAD_INPUT, m, rdy_model::reference::PIN_CLASH_FIX))?;
-    let scope = match pinned {
-        Some(text) => read.resolve_read_scope(&text, Some(view))?,
-        None => scope_of(view, read, scope)?,
-    };
-    let bid = read.resolve_id(&scope, &t.id)?;
-    Ok((scope, bid))
+    Ok((t.id, pinned))
 }
 
 /// What a read keeps: a substring (any case), or a `/regex/`.
@@ -1070,9 +1084,7 @@ pub fn log_reply_at(
         Scope::At(h) if read.canon_head() == Some(*h) => log_of(read, input),
         Scope::At(h) => {
             read.ensure_current_epoch()?;
-            // the state whose canon ends at the landing: it reads records only, and is never
-            // published
-            let chain = read.candidate_state(Some(*h), "", &[], &CheckInputs::of_state(read));
+            let chain = state_ending_at(read, *h);
             if input.landing.is_none() {
                 check_since_in_chain(&chain, input.since)?;
             }
@@ -1086,6 +1098,11 @@ pub fn log_reply_at(
             "use canon, tag:<version> or landing:<id>",
         )),
     }
+}
+
+/// The state whose canon ends at landing `h`: it reads records only, and is never published.
+fn state_ending_at(read: &ReadState, h: Hash) -> ReadState {
+    read.candidate_state(Some(h), "", &[], &CheckInputs::of_state(read))
 }
 
 /// A `since` tag off the chain a scope ends is refused as a landing id off it is: the walk would
@@ -1259,6 +1276,242 @@ pub fn search_input_reply(
     })?;
     if let (Some(b), Some(o)) = (briefing, v.as_object_mut()) {
         o.insert("briefing".to_string(), b);
+    }
+    Ok(v)
+}
+
+/// The ops of `rdy_links`, as its refusal names them.
+pub const LINKS_OPS: &str = "list, show, refs";
+
+/// The fix of an `op` `rdy_links` does not have.
+const LINKS_OP_FIX: &str = "use op list, show or refs";
+
+/// What `rdy_links` takes: `op` is `list` (the default), `show` or `refs`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LinksInput<'a> {
+    pub op: Option<&'a str>,
+    pub alias: Option<&'a str>,
+}
+
+/// The reply of `rdy_links` on `scope` as a read call names it; None is canon, which is what
+/// `rdy_links` reads.
+pub fn links_reply(
+    read: &ReadState,
+    scope: &Option<String>,
+    input: &LinksInput<'_>,
+) -> Result<Value, RdyError> {
+    let resolved = match scope {
+        None => Scope::Canon,
+        Some(_) => scope_of("canon", read, scope)?,
+    };
+    links_reply_at(read, &resolved, input)
+}
+
+/// [`links_reply`] on a scope the caller resolved itself: canon, or one landing. The links are
+/// the `repo_link` blocks of the scope's state, beside what the store's foreign log holds now.
+pub fn links_reply_at(
+    read: &ReadState,
+    scope: &Scope,
+    input: &LinksInput<'_>,
+) -> Result<Value, RdyError> {
+    match scope {
+        Scope::Canon => links_of(read, input),
+        Scope::At(h) if read.canon_head() == Some(*h) => links_of(read, input),
+        Scope::At(h) => {
+            read.ensure_current_epoch()?;
+            let out = links_of(&state_ending_at(read, *h), input)?;
+            read.ensure_current_epoch()?;
+            Ok(out)
+        }
+        _ => Err(RdyError::new(
+            E_BAD_INPUT,
+            "the links are read at canon or at one landing",
+            "use canon, tag:<version> or landing:<id>",
+        )),
+    }
+}
+
+/// The links of the state's canon.
+fn links_of(read: &ReadState, input: &LinksInput<'_>) -> Result<Value, RdyError> {
+    fn json<T: Serialize>(v: T) -> Result<Value, RdyError> {
+        serde_json::to_value(v).map_err(|e| {
+            RdyError::new(
+                E_INTERNAL,
+                format!("a links reply did not serialize: {e}"),
+                "report this as a bug in rdy",
+            )
+        })
+    }
+    let bad = |what: String, fix: String| Err(RdyError::new(E_BAD_INPUT, what, fix));
+    match (input.op.unwrap_or("list"), input.alias) {
+        ("list", None) => json(read.links()?),
+        ("list", Some(_)) => bad(
+            "list takes no alias".into(),
+            "pass op show or refs with alias, or leave alias out".into(),
+        ),
+        ("show", Some(alias)) => json(read.link_show(alias)?),
+        ("show", None) => bad(
+            "show needs an alias".into(),
+            "pass the alias of a repo link: rdy_links lists them".into(),
+        ),
+        ("refs", alias) => json(read.link_refs(alias)?),
+        (other, _) => bad(
+            format!("unknown op {other:?}"),
+            format!("{LINKS_OP_FIX}: {LINKS_OPS}"),
+        ),
+    }
+}
+
+/// The fix of a trace root that names no block.
+pub const TRACE_UNKNOWN_FIX: &str = "check the id with rdy_search";
+
+/// The options of a trace from a boundary's arguments (D-1876T): the same token limit as every
+/// read, then the closed depth range (a signed depth, so -1 is refused as 0 and 9 are), and the
+/// defaults of a trace: depth 3, no detail and 1000 tokens, not the 4000 of a generic read.
+pub fn trace_options(
+    depth: Option<i64>,
+    detail: Option<bool>,
+    max_tokens: Option<usize>,
+) -> Result<TraceOptions, RdyError> {
+    check_tokens(max_tokens)?;
+    Ok(TraceOptions {
+        depth: depth.map_or(Ok(TRACE_DEFAULT_DEPTH), check_depth)?,
+        detail: detail.unwrap_or(false),
+        max_tokens: max_tokens.unwrap_or(TRACE_DEFAULT_TOKENS),
+    })
+}
+
+/// A refusal of the root of a trace with the trace's own fix when the root names no block; the
+/// scope's `E_NOT_FOUND` and a reference's parse errors are kept as they are.
+pub fn trace_root_error(mut e: RdyError) -> RdyError {
+    if e.code == E_UNKNOWN_BLOCK {
+        e.fix = TRACE_UNKNOWN_FIX.into();
+    }
+    e
+}
+
+/// What `rdy_trace` takes, less the scope.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TraceInput<'a> {
+    /// A block id or a path; also `id@version` or a whole ref line.
+    pub id: &'a str,
+    pub depth: Option<i64>,
+    pub detail: Option<bool>,
+    pub max_tokens: Option<usize>,
+}
+
+/// The reply of `rdy_trace` on `scope` as a read call names it; `view` is the session view it
+/// resolves against (see [`scope_of`]).
+pub fn trace_reply(
+    read: &ReadState,
+    view: &str,
+    scope: &Option<String>,
+    input: &TraceInput<'_>,
+) -> Result<Value, RdyError> {
+    let options = trace_options(input.depth, input.detail, input.max_tokens)?;
+    let (scope, id) = read_target(view, read, input.id, scope).map_err(trace_root_error)?;
+    trace_reply_at(read, &scope, &id, options)
+}
+
+/// [`trace_reply`] on a scope, a root and options the caller resolved itself. The engine owns
+/// the token cut: the reply is not budgeted again.
+pub fn trace_reply_at(
+    read: &ReadState,
+    scope: &Scope,
+    id: &BlockId,
+    options: TraceOptions,
+) -> Result<Value, RdyError> {
+    serde_json::to_value(read.trace(scope, id, options)?).map_err(|e| {
+        RdyError::new(
+            E_INTERNAL,
+            format!("a trace did not serialize: {e}"),
+            "report this as a bug in rdy",
+        )
+    })
+}
+
+/// What `rdy_brief` takes, less the scope.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BriefInput<'a> {
+    pub ids: Option<&'a [String]>,
+    pub path: Option<&'a str>,
+    pub code_path: Option<&'a str>,
+    /// Continue a cut briefing: its `next` cursor. Needs a registry.
+    pub page: Option<&'a str>,
+    pub max_tokens: Option<usize>,
+}
+
+/// The reply of `rdy_brief` on `scope` as a read call names it; `view` is the session view it
+/// resolves against (see [`scope_of`]). See [`brief_reply_at`] for `registry`.
+pub fn brief_reply(
+    read: &ReadState,
+    view: &str,
+    scope: &Option<String>,
+    input: &BriefInput<'_>,
+    registry: Option<&BriefRegistry>,
+) -> Result<Value, RdyError> {
+    let scope = scope_of(view, read, scope)?;
+    brief_reply_at(read, &scope, input, registry)
+}
+
+/// The briefing of one `rdy_brief` call on a scope the caller resolved itself: a continued page,
+/// a code file's, or the blocks' and paths'. With a `registry` the briefing is registered there,
+/// so its token can be cited and its pages read. With none nothing is registered, the reply has
+/// no token and no cursor, and `page` is refused.
+pub fn brief_reply_at(
+    read: &ReadState,
+    scope: &Scope,
+    input: &BriefInput<'_>,
+    registry: Option<&BriefRegistry>,
+) -> Result<Value, RdyError> {
+    if let Some(cursor) = input.page {
+        if input.ids.is_some() || input.path.is_some() || input.code_path.is_some() {
+            return Err(e_page_alone());
+        }
+        let Some(reg) = registry else {
+            return Err(RdyError::new(
+                E_BAD_INPUT,
+                "page continues a briefing a session registered: this read has none",
+                "omit page, and narrow the briefing with ids, path or max_tokens",
+            ));
+        };
+        return serialize_briefing(&read.brief_page(scope, reg, cursor, input.max_tokens)?);
+    }
+    if let Some(code_path) = input.code_path {
+        if input.ids.is_some() || input.path.is_some() {
+            return Err(e_code_path_alone());
+        }
+        let b = read.brief_code(scope, code_path, None, input.max_tokens)?;
+        return issued(&b, &b.briefing, registry);
+    }
+    let b = read.brief(
+        scope,
+        &Coverage {
+            ids: input.ids.map(<[String]>::to_vec).unwrap_or_default(),
+            path: input.path.map(str::to_string),
+        },
+        input.max_tokens,
+    )?;
+    issued(&b, &b, registry)
+}
+
+/// The reply `whole`, whose briefing is `briefing`: registered in `registry`, or without its
+/// token and cursor.
+fn issued<T: Serialize>(
+    whole: &T,
+    briefing: &Briefing,
+    registry: Option<&BriefRegistry>,
+) -> Result<Value, RdyError> {
+    if let Some(reg) = registry {
+        briefing.register(reg);
+        return serialize_briefing(whole);
+    }
+    let mut v = serialize_briefing(whole)?;
+    if let Some(o) = v.as_object_mut() {
+        o.remove("next");
+        if let Some(base) = o.get_mut("base").and_then(Value::as_object_mut) {
+            base.remove("token");
+        }
     }
     Ok(v)
 }

@@ -70,7 +70,8 @@ pub use rdy_model::{Block, BlockId, Hash, RepoId, Tag};
 pub use rdy_store::holder::StoreMode;
 pub use rdy_store::meta::Origin;
 pub use reads::{
-    LogRequest, OverviewRequest, QueryRequest, ReadRequest, SearchRequest, TagsRequest,
+    BriefRequest, LinksRequest, LogRequest, OverviewRequest, QueryRequest, ReadRequest,
+    SearchRequest, TagsRequest, TraceRequest,
 };
 pub use replay_test::{ReplayStop, ReplayStopCause, ReplayTest, ReplayedCheck};
 pub use store::{Identity, Snapshot, StoreHandle};

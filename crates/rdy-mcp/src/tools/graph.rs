@@ -1,7 +1,7 @@
 //! rdy_context, rdy_impact, rdy_suspects and rdy_trace: one block's neighbourhood and its why.
 
 use super::*;
-use rdy_engine::trace::{TRACE_DEFAULT_DEPTH, TRACE_DEFAULT_TOKENS, TraceOptions, check_depth};
+use rdy_engine::tool_reads::{TraceInput, trace_reply};
 use rdy_engine::*;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -104,42 +104,18 @@ pub struct TraceParams {
     pub max_tokens: Option<usize>,
 }
 
-/// The fix of a trace root that names no block.
-pub const TRACE_UNKNOWN_FIX: &str = "check the id with rdy_search";
-
-/// The options of a trace from a boundary's arguments (D-1876T): the same token limit as every
-/// read, then the closed depth range (a signed depth, so -1 is refused as 0 and 9 are), and the
-/// defaults of a trace: depth 3, no detail and 1000 tokens, not the 4000 of a generic read.
-pub fn trace_options(
-    depth: Option<i64>,
-    detail: Option<bool>,
-    max_tokens: Option<usize>,
-) -> Result<TraceOptions, RdyError> {
-    check_tokens(max_tokens)?;
-    Ok(TraceOptions {
-        depth: depth.map_or(Ok(TRACE_DEFAULT_DEPTH), check_depth)?,
-        detail: detail.unwrap_or(false),
-        max_tokens: max_tokens.unwrap_or(TRACE_DEFAULT_TOKENS),
-    })
-}
-
-/// A refusal of the root of a trace with the trace's own fix when the root names no block; the
-/// scope's `E_NOT_FOUND` and a reference's parse errors are kept as they are.
-pub fn trace_root_error(mut e: RdyError) -> RdyError {
-    if e.code == E_UNKNOWN_BLOCK {
-        e.fix = TRACE_UNKNOWN_FIX.into();
-    }
-    e
-}
+pub use rdy_engine::tool_reads::{TRACE_UNKNOWN_FIX, trace_options, trace_root_error};
 
 /// `rdy_trace`: why a block says what it says, from the recorded decisions and landings of one
 /// scope (D-1876T). The engine owns the token cut: the reply is not budgeted again.
 pub fn rdy_trace(st: &mut McpState, p: TraceParams) -> Result<Value, RdyError> {
     check_tokens(p.max_tokens)?;
     session(st)?;
-    let options = trace_options(p.depth, p.detail, p.max_tokens)?;
-    let st_ = st.engine.read();
-    let (scope, id) = read_target(&st.view, &st_, &p.id, &p.scope).map_err(trace_root_error)?;
-    let reply = st_.trace(&scope, &id, options)?;
-    Ok(serde_json::to_value(reply).expect("trace json"))
+    let input = TraceInput {
+        id: &p.id,
+        depth: p.depth,
+        detail: p.detail,
+        max_tokens: p.max_tokens,
+    };
+    trace_reply(&st.engine.read(), &st.view, &p.scope, &input)
 }

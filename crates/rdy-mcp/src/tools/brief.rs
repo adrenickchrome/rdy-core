@@ -1,8 +1,7 @@
 //! rdy_brief: the briefing before an edit.
 
 use super::*;
-use rdy_engine::brief::e_page_alone;
-use rdy_engine::code_brief::e_code_path_alone;
+use rdy_engine::tool_reads::{self, BriefInput};
 use rdy_engine::*;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -36,38 +35,22 @@ pub fn rdy_brief(st: &mut McpState, p: BriefParams) -> Result<Value, RdyError> {
     Ok(out)
 }
 
-/// The briefing of one `rdy_brief` call: a continued page, a code file's, or the blocks' and
-/// paths'.
+/// The engine builds the briefing and registers it with the project's registry.
 fn brief_reply(st: &mut McpState, p: BriefParams) -> Result<Value, RdyError> {
     check_tokens(p.max_tokens)?;
     session(st)?;
-    let st_ = st.engine.read();
-    let scope = scope_of(&st.view, &st_, &p.scope)?;
-    if let Some(cursor) = &p.page {
-        if p.ids.is_some() || p.path.is_some() || p.code_path.is_some() {
-            return Err(e_page_alone());
-        }
-        let b = st_.brief_page(&scope, &st.engine.briefs(), cursor, p.max_tokens)?;
-        return serialize_briefing(&b);
-    }
-    if let Some(cp) = &p.code_path {
-        if p.ids.is_some() || p.path.is_some() {
-            return Err(e_code_path_alone());
-        }
-        let b = st_.brief_code(&scope, cp, None, p.max_tokens)?;
-        b.briefing.register(&st.engine.briefs());
-        return serialize_briefing(&b);
-    }
-    let b = st_.brief(
-        &scope,
-        &Coverage {
-            ids: p.ids.unwrap_or_default(),
-            path: p.path,
-        },
-        p.max_tokens,
-    )?;
-    b.register(&st.engine.briefs());
-    serialize_briefing(&b)
+    let input = BriefInput {
+        ids: p.ids.as_deref(),
+        path: p.path.as_deref(),
+        code_path: p.code_path.as_deref(),
+        page: p.page.as_deref(),
+        max_tokens: p.max_tokens,
+    };
+    tool_reads::brief_reply(
+        &st.engine.read(),
+        &st.view,
+        &p.scope,
+        &input,
+        Some(&st.engine.briefs()),
+    )
 }
-
-pub(crate) use rdy_engine::tool_reads::serialize_briefing;
