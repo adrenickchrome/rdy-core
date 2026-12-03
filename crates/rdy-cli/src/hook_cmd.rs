@@ -466,9 +466,10 @@ fn tool_query(event: &Value) -> Option<Value> {
 }
 
 /// The lines of a `SessionStart` event, one line each: after a compaction or a clear, the line
-/// that says rdy retired the session's values once `retire` (the daemon's request) succeeded, or
-/// in its place the `W_HOOK_UNAVAILABLE` line of its failure; then the pairing line. An event
-/// with no usable session id gives its `W_HOOK_UNAVAILABLE` line alone.
+/// that says rdy retired the session's values when `retire` (the daemon's request) answers that
+/// it found a paired session (`retired`), or in its place the `W_HOOK_UNAVAILABLE` line of its
+/// failure; then the pairing line. An unpaired session gets the pairing line alone. An event with
+/// no usable session id gives its `W_HOOK_UNAVAILABLE` line alone.
 fn start_lines(event: &Value, retire: impl FnOnce(&str) -> Value) -> Vec<String> {
     let id = match event["session_id"].as_str() {
         Some(id) if check_harness_session(id).is_ok() => id,
@@ -483,7 +484,8 @@ fn start_lines(event: &Value, retire: impl FnOnce(&str) -> Value) -> Vec<String>
         let v = retire(id);
         match v["warnings"].as_array().and_then(|w| w.first()) {
             Some(w) => lines.push(warning_lines(w).swap_remove(0)),
-            None => lines.push(retired),
+            None if v["retired"] == true => lines.push(retired),
+            None => {}
         }
     }
     lines.push(pairing_line(id));
@@ -723,7 +725,8 @@ fn hook_call(env: &Env, kind: HookKind, req: Value, ctx: &RunContext) -> Value {
 
 /// The rules hook worker's retire run (D-CDC9J "Compaction (stage 2)"): the `retire` request for
 /// the harness session its entry point named, sent to the project's running daemon under `ctx`. A
-/// clean result when the daemon answered; else the unavailable warning that says why.
+/// clean result with the daemon's `retired` flag (whether it found a paired session) when the
+/// daemon answered; else the unavailable warning that says why.
 fn retire(env: &Env, ctx: &RunContext) -> Value {
     let kind = HookKind::Rules;
     let id = match std::env::var(HARNESS_SESSION_ENV) {
@@ -733,11 +736,15 @@ fn retire(env: &Env, ctx: &RunContext) -> Value {
     let request = json!({"op": rdy_daemon::hooks::RETIRE_OP, "kind": kind.as_str(),
         "harness_session": id});
     match rules_call(env, request, ctx) {
-        Ok(_) => to_json(&HookCheck {
-            kind,
-            checked: true,
-            warnings: vec![],
-        }),
+        Ok(reply) => {
+            let mut v = to_json(&HookCheck {
+                kind,
+                checked: true,
+                warnings: vec![],
+            });
+            v["retired"] = reply["retired"].clone();
+            v
+        }
         Err(warning) => warning,
     }
 }

@@ -36,8 +36,7 @@ pub const MAX_SELECTOR_BYTES: usize = 256;
 pub const W_INSTRUCTION_SELECTOR: &str = "W_INSTRUCTION_SELECTOR";
 
 /// The fix of an invalid selector.
-pub const SELECTOR_FIX: &str =
-    "use all, area:<name>, type:<name>, or act:<write|decide|propose|relay|review|publish|redact>";
+pub const SELECTOR_FIX: &str = "use all, area:<name>, type:<name>, act:<write|decide|propose|relay|review|publish|redact>, path:<glob>, or command:<words>";
 /// The fix of an instruction with no decision as its reason.
 pub const REASON_FIX: &str = "link the instruction to its reason with decided_by: rdy_write / rdy new instruction --reason <decision>";
 /// The fix of an instruction that carries a key.
