@@ -38,7 +38,7 @@ use rdy_store::object_refs::ObjectKey;
 use rdy_store::sync_stream::{HISTORY_FORMAT, StreamPurpose};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::TcpListener;
 use std::sync::{Arc, OnceLock};
 
@@ -2121,6 +2121,172 @@ fn fg1_fetch_sizes_gets_within_batch_bytes() {
             .has_kind(kinds::LANDING, &later)
             .unwrap()
     );
+}
+
+/// A fake hub whose canon, after `e`'s landings, ends in one landing of 2,000 small docs: over
+/// 2,000 small records. Returns the hub, its tip and the keeper of its store.
+fn many_records_hub(e: &sync_env::Env) -> (sync_env::Hub, Hash, (tempfile::TempDir, usize)) {
+    let (dir, hub_store) = sync_env::copy_project(e);
+    let ops: Vec<Value> = (0..2_000)
+        .map(|i| {
+            let name = format!("many-{i}");
+            json!({"op": "create", "type": "doc",
+                   "fields": {"name": name, "title": name, "doc_type": "page"}})
+        })
+        .collect();
+    let tip: Hash = rdy_engine::engine::with_writer_result(&hub_store, move |r| {
+        r.write(
+            &sync_env::writer(),
+            rdy_engine::WriteRequest {
+                view: "work".into(),
+                ops: serde_json::from_value(Value::Array(ops)).unwrap(),
+                justification: None,
+                message: "many".into(),
+            },
+        )?;
+        let p = r.propose(
+            &sync_env::writer(),
+            "work",
+            "batch",
+            Some(common::TEST_SUMMARY),
+        )?;
+        common::confirm_exceptions(r, &sync_env::founder(), &p);
+        Ok(r.land(&sync_env::founder(), &p.id)?.parse().unwrap())
+    })
+    .unwrap();
+    let fake = sync_env::Hub::new();
+    fake.serve(hub_store.read());
+    fake.state.lock().unwrap().canon = Some(tip);
+    let records = fake.history(StreamPurpose::CanonHistory, tip, None).len();
+    assert!(records >= 2_000, "{records}");
+    (fake, tip, (dir, records))
+}
+
+/// The URL clone of `e`'s hub repo over `fake`, which sends no canon state: the whole history
+/// comes before Ready.
+fn clone_whole(e: &sync_env::Env, fake: &sync_env::Hub) -> Result<(), RdyError> {
+    let dest = tempfile::tempdir().unwrap();
+    let api = sync_env::NoApi::default();
+    let clock = sync_env::Clock::at(sync_env::T0);
+    rdy_engine::clone::clone_url_via(
+        &sync_env::writer(),
+        &e.url,
+        &dest.path().join("clone"),
+        &e.user_file,
+        &api,
+        &clock,
+        fake,
+        None,
+    )
+    .map(drop)
+}
+
+/// The record bytes of every key of the canon history at `tip`, as `fake` names them.
+fn history_bytes(fake: &sync_env::Hub, tip: Hash) -> BTreeMap<ObjectKey, u64> {
+    let read = fake.store.lock().unwrap().clone().unwrap();
+    sync_env::record_bytes(&read, StreamPurpose::CanonHistory, tip, None)
+}
+
+/// A known step that gives each record's bytes: a clone packs its gets by their sum, so a
+/// history of over 2,000 small records that fills little more than one batch takes one or two
+/// gets, each group's bytes within the target (four fifths of `batch_bytes`).
+#[test]
+fn r6609_known_bytes_pack_groups() {
+    let e = fake_env(1);
+    let (fake, tip, (_dir, records)) = many_records_hub(&e);
+    let bytes = history_bytes(&fake, tip);
+    assert_eq!(bytes.len(), records);
+    let total: u64 = bytes.values().sum();
+    // the history does not fit the target of one batch of its own size, and fits two
+    let batch_bytes = total;
+    fake.state.lock().unwrap().batch_bytes = batch_bytes;
+    *fake.row_bytes.lock().unwrap() = Some(|b| b);
+
+    clone_whole(&e, &fake).unwrap();
+
+    let gets = fake.gets.lock().unwrap().clone();
+    let replies = fake.get_replies.lock().unwrap().clone();
+    assert!(
+        (1..=2).contains(&gets.len()),
+        "{} gets: {replies:?}",
+        gets.len()
+    );
+    assert!(
+        replies.iter().all(|(made, _)| *made <= batch_bytes),
+        "{replies:?}"
+    );
+    for g in &gets {
+        let sum: u64 = g.keys.iter().map(|k| bytes[k]).sum();
+        assert!(sum <= batch_bytes / 5 * 4, "{sum} of {batch_bytes}");
+    }
+    let asked: Vec<ObjectKey> = gets.iter().flat_map(|g| g.keys.clone()).collect();
+    assert_eq!(asked.len(), records);
+    assert_eq!(
+        asked.iter().copied().collect::<BTreeSet<_>>(),
+        bytes.keys().copied().collect::<BTreeSet<_>>()
+    );
+}
+
+/// A known step that names a record larger than a batch may be is a bad reply, refused before
+/// any get.
+#[test]
+fn r6609_known_bytes_past_the_batch_cap_are_a_bad_reply() {
+    let e = fake_env(2);
+    let (_dir, hub_store) = sync_env::copy_project(&e);
+    let later = sync_env::land_in(&hub_store, "r6609-over");
+    let fake = sync_env::Hub::new();
+    fake.serve(hub_store.read());
+    fake.state.lock().unwrap().canon = Some(later);
+    *fake.row_bytes.lock().unwrap() = Some(|_| u64::MAX);
+    let e_ = sync_env::Sync::new(&e, &fake)
+        .pull(PullRequest::default())
+        .unwrap_err();
+    assert_eq!(e_.code, E_UPSTREAM_PROTOCOL);
+    assert!(fake.gets.lock().unwrap().is_empty());
+}
+
+/// A known step that gives no bytes: the first key of an unseen kind counts 64 KiB, and a
+/// group's estimate is at most 16 times the largest reply so far.
+#[test]
+fn r6609_no_bytes_starts_at_64_kib_and_grows_16x() {
+    const START: u64 = 65_536;
+    let e = fake_env(1);
+    let (fake, tip, (_dir, records)) = many_records_hub(&e);
+    let bytes = history_bytes(&fake, tip);
+
+    // at the hub's default batch the first group takes one key per 64 KiB of the target
+    let batch_bytes = fake.state.lock().unwrap().batch_bytes;
+    clone_whole(&e, &fake).unwrap();
+    let first = fake.gets.lock().unwrap()[0].keys.len();
+    let per_target = usize::try_from(batch_bytes / 5 * 4 / START).unwrap();
+    assert_eq!(first, per_target.min(records));
+
+    // a target of 360,000 bytes, which the history's largest records still fit one at a time:
+    // five unseen keys
+    const CAP: u64 = 450_000;
+    const FRAME: u64 = 37;
+    fake.gets.lock().unwrap().clear();
+    fake.get_replies.lock().unwrap().clear();
+    fake.state.lock().unwrap().batch_bytes = CAP;
+    clone_whole(&e, &fake).unwrap();
+    let gets = fake.gets.lock().unwrap().clone();
+    let replies = fake.get_replies.lock().unwrap().clone();
+    let target = CAP / 5 * 4;
+    assert_eq!(gets[0].keys.len() as u64, target / START);
+    // the history starts with a long run of one kind of small records, so the next group's
+    // estimate is bounded by 16 times the first reply: it holds as many keys as that allows,
+    // each the mean payload of the first reply's records and one frame header, above the
+    // reply's own bytes
+    let kind = gets[0].keys[0].kind;
+    let asked = || gets[..2].iter().flat_map(|g| &g.keys);
+    assert!(asked().all(|k| k.kind == kind), "{:?}", &gets[..2]);
+    let reply = replies[0].0;
+    let records = gets[0].keys.len() as u64;
+    let framed: u64 = gets[0].keys.iter().map(|k| bytes[k]).sum();
+    let per = (framed - records * FRAME).div_ceil(records) + FRAME;
+    let allowed = ((16 * reply).min(target) - (reply - framed)) / per;
+    assert_eq!(gets[1].keys.len() as u64, allowed, "{replies:?}");
+    assert!(allowed > 8 * records, "{allowed}");
 }
 
 /// D-H0BZN "State": hub canon's tip reads from a landing's object key (Share on) and from a hex

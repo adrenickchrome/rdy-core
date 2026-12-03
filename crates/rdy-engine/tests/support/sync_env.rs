@@ -368,6 +368,8 @@ pub struct Hub {
     pub late: Mutex<BTreeSet<ObjectKey>>,
     /// The most keys a known pull page gives.
     pub page: Mutex<usize>,
+    /// When set, a history's known pull page names each key's record bytes, as this maps them.
+    pub row_bytes: Mutex<Option<fn(u64) -> u64>>,
     pub pulls: Mutex<Vec<KnownPull>>,
     pub gets: Mutex<Vec<GetRequest>>,
     /// Each get's reply, in order: the bytes the hub produced and the bytes the client read.
@@ -443,6 +445,7 @@ impl Hub {
             store: Mutex::default(),
             late: Mutex::default(),
             page: Mutex::new(usize::MAX),
+            row_bytes: Mutex::default(),
             pulls: Mutex::default(),
             gets: Mutex::default(),
             get_replies: Mutex::default(),
@@ -644,6 +647,30 @@ impl Hub {
     }
 }
 
+/// The record bytes of every key of the history of `purpose` from `root` above `base` that
+/// `read` holds, as the hub's prepared pull names them.
+pub fn record_bytes(
+    read: &Arc<ReadState>,
+    purpose: StreamPurpose,
+    root: Hash,
+    base: Option<Hash>,
+) -> BTreeMap<ObjectKey, u64> {
+    let pull =
+        stream_export::PreparedPull::with_base(Arc::clone(read), purpose, root, base).unwrap();
+    let mut out = BTreeMap::new();
+    let mut after = None;
+    loop {
+        let page = pull
+            .page_rows(after, rdy_engine::history_facts::MAX_KEYS)
+            .unwrap();
+        out.extend(page.rows.iter().map(|r| (r.key, r.bytes)));
+        match page.next {
+            None => return out,
+            Some(n) => after = Some(n),
+        }
+    }
+}
+
 pub fn hub_not_found() -> RdyError {
     RdyError::new(
         "E_HUB_NOT_FOUND",
@@ -764,6 +791,7 @@ impl SyncWire for Hub {
             return Ok(KnownPage {
                 keys: p.keys,
                 next: p.next,
+                bytes: BTreeMap::new(),
             });
         }
         let read = self.store.lock().unwrap().clone().expect("a hub store");
@@ -790,7 +818,14 @@ impl SyncWire for Hub {
         let size = *self.page.lock().unwrap();
         let keys: Vec<ObjectKey> = all[start..].iter().take(size).copied().collect();
         let next = (start + keys.len() < all.len()).then(|| *keys.last().unwrap());
-        Ok(KnownPage { keys, next })
+        let bytes = match *self.row_bytes.lock().unwrap() {
+            None => BTreeMap::new(),
+            Some(f) => {
+                let all = record_bytes(&read, request.purpose, request.root.hash, base);
+                keys.iter().map(|k| (*k, f(all[k]))).collect()
+            }
+        };
+        Ok(KnownPage { keys, next, bytes })
     }
 
     fn dump(

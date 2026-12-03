@@ -829,6 +829,18 @@ pub(crate) struct KeyWire {
     pub(crate) kind: u8,
     #[serde(deserialize_with = "hex::deserialize")]
     pub(crate) hash: Hash,
+    /// The record's bytes, which the known step's pull form may name (D-8SQEB).
+    #[serde(default)]
+    pub(crate) bytes: Option<u64>,
+}
+
+/// The bytes a known reply names for a record, within the batch's byte cap `cap`: a record over
+/// it fits no batch, so the reply is bad.
+pub(crate) fn record_bytes_within(bytes: u64, cap: u64) -> Result<u64, RdyError> {
+    if bytes > cap {
+        return Err(upstream_protocol());
+    }
+    Ok(bytes)
 }
 
 impl From<KeyWire> for ObjectKey {
@@ -2194,6 +2206,22 @@ mod tests {
             });
             assert_eq!(request.write, write);
         }
+    }
+
+    /// A known reply's `bytes` member is optional: absent is none, a count within the batch's
+    /// byte cap is kept, and one over it is a bad reply.
+    #[test]
+    fn r6609_bytes_member_is_optional() {
+        let key = |member: &str| {
+            let hash = "ab".repeat(32);
+            serde_json::from_str::<KeyWire>(&format!(r#"{{"kind":1,"hash":"{hash}"{member}}}"#))
+                .unwrap()
+        };
+        assert_eq!(key("").bytes, None);
+        assert_eq!(key(r#","bytes":500"#).bytes, Some(500));
+        assert_eq!(record_bytes_within(500, 500).unwrap(), 500);
+        let over = record_bytes_within(501, 500).unwrap_err();
+        assert_eq!(over.code, crate::error::E_UPSTREAM_PROTOCOL);
     }
 
     /// `core_features` is optional: absent is none, a list of any strings is kept as given, and

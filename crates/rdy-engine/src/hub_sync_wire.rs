@@ -370,12 +370,13 @@ pub struct KnownPull {
     pub root: ObjectKey,
 }
 
-/// One page of the pull form: its keys in the hub's order, and `next`, its last key, or None at
-/// the end.
+/// One page of the pull form: its keys in the hub's order, `next`, its last key, or None at the
+/// end, and the record bytes of the keys the hub gave them for (D-8SQEB).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KnownPage {
     pub keys: Vec<ObjectKey>,
     pub next: Option<ObjectKey>,
+    pub bytes: BTreeMap<ObjectKey, u64>,
 }
 
 #[derive(Deserialize)]
@@ -386,9 +387,12 @@ struct KnownPageDto {
     next: Option<KeyWire>,
 }
 
-/// The known pull reply `body`: at most 100,000 distinct keys, and `next` null or the last key.
+/// The known pull reply `body`: at most 100,000 distinct keys, each with its record bytes when
+/// the hub names them, and `next` null or the last key. The caller holds the batch's byte cap
+/// and checks the bytes against it.
 pub fn decode_known_page(body: &[u8], bearer: &Secret) -> Result<KnownPage, RdyError> {
-    // Per key, one element and two members: 3 values, with headroom for added members.
+    // Per key, one element and two members: 3 values, with headroom for `bytes` and for added
+    // members.
     let values = known_values(MAX_KNOWN_KEYS + 1, 3);
     let dto: KnownPageDto = reply(
         body,
@@ -396,6 +400,17 @@ pub fn decode_known_page(body: &[u8], bearer: &Secret) -> Result<KnownPage, RdyE
         Effect::Read,
         bearer,
     )?;
+    let bytes = dto
+        .keys
+        .iter()
+        .filter_map(|k| {
+            let key = ObjectKey {
+                kind: k.kind,
+                hash: k.hash,
+            };
+            k.bytes.map(|b| (key, b))
+        })
+        .collect();
     let keys: Vec<ObjectKey> = dto.keys.into_iter().map(ObjectKey::from).collect();
     let next = dto.next.map(ObjectKey::from);
     let distinct = keys.iter().collect::<BTreeSet<_>>().len() == keys.len();
@@ -403,7 +418,7 @@ pub fn decode_known_page(body: &[u8], bearer: &Secret) -> Result<KnownPage, RdyE
     if !distinct || !next_ok {
         return Err(upstream_protocol());
     }
-    Ok(KnownPage { keys, next })
+    Ok(KnownPage { keys, next, bytes })
 }
 
 /// The get step's request: the keys of one batch of a history of `purpose` rooted at `root`.

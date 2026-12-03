@@ -68,7 +68,9 @@ use crate::hub_publish_stream::{
     BatchLimits, HistorySent, ObjectWire, PreparedHistory, PreparedObjectBody, PushId, WorkerMark,
     missing_with, scratch_error, send_objects, send_root, upload_probe, upload_worker_setup,
 };
-use crate::hub_publish_wire::{MAX_KNOWN_KEYS, ObjectPut, PublishState, UploadContext};
+use crate::hub_publish_wire::{
+    MAX_KNOWN_KEYS, ObjectPut, PublishState, UploadContext, record_bytes_within,
+};
 use crate::hub_sync_wire::{
     GateSettings, GetRequest, HubRequest, KnownPull, LookupOutcome, OutcomeReply, ProposeGate,
     SyncState, SyncStateRequest, SyncWire, WriteFailure, WriteKind, WriteOutcome, WriteReply,
@@ -2082,7 +2084,9 @@ impl<'a> SyncService<'a> {
         let root_key = ObjectKey { kind, hash: root };
         // the known pages, in the hub's order; the keys this store holds stay home
         let mut want = Vec::new();
-        for k in self.known_listing(&read, t, base_url, purpose, root_key, base)? {
+        let (listed, bytes) =
+            self.known_listing(&read, t, base_url, state, purpose, root_key, base)?;
+        for k in listed {
             if !reader.has_kind(k.kind, &k.hash).map_err(store)? {
                 want.push(k);
             }
@@ -2133,7 +2137,9 @@ impl<'a> SyncService<'a> {
             write_steps(engine, &t.name, vec![step])?;
             return Ok(None);
         }
-        let files = self.get_all(&read, t, base_url, state, purpose, root_key, &want, repo_id)?;
+        let files = self.get_all(
+            &read, t, base_url, state, purpose, root_key, &want, bytes, repo_id,
+        )?;
         let target = FetchTarget {
             remote: t.name.clone(),
             url: t.url.clone(),
@@ -2149,17 +2155,21 @@ impl<'a> SyncService<'a> {
     }
 
     /// Every key of the known pull pages of `root` (purpose `purpose`, above `base`), in the
-    /// hub's order. A key a page repeats is the hub's protocol error.
+    /// hub's order, and the record bytes of the keys the hub named them for. A key a page
+    /// repeats, or bytes past the `batch_bytes` of `state`, is the hub's protocol error.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn known_listing(
         &self,
         read: &ReadState,
         t: &Target,
         base_url: &str,
+        state: &SyncState,
         purpose: StreamPurpose,
         root: ObjectKey,
         base: Option<ObjectKey>,
-    ) -> Result<Vec<ObjectKey>, RdyError> {
+    ) -> Result<(Vec<ObjectKey>, RecordBytes), RdyError> {
         let mut out = Vec::new();
+        let mut bytes = RecordBytes::new();
         let mut seen = BTreeSet::new();
         let mut after = None;
         loop {
@@ -2179,13 +2189,16 @@ impl<'a> SyncService<'a> {
                 }
                 out.push(k);
             }
+            for (k, b) in page.bytes {
+                bytes.insert(k, record_bytes_within(b, state.batch_bytes)?);
+            }
             match page.next {
                 None => break,
                 Some(n) => after = Some(n),
             }
         }
         known_listing_done();
-        Ok(out)
+        Ok((out, bytes))
     }
 
     /// Gets the keys `want` of `root` (purpose `purpose`) in groups within the hub's limits,
@@ -2200,6 +2213,7 @@ impl<'a> SyncService<'a> {
         purpose: StreamPurpose,
         root: ObjectKey,
         want: &[ObjectKey],
+        bytes: RecordBytes,
         repo_id: rdy_model::RepoId,
     ) -> Result<Vec<crate::stream_check::CheckedBatchFile>, RdyError> {
         self.get_all_with(
@@ -2210,6 +2224,7 @@ impl<'a> SyncService<'a> {
             purpose,
             root,
             want,
+            bytes,
             &mut |file, written, sizer| check_got(file, repo_id, purpose, root, sizer, written),
         )
     }
@@ -2226,13 +2241,15 @@ impl<'a> SyncService<'a> {
         purpose: StreamPurpose,
         root: ObjectKey,
         want: &[ObjectKey],
+        bytes: RecordBytes,
         got: &mut dyn FnMut(std::fs::File, u64, &mut GroupSizer) -> Result<T, RdyError>,
     ) -> Result<Vec<T>, RdyError> {
-        // the groups to get (TASK-3869): the known step gives no record's bytes, so each new
-        // group is sized from the bytes per kind that the replies so far held (`GroupSizer`),
-        // within batch_records. A group whose reply still passes batch_bytes is split in two and
+        // the groups to get (TASK-3869): each new group is sized from the record bytes the
+        // known step named, and for a key it named none for, from the bytes per kind that the
+        // replies so far held (`GroupSizer`), within batch_records. A group whose reply still passes batch_bytes is split in two and
         // its halves got in turn (`split`, last first), down to one key, which is refused.
         let mut sizer = GroupSizer::for_state(state);
+        sizer.known = bytes;
         let mut split: Vec<&[ObjectKey]> = Vec::new();
         let mut rest: &[ObjectKey] = want;
         let mut files = Vec::new();
@@ -2334,7 +2351,16 @@ impl<'a> SyncService<'a> {
             hash: tip,
         };
         let mut want = Vec::new();
-        for k in self.known_listing(&read, t, base_url, StreamPurpose::CanonState, root, None)? {
+        let (listed, bytes) = self.known_listing(
+            &read,
+            t,
+            base_url,
+            state,
+            StreamPurpose::CanonState,
+            root,
+            None,
+        )?;
+        for k in listed {
             if !read.reader().has_kind(k.kind, &k.hash).map_err(store)? {
                 want.push(k);
             }
@@ -2349,6 +2375,7 @@ impl<'a> SyncService<'a> {
             StreamPurpose::CanonState,
             root,
             &want,
+            bytes,
             &mut |file, _, _| Ok(file),
         )?;
         let mut readers = Vec::with_capacity(files.len());
@@ -2367,8 +2394,15 @@ impl<'a> SyncService<'a> {
             }
         }
         // the history's keys at the same tip, before the state take: the denominator of Ready
-        let keys =
-            self.known_listing(&read, t, base_url, StreamPurpose::CanonHistory, root, None)?;
+        let (keys, _) = self.known_listing(
+            &read,
+            t,
+            base_url,
+            state,
+            StreamPurpose::CanonHistory,
+            root,
+            None,
+        )?;
         let history = crate::history_fetch::write_key_file(
             read.root(),
             &t.name,
@@ -2435,30 +2469,35 @@ pub fn known_listings_for_tests() -> u64 {
     KNOWN_LISTINGS.with(std::cell::Cell::get)
 }
 
-/// The bytes that a fetch assumes for a key of a kind that no reply has shown yet: a fixed,
-/// conservative guess by judgement (TASK-3869), near the largest records a history holds (a
-/// sealed plan can pass 800 KB), so a first get, or the first get that reaches a new kind,
-/// stays small and learns the kind. At 100 MiB batches a first group asks for 80 keys.
-const FIRST_KEY_BYTES: u64 = 1_048_576;
+/// The record bytes of the keys a known listing named them for.
+pub(crate) type RecordBytes = std::collections::BTreeMap<ObjectKey, u64>;
+
+/// The bytes that a fetch assumes for a key whose bytes the known step did not name, of a kind
+/// that no reply has shown yet: a fixed value by judgement, above most records. A group that it
+/// sizes too large is refused over the batch cap and split ([`GetEnd::Split`]).
+const FIRST_KEY_BYTES: u64 = 65_536;
 
 /// The share of `batch_bytes` that a sized group aims at, in fifths: the room left covers
 /// records larger than their kind's mean so far.
 const FETCH_FILL_FIFTHS: u64 = 4;
 
-/// The most a sized group's estimate may be, as a multiple of the largest reply so far.
-const FETCH_GROWTH: u64 = 4;
+/// The most an estimated group may be, as a multiple of the largest reply so far: a value by
+/// judgement, with the same split behind it.
+const FETCH_GROWTH: u64 = 16;
 
-/// The size of each new fetch group. The known step gives each key's kind but not its bytes,
-/// and a history's export order runs through its kinds in turn, whose records differ in size
-/// by orders of magnitude, so the sizer keeps, for each kind, the records and payload bytes that the
-/// replies so far held. It also keeps the most framing bytes of one record (the gap from a
-/// record's payload end to the next record's start) and of one reply (its bytes past its
-/// records). A group takes keys in order while its estimate stays within `FETCH_FILL_FIFTHS` of
-/// `batch_bytes`, and within `FETCH_GROWTH` times the largest reply so far (a mean from a small
-/// sample runs low when later records of a kind grow): at least one key, at most `per`.
+/// The size of each new fetch group. The known step may name each record's bytes (`known`).
+/// Where it names none, a key is estimated: a history's export order runs through its kinds in
+/// turn, whose records differ in size by orders of magnitude, so the sizer keeps, for each kind,
+/// the records and payload bytes that the replies so far held. It also keeps the most framing
+/// bytes of one record (the gap from a record's payload end to the next record's start) and of
+/// one reply (its bytes past its records). A group takes keys in order while its bytes stay
+/// within `FETCH_FILL_FIFTHS` of `batch_bytes` and, once it holds an estimated key, within
+/// `FETCH_GROWTH` times the largest reply so far (a mean from a small sample runs low when later
+/// records of a kind grow): at least one key, at most `per`.
 pub(crate) struct GroupSizer {
     target: u64,
     per: usize,
+    known: RecordBytes,
     kinds: std::collections::BTreeMap<u8, (u64, u64)>,
     framing: u64,
     batch: u64,
@@ -2478,6 +2517,7 @@ impl GroupSizer {
         GroupSizer {
             target: batch_bytes / 5 * FETCH_FILL_FIFTHS,
             per,
+            known: RecordBytes::new(),
             kinds: std::collections::BTreeMap::new(),
             framing: 0,
             batch: 0,
@@ -2495,14 +2535,23 @@ impl GroupSizer {
 
     /// How many of `rest`'s first keys the next group takes.
     pub(crate) fn next(&self, rest: &[ObjectKey]) -> usize {
-        let target = match self.largest {
+        let grown = match self.largest {
             0 => self.target,
             l => self.target.min(l.saturating_mul(FETCH_GROWTH)),
         };
         let mut sum = self.batch;
+        let mut estimated = false;
         let mut n = 0;
         for k in rest.iter().take(self.per) {
-            sum = sum.saturating_add(self.key_bytes(k.kind));
+            let bytes = match self.known.get(k) {
+                Some(&b) => b,
+                None => {
+                    estimated = true;
+                    self.key_bytes(k.kind)
+                }
+            };
+            sum = sum.saturating_add(bytes);
+            let target = if estimated { grown } else { self.target };
             if n > 0 && sum > target {
                 break;
             }
