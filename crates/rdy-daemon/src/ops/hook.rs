@@ -15,7 +15,11 @@ pub fn default_run() -> RunContext {
 /// session that can write (the person's ordinary local session does). Nothing here reads the
 /// session's working directory: every path is absolute or comes from the project.
 pub(super) fn hook(cx: &OpContext, args: &Value, run: &RunContext) -> Result<Value, RdyError> {
-    let req = HookRequest::from_value(args)?;
+    // D-CDC9J: the rules hook's retire request, and the local forms of the rules hook
+    if crate::hooks::is_rules_request(args) {
+        return crate::hooks::rules_request(cx.engine, args);
+    }
+    let req = HookRequest::from_local_value(args)?;
     let act = match &req {
         HookRequest::Install(_) => Some("install"),
         HookRequest::Remove(_) => Some("remove"),

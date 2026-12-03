@@ -356,3 +356,90 @@ fn m4a4_hook_limits_refuse_before_any_work() {
     accepted(with(check_code(), "paths", json!(max)));
     assert_eq!(MAX_HOOK_CITATIONS, 128);
 }
+
+/// r65010 (D-CDC9J "Pairing", D-4PHYQ): the rules hook asks the agent to state its harness
+/// session, as `harness_session` on `rdy_session` or as `rdy/harness_session` in `_meta`. Both
+/// pair the id with the call's actor and run in the project's session registry; a later claim of
+/// the same id moves the pairing. An empty id is `E_BAD_INPUT` and pairs nothing.
+#[test]
+fn r65010_harness_session_is_accepted_on_session_and_meta() {
+    use rdy_engine::E_BAD_INPUT;
+    use rdy_engine::engine::Local;
+    use rdy_engine::instructions::Caller;
+    use rdy_engine::kungfu_session::SessionRegistry;
+    use rdy_mcp::claims;
+    use rdy_mcp::tools::{McpState, SessionParams, rdy_session};
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let rdy = rdy_engine::Rdy::init(dir.path(), "rdy-standard").unwrap();
+    let reg = Arc::new(SessionRegistry::new());
+    let engine = Arc::new(Local::new(rdy).with_instruction_sessions(Arc::clone(&reg)));
+    let who = |actor: &str, run: &str| Caller {
+        actor: actor.into(),
+        run: Some(run.into()),
+    };
+    let params = |v: Value| -> SessionParams { serde_json::from_value(v).unwrap() };
+    let meta = |v: Value| claims::parse(Some(v.as_object().unwrap())).unwrap();
+    let session = |st: &mut McpState, asked: Option<&claims::Asked>, p: SessionParams| {
+        claims::call(st, asked, "rdy_session", |st| rdy_session(st, p))
+    };
+    let other = |st: &mut McpState, asked: Option<&claims::Asked>| {
+        claims::call(st, asked, "rdy_overview", |_| Ok(json!({})))
+    };
+
+    // the session's schema lists the new parameter
+    let schema = serde_json::to_value(schemars::schema_for!(SessionParams)).unwrap();
+    assert!(
+        schema["properties"]["harness_session"].is_object(),
+        "{schema}"
+    );
+
+    // rdy_session with harness_session pairs it with the session's actor and run
+    let mut a = McpState::new(engine.clone());
+    let p = params(json!({"actor": "agent:a", "run": "r1", "harness_session": "h1"}));
+    session(&mut a, None, p).unwrap();
+    assert_eq!(reg.paired("h1"), Some(who("agent:a", "r1")));
+
+    // a call whose _meta states it pairs it with the call's claim
+    let mut b = McpState::new(engine.clone());
+    let asked = meta(json!({"rdy/actor": "agent:b", "rdy/run": "r2", "rdy/harness_session": "h2"}));
+    other(&mut b, asked.as_ref()).unwrap();
+    assert_eq!(reg.paired("h2"), Some(who("agent:b", "r2")));
+
+    // _meta with the harness session alone: the connection's claim pairs, and the later claim
+    // of the same id moves the pairing
+    let asked = meta(json!({"rdy/harness_session": "h2"}));
+    other(&mut a, asked.as_ref()).unwrap();
+    assert_eq!(reg.paired("h2"), Some(who("agent:a", "r1")));
+
+    // _meta on rdy_session itself pairs too
+    let mut c = McpState::new(engine.clone());
+    let asked = meta(json!({"rdy/actor": "agent:c", "rdy/run": "r3", "rdy/harness_session": "h3"}));
+    let p = params(json!({"actor": "agent:c", "run": "r3"}));
+    session(&mut c, asked.as_ref(), p).unwrap();
+    assert_eq!(reg.paired("h3"), Some(who("agent:c", "r3")));
+
+    // an empty id is E_BAD_INPUT on both paths, before anything changes, and pairs nothing
+    let e = claims::parse(Some(
+        json!({"rdy/harness_session": ""}).as_object().unwrap(),
+    ))
+    .unwrap_err();
+    assert_eq!(e.code, E_BAD_INPUT, "{}", e.message);
+    let mut d = McpState::new(engine.clone());
+    let p = params(json!({"actor": "agent:d", "run": "r4", "harness_session": ""}));
+    let e = session(&mut d, None, p).unwrap_err();
+    assert_eq!(e.code, E_BAD_INPUT, "{}", e.message);
+    assert!(d.bound.is_none(), "a refused session binds nothing");
+    assert_eq!(reg.paired(""), None);
+    // a wrong type is refused in the parameter vocabulary
+    let e =
+        claims::parse(Some(json!({"rdy/harness_session": 7}).as_object().unwrap())).unwrap_err();
+    assert_eq!(
+        (e.code, e.message.as_str()),
+        (
+            E_BAD_INPUT,
+            "_meta: parameter \"rdy/harness_session\" must be a string, not a number"
+        )
+    );
+}

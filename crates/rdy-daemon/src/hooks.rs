@@ -8,6 +8,11 @@
 //!   project-local settings, `.claude/settings.local.json`, of the main project root or one
 //!   registered worktree: the exec form (an executable and an argument vector, no shell) with
 //!   `onFailure: continue`.
+//! - The rules hook (D-CDC9J) is two entries in Claude Code's project settings,
+//!   `.claude/settings.json`, of the main project root or one registered worktree: `SessionStart`
+//!   for every source and `PreToolUse` for edits and shell commands, each running `rdy hook
+//!   run-rules` in the same exec form. Its daemon request ([`rules_request`]) retires the kungfu
+//!   values of the session a harness session is paired with.
 //!
 //! The host knows its binary and the project root; a request names only a repo, a harness and a
 //! worktree. It creates only absent files and keeps an exact owned file. It never overwrites a
@@ -18,10 +23,11 @@
 //! replacement checks the file's identity and content again just before it is published. One
 //! bounded file lock (`.rdy/hooks.lock`, [`hook_deadline`]) serializes the installs of a
 //! project; a busy lock changes nothing.
+use rdy_engine::engine::Engine;
 use rdy_engine::hooks::{
     CLAUDE_CODE, Conflict, FileResult, HookCheck, HookFile, HookHost, HookInstall, HookKind,
-    HookTarget, HookWarning, MAX_HOOK_INPUT, MAX_LAUNCHER_BYTES, RunContext, Unavailable,
-    form_error, hook_deadline,
+    HookTarget, HookWarning, MAX_HOOK_INPUT, MAX_LAUNCHER_BYTES, PRE_TOOL_USE, RULES_MATCHER,
+    RunContext, SESSION_START, Unavailable, form_error, hook_deadline,
 };
 use rdy_engine::wc::state::{Place, WORKTREES_DIR, worktrees};
 use rdy_engine::{E_BAD_INPUT, E_IO, E_LIMIT, RdyError};
@@ -49,6 +55,13 @@ pub const SETTINGS_FILE: &str = "settings.local.json";
 pub const EDIT_EVENT: &str = "PostToolUse";
 /// The tools whose successful calls the edit hook sees (D-KG0V6).
 pub const EDIT_MATCHER: &str = "Edit|Write";
+/// Claude Code's project settings file, in [`SETTINGS_DIR`], which the rules hook goes in
+/// (D-CDC9J).
+pub const RULES_SETTINGS_FILE: &str = "settings.json";
+/// The op of the rules hook's daemon request (D-CDC9J "Compaction (stage 2)").
+pub const RETIRE_OP: &str = "retire";
+/// Every key of the rules hook's daemon request.
+pub const RETIRE_KEYS: [&str; 3] = ["op", "kind", "harness_session"];
 /// How often a waiting install tries the lock again.
 const LOCK_POLL: Duration = Duration::from_millis(10);
 
@@ -181,12 +194,22 @@ impl LocalHooks {
     /// The command entry this host puts in Claude Code's settings: the exec form, with the
     /// project named. `None` when a path is not Unicode.
     pub fn edit_command(&self) -> Option<Value> {
+        self.command("run-edit")
+    }
+
+    /// The command of the rules hook's two entries: [`LocalHooks::edit_command`]'s form, running
+    /// `rdy hook run-rules`.
+    pub fn rules_command(&self) -> Option<Value> {
+        self.command("run-rules")
+    }
+
+    fn command(&self, entry: &str) -> Option<Value> {
         let exe = crate::sys::hook_exec_path(&self.exe)?;
         let project = crate::sys::hook_exec_path(&self.root())?;
         Some(json!({
             "type": "command",
             "command": exe,
-            "args": ["--project", project, "hook", "run-edit", "--harness", CLAUDE_CODE],
+            "args": ["--project", project, "hook", entry, "--harness", CLAUDE_CODE],
             "onFailure": "continue",
         }))
     }
@@ -198,7 +221,25 @@ impl LocalHooks {
 
     /// The settings bytes this host writes when no settings file stands.
     pub fn fresh_settings(&self) -> Option<Vec<u8>> {
-        settings_bytes(&json!({"hooks": {EDIT_EVENT: [self.edit_entry()?]}}))
+        fresh_settings_of(&[(EDIT_EVENT, self.edit_entry()?)])
+    }
+
+    /// The two entries of the rules hook, by event: `SessionStart` with no matcher (every
+    /// source) and `PreToolUse` for [`RULES_MATCHER`], each with the one rules command.
+    pub fn rules_entries(&self) -> Option<Vec<(&'static str, Value)>> {
+        let command = self.rules_command()?;
+        Some(vec![
+            (SESSION_START, json!({"hooks": [command.clone()]})),
+            (
+                PRE_TOOL_USE,
+                json!({"matcher": RULES_MATCHER, "hooks": [command]}),
+            ),
+        ])
+    }
+
+    /// The settings bytes the rules hook's install writes when no settings file stands.
+    pub fn fresh_rules_settings(&self) -> Option<Vec<u8>> {
+        fresh_settings_of(&self.rules_entries()?)
     }
 
     /// Test hook: `f` runs with the target's path right before each publication, so a test can
@@ -326,9 +367,15 @@ impl LocalHooks {
         })
     }
 
-    /// Where the edit hook of `harness` goes: `.claude/settings.local.json` under the main
-    /// project root, or under the registered worktree `worktree`.
-    fn locate_edit(&self, worktree: Option<&str>) -> Result<Located, RdyError> {
+    /// Where a harness hook of `kind` goes: the settings file `name` (`.claude/settings.local.json`
+    /// for the edit hook, `.claude/settings.json` for the rules hook) under the main project root,
+    /// or under the registered worktree `worktree`.
+    fn locate_settings(
+        &self,
+        kind: HookKind,
+        worktree: Option<&str>,
+        name: &'static str,
+    ) -> Result<Located, RdyError> {
         let root = self.root();
         let checkout = match worktree {
             None => root.clone(),
@@ -353,7 +400,7 @@ impl LocalHooks {
                             "check the worktree's folder",
                         );
                         let w = HookWarning::unavailable(Unavailable::Checkout, Some(&e));
-                        return Ok(Located::Done(no_file(HookKind::Edit, w)));
+                        return Ok(Located::Done(no_file(kind, w)));
                     }
                 }
             }
@@ -361,7 +408,7 @@ impl LocalHooks {
         Ok(Located::File {
             dir: checkout.join(SETTINGS_DIR),
             make_dir: true,
-            name: SETTINGS_FILE,
+            name,
         })
     }
 
@@ -374,7 +421,12 @@ impl LocalHooks {
         let kind = target.kind();
         let located = match target {
             HookTarget::Code { repo } => self.locate_code(repo)?,
-            HookTarget::Edit { worktree, .. } => self.locate_edit(worktree.as_deref())?,
+            HookTarget::Edit { worktree, .. } => {
+                self.locate_settings(kind, worktree.as_deref(), SETTINGS_FILE)?
+            }
+            HookTarget::Rules { worktree, .. } => {
+                self.locate_settings(kind, worktree.as_deref(), RULES_SETTINGS_FILE)?
+            }
         };
         let (dir, make_dir, name) = match located {
             Located::Done(r) => return Ok(r),
@@ -387,7 +439,10 @@ impl LocalHooks {
         let path = dir.join(name);
         let content = match target {
             HookTarget::Code { repo } => self.code_launcher(repo).map(Content::Launcher),
-            HookTarget::Edit { .. } => self.edit_entry().map(Content::Settings),
+            HookTarget::Edit { .. } => self
+                .edit_entry()
+                .map(|e| Content::Settings(vec![(EDIT_EVENT, e)])),
+            HookTarget::Rules { .. } => self.rules_entries().map(Content::Settings),
         };
         let Some(content) = content else {
             return Ok(one_file(
@@ -428,7 +483,9 @@ impl LocalHooks {
         };
         match content {
             Content::Launcher(bytes) => self.launcher_step(dir, path, name, bytes, existing, mode),
-            Content::Settings(entry) => self.settings_step(dir, path, name, entry, existing, mode),
+            Content::Settings(entries) => {
+                self.settings_step(dir, path, name, entries, existing, mode)
+            }
         }
     }
 
@@ -467,20 +524,21 @@ impl LocalHooks {
         }
     }
 
+    /// The settings step of rdy's `entries`, each an event and its one entry: an install adds
+    /// the entries missing and keeps exact ones; a remove takes away exact ones only. A changed
+    /// rdy entry, or settings rdy cannot merge into, leave the file as it is.
     fn settings_step(
         &self,
         dir: &File,
         path: &Path,
         name: &OsStr,
-        entry: &Value,
+        entries: &[(&'static str, Value)],
         existing: Option<Existing>,
         mode: Mode,
     ) -> Step {
+        let fresh = fresh_settings_of(entries);
         let Some(old) = existing else {
-            return match (
-                mode,
-                settings_bytes(&json!({"hooks": {EDIT_EVENT: [entry]}})),
-            ) {
+            return match (mode, fresh) {
                 (Mode::Install, Some(bytes)) => self.create(dir, path, name, &bytes, false),
                 (Mode::Install, None) => Step::conflict(path, Conflict::InvalidSettings),
                 (Mode::Remove, _) => Step::done(FileResult::Kept),
@@ -492,26 +550,35 @@ impl LocalHooks {
         let Ok(Value::Object(mut settings)) = serde_json::from_slice::<Value>(bytes) else {
             return Step::conflict(path, Conflict::InvalidSettings);
         };
-        let Some(command) = entry["hooks"].get(0) else {
-            return Step::conflict(path, Conflict::InvalidSettings);
-        };
-        let Some(found) = find_entry(&settings, entry, command) else {
-            return Step::conflict(path, Conflict::InvalidSettings);
-        };
-        match (mode, found) {
-            (Mode::Install, Found::Exact) => Step::done(FileResult::Kept),
-            (_, Found::Changed) => Step::conflict(path, Conflict::ChangedOwnedFile),
-            (Mode::Remove, Found::None) => Step::done(FileResult::Kept),
-            (Mode::Install, Found::None) => {
-                let hooks = settings
-                    .entry("hooks")
-                    .or_insert_with(|| Value::Object(Map::new()));
-                if let Some(hooks) = hooks.as_object_mut() {
-                    let list = hooks
-                        .entry(EDIT_EVENT)
-                        .or_insert_with(|| Value::Array(vec![]));
-                    if let Some(list) = list.as_array_mut() {
-                        list.push(entry.clone());
+        let mut found = Vec::with_capacity(entries.len());
+        for (event, entry) in entries {
+            let Some(command) = entry["hooks"].get(0) else {
+                return Step::conflict(path, Conflict::InvalidSettings);
+            };
+            let Some(f) = find_entry(&settings, event, entry, command) else {
+                return Step::conflict(path, Conflict::InvalidSettings);
+            };
+            found.push(f);
+        }
+        if found.iter().any(|f| matches!(f, Found::Changed)) {
+            return Step::conflict(path, Conflict::ChangedOwnedFile);
+        }
+        let exact = found.iter().filter(|f| matches!(f, Found::Exact)).count();
+        match mode {
+            Mode::Install if exact == entries.len() => Step::done(FileResult::Kept),
+            Mode::Install => {
+                for ((event, entry), f) in entries.iter().zip(&found) {
+                    if !matches!(f, Found::None) {
+                        continue;
+                    }
+                    let hooks = settings
+                        .entry("hooks")
+                        .or_insert_with(|| Value::Object(Map::new()));
+                    if let Some(hooks) = hooks.as_object_mut() {
+                        let list = hooks.entry(*event).or_insert_with(|| Value::Array(vec![]));
+                        if let Some(list) = list.as_array_mut() {
+                            list.push(entry.clone());
+                        }
                     }
                 }
                 match settings_bytes(&Value::Object(settings)) {
@@ -519,10 +586,13 @@ impl LocalHooks {
                     None => Step::conflict(path, Conflict::InvalidSettings),
                 }
             }
-            (Mode::Remove, Found::Exact) => {
-                strip_entry(&mut settings, entry);
+            Mode::Remove if exact == 0 => Step::done(FileResult::Kept),
+            Mode::Remove => {
+                for (event, entry) in entries {
+                    strip_entry(&mut settings, event, entry);
+                }
                 // the whole file goes only when it is exactly what an install writes fresh
-                if self.fresh_settings().as_deref() == Some(bytes) {
+                if fresh.as_deref() == Some(bytes) {
                     return self.remove(dir, path, name, &old);
                 }
                 match settings_bytes(&Value::Object(settings)) {
@@ -646,8 +716,8 @@ impl HookHost for LocalHooks {
 enum Content {
     /// A launcher's exact bytes.
     Launcher(Vec<u8>),
-    /// A settings entry, merged into what stands.
-    Settings(Value),
+    /// Settings entries, each with its event, merged into what stands.
+    Settings(Vec<(&'static str, Value)>),
 }
 
 impl Content {
@@ -764,6 +834,18 @@ fn open_folder(dir: &Path, make: bool) -> Folder {
     }
 }
 
+/// The settings an install writes when no settings file stands: only `entries`, each in the
+/// list of its event.
+fn fresh_settings_of(entries: &[(&'static str, Value)]) -> Option<Vec<u8>> {
+    let mut hooks = Map::new();
+    for (event, entry) in entries {
+        if let Value::Array(list) = hooks.entry(*event).or_insert_with(|| Value::Array(vec![])) {
+            list.push(entry.clone());
+        }
+    }
+    settings_bytes(&json!({ "hooks": hooks }))
+}
+
 /// The settings text rdy writes: pretty JSON and a final newline. `None` past the settings
 /// bound.
 fn settings_bytes(v: &Value) -> Option<Vec<u8>> {
@@ -781,15 +863,20 @@ enum Found {
     None,
 }
 
-/// Finds rdy's `entry` (with its one `command`) among the settings' `PostToolUse` entries.
-/// `None`: the settings' `hooks` is not an object or its `PostToolUse` not a list, so nothing
-/// can be merged safely.
-fn find_entry(settings: &Map<String, Value>, entry: &Value, command: &Value) -> Option<Found> {
+/// Finds rdy's `entry` (with its one `command`) among the settings' entries of `event`.
+/// `None`: the settings' `hooks` is not an object or its `event` not a list, so nothing can be
+/// merged safely.
+fn find_entry(
+    settings: &Map<String, Value>,
+    event: &str,
+    entry: &Value,
+    command: &Value,
+) -> Option<Found> {
     let Some(hooks) = settings.get("hooks") else {
         return Some(Found::None);
     };
     let hooks = hooks.as_object()?;
-    let Some(list) = hooks.get(EDIT_EVENT) else {
+    let Some(list) = hooks.get(event) else {
         return Some(Found::None);
     };
     let list = list.as_array()?;
@@ -807,16 +894,16 @@ fn find_entry(settings: &Map<String, Value>, entry: &Value, command: &Value) -> 
     Some(if changed { Found::Changed } else { Found::None })
 }
 
-/// Removes every exact copy of rdy's `entry`, then an emptied `PostToolUse` list and an emptied
-/// `hooks` object. Nothing else changes.
-fn strip_entry(settings: &mut Map<String, Value>, entry: &Value) {
+/// Removes every exact copy of rdy's `entry` from the list of `event`, then an emptied list and
+/// an emptied `hooks` object. Nothing else changes.
+fn strip_entry(settings: &mut Map<String, Value>, event: &str, entry: &Value) {
     let Some(Value::Object(hooks)) = settings.get_mut("hooks") else {
         return;
     };
-    if let Some(Value::Array(list)) = hooks.get_mut(EDIT_EVENT) {
+    if let Some(Value::Array(list)) = hooks.get_mut(event) {
         list.retain(|e| e != entry);
         if list.is_empty() {
-            hooks.remove(EDIT_EVENT);
+            hooks.remove(event);
         }
     }
     if hooks.is_empty() {
@@ -911,4 +998,48 @@ pub fn warn_only(kind: HookKind, result: Result<Value, RdyError>) -> Value {
         warnings: vec![HookWarning::unavailable(reason, Some(&e))],
     };
     serde_json::to_value(check).unwrap_or(Value::Null)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The rules hook's daemon request (D-CDC9J "Compaction (stage 2)")
+// ---------------------------------------------------------------------------------------------
+
+/// Whether the `hook` op's `args` are the rules hook's daemon request: `op` is [`RETIRE_OP`].
+pub fn is_rules_request(args: &Value) -> bool {
+    args.get("op").and_then(Value::as_str) == Some(RETIRE_OP)
+}
+
+/// The rules hook's daemon request `{op: "retire", kind: "rules", harness_session}`: retires the
+/// kungfu values of the session that `harness_session` is paired with in `engine`'s session
+/// registry (D-FPHWP), so its next `rdy_instructions` delivers in full. An unknown id retires
+/// nothing. The reply is `{kind: "rules", retired}`, whether a paired session was found. The form
+/// is closed: an unknown key names the nearest known one.
+pub fn rules_request(engine: &dyn Engine, args: &Value) -> Result<Value, RdyError> {
+    let Some(map) = args.as_object() else {
+        return Err(form_error("the input is not a JSON object"));
+    };
+    for key in map.keys() {
+        if !RETIRE_KEYS.contains(&key.as_str()) {
+            let hint = match rdy_engine::did_you_mean::nearest(key, &RETIRE_KEYS) {
+                Some(near) => format!(" (did you mean \"{near}\"?)"),
+                None => format!(" (the fields are {})", RETIRE_KEYS.join(", ")),
+            };
+            return Err(form_error(format!("unknown field \"{key}\"{hint}")));
+        }
+    }
+    match map.get("kind") {
+        Some(Value::String(k)) if k == HookKind::Rules.as_str() => {}
+        None => return Err(form_error("pass kind")),
+        Some(_) => return Err(form_error("kind is rules")),
+    }
+    let id = match map.get("harness_session") {
+        Some(Value::String(id)) => id,
+        None => return Err(form_error("pass harness_session")),
+        Some(_) => return Err(form_error("harness_session is a string")),
+    };
+    rdy_engine::kungfu_session::check_harness_session(id)?;
+    let retired = engine
+        .instruction_sessions()
+        .is_some_and(|sessions| sessions.retire(id));
+    Ok(json!({"kind": HookKind::Rules.as_str(), "retired": retired}))
 }

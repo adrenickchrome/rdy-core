@@ -10,8 +10,9 @@
 //! still go in.
 //!
 //! After those steps, and only when asked, it installs the optional warning hooks through the
-//! local hook host: `--code-hook <repo>` the Git `commit-msg` warning of a linked code repo, and
-//! `--edit-hook claude-code` Claude Code's `PostToolUse` warning in the project root. Their
+//! local hook host: `--code-hook <repo>` the Git `commit-msg` warning of a linked code repo,
+//! `--edit-hook claude-code` Claude Code's `PostToolUse` warning in the project root, and
+//! `--rules-hook claude-code` Claude Code's rules hook (D-CDC9J) in the project root. Their
 //! results go in a `hooks` member, which bare setup does not have. A hook with no project to go
 //! in (outside a project, in the meta project, or a repo that is not linked) is skipped with a
 //! warning; nothing is written elsewhere. No harness detection, MCP registration, skill,
@@ -39,6 +40,9 @@ pub(crate) struct SetupArgs {
     /// Also install the edit warning for this harness in the project root.
     #[arg(long, value_name = "HARNESS", value_parser = ["claude-code"])]
     edit_hook: Option<String>,
+    /// Also install the rules hook for this harness in the project root: it pairs the harness session with rdy and retires its rules after a compaction.
+    #[arg(long, value_name = "HARNESS", value_parser = ["claude-code"])]
+    rules_hook: Option<String>,
     /// Also choose the MCP tool listing: full, core, read, or comma-separated rdy: ruleset ids.
     /// It is written to .rdy/local.yaml inside a project, else to the user config.
     #[arg(long, value_name = "SET")]
@@ -447,7 +451,7 @@ fn mcp_tools_step(
 }
 
 /// The hooks asked for, each installed in `project` through the local hook host, the code hook
-/// first: one install result per hook. With no project, or a target the host refuses, the hook
+/// first, then the edit hook, then the rules hook: one install result per hook. With no project, or a target the host refuses, the hook
 /// is skipped with a `W_HOOK_UNAVAILABLE` warning and no file.
 fn hooks(project: Option<&Path>, args: &SetupArgs) -> Vec<Value> {
     let mut asked: Vec<(HookKind, Value)> = vec![];
@@ -461,6 +465,12 @@ fn hooks(project: Option<&Path>, args: &SetupArgs) -> Vec<Value> {
         asked.push((
             HookKind::Edit,
             json!({"op": "install", "kind": "edit", "harness": harness}),
+        ));
+    }
+    if let Some(harness) = &args.rules_hook {
+        asked.push((
+            HookKind::Rules,
+            json!({"op": "install", "kind": "rules", "harness": harness}),
         ));
     }
     asked
@@ -493,7 +503,7 @@ fn hooks(project: Option<&Path>, args: &SetupArgs) -> Vec<Value> {
 /// One install request through the local hook host of `project`, run by this binary, under the
 /// host deadline.
 fn install(project: &Path, req: &Value) -> Result<HookInstall, RdyError> {
-    let HookRequest::Install(target) = HookRequest::from_value(req)? else {
+    let HookRequest::Install(target) = HookRequest::from_local_value(req)? else {
         unreachable!("setup asks only for installs");
     };
     let host = rdy_daemon::hooks::LocalHooks::for_process(project)

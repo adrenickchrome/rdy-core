@@ -1172,3 +1172,110 @@ fn r6204_static_delivery_is_unchanged_before_wiring() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// r65010 (D-CDC9J "Pairing" and "Compaction (stage 2)", D-FPHWP): the harness session pairing
+// ---------------------------------------------------------------------------------------------
+
+/// A registry whose clock a test moves.
+fn clocked() -> (
+    rdy_engine::kungfu_session::SessionRegistry,
+    std::sync::Arc<std::sync::Mutex<std::time::Instant>>,
+) {
+    let at = std::sync::Arc::new(std::sync::Mutex::new(std::time::Instant::now()));
+    let clock = std::sync::Arc::clone(&at);
+    let reg =
+        rdy_engine::kungfu_session::SessionRegistry::with_clock(std::sync::Arc::new(move || {
+            *clock.lock().unwrap()
+        }));
+    (reg, at)
+}
+
+/// r65010: `retire` of a paired harness session removes that caller's delivered and warned
+/// marks, so its next `rdy_instructions` is a full delivery, as for a session that never loaded
+/// the ruleset. Another caller's marks stay, the pairing stays, and an unknown id does nothing.
+#[test]
+fn r65010_compact_retires_the_paired_values() {
+    let (reg, _at) = clocked();
+    let me = caller(AGENT, Some("r1"));
+    let other = caller("agent:other", Some("r2"));
+    let (write, claims) = ("rdy:write", "rdy:claims");
+    reg.pair("h1", &me);
+    assert_eq!(reg.paired("h1"), Some(me.clone()));
+    for who in [&me, &other] {
+        reg.mark_delivered(who, write, "kf-aaaaaaaa");
+        assert!(reg.mark_warned(who, claims), "the first warning goes out");
+        assert!(reg.was_held(who, write));
+        assert!(!reg.warning_due(who, claims));
+    }
+    let none = BTreeSet::new();
+    assert!(reg.holds_value(&me, "kf-aaaaaaaa", &none));
+
+    assert!(reg.retire("h1"), "a paired id retires");
+    // the paired caller holds nothing: a full delivery and a fresh warning are due
+    assert!(!reg.was_held(&me, write));
+    assert_eq!(reg.last_value(&me, write), None);
+    assert!(!reg.holds_value(&me, "kf-aaaaaaaa", &none));
+    assert!(reg.warning_due(&me, claims));
+    // the next delivery marks the ruleset held again
+    reg.mark_delivered(&me, write, "kf-cccccccc");
+    assert!(reg.was_held(&me, write));
+    assert_eq!(reg.last_value(&me, write).as_deref(), Some("kf-cccccccc"));
+    // another caller's marks do not change
+    assert!(reg.was_held(&other, write));
+    assert_eq!(
+        reg.last_value(&other, write).as_deref(),
+        Some("kf-aaaaaaaa")
+    );
+    assert!(!reg.warning_due(&other, claims));
+    // the pairing outlives the retire: the same session goes on after a compaction
+    assert_eq!(reg.paired("h1"), Some(me.clone()));
+    // an unknown id does nothing
+    let (sessions, handles) = (reg.sessions(), reg.handles());
+    assert!(!reg.retire("h-unknown"));
+    assert_eq!((reg.sessions(), reg.handles()), (sessions, handles));
+    assert!(reg.was_held(&me, write));
+}
+
+/// r65010: a later claim of the same harness session id moves the pairing to the later caller,
+/// so a retire reaches only that caller. A pairing lives as long as the session's other values.
+#[test]
+fn r65010_a_later_claim_moves_the_pairing() {
+    use rdy_engine::kungfu_session::SESSION_IDLE;
+    let (reg, at) = clocked();
+    let first = caller(AGENT, Some("r1"));
+    let second = caller(AGENT, Some("r2"));
+    let write = "rdy:write";
+    reg.pair("h1", &first);
+    reg.mark_delivered(&first, write, "kf-aaaaaaaa");
+    reg.mark_delivered(&second, write, "kf-bbbbbbbb");
+    reg.pair("h1", &second);
+    assert_eq!(reg.paired("h1"), Some(second.clone()));
+    assert!(reg.retire("h1"));
+    assert!(!reg.was_held(&second, write), "the later claim retires");
+    assert!(
+        reg.was_held(&first, write),
+        "the earlier claim keeps its marks"
+    );
+    // claiming it again changes nothing; another id pairs on its own
+    reg.pair("h1", &second);
+    reg.pair("h2", &first);
+    assert_eq!(reg.paired("h1"), Some(second.clone()));
+    assert_eq!(reg.paired("h2"), Some(first.clone()));
+    assert_eq!(reg.paired("h3"), None);
+
+    // the pairing lives while its session's values live, and goes with them
+    let base = *at.lock().unwrap();
+    *at.lock().unwrap() = base + SESSION_IDLE - std::time::Duration::from_secs(1);
+    reg.mark_delivered(&first, write, "kf-dddddddd");
+    *at.lock().unwrap() = base + SESSION_IDLE;
+    assert_eq!(
+        reg.paired("h2"),
+        Some(first.clone()),
+        "its session is in use"
+    );
+    assert_eq!(reg.paired("h1"), None, "idle for the session idle time");
+    assert!(!reg.retire("h1"));
+    *at.lock().unwrap() = base + SESSION_IDLE * 2;
+    assert_eq!(reg.paired("h2"), None);
+}

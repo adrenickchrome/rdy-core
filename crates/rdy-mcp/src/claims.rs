@@ -6,6 +6,11 @@
 //! call that states another actor or run is refused. `rdy_session` saves its role and view for
 //! the actor and run in the [`Registry`] its server's hub owns; a call's `rdy/role` holds for that
 //! call only. Saved settings expire one hour after the last call that used them.
+//!
+//! D-CDC9J: a call may also state its harness session, `rdy/harness_session` in `_meta` or
+//! `harness_session` on `rdy_session`, as the rules hook asks. The project's session registry
+//! pairs it with the call's actor and run ([`rdy_engine::kungfu_session::SessionRegistry::pair`]),
+//! so a compaction retires that session's kungfu values.
 use crate::notify::NotifyHub;
 use crate::params::parse_params_strict as parse_params;
 use crate::tools::{McpState, no_session};
@@ -27,6 +32,8 @@ pub const RUN: &str = "rdy/run";
 pub const ROLE: &str = "rdy/role";
 /// The `_meta` key of the saved dedupe setting.
 pub const DEDUPE: &str = "rdy/dedupe";
+/// The `_meta` key of the caller's harness session (D-CDC9J).
+pub const HARNESS_SESSION: &str = "rdy/harness_session";
 
 /// The most saved session settings one registry holds.
 pub const MAX_SETTINGS: usize = 1024;
@@ -47,6 +54,8 @@ pub struct Claim {
     pub run: Option<String>,
     pub role: Option<Role>,
     pub dedupe: Option<bool>,
+    /// The harness session to pair with the actor and run (D-CDC9J).
+    pub harness_session: Option<String>,
 }
 
 /// What one request's `_meta` states about who acts.
@@ -58,6 +67,7 @@ pub enum Asked {
     Options {
         role: Option<Role>,
         dedupe: Option<bool>,
+        harness_session: Option<String>,
     },
 }
 
@@ -83,6 +93,16 @@ impl Asked {
         match self {
             Asked::Claim(c) => c.dedupe,
             Asked::Options { dedupe, .. } => *dedupe,
+        }
+    }
+
+    /// The harness session stated, if any (D-CDC9J).
+    pub fn harness_session(&self) -> Option<&str> {
+        match self {
+            Asked::Claim(c) => c.harness_session.as_deref(),
+            Asked::Options {
+                harness_session, ..
+            } => harness_session.as_deref(),
         }
     }
 }
@@ -441,6 +461,8 @@ struct MetaKeys {
     actor: Option<Value>,
     #[serde(rename = "rdy/dedupe")]
     dedupe: Option<Value>,
+    #[serde(rename = "rdy/harness_session")]
+    harness_session: Option<Value>,
     #[serde(rename = "rdy/role")]
     role: Option<Value>,
     #[serde(rename = "rdy/run")]
@@ -475,6 +497,13 @@ struct DedupeValue {
     v: bool,
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[allow(dead_code)]
+struct HarnessSessionValue {
+    #[serde(rename = "rdy/harness_session")]
+    v: String,
+}
+
 /// The refusal for the value of `key`, in the parameter vocabulary, if its type is wrong.
 fn check_type(key: &str, value: &Value) -> Result<(), RdyError> {
     let one: JsonObject = [(key.to_string(), value.clone())].into_iter().collect();
@@ -482,14 +511,16 @@ fn check_type(key: &str, value: &Value) -> Result<(), RdyError> {
         ACTOR => parse_params::<ActorValue>(META, one).map(drop),
         RUN => parse_params::<RunValue>(META, one).map(drop),
         ROLE => parse_params::<RoleValue>(META, one).map(drop),
+        HARNESS_SESSION => parse_params::<HarnessSessionValue>(META, one).map(drop),
         _ => parse_params::<DedupeValue>(META, one).map(drop),
     }
 }
 
 /// What a request's `_meta` states about who acts: `None` when it has no `rdy/` key. Metadata
 /// outside that namespace is ignored. The checks, in order: unknown `rdy/` keys (the first in
-/// bytewise order, with the nearest key), value types (actor, run, role, dedupe), both of actor
-/// and run or neither, the role, then the actor and run forms and the human claim.
+/// bytewise order, with the nearest key), value types (actor, run, role, dedupe, harness
+/// session), both of actor and run or neither, the role, the harness session's form, then the
+/// actor and run forms and the human claim.
 pub fn parse(meta: Option<&JsonObject>) -> Result<Option<Asked>, RdyError> {
     let ours: JsonObject = meta
         .into_iter()
@@ -501,7 +532,7 @@ pub fn parse(meta: Option<&JsonObject>) -> Result<Option<Asked>, RdyError> {
         return Ok(None);
     }
     parse_params::<MetaKeys>(META, ours.clone())?;
-    for key in [ACTOR, RUN, ROLE, DEDUPE] {
+    for key in [ACTOR, RUN, ROLE, DEDUPE, HARNESS_SESSION] {
         if let Some(v) = ours.get(key) {
             check_type(key, v)?;
         }
@@ -518,9 +549,27 @@ pub fn parse(meta: Option<&JsonObject>) -> Result<Option<Asked>, RdyError> {
         .and_then(Value::as_str)
         .map(parse_role)
         .transpose()?;
+    let harness_session = ours
+        .get(HARNESS_SESSION)
+        .and_then(Value::as_str)
+        .map(|id| {
+            rdy_engine::kungfu_session::check_harness_session(id).map_err(|mut e| {
+                e.message = format!(
+                    "{META}: {}",
+                    e.message.replace("harness_session", HARNESS_SESSION)
+                );
+                e
+            })?;
+            Ok::<_, RdyError>(id.to_string())
+        })
+        .transpose()?;
     let dedupe = ours.get(DEDUPE).and_then(Value::as_bool);
     let Some(actor) = ours.get(ACTOR).and_then(Value::as_str) else {
-        return Ok(Some(Asked::Options { role, dedupe }));
+        return Ok(Some(Asked::Options {
+            role,
+            dedupe,
+            harness_session,
+        }));
     };
     let run = ours.get(RUN).and_then(Value::as_str).map(str::to_string);
     let s = agent_session(actor.to_string(), run, role.unwrap_or(Role::Writer))?;
@@ -529,7 +578,22 @@ pub fn parse(meta: Option<&JsonObject>) -> Result<Option<Asked>, RdyError> {
         run: s.run,
         role,
         dedupe,
+        harness_session,
     })))
+}
+
+/// Pairs the harness session `id` with the actor and run `key` in the project's session
+/// registry (D-CDC9J "Pairing"), when the engine keeps one. A later claim moves the pairing.
+pub fn pair(st: &McpState, id: &str, key: &Key) {
+    if let Some(sessions) = st.engine.instruction_sessions() {
+        sessions.pair(
+            id,
+            &rdy_engine::instructions::Caller {
+                actor: key.0.clone(),
+                run: key.1.clone(),
+            },
+        );
+    }
 }
 
 /// The hub's registry, held apart from the state it is reached through.
@@ -559,6 +623,10 @@ pub fn enter(st: &mut McpState, asked: Option<&Asked>, tool: &str) -> Result<(),
             .save_dedupe(&key, d, || session.default_view())?;
     }
     hub.claims().touch(&key);
+    // D-CDC9J: the harness session the call states pairs with who acts
+    if let Some(id) = asked.and_then(Asked::harness_session) {
+        pair(st, id, &key);
+    }
     if st.bound.is_none() {
         hub.identify(st.hub_sid(), &key.0, key.1.as_deref());
         st.bound = Some(key);
@@ -738,12 +806,12 @@ mod tests {
         assert_eq!(e.message, "_meta: unknown parameter \"rdy/actr\"");
         assert_eq!(
             e.fix,
-            "did you mean \"rdy/actor\"? the parameters here are rdy/actor, rdy/dedupe, rdy/role, rdy/run"
+            "did you mean \"rdy/actor\"? the parameters here are rdy/actor, rdy/dedupe, rdy/harness_session, rdy/role, rdy/run"
         );
         let e = err(json!({"rdy/zzzzzz": 1}));
         assert_eq!(
             e.fix,
-            "remove \"rdy/zzzzzz\"; the parameters here are rdy/actor, rdy/dedupe, rdy/role, rdy/run"
+            "remove \"rdy/zzzzzz\"; the parameters here are rdy/actor, rdy/dedupe, rdy/harness_session, rdy/role, rdy/run"
         );
         // types in actor, run, role, dedupe order
         let e = err(json!({"rdy/dedupe": "x", "rdy/run": 1, "rdy/actor": "agent:a"}));

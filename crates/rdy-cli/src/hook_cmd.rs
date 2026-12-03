@@ -9,6 +9,12 @@
 //! - `rdy hook run-code --repo <name> --message-file <path>` is what Git's `commit-msg` launcher
 //!   runs, and `rdy hook run-edit --harness claude-code` what Claude Code's `PostToolUse` entry
 //!   runs with one event on stdin.
+//! - `rdy hook install|remove --kind rules --harness claude-code [--worktree <name>]` installs or
+//!   removes the rules hook (D-CDC9J), and `rdy hook run-rules --harness claude-code` is what its
+//!   `SessionStart` and `PreToolUse` entries run with one event on stdin. On `SessionStart` it
+//!   prints the pairing line for the model; after a compaction or a clear it first asks the
+//!   running daemon, never a daemon it starts, to retire the paired session's kungfu values. On
+//!   `PreToolUse` it prints nothing yet.
 //!
 //! The public commands keep the ordinary CLI contract: a usage error is the parser's exit 2 and
 //! a refused form exits 1. The host entry points never fail the action they look at: every
@@ -21,11 +27,12 @@
 //! the daemon never infers it.
 use crate::conn::{Conn, Env, call, find_project};
 use clap::{Args, Subcommand};
-use rdy_daemon::ErrorReply;
+use rdy_daemon::{Attempt, ErrorReply, Hello, PROTO_VERSION, Proto, RunDir};
 use rdy_engine::hooks::{
-    HookCheck, HookKind, HookWarning, MAX_HOOK_INPUT, MAX_HOOK_MESSAGE, RunContext, Unavailable,
-    collect_staged, form_error, hook_deadline, limit,
+    HookCheck, HookKind, HookWarning, MAX_HOOK_INPUT, MAX_HOOK_MESSAGE, RunContext, SESSION_START,
+    Unavailable, collect_staged, form_error, hook_deadline, limit, pairing_line, retired_line,
 };
+use rdy_engine::kungfu_session::check_harness_session;
 use rdy_engine::{E_IO, RdyError};
 use serde_json::{Map, Value, json};
 use std::io::{Read, Write};
@@ -37,7 +44,7 @@ use std::time::{Duration, Instant};
 pub(crate) enum HookCmd {
     /// Run the shared hook check: rdy hook check --kind <code|edit> --input <json-file>. The file holds the check's other fields: repo, checkout, head, paths and message for code; paths for edit. It warns and changes nothing. The chat path is rdy_hook.
     Check(CheckArgs),
-    /// Install a hook: the Git commit-msg warning of a linked code repo (--kind code --repo <name>), or Claude Code's PostToolUse warning for Edit and Write (--kind edit --harness claude-code [--worktree <name>]). A person's own file is never replaced. The chat path is rdy_hook.
+    /// Install a hook: the Git commit-msg warning of a linked code repo (--kind code --repo <name>), Claude Code's PostToolUse warning for Edit and Write (--kind edit --harness claude-code [--worktree <name>]), or Claude Code's rules hook on SessionStart and PreToolUse in .claude/settings.json (--kind rules --harness claude-code [--worktree <name>]). A person's own file or entry is never replaced. The chat path is rdy_hook, for code and edit.
     Install(TargetArgs),
     /// Remove a hook that rdy installed: only its exact bytes or settings entry go. The chat path is rdy_hook.
     Remove(TargetArgs),
@@ -45,6 +52,8 @@ pub(crate) enum HookCmd {
     RunCode(RunCodeArgs),
     /// The edit hook's entry point, run by Claude Code after an Edit or Write with the event on standard input: warns when the edit changed rdy working-copy files. It always exits 0.
     RunEdit(RunEditArgs),
+    /// The rules hook's entry point, run by Claude Code on SessionStart and PreToolUse with the event on standard input: on SessionStart it prints the line that pairs the harness session with rdy, and after a compaction or a clear it first asks the running daemon to retire the session's rules. It never blocks and always exits 0.
+    RunRules(RunEditArgs),
 }
 
 #[derive(Args)]
@@ -59,16 +68,16 @@ pub(crate) struct CheckArgs {
 
 #[derive(Args)]
 pub(crate) struct TargetArgs {
-    /// The hook: code (Git commit-msg) or edit (Claude Code PostToolUse).
-    #[arg(long, value_parser = ["code", "edit"])]
+    /// The hook: code (Git commit-msg), edit (Claude Code PostToolUse) or rules (Claude Code SessionStart and PreToolUse).
+    #[arg(long, value_parser = ["code", "edit", "rules"])]
     kind: String,
     /// The linked code repo, as code_repos names it (--kind code).
     #[arg(long)]
     repo: Option<String>,
-    /// The harness of an edit hook (--kind edit).
+    /// The harness of an edit or rules hook (--kind edit, --kind rules).
     #[arg(long, value_parser = ["claude-code"])]
     harness: Option<String>,
-    /// A registered worktree to install the edit hook in (default: the project root).
+    /// A registered worktree to install the edit or rules hook in (default: the project root).
     #[arg(long)]
     worktree: Option<String>,
 }
@@ -105,13 +114,18 @@ pub(crate) fn run(env: &Env, cmd: HookCmd) -> Result<(Value, String), ErrorReply
         }
         HookCmd::Install(a) => target(env, "install", &a),
         HookCmd::Remove(a) => target(env, "remove", &a),
-        HookCmd::RunCode(_) | HookCmd::RunEdit(_) => unreachable!("handled in main"),
+        HookCmd::RunCode(_) | HookCmd::RunEdit(_) | HookCmd::RunRules(_) => {
+            unreachable!("handled in main")
+        }
     }
 }
 
 /// Whether `cmd` is a host entry point, which main runs before any other step that can fail.
 pub(crate) fn is_host(cmd: &HookCmd) -> bool {
-    matches!(cmd, HookCmd::RunCode(_) | HookCmd::RunEdit(_))
+    matches!(
+        cmd,
+        HookCmd::RunCode(_) | HookCmd::RunEdit(_) | HookCmd::RunRules(_)
+    )
 }
 
 /// At most `max` bytes of the file at `path`; more is `E_LIMIT` in `unit`, refused before it is
@@ -269,9 +283,13 @@ const CLEANUP_MARGIN: Duration = Duration::from_millis(250);
 /// The most bytes of a worker's answer the entry point reads.
 const MAX_WORKER_REPLY: usize = MAX_HOOK_INPUT;
 
+/// Set in the rules hook worker's environment: the harness session whose values it retires.
+const HARNESS_SESSION_ENV: &str = "RDY_HOOK_HARNESS_SESSION";
+
 fn kind_of(cmd: &HookCmd) -> HookKind {
     match cmd {
         HookCmd::RunCode(_) => HookKind::Code,
+        HookCmd::RunRules(_) => HookKind::Rules,
         _ => HookKind::Edit,
     }
 }
@@ -315,16 +333,75 @@ pub(crate) fn host(cmd: &HookCmd, json: bool, project: Option<&Path>, no_daemon:
         let _ = writeln!(std::io::stdout(), "{v}");
         return ExitCode::SUCCESS;
     }
-    let v = supervise(kind);
+    if kind == HookKind::Rules {
+        rules_host();
+        return ExitCode::SUCCESS;
+    }
+    let v = supervise(kind, None, Instant::now() + hook_deadline());
     emit(kind, &v, json);
     ExitCode::SUCCESS
 }
 
-/// Runs this binary again as the worker of this host run, with the same arguments, and waits
-/// for its answer until [`hook_deadline`]. A worker still running then is killed and reaped
-/// through its own handle, and the answer is the `deadline` warning.
-fn supervise(kind: HookKind) -> Value {
+/// The rules hook's entry point (D-CDC9J): one event on stdin. On `SessionStart` it prints Claude
+/// Code's `hookSpecificOutput` with the lines of [`start_lines`] as additional context. Any other
+/// event, and input that names no event, prints nothing: a failure there adds no line to every
+/// edit. It never sets a permission decision. The whole run, the read of stdin included, is
+/// bounded by [`hook_deadline`]: input still open then prints nothing.
+fn rules_host() {
     let deadline = Instant::now() + hook_deadline();
+    let (tx, rx) = std::sync::mpsc::channel();
+    // left behind when stdin stays open: the process ends without it
+    std::thread::spawn(move || {
+        let _ = tx.send(bounded(std::io::stdin().lock(), MAX_HOOK_INPUT, "bytes"));
+    });
+    let left = deadline.saturating_duration_since(Instant::now());
+    let Ok(Ok(bytes)) = rx.recv_timeout(left) else {
+        return;
+    };
+    let Ok(event) = serde_json::from_slice::<Value>(&bytes) else {
+        return;
+    };
+    if event["hook_event_name"] != SESSION_START {
+        return;
+    }
+    let lines = start_lines(&event, |id| supervise(HookKind::Rules, Some(id), deadline));
+    let out = json!({"hookSpecificOutput": {
+        "hookEventName": SESSION_START,
+        "additionalContext": lines.join("\n"),
+    }});
+    println!("{out}");
+}
+
+/// The lines of a `SessionStart` event, one line each: after a compaction or a clear, the line
+/// that says rdy retired the session's values once `retire` (the daemon's request) succeeded, or
+/// in its place the `W_HOOK_UNAVAILABLE` line of its failure; then the pairing line. An event
+/// with no usable session id gives its `W_HOOK_UNAVAILABLE` line alone.
+fn start_lines(event: &Value, retire: impl FnOnce(&str) -> Value) -> Vec<String> {
+    let id = match event["session_id"].as_str() {
+        Some(id) if check_harness_session(id).is_ok() => id,
+        _ => {
+            let e = form_error("the event names no harness session id");
+            let w = HookWarning::unavailable(Unavailable::InvalidEvent, Some(&e));
+            return vec![format!("{}: {}", w.code, w.message)];
+        }
+    };
+    let mut lines = vec![];
+    if let Some(retired) = event["source"].as_str().and_then(retired_line) {
+        let v = retire(id);
+        match v["warnings"].as_array().and_then(|w| w.first()) {
+            Some(w) => lines.push(warning_lines(w).swap_remove(0)),
+            None => lines.push(retired),
+        }
+    }
+    lines.push(pairing_line(id));
+    lines
+}
+
+/// Runs this binary again as the worker of this host run, with the same arguments, and waits
+/// for its answer until `deadline`, [`hook_deadline`] after the run began. A worker still running then is killed and reaped
+/// through its own handle, and the answer is the `deadline` warning. The rules hook's worker
+/// gets the harness session `harness_session` to retire, and the time left of its run.
+fn supervise(kind: HookKind, harness_session: Option<&str>, deadline: Instant) -> Value {
     let exe = match std::env::current_exe() {
         Ok(exe) => exe,
         Err(e) => {
@@ -338,10 +415,13 @@ fn supervise(kind: HookKind) -> Value {
         // the edit hook's event is on stdin: the worker reads it, under the deadline
         .stdin(match kind {
             HookKind::Edit => Stdio::inherit(),
-            HookKind::Code => Stdio::null(),
+            HookKind::Code | HookKind::Rules => Stdio::null(),
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    if let Some(id) = harness_session {
+        cmd.env(HARNESS_SESSION_ENV, id);
+    }
     rdy_engine::no_console_window(&mut cmd);
     let mut child = match cmd.spawn() {
         Ok(child) => child,
@@ -418,6 +498,8 @@ fn emit(kind: HookKind, v: &Value, json: bool) {
                 println!("{out}");
             }
         }
+        // the rules hook prints its own output (`rules_host`)
+        HookKind::Rules => {}
     }
 }
 
@@ -447,6 +529,7 @@ fn work(
     let req = match cmd {
         HookCmd::RunCode(a) => code_request(&env, a, ctx),
         HookCmd::RunEdit(_) => edit_request(),
+        HookCmd::RunRules(_) => return retire(&env, ctx),
         _ => unreachable!("only host entry points run as workers"),
     };
     match req {
@@ -522,6 +605,92 @@ fn hook_call(env: &Env, kind: HookKind, req: Value, ctx: &RunContext) -> Value {
     }
 }
 
+/// The rules hook worker's run (D-CDC9J "Compaction (stage 2)"): the `retire` request for the
+/// harness session its entry point named, sent to the project's running daemon under `ctx`. A
+/// clean result when the daemon answered; else the unavailable warning that says why.
+fn retire(env: &Env, ctx: &RunContext) -> Value {
+    let kind = HookKind::Rules;
+    let id = match std::env::var(HARNESS_SESSION_ENV) {
+        Ok(id) if check_harness_session(&id).is_ok() => id,
+        _ => return unavailable(kind, Unavailable::InvalidEvent, None),
+    };
+    if ctx.stopped().is_some() {
+        return unavailable(kind, Unavailable::Deadline, None);
+    }
+    match retire_call(env, &id, ctx) {
+        Ok(Some(_)) => to_json(&HookCheck {
+            kind,
+            checked: true,
+            warnings: vec![],
+        }),
+        Ok(None) => unavailable(kind, Unavailable::Deadline, None),
+        Err(e) => rdy_daemon::hooks::warn_only(kind, Err(engine_error(e))),
+    }
+}
+
+/// `E_DAEMON_GONE`: no daemon serves the project. The rules hook never starts one: only a
+/// running daemon holds the pairing.
+fn no_daemon() -> ErrorReply {
+    RdyError::new(
+        rdy_daemon::E_DAEMON_GONE,
+        "no rdy daemon is running for this project",
+        "run any rdy command in the project to start its daemon",
+    )
+    .into()
+}
+
+/// The `retire` request through the project's running daemon, awaited until `ctx`'s deadline:
+/// `Ok(None)` when the deadline passed first. A project with no daemon running, or a session run
+/// with `--no-daemon`, is [`no_daemon`]; no daemon is started.
+fn retire_call(env: &Env, id: &str, ctx: &RunContext) -> Result<Option<Value>, ErrorReply> {
+    if env.no_daemon {
+        return Err(no_daemon());
+    }
+    crate::conn::require_project(&env.project)?;
+    let (actor, run) = crate::conn::session_env()?;
+    let run_dir = RunDir::of_project(&env.project);
+    let project = run_dir.project_id().map_err(|_| no_daemon())?;
+    let hello = Hello {
+        mcp_tools: None,
+        rdy: PROTO_VERSION,
+        version: crate::conn::VERSION.to_string(),
+        build: rdy_daemon::BUILD.to_string(),
+        proto: Proto::Ctl,
+        cwd: env.cwd.clone(),
+        project,
+    };
+    let until = ctx
+        .deadline()
+        .unwrap_or_else(|| Instant::now() + hook_deadline());
+    let rt = crate::conn::runtime()?;
+    let call = async {
+        let mut client = match rdy_daemon::connect(&run_dir, &hello).await {
+            Attempt::Ready(c) => c,
+            Attempt::Starting(p) => p.wait(until, &mut |_| {}).await?,
+            Attempt::Refused(e) => return Err(e),
+            Attempt::Exiting | Attempt::NoDaemon(_) => return Err(no_daemon()),
+        };
+        client
+            .ctl("session", json!({"actor": actor, "run": run}))
+            .await?;
+        let out = client
+            .ctl(
+                "hook",
+                json!({"op": rdy_daemon::hooks::RETIRE_OP, "kind": HookKind::Rules.as_str(),
+                    "harness_session": id}),
+            )
+            .await;
+        client.close();
+        out
+    };
+    rt.block_on(async {
+        match tokio::time::timeout_at(tokio::time::Instant::from_std(until), call).await {
+            Ok(out) => out.map(Some),
+            Err(_) => Ok(None),
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -581,6 +750,46 @@ mod tests {
             target_request("remove", &a),
             json!({"op": "remove", "kind": "code", "repo": "app"})
         );
+    }
+
+    /// r65010: a start's lines, one line each: the retired line or its unavailable line in its
+    /// place before the pairing line, and the daemon asked only after a compaction or a clear.
+    #[test]
+    fn r65010_start_lines_follow_the_settled_order() {
+        let start = |source: &str| json!({"hook_event_name": "SessionStart", "session_id": "h1", "source": source});
+        let never = |_: &str| -> Value { panic!("no daemon request on this start") };
+        assert_eq!(start_lines(&start("startup"), never), [pairing_line("h1")]);
+        assert_eq!(start_lines(&start("resume"), never), [pairing_line("h1")]);
+        let clean = |id: &str| {
+            assert_eq!(id, "h1");
+            json!({"kind": "rules", "checked": true, "warnings": []})
+        };
+        assert_eq!(
+            start_lines(&start("compact"), clean),
+            [retired_line("compact").unwrap(), pairing_line("h1")]
+        );
+        assert_eq!(
+            start_lines(&start("clear"), clean),
+            [retired_line("clear").unwrap(), pairing_line("h1")]
+        );
+        let down = |_: &str| unavailable(HookKind::Rules, Unavailable::Deadline, None);
+        assert_eq!(
+            start_lines(&start("compact"), down),
+            [
+                "W_HOOK_UNAVAILABLE: The rdy hook could not check this action: deadline."
+                    .to_string(),
+                pairing_line("h1")
+            ]
+        );
+        for bad in [
+            json!({"hook_event_name": "SessionStart"}),
+            json!({"session_id": "", "source": "compact"}),
+            json!({"session_id": 7}),
+        ] {
+            let lines = start_lines(&bad, never);
+            assert_eq!(lines.len(), 1, "{bad}");
+            assert!(lines[0].ends_with("invalid event."), "{bad}: {lines:?}");
+        }
     }
 
     /// m4a3: a bounded read refuses one byte past its bound before keeping it all.

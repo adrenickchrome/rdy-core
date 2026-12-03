@@ -1184,3 +1184,289 @@ fn m4a3_bare_setup_keeps_meta_and_stub_contract() {
         assert!(!h.app.join(".git").join("hooks").join("commit-msg").exists());
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// r65010 (D-CDC9J "The rules hook", "Pairing", "Compaction (stage 2)" and "Failures"): the
+// rules hook of Claude Code
+// ---------------------------------------------------------------------------------------------
+
+/// The matcher of the rules hook's `PreToolUse` entry.
+const RULES_MATCHER: &str = "Edit|Write|MultiEdit|NotebookEdit|Bash";
+
+/// The pairing line for harness session `id`, word for word.
+fn pairing_line(id: &str) -> String {
+    format!(
+        "rdy: this harness session is {id}. Name it in every rdy call: put \"rdy/harness_session\": \"{id}\" in _meta, or call rdy_session with harness_session \"{id}\"."
+    )
+}
+
+/// The compaction or clear line for `event` (`compacted` or `cleared`), word for word.
+fn retired_line(event: &str) -> String {
+    format!(
+        "rdy: the context was {event}, so rdy retired the rules this session held. Call rdy_instructions with the rulesets your task needs before your next rdy call."
+    )
+}
+
+/// The project's shared Claude Code settings, which the rules hook goes in.
+fn rules_settings(h: &Hooked) -> PathBuf {
+    std::fs::canonicalize(h.project.path())
+        .unwrap()
+        .join(".claude")
+        .join("settings.json")
+}
+
+fn read_json(path: &Path) -> Value {
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+/// `rdy --project <project> hook run-rules --harness claude-code` with `stdin`, with the daemon
+/// running or not as it stands: the rules hook never starts one.
+fn run_rules(h: &Hooked, stdin: &[u8]) -> Output {
+    let mut cmd = h.w.command(
+        h.project.path(),
+        &["hook", "run-rules", "--harness", "claude-code"],
+    );
+    cmd.current_dir(h.tmp.path());
+    output_within_stdin(&mut cmd, Some(stdin), Duration::from_secs(120)).expect("run rdy")
+}
+
+/// The additional context of a `SessionStart` reply, which carries only that and the event.
+fn start_context(out: &Output) -> String {
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stdout)));
+    assert_eq!(
+        v,
+        json!({"hookSpecificOutput": {
+            "hookEventName": "SessionStart",
+            "additionalContext": v["hookSpecificOutput"]["additionalContext"],
+        }}),
+        "{v}"
+    );
+    let text = v["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        !v.to_string().contains("permissionDecision"),
+        "never a decision: {v}"
+    );
+    text
+}
+
+fn start_event(id: &str, source: &str) -> Vec<u8> {
+    json!({"session_id": id, "transcript_path": "/home/someone/.claude/x/transcript-secret.jsonl",
+        "cwd": "/somewhere", "hook_event_name": "SessionStart", "source": source})
+    .to_string()
+    .into_bytes()
+}
+
+fn pre_tool_event(id: &str, tool: &str) -> Vec<u8> {
+    json!({"session_id": id, "transcript_path": "/home/someone/.claude/x/transcript-secret.jsonl",
+        "cwd": "/somewhere", "hook_event_name": "PreToolUse", "tool_name": tool,
+        "tool_input": {"file_path": "/somewhere/a.rs", "command": "cargo test"}})
+    .to_string()
+    .into_bytes()
+}
+
+/// r65010: `rdy hook install --kind rules --harness claude-code` adds exactly two entries to the
+/// project's `.claude/settings.json`, `SessionStart` and `PreToolUse` with the edit and shell
+/// matcher, each running `rdy hook run-rules`. A second install changes nothing, a person's own
+/// entries stay, and remove takes away only rdy's. `rdy setup --rules-hook claude-code` writes
+/// the same file.
+#[test]
+fn r65010_rules_hook_installs_two_entries() {
+    let h = Hooked::new();
+    let path = rules_settings(&h);
+    // a person's own settings: their own SessionStart entry and another key
+    let own_start = json!({"hooks": [{"type": "command", "command": "echo mine"}]});
+    let mine =
+        json!({"permissions": {"allow": ["Bash(ls)"]}, "hooks": {"SessionStart": [own_start]}});
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, serde_json::to_vec_pretty(&mine).unwrap()).unwrap();
+    let install = [
+        "hook",
+        "install",
+        "--kind",
+        "rules",
+        "--harness",
+        "claude-code",
+    ];
+    let v = h.ok_json(h.project.path(), false, &[], &install);
+    assert_eq!(v["kind"], "rules", "{v}");
+    assert_eq!(
+        v["files"],
+        json!([{"path": rdy_store::pio::display_path(&path), "result": "written"}]),
+        "{v}"
+    );
+    assert_eq!(v["warnings"], json!([]), "{v}");
+    let s = read_json(&path);
+    assert_eq!(s["permissions"], mine["permissions"], "{s}");
+    let keys: std::collections::BTreeSet<&str> = s["hooks"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(keys, ["PreToolUse", "SessionStart"].into(), "{s}");
+    // the person's entry first, then rdy's one entry
+    let start = s["hooks"]["SessionStart"].as_array().unwrap();
+    assert_eq!(start.len(), 2, "{s}");
+    assert_eq!(start[0], own_start);
+    let tool = s["hooks"]["PreToolUse"].as_array().unwrap();
+    assert_eq!(tool.len(), 1, "{s}");
+    assert_eq!(tool[0]["matcher"], RULES_MATCHER, "{s}");
+    for entry in [&start[1], &tool[0]] {
+        let hooks = entry["hooks"].as_array().unwrap();
+        assert_eq!(hooks.len(), 1, "{s}");
+        let args: Vec<&str> = hooks[0]["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_str().unwrap())
+            .collect();
+        assert_eq!(
+            args[2..],
+            ["hook", "run-rules", "--harness", "claude-code"],
+            "{s}"
+        );
+        assert_eq!(hooks[0]["type"], "command");
+    }
+    assert_eq!(start[1]["hooks"], tool[0]["hooks"], "one command for both");
+    assert!(start[1].get("matcher").is_none(), "every start source: {s}");
+    // the edit hook's local settings are not touched
+    assert!(!path.with_file_name("settings.local.json").exists());
+
+    // a second install changes nothing
+    let bytes = std::fs::read(&path).unwrap();
+    let v = h.ok_json(h.project.path(), false, &[], &install);
+    assert_eq!(v["files"][0]["result"], "kept", "{v}");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+    // remove takes away only rdy's entries: the person's settings stand as they were
+    let remove = [
+        "hook",
+        "remove",
+        "--kind",
+        "rules",
+        "--harness",
+        "claude-code",
+    ];
+    let v = h.ok_json(h.project.path(), false, &[], &remove);
+    assert_eq!(v["files"][0]["result"], "removed", "{v}");
+    assert_eq!(read_json(&path), mine);
+    let v = h.ok_json(h.project.path(), false, &[], &remove);
+    assert_eq!(v["files"][0]["result"], "kept", "{v}");
+    assert_eq!(read_json(&path), mine);
+
+    // setup writes the same file, and a remove of a fresh install takes the whole file away
+    std::fs::remove_file(&path).unwrap();
+    let v = setup_json(&h.w, h.project.path(), &["--rules-hook", "claude-code"]);
+    let hooks = v["hooks"].as_array().unwrap();
+    assert_eq!(hooks.len(), 1, "{v}");
+    assert_eq!(hooks[0]["kind"], "rules", "{v}");
+    assert_eq!(
+        hooks[0]["files"],
+        json!([{"path": rdy_store::pio::display_path(&path), "result": "written"}]),
+        "{v}"
+    );
+    let s = read_json(&path);
+    assert_eq!(s["hooks"]["SessionStart"].as_array().unwrap().len(), 1);
+    assert_eq!(s["hooks"]["PreToolUse"][0]["matcher"], RULES_MATCHER);
+    let v = h.ok_json(h.project.path(), false, &[], &install);
+    assert_eq!(v["files"][0]["result"], "kept", "{v}");
+    let v = h.ok_json(h.project.path(), false, &[], &remove);
+    assert_eq!(v["files"][0]["result"], "removed", "{v}");
+    assert!(!path.exists());
+}
+
+/// r65010: on `SessionStart`, `rdy hook run-rules` prints Claude Code's hook output whose
+/// additional context is the pairing line with the harness session id, and exits 0. After a
+/// compaction or a clear the daemon retires the session's values first, and the line that says
+/// so comes before the pairing line.
+#[test]
+fn r65010_session_start_prints_the_pairing_line() {
+    let h = Hooked::new();
+    let out = run_rules(&h, &start_event("h1", "startup"));
+    assert_eq!(start_context(&out), pairing_line("h1"));
+    for source in ["resume", "some-later-source"] {
+        let out = run_rules(&h, &start_event("h1", source));
+        assert_eq!(start_context(&out), pairing_line("h1"), "{source}");
+    }
+    // the brief's exact input
+    let out = run_rules(
+        &h,
+        br#"{"hook_event_name":"SessionStart","session_id":"h1","source":"startup"}"#,
+    );
+    assert_eq!(start_context(&out), pairing_line("h1"));
+    // compact and clear, with the daemon running
+    h.start_daemon();
+    for (source, event) in [("compact", "compacted"), ("clear", "cleared")] {
+        let out = run_rules(&h, &start_event("h-2", source));
+        assert_eq!(
+            start_context(&out),
+            format!("{}\n{}", retired_line(event), pairing_line("h-2")),
+            "{source}"
+        );
+    }
+    // an event with no harness session id: one unavailable line, and no pairing line
+    let out = run_rules(
+        &h,
+        br#"{"hook_event_name":"SessionStart","session_id":"","source":"startup"}"#,
+    );
+    let text = start_context(&out);
+    assert_eq!(text.lines().count(), 1, "{text}");
+    assert!(text.starts_with("W_HOOK_UNAVAILABLE: "), "{text}");
+    assert!(text.contains("invalid event"), "{text}");
+}
+
+/// r65010: with no daemon running, a compaction's `SessionStart` prints one `W_HOOK_UNAVAILABLE`
+/// line in place of the compaction line, then the pairing line, and `PreToolUse` prints nothing.
+/// Both exit 0, and the hook starts no daemon.
+#[test]
+fn r65010_a_down_daemon_warns_once_on_start_and_never_on_edit() {
+    let h = Hooked::new();
+    h.w.stop(h.project.path());
+    let out = run_rules(&h, &start_event("h1", "compact"));
+    let text = start_context(&out);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    assert_eq!(
+        lines[0],
+        "W_HOOK_UNAVAILABLE: The rdy hook could not check this action: project unavailable.",
+        "{text}"
+    );
+    assert_eq!(lines[1], pairing_line("h1"));
+    for tool in ["Edit", "Write", "MultiEdit", "NotebookEdit", "Bash"] {
+        let out = run_rules(&h, &pre_tool_event("h1", tool));
+        assert_eq!(out.status.code(), Some(0), "{tool}");
+        assert!(
+            out.stdout.is_empty(),
+            "{tool}: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+    // a start that needs no daemon still pairs
+    let out = run_rules(&h, &start_event("h1", "startup"));
+    assert_eq!(start_context(&out), pairing_line("h1"));
+    // no event, or no JSON: nothing at all, exit 0
+    for bad in [&b""[..], b"not json", b"[]"] {
+        let out = run_rules(&h, bad);
+        assert_eq!(out.status.code(), Some(0));
+        assert!(out.stdout.is_empty());
+    }
+    // the hook started no daemon: a direct open of the store, which a daemon would hold, works
+    let mut cmd = h.w.command(h.project.path(), &["status"]);
+    cmd.env("RDY_NO_DAEMON", "1");
+    let out = h.w.run(&mut cmd).expect("run rdy");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

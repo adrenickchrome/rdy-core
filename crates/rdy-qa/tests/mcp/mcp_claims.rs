@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 const NO_SESSION_FIX: &str = "state rdy/actor and rdy/run in _meta, or call rdy_session with your actor, run and role, then resend the call";
 const MISMATCH: &str = "this stdio connection is bound to another actor or run";
 const MISMATCH_FIX: &str = "use the connection's actor and run, or open another stdio connection";
-const KEYS: &str = "the parameters here are rdy/actor, rdy/dedupe, rdy/role, rdy/run";
+const KEYS: &str =
+    "the parameters here are rdy/actor, rdy/dedupe, rdy/harness_session, rdy/role, rdy/run";
 
 /// The reply of a raw JSON-RPC response to `tools/call`.
 fn decode(v: &Value) -> Reply {
@@ -505,6 +506,7 @@ fn role_only(role: Role) -> Asked {
     Asked::Options {
         role: Some(role),
         dedupe: None,
+        harness_session: None,
     }
 }
 
@@ -597,6 +599,7 @@ fn ui5_role_override_is_local_to_one_concurrent_call() {
         run: Some("n1".into()),
         role: Some(Role::Reviewer),
         dedupe: None,
+        harness_session: None,
     });
     let started = inbox(&mut n, Some(&n_claim), json!({})).unwrap();
     assert_eq!(started["started"], json!(true), "{started}");
@@ -700,6 +703,7 @@ fn ui5_settings_expire_without_changing_the_connection_claim() {
         run: Some("e1".into()),
         role: None,
         dedupe: None,
+        harness_session: None,
     });
     assert_eq!(seen(&mut st, Some(&other)).unwrap_err().message, MISMATCH);
     // areas live with the inbox subscription, not the settings
@@ -723,6 +727,7 @@ fn ui5_settings_expire_without_changing_the_connection_claim() {
         run: Some("e1".into()),
         role: None,
         dedupe: None,
+        harness_session: None,
     });
     assert_eq!(
         seen(&mut st2, Some(&asked)).unwrap(),
@@ -771,6 +776,7 @@ fn ui5_settings_expire_without_changing_the_connection_claim() {
         run: Some("o".into()),
         role: None,
         dedupe: Some(true),
+        harness_session: None,
     });
     assert_eq!(seen(&mut over, Some(&dedupe)).unwrap_err().code, "E_LIMIT");
     assert_eq!(over.bound, None);
@@ -804,6 +810,7 @@ fn ui5_dedupe_is_an_accepted_setting_not_a_read_transform() {
             run: Some("d1".into()),
             role: None,
             dedupe,
+            harness_session: None,
         })
     };
     seen(&mut st, Some(&with(Some(true)))).unwrap();

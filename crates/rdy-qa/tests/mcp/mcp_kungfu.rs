@@ -1447,6 +1447,7 @@ fn kfu4_kungfu_marks_cannot_exhaust_functional_settings() {
         run: Some("m1".into()),
         role: None,
         dedupe: Some(true),
+        harness_session: None,
     });
     let out = claims::call(&mut other, Some(&asked), "rdy_tags", |_| Ok(json!({})));
     assert!(out.is_ok(), "{out:?}");

@@ -23,6 +23,8 @@ pub struct SessionParams {
     pub view: Option<String>,
     /// Areas this session watches for landings, persisted with its inbox cursor; [] clears them (the areas of the blocks you change apply).
     pub areas: Option<Vec<String>>,
+    /// The harness session id the rules hook printed: rdy pairs it with this actor and run, so a compaction retires the session's rules.
+    pub harness_session: Option<String>,
 }
 
 /// The role of a session that names none (D-4PHYQ).
@@ -94,6 +96,10 @@ pub(crate) fn checked_session_with(
     mismatch: fn() -> RdyError,
 ) -> Result<(Session, Role, String), RdyError> {
     let role = crate::claims::parse_role(&p.role)?;
+    // D-CDC9J: the harness session's form, before anything changes
+    if let Some(id) = &p.harness_session {
+        rdy_engine::kungfu_session::check_harness_session(id)?;
+    }
     // D-CQMA4: the views of re-affirmation and adopt cards' landings are private
     if let Some(v) = p
         .view
@@ -153,6 +159,15 @@ pub fn rdy_session(st: &mut McpState, p: SessionParams) -> Result<Value, RdyErro
     // the connection to them: `claims::call`)
     let dedupe = st.claim.as_ref().and_then(crate::claims::Asked::dedupe);
     hub.claims().save(&key, view.clone(), role, dedupe)?;
+    // D-CDC9J: the harness session stated here or in the call's `_meta` pairs with the session
+    let stated = st
+        .claim
+        .as_ref()
+        .and_then(crate::claims::Asked::harness_session)
+        .map(str::to_string);
+    for id in p.harness_session.iter().chain(stated.iter()) {
+        crate::claims::pair(st, id, &key);
+    }
     hub.identify(st.hub_sid(), &session.actor, session.run.as_deref());
     st.view = view;
     st.session = Some(session);

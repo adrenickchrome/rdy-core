@@ -23,6 +23,7 @@ fn try_session(
             role: "writer".into(),
             view: None,
             areas: None,
+            harness_session: None,
         },
     )
 }

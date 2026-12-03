@@ -15,6 +15,12 @@
 //! A check that cannot finish says so: `checked: false` and a `W_HOOK_UNAVAILABLE` warning with
 //! one fixed reason. Installing and removing hooks belong to the local host ([`HookHost`]); an
 //! engine without one refuses them. Nothing here writes to the store, a working copy or Git.
+//!
+//! The rules hook (`kind: rules`, D-CDC9J) has no check here: it is installed and removed through
+//! the local host only ([`HookRequest::from_local_value`]), never through `rdy_hook`. Its host
+//! entry prints the pairing line ([`pairing_line`]) on every `SessionStart`, and after a
+//! compaction or a clear asks the daemon to retire the paired session's kungfu values first
+//! ([`retired_line`]).
 use crate::code_index::{self, CodeRepo};
 use crate::engine::Engine;
 use crate::error::*;
@@ -79,6 +85,37 @@ pub const HOOK_KEYS: [&str; 9] = [
 ];
 /// The one edit-hook harness so far (D-KG0V6).
 pub const CLAUDE_CODE: &str = "claude-code";
+
+/// Claude Code's start event, which the rules hook answers with the pairing line (D-CDC9J).
+pub const SESSION_START: &str = "SessionStart";
+/// Claude Code's event before a tool runs, which the rules hook takes for edits and shell
+/// commands (D-CDC9J "Coverage (stage 3)").
+pub const PRE_TOOL_USE: &str = "PreToolUse";
+/// The tools whose calls the rules hook sees before they run (D-CDC9J).
+pub const RULES_MATCHER: &str = "Edit|Write|MultiEdit|NotebookEdit|Bash";
+/// The start sources after which the daemon retires the paired session's kungfu values, each
+/// with the word its line uses (D-CDC9J "Compaction (stage 2)").
+pub const RETIRING_SOURCES: [(&str, &str); 2] = [("compact", "compacted"), ("clear", "cleared")];
+
+/// The line the rules hook prints for the model on every `SessionStart` (D-CDC9J "Pairing",
+/// D-TXFHR); `<id>` is the hook's `session_id`, verbatim.
+pub const RULES_PAIRING_LINE: &str = "rdy: this harness session is <id>. Name it in every rdy call: put \"rdy/harness_session\": \"<id>\" in _meta, or call rdy_session with harness_session \"<id>\".";
+/// The line before the pairing line once the daemon retired the session's values (D-CDC9J
+/// "Compaction (stage 2)", D-TXFHR); `<event>` is `compacted` or `cleared`.
+pub const RULES_RETIRED_LINE: &str = "rdy: the context was <event>, so rdy retired the rules this session held. Call rdy_instructions with the rulesets your task needs before your next rdy call.";
+
+/// The pairing line of the harness session `id`.
+pub fn pairing_line(id: &str) -> String {
+    RULES_PAIRING_LINE.replace("<id>", id)
+}
+
+/// The retired line of the start `source`, if it is one after which values retire.
+pub fn retired_line(source: &str) -> Option<String> {
+    RETIRING_SOURCES
+        .iter()
+        .find(|(s, _)| *s == source)
+        .map(|(_, event)| RULES_RETIRED_LINE.replace("<event>", event))
+}
 
 // ---------------------------------------------------------------------------------------------
 // The run context
@@ -219,6 +256,8 @@ impl RunContext {
 pub enum HookKind {
     Code,
     Edit,
+    /// The rules hook (D-CDC9J): pairing and the compaction signal. Local installs only.
+    Rules,
 }
 
 impl HookKind {
@@ -226,6 +265,7 @@ impl HookKind {
         match self {
             HookKind::Code => "code",
             HookKind::Edit => "edit",
+            HookKind::Rules => "rules",
         }
     }
 }
@@ -268,6 +308,12 @@ pub enum HookTarget {
         harness: Harness,
         worktree: Option<String>,
     },
+    /// A harness's project settings for the rules hook (D-CDC9J), in the main project root or a
+    /// registered worktree.
+    Rules {
+        harness: Harness,
+        worktree: Option<String>,
+    },
 }
 
 impl HookTarget {
@@ -275,6 +321,7 @@ impl HookTarget {
         match self {
             HookTarget::Code { .. } => HookKind::Code,
             HookTarget::Edit { .. } => HookKind::Edit,
+            HookTarget::Rules { .. } => HookKind::Rules,
         }
     }
 }
@@ -338,7 +385,7 @@ fn form_fields(op: &str, kind: HookKind) -> (&'static [&'static str], &'static [
         ("check", HookKind::Code) => (&["repo", "checkout", "head", "paths", "message"], &[]),
         ("check", HookKind::Edit) => (&["paths"], &[]),
         (_, HookKind::Code) => (&["repo"], &[]),
-        (_, HookKind::Edit) => (&["harness"], &["worktree"]),
+        (_, HookKind::Edit | HookKind::Rules) => (&["harness"], &["worktree"]),
     }
 }
 
@@ -360,6 +407,17 @@ impl HookRequest {
     /// passed refuses with `E_LIMIT`. A null value is an absent key, except `head`, where null
     /// names an unborn HEAD.
     pub fn from_value(v: &Value) -> Result<HookRequest, RdyError> {
+        HookRequest::parse(v, false)
+    }
+
+    /// [`HookRequest::from_value`] on the local host's paths (the daemon's `hook` op, `rdy hook`
+    /// and `rdy setup`), which also take the install and remove forms of the rules hook (D-CDC9J):
+    /// `kind: rules` with `harness` and optional `worktree`. `rdy_hook` keeps its two kinds.
+    pub fn from_local_value(v: &Value) -> Result<HookRequest, RdyError> {
+        HookRequest::parse(v, true)
+    }
+
+    fn parse(v: &Value, local: bool) -> Result<HookRequest, RdyError> {
         if serde_json::to_writer(
             Bounded {
                 left: MAX_HOOK_INPUT,
@@ -394,8 +452,15 @@ impl HookRequest {
             None => return Err(form_error("pass kind")),
             Some(Value::String(s)) if s == "code" => HookKind::Code,
             Some(Value::String(s)) if s == "edit" => HookKind::Edit,
+            Some(Value::String(s)) if local && s == "rules" => HookKind::Rules,
+            Some(_) if local => return Err(form_error("kind is code, edit or rules")),
             Some(_) => return Err(form_error("kind is code or edit")),
         };
+        if op == "check" && kind == HookKind::Rules {
+            return Err(form_error(
+                "kind rules is installed or removed, never checked",
+            ));
+        }
         let (required, optional) = form_fields(op, kind);
         for key in HOOK_KEYS.iter().skip(2) {
             if given(key).is_some() && !required.contains(key) && !optional.contains(key) {
@@ -418,21 +483,14 @@ impl HookRequest {
             (op, kind) => {
                 let target = match kind {
                     HookKind::Code => HookTarget::Code { repo: repo(map)? },
-                    HookKind::Edit => HookTarget::Edit {
-                        harness: match map.get("harness") {
-                            Some(Value::String(s)) if s == CLAUDE_CODE => Harness::ClaudeCode,
-                            _ => return Err(form_error(format!("harness is {CLAUDE_CODE}"))),
-                        },
-                        worktree: match map.get("worktree") {
-                            None | Some(Value::Null) => None,
-                            Some(Value::String(s)) if plain_name(s) => Some(s.clone()),
-                            Some(_) => {
-                                return Err(form_error(
-                                    "worktree is the name of a registered worktree",
-                                ));
-                            }
-                        },
-                    },
+                    HookKind::Edit => {
+                        let (harness, worktree) = harness_target(map)?;
+                        HookTarget::Edit { harness, worktree }
+                    }
+                    HookKind::Rules => {
+                        let (harness, worktree) = harness_target(map)?;
+                        HookTarget::Rules { harness, worktree }
+                    }
                 };
                 Ok(if op == "install" {
                     HookRequest::Install(target)
@@ -442,6 +500,22 @@ impl HookRequest {
             }
         }
     }
+}
+
+/// The harness and the optional worktree of a harness hook's install or remove.
+fn harness_target(map: &Map<String, Value>) -> Result<(Harness, Option<String>), RdyError> {
+    let harness = match map.get("harness") {
+        Some(Value::String(s)) if s == CLAUDE_CODE => Harness::ClaudeCode,
+        _ => return Err(form_error(format!("harness is {CLAUDE_CODE}"))),
+    };
+    let worktree = match map.get("worktree") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if plain_name(s) => Some(s.clone()),
+        Some(_) => {
+            return Err(form_error("worktree is the name of a registered worktree"));
+        }
+    };
+    Ok((harness, worktree))
 }
 
 /// One plain name: no separator, no `.` or `..`, not empty.

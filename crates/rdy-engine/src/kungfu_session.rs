@@ -16,7 +16,7 @@
 //! A projectless server with no meta project uses one process-local secret
 //! ([`SessionValues::ephemeral`]) and makes no path.
 use crate::embedded_guide;
-use crate::error::{E_IO, RdyError};
+use crate::error::{E_BAD_INPUT, E_IO, E_LIMIT, RdyError};
 use crate::instructions::Caller;
 use rdy_store::{fileid, pio};
 use sha2::{Digest, Sha256};
@@ -344,6 +344,38 @@ pub const MAX_SESSION_HANDLES: usize = 10_000;
 pub const MAX_HANDLES: usize = 100_000;
 /// The most bytes in one handle a registry keeps: the longest load id.
 pub const MAX_HANDLE_BYTES: usize = 256;
+/// The most harness sessions one registry pairs (D-CDC9J): one per session it can hold.
+pub const MAX_PAIRINGS: usize = MAX_SESSIONS;
+/// The most bytes of one harness session id.
+pub const MAX_HARNESS_SESSION_BYTES: usize = 256;
+
+/// Checks a harness session id as an agent states it (`harness_session` on `rdy_session`,
+/// `rdy/harness_session` in `_meta`) or a hook sends it: not empty, no control character, at
+/// most [`MAX_HARNESS_SESSION_BYTES`] bytes.
+pub fn check_harness_session(id: &str) -> Result<(), RdyError> {
+    if id.is_empty() {
+        return Err(RdyError::new(
+            E_BAD_INPUT,
+            "harness_session is empty",
+            "pass the harness session id that the rules hook printed",
+        ));
+    }
+    if id.len() > MAX_HARNESS_SESSION_BYTES {
+        return Err(RdyError::new(
+            E_LIMIT,
+            format!("harness_session exceeds {MAX_HARNESS_SESSION_BYTES} bytes"),
+            "pass the harness session id that the rules hook printed",
+        ));
+    }
+    if id.chars().any(char::is_control) {
+        return Err(RdyError::new(
+            E_BAD_INPUT,
+            "harness_session holds a control character",
+            "pass the harness session id that the rules hook printed",
+        ));
+    }
+    Ok(())
+}
 
 /// A monotonic clock: the registry reads the time through it, so a test can set the time.
 pub type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
@@ -371,11 +403,19 @@ struct Marks {
     handles: BTreeMap<String, Mark>,
 }
 
+/// One harness session's pairing (D-CDC9J): the session it names, and the last claim of it.
+struct Pairing {
+    key: Key,
+    touched: Instant,
+}
+
 #[derive(Default)]
 struct Entries {
     sessions: BTreeMap<Key, Marks>,
     /// The handle entries over every session.
     handles: usize,
+    /// Harness session id to the session that last claimed it.
+    pairings: BTreeMap<String, Pairing>,
 }
 
 impl Entries {
@@ -450,8 +490,10 @@ impl Entries {
 }
 
 /// The delivery marks of one project's agent sessions, by actor and run (O4): which rulesets a
-/// complete reply delivered, with the value it carried, and which warnings went out. In memory
-/// only: a restart loses them. They hold no role, no view and no HTTP state, so they never take
+/// complete reply delivered, with the value it carried, and which warnings went out. It also
+/// pairs harness session ids with sessions (D-CDC9J): a pairing lives while it was claimed or
+/// its session used within [`SESSION_IDLE`], and at most [`MAX_PAIRINGS`] live, the least
+/// recently claimed giving way. In memory only: a restart loses them. They hold no role, no view and no HTTP state, so they never take
 /// the room of a functional session setting. At most [`MAX_SESSIONS`] sessions,
 /// [`MAX_SESSION_HANDLES`] handles in one session and [`MAX_HANDLES`] in all; a session idle for
 /// [`SESSION_IDLE`] is purged first, and under pressure the least recently touched other session
@@ -499,7 +541,70 @@ impl SessionRegistry {
         for k in idle {
             e.drop_session(&k);
         }
+        let Entries {
+            sessions, pairings, ..
+        } = &mut *e;
+        pairings.retain(|_, p| {
+            now.saturating_duration_since(p.touched) < SESSION_IDLE || sessions.contains_key(&p.key)
+        });
         (e, now)
+    }
+
+    /// Pairs the harness session `id` with `caller` (D-CDC9J "Pairing"): a later claim of the
+    /// same id moves the pairing. An id that [`check_harness_session`] refuses pairs nothing; a
+    /// full registry gives way by its least recently claimed other pairing.
+    pub fn pair(&self, id: &str, caller: &Caller) {
+        if check_harness_session(id).is_err() {
+            return;
+        }
+        let (mut e, now) = self.live();
+        if !e.pairings.contains_key(id) {
+            while e.pairings.len() >= MAX_PAIRINGS {
+                let oldest = e
+                    .pairings
+                    .iter()
+                    .min_by(|(ia, a), (ib, b)| a.touched.cmp(&b.touched).then_with(|| ia.cmp(ib)))
+                    .map(|(i, _)| i.clone());
+                match oldest {
+                    Some(i) => {
+                        e.pairings.remove(&i);
+                    }
+                    None => break,
+                }
+            }
+        }
+        e.pairings.insert(
+            id.to_string(),
+            Pairing {
+                key: key_of(caller),
+                touched: now,
+            },
+        );
+    }
+
+    /// The caller the harness session `id` is paired with, while the pairing lives. It touches
+    /// nothing.
+    pub fn paired(&self, id: &str) -> Option<Caller> {
+        let (e, _) = self.live();
+        e.pairings.get(id).map(|p| Caller {
+            actor: p.key.0.clone(),
+            run: p.key.1.clone(),
+        })
+    }
+
+    /// Retires the kungfu values of the session paired with the harness session `id` (D-CDC9J
+    /// "Compaction (stage 2)", D-FPHWP): its delivered and warned marks go, so its next
+    /// `rdy_instructions` delivers in full and a warning is due again. The pairing stays. An
+    /// unknown id does nothing. Whether a paired session was found.
+    pub fn retire(&self, id: &str) -> bool {
+        let (mut e, now) = self.live();
+        let Some(p) = e.pairings.get_mut(id) else {
+            return false;
+        };
+        p.touched = now;
+        let key = p.key.clone();
+        e.drop_session(&key);
+        true
     }
 
     /// The mark of `handle` for `caller`, if any, with the session touched.
