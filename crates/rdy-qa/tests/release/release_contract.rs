@@ -2967,6 +2967,21 @@ fn cli_hook_probes(seen: &mut Seen) {
         );
     }
 
+    // the rules host: the start of a harness session, answered with no daemon
+    let start = json!({"hook_event_name": "SessionStart", "source": "startup",
+                       "session_id": "contract-probe"});
+    let v = h.probe(
+        seen,
+        &root,
+        "hook run-rules",
+        &["hook", "run-rules", "--harness", "claude-code"],
+        Some(start.to_string().as_bytes()),
+    );
+    assert!(
+        v["hookSpecificOutput"]["additionalContext"].is_string(),
+        "{v}"
+    );
+
     // setup: both hooks installed after the stub, then a code hook for a repo that is not linked
     let v = h.probe(
         seen,

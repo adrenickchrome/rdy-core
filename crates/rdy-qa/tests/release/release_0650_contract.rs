@@ -216,20 +216,22 @@ fn delta(was: &str, now: &str) -> BTreeMap<String, (String, Value)> {
 /// - Task 8, the hub floor check: the two `E_STORE_FORMAT` texts of a push that needs a store
 ///   feature the hub's core does not know.
 /// - Task 10, the rules hook: the kind `rules` of `rdy hook install` and `remove`, the hidden
-///   work of `rdy hook run-rules`, `rdy setup --rules-hook`, and the `harness_session` parameter
-///   of `rdy_session`.
+///   command `rdy hook run-rules` with the fields of its `SessionStart` reply,
+///   `rdy setup --rules-hook`, and the `harness_session` parameter of `rdy_session`.
 /// - Task 13, the coverage note: `rdy hook check --kind rules`.
 ///
 /// The capture holds no leaf for the `_meta` key `rdy/harness_session`, the `hub_floors` member
 /// of `rdy status` (present only with a recorded floor), the `path:` and `command:` selector
 /// forms or the check lines of the install checker.
-const RELEASE_DELTA: [&str; 9] = [
+const RELEASE_DELTA: [&str; 10] = [
     // Tasks 10 and 13
     "changed /cli/tree/subcommands/name=hook/subcommands/name=check/args/id=kind/choices",
     // Task 10
     "changed /cli/tree/subcommands/name=hook/subcommands/name=install/args/id=kind/choices",
     // Task 10
     "changed /cli/tree/subcommands/name=hook/subcommands/name=remove/args/id=kind/choices",
+    // Task 10
+    "added /cli/runtime/probes/hook run-rules",
     // Task 10
     "added /cli/tree/subcommands/name=hook/subcommands/name=run-rules",
     // Task 10
