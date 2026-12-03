@@ -244,6 +244,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// What a fake hub names as a record's bytes, given its frame length.
+type RowBytes = fn(u64) -> u64;
+
 type WaitProbe = Box<dyn Fn(Duration) + Send + std::marker::Sync>;
 
 /// The fake monotonic clock of a busy outcome lookup's waits (r59016). It moves only when a test
@@ -369,7 +372,7 @@ pub struct Hub {
     /// The most keys a known pull page gives.
     pub page: Mutex<usize>,
     /// When set, a history's known pull page names each key's record bytes, as this maps them.
-    pub row_bytes: Mutex<Option<fn(u64) -> u64>>,
+    pub row_bytes: Mutex<Option<RowBytes>>,
     pub pulls: Mutex<Vec<KnownPull>>,
     pub gets: Mutex<Vec<GetRequest>>,
     /// Each get's reply, in order: the bytes the hub produced and the bytes the client read.
