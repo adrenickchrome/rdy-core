@@ -291,12 +291,15 @@ pub fn sync_dir(dir: &Path) -> io::Result<()> {
 /// index). On Windows, another process can hold a file it maps, such as a virus scanner that
 /// reads a file once its writer closes it, and while it does, a rename that replaces the file
 /// is refused with `ERROR_ACCESS_DENIED` (5) or `ERROR_SHARING_VIOLATION` (32) for up to many
-/// seconds, though the file can still be removed. Then `to` is removed and `from` takes the
-/// free name; if the removal fails, the rename's error is returned. A kill in between leaves no
-/// file at `to`. On Unix this is `std::fs::rename`.
+/// seconds, though the file can still be removed. So the same `std::fs::rename` is tried again
+/// first, at most [`pio::REPLACE_TRIES`] times with [`pio::REPLACE_WAIT`] between two tries (never
+/// [`pio::rename_durable`]: its write-through move refuses to replace the index that this store
+/// still has open). If every try is refused, `to` is removed and `from` takes the free name; if
+/// the removal fails, the last rename's error is returned. A kill in between leaves no file at
+/// `to`. On Unix this is one `std::fs::rename`.
 pub fn rename_over_held(from: &Path, to: &Path) -> io::Result<()> {
-    match std::fs::rename(from, to) {
-        Err(e) if cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32)) => {
+    match pio::retry_held(|| std::fs::rename(from, to)) {
+        Err(e) if pio::is_held(&e) => {
             match std::fs::remove_file(to) {
                 Err(r) if r.kind() != io::ErrorKind::NotFound => return Err(e),
                 _ => {}

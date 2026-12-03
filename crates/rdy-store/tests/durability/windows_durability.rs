@@ -121,6 +121,29 @@ fn contents(dir: &Path) -> Vec<(String, Vec<u8>)> {
     all
 }
 
+/// Runs `run` with the replace wait of this thread (`pio::on_replace_wait`) given to `wait`
+/// instead of a sleep. The wait is removed again, even if `run` panics.
+#[cfg(windows)]
+fn with_wait<T>(wait: impl FnMut(std::time::Duration) + 'static, run: impl FnOnce() -> T) -> T {
+    struct Off;
+    impl Drop for Off {
+        fn drop(&mut self) {
+            pio::on_replace_wait(None);
+        }
+    }
+    pio::on_replace_wait(Some(Box::new(wait)));
+    let _off = Off;
+    run()
+}
+
+/// The OS error number at the end of `e`'s text, `(os error N)`.
+#[cfg(windows)]
+fn os_code(e: &io::Error) -> Option<String> {
+    e.to_string()
+        .rsplit_once("(os error ")
+        .map(|(_, n)| n.trim_end_matches(')').to_string())
+}
+
 /// One way of `fsutil` to replace the file at a path with bytes.
 type Writer = fn(&Path, &[u8]) -> io::Result<()>;
 
@@ -580,13 +603,10 @@ fn wx6_failed_replace_keeps_a_recoverable_copy() {
                 .share_mode(0x1)
                 .open(&target)
                 .unwrap();
-            let e = write(&target, b"new bytes").unwrap_err();
-            let code = e
-                .to_string()
-                .rsplit_once("(os error ")
-                .map(|(_, n)| n.trim_end_matches(')').to_string());
+            // the bounded retry runs with no wait between its tries
+            let e = with_wait(|_| {}, || write(&target, b"new bytes")).unwrap_err();
             assert!(
-                matches!(code.as_deref(), Some("5") | Some("32")),
+                matches!(os_code(&e).as_deref(), Some("5") | Some("32")),
                 "{name}: {e}"
             );
             drop(held);
@@ -683,4 +703,121 @@ fn other_volume(here: &Path) -> Option<PathBuf> {
     };
     let (a, b) = (device(here)?, device(shm)?);
     (a != b && tempfile::tempdir_in(shm).is_ok()).then(|| shm.to_path_buf())
+}
+
+/// Every way `fsutil` replaces a file, and the removal's index rename (`rename_over_held`) of a
+/// file written beside the target.
+#[cfg(windows)]
+fn replacers() -> Vec<(&'static str, Writer)> {
+    let mut all = writers();
+    all.push(("rename_over_held", |p: &Path, b: &[u8]| {
+        let from = p.with_file_name("src.tmp");
+        fs::write(&from, b)?;
+        fsutil::rename_over_held(&from, p)
+    }));
+    all
+}
+
+/// Opens `target` as a scanner may hold a file just closed: shared for reading only (0x1), so no
+/// rename may replace it and nobody may remove it.
+#[cfg(windows)]
+fn hold(target: &Path) -> fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0x1)
+        .open(target)
+        .unwrap()
+}
+
+#[cfg(windows)]
+#[test]
+fn r6606_a_held_target_is_replaced_when_released() {
+    let root = tempfile::tempdir().unwrap();
+    for (name, write) in replacers() {
+        let d = root.path().join(name);
+        fs::create_dir(&d).unwrap();
+        let target = d.join("t.txt");
+        fs::write(&target, b"old bytes").unwrap();
+        let held = Rc::new(RefCell::new(Some(hold(&target))));
+        let waits: Rc<RefCell<Vec<std::time::Duration>>> = Rc::default();
+        let (log, release, there) = (waits.clone(), held.clone(), target.clone());
+        let r = with_wait(
+            move |wait| {
+                // a refused try never takes the target away: it is there at every try
+                assert!(there.exists(), "{}", there.display());
+                log.borrow_mut().push(wait);
+                // the holder lets go after the third try
+                if log.borrow().len() == 3 {
+                    release.borrow_mut().take();
+                }
+            },
+            || write(&target, b"new bytes"),
+        );
+        r.unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(held.borrow().is_none(), "{name}");
+        // three refused tries, a wait after each, and the fourth replaces the file
+        assert_eq!(*waits.borrow(), vec![pio::REPLACE_WAIT; 3], "{name}");
+        assert_eq!(
+            contents(&d),
+            [("t.txt".to_string(), b"new bytes".to_vec())],
+            "{name}"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn r6606_a_held_target_fails_after_the_bound() {
+    let root = tempfile::tempdir().unwrap();
+    for (name, write) in replacers() {
+        let d = root.path().join(name);
+        fs::create_dir(&d).unwrap();
+        let target = d.join("t.txt");
+        fs::write(&target, b"old bytes").unwrap();
+        let held = hold(&target);
+        let waits: Rc<RefCell<Vec<std::time::Duration>>> = Rc::default();
+        let (log, there) = (waits.clone(), target.clone());
+        let e = with_wait(
+            move |wait| {
+                assert!(there.exists(), "{}", there.display());
+                log.borrow_mut().push(wait);
+            },
+            || write(&target, b"new bytes"),
+        )
+        .unwrap_err();
+        // exactly REPLACE_TRIES tries, a wait between two, then the refusal itself
+        assert_eq!(
+            waits.borrow().len(),
+            pio::REPLACE_TRIES as usize - 1,
+            "{name}"
+        );
+        assert!(
+            matches!(os_code(&e).as_deref(), Some("5") | Some("32")),
+            "{name}: {e}"
+        );
+        if name == "write_durable" {
+            // with the durable rename's message
+            let tmp = d.join(".t.txt.tmp");
+            assert!(
+                e.to_string().starts_with(&format!(
+                    "could not rename {} to {}: ",
+                    tmp.display(),
+                    target.display()
+                )),
+                "{e}"
+            );
+        }
+        drop(held);
+        // the target keeps its old bytes; every other entry is whole
+        assert_eq!(fs::read(&target).unwrap(), b"old bytes", "{name}");
+        for (entry, bytes) in contents(&d) {
+            assert!(
+                bytes == b"old bytes" || bytes == b"new bytes",
+                "{name}: {entry} holds {bytes:?}"
+            );
+        }
+        write(&target, b"next").unwrap();
+        assert_eq!(contents(&d), [("t.txt".to_string(), b"next".to_vec())]);
+    }
 }

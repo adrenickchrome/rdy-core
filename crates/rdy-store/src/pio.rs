@@ -9,8 +9,10 @@
 //! - durability: a directory flush ([`sync_dir`], [`sync_open_dir`]) and a durable rename
 //!   ([`rename_durable`]); a failure of either is an error, never a success. On Windows a flush is
 //!   `FlushFileBuffers` on a directory handle and a rename is a write-through `MoveFileExW`
-//!   (D-FPKPS). A test backend ([`on_durable`]) sees each flush and rename, `rename_at`'s too,
-//!   before and after its platform call, and can fail it;
+//!   (D-FPKPS), made again while another program holds its target for a moment (`retry_held`:
+//!   [`REPLACE_TRIES`] tries, [`REPLACE_WAIT`] apart; a test replaces the wait with
+//!   [`on_replace_wait`]). A test backend ([`on_durable`]) sees each flush and rename,
+//!   `rename_at`'s too, before and after its platform call, and can fail it;
 //! - calls in an open directory (`open_dir`, `open_dir_at`, `open_read_at`,
 //!   `create_private_at`, `create_private_dir_at`, `umask_keeps_0700_at`, `remove_file_at`,
 //!   `remove_dir_at`, `rename_at`, `is_link_refusal`, and on Unix only `set_mode_at`): each names
@@ -246,6 +248,76 @@ pub(crate) fn durable(
     at(Boundary::Before)?;
     call()?;
     at(Boundary::After)
+}
+
+/// How many times a replacing rename is tried while another program holds its target, and the
+/// wait between two tries: a scanner can hold a just-closed file for a moment; 20 tries take
+/// about 1 s. As the daemon's run-file replace (D-FPKPS).
+pub const REPLACE_TRIES: u32 = 20;
+
+/// The wait between two tries of a replacing rename ([`REPLACE_TRIES`]).
+pub const REPLACE_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// A test backend of the wait between two tries of a replacing rename: it is called with
+/// [`REPLACE_WAIT`] in place of the sleep.
+#[doc(hidden)]
+pub type WaitBackend = Box<dyn FnMut(std::time::Duration)>;
+
+thread_local! {
+    static WAIT_BACKEND: std::cell::RefCell<Option<WaitBackend>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Test hook: every wait between two tries of a replacing rename on this thread calls `backend`
+/// instead of sleeping. None removes it.
+#[doc(hidden)]
+pub fn on_replace_wait(backend: Option<WaitBackend>) {
+    WAIT_BACKEND.with(|b| *b.borrow_mut() = backend);
+}
+
+/// Waits [`REPLACE_WAIT`], or calls the test backend of [`on_replace_wait`] instead.
+fn replace_wait() {
+    let injected = WAIT_BACKEND.with(|b| match b.borrow_mut().as_mut() {
+        Some(backend) => {
+            backend(REPLACE_WAIT);
+            true
+        }
+        None => false,
+    });
+    if !injected {
+        std::thread::sleep(REPLACE_WAIT);
+    }
+}
+
+/// Whether `e` refuses a replacing rename because another program holds its target for a
+/// moment: on Windows, raw OS error 5 (`ERROR_ACCESS_DENIED`) or 32
+/// (`ERROR_SHARING_VIOLATION`). Never on Unix, where those numbers are `EIO` and `EPIPE`.
+pub(crate) fn is_held(e: &io::Error) -> bool {
+    cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32))
+}
+
+/// Runs `call`, a replacing rename, again while its target is held ([`is_held`]): at most
+/// [`REPLACE_TRIES`] times, with a wait ([`REPLACE_WAIT`]) between two tries. Any other error,
+/// and the last try's error, is returned as it is. On Unix it is one call.
+pub(crate) fn retry_held(call: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    retry_while(is_held, call)
+}
+
+/// [`retry_held`], with `held` telling which errors are tried again.
+fn retry_while(
+    held: impl Fn(&io::Error) -> bool,
+    mut call: impl FnMut() -> io::Result<()>,
+) -> io::Result<()> {
+    let mut left = REPLACE_TRIES;
+    loop {
+        match call() {
+            Err(e) if held(&e) && left > 1 => {
+                left -= 1;
+                replace_wait();
+            }
+            done => return done,
+        }
+    }
 }
 
 /// How a test's child process ended, as [`ended`] reads it from its exit status.
@@ -705,6 +777,126 @@ mod tests {
         assert!(!is_empty_dir(&dir).unwrap(), "a directory");
         fs::remove_dir(b.join("sub")).unwrap();
         assert!(is_empty_dir(&dir).unwrap(), "empty again");
+    }
+
+    /// Runs `run` with a replace wait on this thread that records each wait instead of sleeping;
+    /// the waits it saw come back with `run`'s answer. The wait is removed again, even if `run`
+    /// panics.
+    fn with_waits<T>(run: impl FnOnce() -> T) -> (T, Vec<std::time::Duration>) {
+        struct Off;
+        impl Drop for Off {
+            fn drop(&mut self) {
+                on_replace_wait(None);
+            }
+        }
+        let waits = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
+        let log = waits.clone();
+        on_replace_wait(Some(Box::new(move |d| log.borrow_mut().push(d))));
+        let off = Off;
+        let out = run();
+        drop(off);
+        let waits = waits.borrow().clone();
+        (out, waits)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r6606_unix_replace_is_unchanged() {
+        let root = tempfile::tempdir().unwrap();
+        let (from, to) = (root.path().join("from"), root.path().join("to"));
+        fs::write(&to, b"old").unwrap();
+        let renames = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = renames.clone();
+        on_durable(Some(Box::new(move |step, at| {
+            if matches!(step, DurableStep::Rename { .. }) && at == Boundary::Before {
+                count.set(count.get() + 1);
+            }
+            Ok(())
+        })));
+        let (((), missing, over_held), waits) = with_waits(|| {
+            // a replace: one rename call, and no wait
+            fs::write(&from, b"new").unwrap();
+            rename_durable(&from, &to).unwrap();
+            // a failed one is the call's error at once: one call, no wait
+            let missing = rename_durable(&from, &to).unwrap_err();
+            // the removal's index rename is one std rename
+            fs::write(&from, b"newer").unwrap();
+            let over_held = crate::fsutil::rename_over_held(&from, &to);
+            ((), missing, over_held)
+        });
+        on_durable(None);
+        assert_eq!(renames.get(), 2);
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound, "{missing}");
+        over_held.unwrap();
+        assert_eq!(fs::read(&to).unwrap(), b"newer");
+        assert!(waits.is_empty(), "{waits:?}");
+        // 5 and 32 are EIO and EPIPE on Unix: never a held target, never tried again
+        for code in [5, 32] {
+            let mut calls = 0;
+            let (r, waits) = with_waits(|| {
+                retry_held(|| {
+                    calls += 1;
+                    Err(io::Error::from_raw_os_error(code))
+                })
+            });
+            assert_eq!(r.unwrap_err().raw_os_error(), Some(code));
+            assert_eq!(calls, 1);
+            assert!(waits.is_empty(), "{waits:?}");
+        }
+    }
+
+    #[test]
+    fn r6606_the_retry_stops_at_its_bound_with_the_last_error() {
+        assert_eq!(REPLACE_TRIES, 20);
+        assert_eq!(REPLACE_WAIT, std::time::Duration::from_millis(50));
+        // held at every try: exactly REPLACE_TRIES calls, a wait between two, the last error
+        let mut calls = 0;
+        let (r, waits) = with_waits(|| {
+            retry_while(
+                |_| true,
+                || {
+                    calls += 1;
+                    Err(io::Error::from_raw_os_error(1000 + calls))
+                },
+            )
+        });
+        assert_eq!(calls, REPLACE_TRIES as i32);
+        assert_eq!(
+            r.unwrap_err().raw_os_error(),
+            Some(1000 + REPLACE_TRIES as i32)
+        );
+        assert_eq!(waits, vec![REPLACE_WAIT; REPLACE_TRIES as usize - 1]);
+        // released after the third try: the fourth succeeds
+        let mut calls = 0;
+        let (r, waits) = with_waits(|| {
+            retry_while(
+                |_| true,
+                || {
+                    calls += 1;
+                    match calls {
+                        4 => Ok(()),
+                        _ => Err(io::Error::from_raw_os_error(5)),
+                    }
+                },
+            )
+        });
+        r.unwrap();
+        assert_eq!(calls, 4);
+        assert_eq!(waits, vec![REPLACE_WAIT; 3]);
+        // another error is returned at once
+        let mut calls = 0;
+        let (r, waits) = with_waits(|| {
+            retry_while(
+                |e| e.raw_os_error() == Some(5),
+                || {
+                    calls += 1;
+                    Err(io::Error::from_raw_os_error(2))
+                },
+            )
+        });
+        assert_eq!(r.unwrap_err().raw_os_error(), Some(2));
+        assert_eq!(calls, 1);
+        assert!(waits.is_empty(), "{waits:?}");
     }
 
     #[test]

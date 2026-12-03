@@ -17,13 +17,19 @@
 //!   is copied. [`rename_durable`] makes it while both parent directories are pinned, as
 //!   `rename_at` does for one: nobody can move or remove a pinned directory or a directory above
 //!   it, and each path is checked before and after the move to name its pinned directory.
+//! - A scanner or an indexer can hold a file that was just closed, and while it does, a move that
+//!   replaces it is refused with `ERROR_ACCESS_DENIED` (5) or `ERROR_SHARING_VIOLATION` (32). So
+//!   [`move_entry`] makes the same `MoveFileExW` again on either, at most
+//!   [`crate::pio::REPLACE_TRIES`] times with [`crate::pio::REPLACE_WAIT`] between two tries
+//!   (`pio::retry_held`), and then returns the last try's error. A refused move leaves the target
+//!   as it was, so the target is there at every try.
 //!
 //! A flush's failure is `could not sync directory {path}: {error}`, and a durable rename's is
 //! `could not rename {from} to {to}: {error}`, each of the same kind as the failed call's, with
 //! its OS error and number.
 //!
 //! This file depends only on `std`, `windows-sys`, [`crate::fileid`], the durable-step hook of
-//! [`crate::pio`] and its siblings `windows_security` and `windows_dir`.
+//! [`crate::pio`], its bounded replace retry, and its siblings `windows_security` and `windows_dir`.
 
 use std::ffi::OsStr;
 use std::fs::File;
@@ -42,7 +48,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 use super::windows_dir::{PinnedDir, dos_error, entry_name, open_dir, open_entry};
 use super::windows_security::{native, os_error, parent_changed};
 use crate::fileid::FileId;
-use crate::pio::{DurableStep, durable};
+use crate::pio::{DurableStep, durable, retry_held};
 
 /// The rights of a flush handle: add a file (`FILE_WRITE_DATA` for a directory), which
 /// `FlushFileBuffers` needs; read its attributes, for its identity; and wait on it.
@@ -129,8 +135,8 @@ fn sync_failed(path: &Path, e: io::Error) -> io::Error {
 /// paths) and pinned while the move runs, and both are checked again after it; both names are
 /// checked first, as for the opens. The entry survives a power loss once the directory that
 /// holds it is flushed ([`sync_dir`]). Nothing is ever copied: a move to another volume fails. A
-/// failure is an error, `could not rename {from} to {to}: {error}`, of the same kind as the
-/// failed call's.
+/// target that another program holds for a moment is tried again ([`move_entry`]). A failure is
+/// an error, `could not rename {from} to {to}: {error}`, of the same kind as the failed call's.
 pub fn rename_durable(from: &Path, to: &Path) -> io::Result<()> {
     let renamed = || {
         let (from_dir, from_name) = parent(from)?;
@@ -176,7 +182,9 @@ fn parent(path: &Path) -> io::Result<(File, &OsStr)> {
 }
 
 /// Moves `source` over `target`, two NUL-terminated verbatim paths, with [`MOVE_FLAGS`], as one
-/// durable step (`shown_from` and `shown_to` name them). A failed move is the OS error.
+/// durable step (`shown_from` and `shown_to` name them). A move refused with error 5 or 32 is
+/// made again, within the bound of `pio::retry_held`; the durable step's backend sees the
+/// step once, around all its tries. A failed move is the last try's OS error.
 #[allow(unsafe_code)]
 pub(super) fn move_entry(
     source: &[u16],
@@ -190,11 +198,13 @@ pub(super) fn move_entry(
         flags: MOVE_FLAGS,
     };
     durable(step, || {
-        // SAFETY: both paths are NUL-terminated and live for the call.
-        if unsafe { MoveFileExW(source.as_ptr(), target.as_ptr(), MOVE_FLAGS) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+        retry_held(|| {
+            // SAFETY: both paths are NUL-terminated and live for the call.
+            if unsafe { MoveFileExW(source.as_ptr(), target.as_ptr(), MOVE_FLAGS) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        })
     })
 }
 
