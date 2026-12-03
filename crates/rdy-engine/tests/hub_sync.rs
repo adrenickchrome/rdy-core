@@ -5886,3 +5886,130 @@ fn r6508_a_view_above_the_floor_is_refused_alone() {
     assert!(hub.writes().is_empty());
     assert_eq!(push_marks(&e), before);
 }
+
+/// The floor file of remote `remote`, as JSON; None when there is none.
+fn floor_file(e: &Env, remote: &str) -> Option<serde_json::Value> {
+    let path = e.project.join(format!(".rdy/run/hub-floor/{remote}.json"));
+    let bytes = std::fs::read(path).ok()?;
+    Some(serde_json::from_slice(&bytes).unwrap())
+}
+
+/// The sealed batches the log of `e` gained from `from`: each batch's data frames, a ref update
+/// by its ref's name, any other frame by its logical kind.
+fn refs_written_since(e: &Env, from: rdy_store::segment::Location) -> Vec<Vec<String>> {
+    e.engine
+        .inspect(|r| {
+            let reader = r.store().reader();
+            let (mut out, mut cur) = (Vec::new(), Vec::new());
+            reader.for_each_frame_from(from, r.store().log_end(), |_, raw, h, _, _| {
+                let kind = rdy_store::codec::logical_kind(raw);
+                if kind == kinds::BATCH_COMMIT {
+                    out.push(std::mem::take(&mut cur));
+                } else if kind == kinds::REF_UPDATE {
+                    let u: kinds::RefUpdate = reader.get_typed(kinds::REF_UPDATE, &h)?;
+                    cur.push(u.name);
+                } else {
+                    cur.push(format!("kind {kind}"));
+                }
+                Ok(())
+            })?;
+            Ok(out)
+        })
+        .unwrap()
+}
+
+/// D-NS20R, D-EJ93S: each state step records the remote's floor in a private file outside the
+/// store, replaced whole. The store gets exactly what the same push wrote without the floor: no
+/// ref, feature or batch of its own.
+#[test]
+fn r65012_the_floor_is_recorded_outside_the_store() {
+    let e = env(2);
+    let head = e.landings[1];
+    let rdy_dir = e.project.join(".rdy");
+    assert_eq!(rdy_engine::hub_floor::read(&rdy_dir, "shared"), None);
+    let listed = known_features();
+    let hub = Hub::new().with_state(|s| {
+        s.rdy = "0.64.0".into();
+        s.core_features = Some(listed.clone());
+    });
+    let from = e.engine.read().seq();
+    let out = push(&e, &hub, None).unwrap();
+    assert_eq!(taken(&out).2, head);
+
+    let file = floor_file(&e, "shared").expect("the push records the floor");
+    let mut want = listed.clone();
+    want.sort();
+    assert_eq!(file["rdy"], "0.64.0");
+    assert_eq!(file["core_features"], serde_json::json!(want));
+    let at = file["at"].as_str().unwrap();
+    assert!(
+        at.len() == 20 && at.ends_with('Z') && at.as_bytes()[10] == b'T',
+        "{at}"
+    );
+    assert_eq!(file.as_object().unwrap().len(), 3, "{file}");
+    let path = rdy_dir.join("run/hub-floor/shared.json");
+    let private = rdy_store::pio::privacy(&std::fs::File::open(&path).unwrap()).unwrap();
+    assert!(private.mine && private.private);
+    #[cfg(unix)]
+    assert_eq!(
+        rdy_store::pio::mode_of(&std::fs::metadata(&path).unwrap()),
+        0o600
+    );
+    let floor = rdy_engine::hub_floor::read(&rdy_dir, "shared").unwrap();
+    assert_eq!(floor.rdy().to_string(), "0.64.0");
+    assert!(listed.iter().all(|n| floor.knows(n)));
+    assert!(!floor.knows("a_later_feature"));
+    // the publish remote of the same URL had no state step
+    assert_eq!(floor_file(&e, "hub"), None);
+
+    // the store: the three batches of a seed push, as it wrote them before the floor existed
+    let batches = refs_written_since(&e, from);
+    assert_eq!(
+        batches,
+        [
+            vec!["meta/sync/shared/upload", "meta/store_features"],
+            vec!["meta/sync/shared/upload", "meta/sync/shared/pending"],
+            vec!["meta/sync/shared/pending", "meta/sync/shared/canon"],
+        ]
+    );
+
+    // a push with nothing to send, then a pull: each state step replaces the file whole, here
+    // with a reply that has no list, and the store gains nothing
+    let before = push_marks(&e);
+    let hub = Hub::new().with_state(|s| {
+        s.canon = Some(head);
+        s.rdy = "0.65.0".into();
+        s.core_features = None;
+    });
+    *hub.held.lock().unwrap() = closure(&e, head, None);
+    assert_eq!(up_to_date(&push(&e, &hub, None).unwrap()), Some(head));
+    let file = floor_file(&e, "shared").unwrap();
+    assert_eq!(file["rdy"], "0.65.0");
+    assert_eq!(file["core_features"], serde_json::Value::Null);
+    assert_eq!(push_marks(&e), before);
+
+    // an unreadable file is no floor, and the next state step writes it again
+    std::fs::write(&path, b"{\"rdy\":").unwrap();
+    assert_eq!(rdy_engine::hub_floor::read(&rdy_dir, "shared"), None);
+    let hub = Hub::new().with_state(|s| {
+        s.canon = Some(head);
+        s.rdy = "0.66.0".into();
+    });
+    hub.serve(e.engine.read());
+    Sync::new(&e, &hub).pull(PullRequest::default()).unwrap();
+    let floor = rdy_engine::hub_floor::read(&rdy_dir, "shared").unwrap();
+    assert_eq!(floor.rdy().to_string(), "0.66.0");
+    let entries: Vec<_> = std::fs::read_dir(rdy_dir.join("run/hub-floor"))
+        .unwrap()
+        .map(|f| f.unwrap().file_name())
+        .collect();
+    assert_eq!(entries, ["shared.json"], "no temporary file stays");
+
+    // a floor that cannot be written never fails the exchange
+    std::fs::remove_dir_all(rdy_dir.join("run/hub-floor")).unwrap();
+    std::fs::write(rdy_dir.join("run/hub-floor"), b"in the way").unwrap();
+    let hub = Hub::new().with_state(|s| s.canon = Some(head));
+    *hub.held.lock().unwrap() = closure(&e, head, None);
+    assert_eq!(up_to_date(&push(&e, &hub, None).unwrap()), Some(head));
+    assert_eq!(rdy_engine::hub_floor::read(&rdy_dir, "shared"), None);
+}

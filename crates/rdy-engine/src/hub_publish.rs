@@ -603,6 +603,7 @@ impl Warnings {
 /// CA file, the session's claim and that claim bound to the install's account. Fixed for the
 /// whole run.
 struct Target {
+    name: String,
     url: String,
     install: Origin,
     ca_file: Option<PathBuf>,
@@ -757,6 +758,7 @@ impl<'a> PublishService<'a> {
             Err(e) => return Err(self.fail(&mut run, e)),
         };
         let target = Target {
+            name: remote.name.clone(),
             url: remote.url.as_str().to_string(),
             install,
             ca_file,
@@ -799,6 +801,8 @@ impl<'a> PublishService<'a> {
             .wire
             .state(&cx, &StateRequest::new(&cx.claim, u.site))?;
         drop(cx);
+        // the floor of this state step, recorded for the remote (D-EJ93S)
+        crate::hub_floor::record_state(&self.project, &t.name, &state);
 
         // 5. stream support and repo identity
         check_streams(&state)?;

@@ -16,6 +16,7 @@ mod move_prepare;
 mod overlay_reader;
 mod plan;
 mod plan_delta;
+mod plan_encoding_reach;
 mod policy_landing;
 mod reaffirm_landing;
 mod replay_merge;

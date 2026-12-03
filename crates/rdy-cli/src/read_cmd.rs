@@ -334,6 +334,10 @@ fn status_text(v: &Value) -> String {
     for row in v["sync"].as_array().into_iter().flatten() {
         out.push_str(&crate::sync_cmd::status_lines(row));
     }
+    // D-EJ93S: one line per hub remote's recorded floor
+    for row in v["hub_floors"].as_array().into_iter().flatten() {
+        out.push_str(&format!("\n{}", hub_floor_line(row)));
+    }
     // D-CRXNA: one line per upgrade backup, which the person may delete
     for b in v["upgrade_backups"].as_array().into_iter().flatten() {
         out.push_str(&format!("\n{}", backup_line(b)));
@@ -350,6 +354,27 @@ fn status_text(v: &Value) -> String {
         }
     }
     out
+}
+
+/// The status line of one hub remote's floor: its core's rdy, and the project's features that
+/// it does not know.
+fn hub_floor_line(row: &Value) -> String {
+    let above: Vec<&str> = row["above"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let above = if above.is_empty() {
+        "none".to_string()
+    } else {
+        above.join(", ")
+    };
+    format!(
+        "hub {}: rdy {}; features above it: {above}",
+        text(&row["remote"]),
+        text(&row["rdy"])
+    )
 }
 
 /// The status line of one upgrade backup (D-CRXNA): its name, its size and that the person may

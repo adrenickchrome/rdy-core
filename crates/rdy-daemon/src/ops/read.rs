@@ -224,6 +224,15 @@ pub(super) fn status(cx: &OpContext, a: StatusArgs) -> Result<Value, RdyError> {
     if !uncovered.is_empty() {
         v["uncovered_warnings"] = to_json(&uncovered);
     }
+    // D-EJ93S: each share remote's recorded floor and the features above it; no record, no member
+    let floors = rdy_engine::hub_floor::status_rows(
+        &st,
+        &cx.engine.root(),
+        rdy_engine::config_levels::user_file_from_env().as_deref(),
+    );
+    if !floors.is_empty() {
+        v["hub_floors"] = to_json(&floors);
+    }
     // D-CRXNA: each upgrade backup beside the store, with its size; none, no member
     if let Some(b) = rdy_engine::maintenance::backups_json(&cx.engine.root()) {
         v["upgrade_backups"] = b;

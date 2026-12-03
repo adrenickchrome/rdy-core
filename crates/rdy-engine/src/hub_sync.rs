@@ -1047,7 +1047,8 @@ impl<'a> SyncService<'a> {
     }
 
     /// What a forced push or a taking pull would remove from canon (see [`canon_preview`]),
-    /// after discovery and the state step. It sends no write and writes nothing.
+    /// after discovery and the state step. It sends no write and writes nothing but the state
+    /// step's floor record.
     pub fn preview(
         &self,
         engine: &dyn Engine,
@@ -1100,7 +1101,8 @@ impl<'a> SyncService<'a> {
 
     /// What the restore of `request` would remove from hub canon (see [`CanonPreview`]): the
     /// remote, the hub tip before, the dump's tip after, and each landing of hub canon that the
-    /// dump's store holds and its chain does not. It sends no write and writes nothing.
+    /// dump's store holds and its chain does not. It sends no write and writes nothing but the
+    /// state step's floor record.
     pub fn restore_preview(
         &self,
         session: &Session,
@@ -1109,8 +1111,8 @@ impl<'a> SyncService<'a> {
         crate::sync_restore::preview(self, session, &request)
     }
 
-    /// Steps 4 and 5: discovery, state with `views`, and the checks before any transfer.
-    /// Returns the sync base and the state.
+    /// Steps 4 and 5: discovery, state with `views`, the record of the remote's floor, and the
+    /// checks before any transfer. Returns the sync base and the state.
     pub(crate) fn open(
         &self,
         t: &Target,
@@ -1123,6 +1125,8 @@ impl<'a> SyncService<'a> {
         let request = SyncStateRequest::new(&cx.claim).with_views(views);
         let state = self.wire.state(&cx, &request)?;
         drop(cx);
+        // the floor of this state step, recorded for `rdy status` (D-EJ93S)
+        crate::hub_floor::record_state(&self.project, &t.name, &state);
         check_minimum(&state, &repo_name(&t.url))?;
         let repo_id = read.repo_id()?;
         if state.repo_id.is_some_and(|r| r != repo_id) {

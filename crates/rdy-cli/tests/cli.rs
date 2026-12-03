@@ -440,3 +440,78 @@ fn chain1_status_counts_each_views_changes() {
     let st = json(dir.path(), &["status"]);
     assert_eq!(counts(&st), vec![("side".to_string(), 1)]);
 }
+
+/// D-NS20R, D-EJ93S: `rdy status` lists each share remote's recorded floor and the project's
+/// store features above it: `hub_floors` in the JSON, one line each in the text. A project with
+/// no record, and a publish remote's record, add nothing.
+#[test]
+fn r65012_status_lists_each_hub_floor() {
+    let (dir, _) = project_with_term();
+    let features: Vec<String> = {
+        let r = rdy_engine::Rdy::open(dir.path()).unwrap();
+        let names = r.store().features().features.iter();
+        let mut names: Vec<String> = names.map(|f| f.name.clone()).collect();
+        names.sort();
+        names
+    };
+    let (missing, listed) = features.split_first().expect("the project has features");
+    for (name, mode) in [("shared", "share"), ("site", "publish")] {
+        let url = "https://127.0.0.1:1/acme/docs";
+        json(dir.path(), &["remote", "add", name, url, "--mode", mode]);
+    }
+    let hub_lines = || -> Vec<String> {
+        let (ok, text, err) = rdy(dir.path(), &["status"]);
+        assert!(ok, "{err}");
+        text.lines()
+            .filter(|l| l.starts_with("hub "))
+            .map(String::from)
+            .collect()
+    };
+    // the record as D-EJ93S lays it out: one file per remote under the run directory
+    let floors = dir.path().join(".rdy/run/hub-floor");
+    let record = |remote: &str, rdy: &str, known: Value| {
+        std::fs::create_dir_all(&floors).unwrap();
+        let file = serde_json::json!({
+            "rdy": rdy, "core_features": known, "at": "2026-12-02T10:00:00Z"
+        });
+        std::fs::write(floors.join(format!("{remote}.json")), file.to_string()).unwrap();
+    };
+
+    // no record, and then only a publish remote's: no member and no line
+    for publish_too in [false, true] {
+        if publish_too {
+            record("site", "0.1.0", Value::Null);
+        }
+        let st = json(dir.path(), &["status"]);
+        assert!(st.get("hub_floors").is_none(), "{st}");
+        assert_eq!(hub_lines(), Vec::<String>::new());
+    }
+
+    // a list that lacks one of the project's features
+    record("shared", "0.64.0", serde_json::json!(listed));
+    assert_eq!(
+        json(dir.path(), &["status"])["hub_floors"],
+        serde_json::json!([
+            {"remote": "shared", "rdy": "0.64.0", "known": "listed", "above": [missing]}
+        ])
+    );
+    assert_eq!(
+        hub_lines(),
+        [format!(
+            "hub shared: rdy 0.64.0; features above it: {missing}"
+        )]
+    );
+
+    // no list: the floor comes from the hub's rdy, and nothing is above a new one
+    record("shared", "999.0.0", Value::Null);
+    assert_eq!(
+        json(dir.path(), &["status"])["hub_floors"],
+        serde_json::json!([
+            {"remote": "shared", "rdy": "999.0.0", "known": "from_rdy", "above": []}
+        ])
+    );
+    assert_eq!(
+        hub_lines(),
+        ["hub shared: rdy 999.0.0; features above it: none"]
+    );
+}

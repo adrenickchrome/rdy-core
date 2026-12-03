@@ -359,6 +359,18 @@ fn tree(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     all
 }
 
+/// Takes remote `remote`'s floor record out of the project tree `files`: the one file a publish's
+/// state step writes in the project, a cache outside the store (D-EJ93S).
+fn take_floor(files: &mut BTreeMap<PathBuf, Vec<u8>>, remote: &str) -> Option<Value> {
+    let path = Path::new(".rdy")
+        .join("run")
+        .join("hub-floor")
+        .join(format!("{remote}.json"));
+    files
+        .remove(&path)
+        .map(|b| serde_json::from_slice(&b).unwrap())
+}
+
 fn every_file(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
         for entry in fs::read_dir(dir).unwrap() {
@@ -978,7 +990,12 @@ fn hpb14_end_to_end_upload_returns_candidate_and_writes_no_project_record() {
         e.r.read().reader().refs_with_prefix("").unwrap(),
         refs_before
     );
-    assert_eq!(tree(&e.project), tree_before, "no project byte changed");
+    let mut tree_after = tree(&e.project);
+    let floor = take_floor(&mut tree_after, "hub").expect("the state step records the floor");
+    let mut listed = base_state().core_features.unwrap();
+    listed.sort();
+    assert_eq!(floor["core_features"], json!(listed));
+    assert_eq!(tree_after, tree_before, "no other project byte changed");
     assert_eq!(
         tree(e.user_file.parent().unwrap()),
         config_before,
@@ -2430,7 +2447,8 @@ fn r6508_publish_checks_the_floor_first() {
             s.rdy = rdy.into();
             s.core_features = core_features;
         };
-        let before = tree(&e.project);
+        let mut before = tree(&e.project);
+        take_floor(&mut before, "second");
         let wire = Wire::new().with_state(setup);
         let x = run(&e, &wire, request("v1.0.0", "second", SITE)).unwrap_err();
         let want = floor_stop(rdy);
@@ -2443,7 +2461,11 @@ fn r6508_publish_checks_the_floor_first() {
         assert!(wire.batches.lock().unwrap().is_empty(), "{name}");
         assert!(wire.files.lock().unwrap().is_empty(), "{name}");
         assert!(wire.published.lock().unwrap().is_empty(), "{name}");
-        assert_eq!(tree(&e.project), before, "{name}: nothing written");
+        let mut after = tree(&e.project);
+        // the refused upload still records the floor of its state step
+        let floor = take_floor(&mut after, "second").expect(name);
+        assert_eq!(floor["rdy"], json!(rdy), "{name}");
+        assert_eq!(after, before, "{name}: nothing else written");
     }
 
     // a hub core at 0.61.0 knows every need: the upload goes
