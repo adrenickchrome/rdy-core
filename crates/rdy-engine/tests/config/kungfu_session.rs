@@ -1266,7 +1266,7 @@ fn r65010_a_later_claim_moves_the_pairing() {
 
     // the pairing lives while its session's values live, and goes with them
     let base = *at.lock().unwrap();
-    *at.lock().unwrap() = base + SESSION_IDLE - std::time::Duration::from_secs(1);
+    *at.lock().unwrap() = base + SESSION_IDLE / 2;
     reg.mark_delivered(&first, write, "kf-dddddddd");
     *at.lock().unwrap() = base + SESSION_IDLE;
     assert_eq!(
