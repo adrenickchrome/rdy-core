@@ -4,6 +4,7 @@
 //! are `applies_to` (1 to 1024 selectors) and `locked` (false by default), and a `decided_by`
 //! link to a decision gives its reason. Its value checks are shared by every validation path; the
 //! check that a reason names a decision needs the write's view, so the engine makes it.
+use crate::glob::Glob;
 use crate::pack::{BlockTypeDef, BodyRule, FieldDef, FieldKind, Pack, Trait, TypeClass};
 use crate::validate::{Issue, Severity, err};
 use rdy_model::{Block, FieldValue, decision};
@@ -199,8 +200,10 @@ fn check_selectors(block: &Block, items: &[FieldValue], out: &mut Vec<Issue>) {
     }
 }
 
-/// Whether `s` is `all`, `area:<name>`, `type:<name>` or `act:<act>`. A name is 1 to 64 of
-/// a-z, 0-9, `_` and `-`, starting with a letter or digit, as an area name is.
+/// Whether `s` is `all`, `area:<name>`, `type:<name>`, `act:<act>`, `path:<glob>` or
+/// `command:<words>` (D-CDC9J). A name is 1 to 64 of a-z, 0-9, `_` and `-`, starting with a
+/// letter or digit, as an area name is. A glob is the path glob of an area ([`Glob`]). The words
+/// of a command are what stands between whitespace, at least one of them.
 pub fn selector_ok(s: &str) -> bool {
     if s == ALL {
         return true;
@@ -208,8 +211,43 @@ pub fn selector_ok(s: &str) -> bool {
     match s.split_once(':') {
         Some(("area" | "type", name)) => name_ok(name),
         Some(("act", act)) => ACTS.contains(&act),
+        Some(("path", glob)) => Glob::compile(glob).is_ok(),
+        Some(("command", words)) => words.split_whitespace().next().is_some(),
         _ => false,
     }
+}
+
+/// The parts of the shell command line `line` as a `command:` selector reads them: the line is
+/// split on `;`, `&&`, `||`, `|` and line breaks; each part is its words, with whitespace
+/// collapsed and leading `NAME=value` assignments dropped. A part with no word is left out.
+/// Nothing else of the shell is parsed: quotes, parentheses and substitutions are text.
+pub fn command_parts(line: &str) -> Vec<Vec<&str>> {
+    line.split([';', '|', '\n', '\r'])
+        .flat_map(|piece| piece.split("&&"))
+        .map(|part| {
+            part.split_whitespace()
+                .skip_while(|word| is_assignment(word))
+                .collect::<Vec<&str>>()
+        })
+        .filter(|words| !words.is_empty())
+        .collect()
+}
+
+/// Whether the first words of the command part `part` are the words of a `command:` selector,
+/// `words`. No words match nothing.
+pub fn command_starts_with(part: &[&str], words: &str) -> bool {
+    let mut part = part.iter();
+    let mut wanted = words.split_whitespace().peekable();
+    wanted.peek().is_some() && wanted.all(|w| part.next() == Some(&w))
+}
+
+/// Whether `word` is a shell assignment: `NAME=value`, the name of letters, digits and `_`,
+/// not starting with a digit.
+fn is_assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| {
+        name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
 }
 
 fn name_ok(name: &str) -> bool {

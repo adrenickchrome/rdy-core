@@ -12,7 +12,8 @@
 //! local config, so no machine-wide `core.hooksPath` applies.
 use rdy_qa::daemon::short_tempdir;
 use rdy_qa::fixtures::output_within_stdin;
-use rdy_qa::instructions::{Dir, World};
+use rdy_qa::instructions::{Dir, Set, World, author};
+use rdy_qa::mcp::McpClient;
 use serde_json::{Value, json};
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -1468,5 +1469,285 @@ fn r65010_a_down_daemon_warns_once_on_start_and_never_on_edit() {
         out.status.success(),
         "{}",
         String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// r65013 (D-CDC9J "Coverage (stage 3)", "An unpaired session" and "Failures"): the note before
+// a tool runs, and `rdy hook check --kind rules`
+// ---------------------------------------------------------------------------------------------
+
+/// A project with a ruleset on `path:src/**` and one on `command:git push`, and their handles.
+struct Covered {
+    w: World,
+    project: Dir,
+    root: PathBuf,
+    src: String,
+    push: String,
+}
+
+impl Covered {
+    fn new() -> Covered {
+        let w = World::new().with_long_hook_deadline();
+        let project = w.project();
+        let set =
+            |name: &'static str, rules: &'static [(&'static [&'static str], &'static str)]| Set {
+                name,
+                title: name,
+                required: false,
+                lead: None,
+                rules,
+            };
+        let a = author(
+            project.path(),
+            "Source changes follow the source rules",
+            &[
+                set(
+                    "source-rules",
+                    &[(&["path:src/**"], "Keep the source tidy.")],
+                ),
+                set("push-rules", &[(&["command:git push"], "Push with care.")]),
+            ],
+        );
+        let root = std::fs::canonicalize(project.path()).unwrap();
+        Covered {
+            w,
+            project,
+            root,
+            src: format!("project:{}", a.docs[0]),
+            push: format!("project:{}", a.docs[1]),
+        }
+    }
+
+    /// An MCP session of `agent:hooked` run `run`, paired with the harness session `id`.
+    fn paired(&self, id: &str, run: &str) -> McpClient {
+        let mut m = self.w.mcp(self.project.path());
+        m.call(
+            "rdy_session",
+            json!({"actor": "agent:hooked", "run": run, "harness_session": id}),
+        )
+        .ok();
+        m
+    }
+
+    /// `rdy hook run-rules` on a `PreToolUse` event of `tool` with `input`: its stdout. It exits
+    /// 0 whatever happens.
+    fn before(&self, id: &str, tool: &str, input: Value) -> String {
+        let event = json!({"session_id": id, "cwd": self.root, "hook_event_name": "PreToolUse",
+            "transcript_path": "/home/someone/.claude/x/transcript-secret.jsonl",
+            "tool_name": tool, "tool_input": input});
+        let mut cmd = self.w.command(
+            self.project.path(),
+            &["hook", "run-rules", "--harness", "claude-code"],
+        );
+        let out = output_within_stdin(
+            &mut cmd,
+            Some(event.to_string().as_bytes()),
+            Duration::from_secs(120),
+        )
+        .expect("run rdy");
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    fn edit(&self, id: &str, file: &str) -> String {
+        self.before(
+            id,
+            "Edit",
+            json!({"file_path": self.root.join(file), "old_string": "a", "new_string": "b"}),
+        )
+    }
+
+    /// `rdy hook check --kind rules --input <file>` holding `input`, with `flags` first.
+    fn check(&self, flags: &[&str], input: &Value) -> Output {
+        let tmp = short_tempdir();
+        let file = tmp.path().join("input.json");
+        std::fs::write(&file, input.to_string()).unwrap();
+        let mut args = flags.to_vec();
+        args.extend([
+            "hook",
+            "check",
+            "--kind",
+            "rules",
+            "--input",
+            file.to_str().unwrap(),
+        ]);
+        self.w.rdy(self.project.path(), &args)
+    }
+
+    fn check_json(&self, input: &Value) -> Value {
+        let out = self.check(&["--json"], input);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+}
+
+/// The note that names `handle` and gives its load call, word for word.
+fn coverage_note(handle: &str) -> String {
+    format!(
+        "rdy: the ruleset {handle} covers this action and has not been loaded. Call rdy_instructions {{load: [\"{handle}\"]}} and read it."
+    )
+}
+
+/// The one output of a `PreToolUse` run that notes `handles`: only the event and the context,
+/// never a decision and never rule text.
+fn assert_notes(out: &str, handles: &[&str]) {
+    let v: Value = serde_json::from_str(out).unwrap_or_else(|e| panic!("{e}: {out:?}"));
+    let lines: Vec<String> = handles.iter().map(|h| coverage_note(h)).collect();
+    assert_eq!(
+        v,
+        json!({"hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "additionalContext": lines.join("\n"),
+        }})
+    );
+}
+
+/// r65013: a paired session's edit of a file a ruleset covers gets one note that names the
+/// ruleset and gives the load call; the next edit gets none, and after a load none. A shell
+/// command is covered the same way, each tool by the files or the command it names, and after
+/// a compaction the note is due again.
+#[test]
+fn r65013_an_uncovered_edit_gets_one_note() {
+    let c = Covered::new();
+    let mut first = c.paired("h-13", "r1");
+    // looking first: the check names the ruleset and marks nothing
+    let input = json!({"harness_session": "h-13", "tool": "Edit",
+        "paths": [c.root.join("src/a.rs")]});
+    let v = c.check_json(&input);
+    assert_eq!(
+        v,
+        json!({"kind": "rules", "checked": true, "paired": true,
+            "rulesets": [c.src], "notes": [coverage_note(&c.src)], "warnings": []})
+    );
+    assert_eq!(c.edit("h-13", "README.md"), "", "an uncovered file");
+    assert_notes(&c.edit("h-13", "src/a.rs"), &[&c.src]);
+    assert_eq!(c.edit("h-13", "src/a.rs"), "", "once per session");
+    assert_eq!(c.edit("h-13", "src/deep/b.rs"), "", "once per ruleset");
+    // a shell command: its own ruleset, once
+    let push = json!({"command": "cargo test && FOO=1 git   push origin"});
+    assert_notes(&c.before("h-13", "Bash", push.clone()), &[&c.push]);
+    assert_eq!(c.before("h-13", "Bash", push.clone()), "");
+    // after a load, none: a compaction retired the session, the load holds the rules again
+    let compact = run_rules_in(&c, &start_event("h-13", "compact"));
+    assert!(start_context(&compact).contains(&retired_line("compacted")));
+    assert_notes(&c.edit("h-13", "src/a.rs"), &[&c.src]);
+    first
+        .call("rdy_instructions", json!({"load": [c.src]}))
+        .ok();
+    assert_eq!(c.edit("h-13", "src/a.rs"), "", "held after the load");
+    let v = c.check_json(&input);
+    assert_eq!(v["rulesets"], json!([]), "{v}");
+
+    // a session that loaded first is never warned; the other edit tools name their files
+    let mut second = c.paired("h-14", "r2");
+    second
+        .call("rdy_instructions", json!({"load": [c.src]}))
+        .ok();
+    assert_eq!(c.edit("h-14", "src/a.rs"), "");
+    for (id, run, tool, key) in [
+        ("h-15", "r3", "Write", "file_path"),
+        ("h-16", "r4", "MultiEdit", "file_path"),
+        ("h-17", "r5", "NotebookEdit", "notebook_path"),
+    ] {
+        let _session = c.paired(id, run);
+        let mut input = serde_json::Map::new();
+        input.insert(key.into(), json!(c.root.join("src/n.ipynb")));
+        assert_notes(&c.before(id, tool, Value::Object(input)), &[&c.src]);
+    }
+    // an unknown tool and an event with no file say nothing
+    let _session = c.paired("h-18", "r6");
+    let file = json!({"file_path": c.root.join("src/a.rs")});
+    assert_eq!(c.before("h-18", "Read", file), "");
+    assert_eq!(c.before("h-18", "Edit", json!({})), "");
+}
+
+/// `rdy hook run-rules` on `stdin` in the project of `c`.
+fn run_rules_in(c: &Covered, stdin: &[u8]) -> Output {
+    let mut cmd = c.w.command(
+        c.project.path(),
+        &["hook", "run-rules", "--harness", "claude-code"],
+    );
+    output_within_stdin(&mut cmd, Some(stdin), Duration::from_secs(120)).expect("run rdy")
+}
+
+/// r65013: an unpaired harness session and a down daemon add nothing before a tool runs, and
+/// the hook starts no daemon. `rdy hook check --kind rules` says which it is, with the cause,
+/// and refuses a form it does not know.
+#[test]
+fn r65013_unpaired_or_down_gives_nothing() {
+    let c = Covered::new();
+    let file = c.root.join("src/a.rs");
+    let input = json!({"harness_session": "h-nobody", "tool": "Edit", "paths": [file]});
+    // a running daemon that no session paired with
+    let out = c.w.rdy(c.project.path(), &["status"]);
+    assert!(out.status.success());
+    assert_eq!(c.edit("h-nobody", "src/a.rs"), "");
+    assert_eq!(
+        c.check_json(&input),
+        json!({"kind": "rules", "checked": true, "paired": false,
+            "rulesets": [], "notes": [], "warnings": []})
+    );
+    let out = c.check(&[], &input);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "checked rules: the harness session is not paired"
+    );
+    // a form it does not know is refused, as any public command refuses it
+    for (bad, says) in [
+        (json!({"tool": "Edit", "paths": [file]}), "harness_session"),
+        (
+            json!({"harness_session": "h", "tool": "Edit", "path": [file]}),
+            "did you mean \"paths\"",
+        ),
+        (
+            json!({"harness_session": "h", "tool": "Read", "paths": [file]}),
+            "tool is one of",
+        ),
+        (
+            json!({"harness_session": "h", "tool": "Bash", "paths": [file]}),
+            "command",
+        ),
+        (
+            json!({"harness_session": "h", "tool": "Edit", "paths": ["src/a.rs"]}),
+            "not an absolute native path",
+        ),
+    ] {
+        let out = c.check(&["--json"], &bad);
+        assert_eq!(out.status.code(), Some(1), "{bad}");
+        let v: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(v["code"], "E_BAD_INPUT", "{v}");
+        assert!(v["message"].as_str().unwrap().contains(says), "{bad}: {v}");
+    }
+    // a paired session, then the daemon goes away
+    {
+        let _session = c.paired("h-13", "r1");
+    }
+    c.w.stop(c.project.path());
+    assert_eq!(c.edit("h-13", "src/a.rs"), "");
+    assert_eq!(c.before("h-13", "Bash", json!({"command": "git push"})), "");
+    for flags in [&["--json"][..], &["--json", "--no-daemon"]] {
+        let out = c.check(flags, &input);
+        assert_eq!(out.status.code(), Some(0), "{flags:?}");
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        unavailable(&v, "project unavailable");
+        assert_eq!(
+            v["warnings"][0]["diagnostic"]["code"], "E_DAEMON_GONE",
+            "{v}"
+        );
+    }
+    assert!(
+        c.w.daemon_pid(c.project.path()).is_none(),
+        "no daemon started"
     );
 }

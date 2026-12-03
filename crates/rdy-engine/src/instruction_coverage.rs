@@ -3,10 +3,15 @@
 //!
 //! A ruleset covers an action when one of its instructions has a selector that matches the
 //! action's act, the type of a block it addresses or an area of that block ([`covering`]). The
-//! selectors are the existing `act:`, `type:` and `area:` forms, read with the existing selector
-//! check (`rdy_schema::instruction::selector_ok`): an invalid selector matches nothing, and an
+//! selectors are the `act:`, `type:` and `area:` forms, read with the one selector check
+//! (`rdy_schema::instruction::selector_ok`): an invalid selector matches nothing, and an
 //! `all` selector creates no coverage (O12). Built-in rulesets have no selectors, so they cover
 //! nothing. This is a coverage map, never a permission check: nothing here refuses a call.
+//!
+//! Stage 3 (D-CDC9J): a tool call that a harness is about to make is covered by the `path:`
+//! selectors that match a file an edit names, or the `command:` selectors that match a part of
+//! a shell command ([`covering_tool`]); no other selector matches it, and neither form matches an
+//! rdy action. [`uncovered`] is the query behind the rules hook's note.
 //!
 //! An agent session's action gets one `W_KUNGFU` row for each covering ruleset it never held
 //! ([`advisory`]), once per ruleset per session, and one `not_loaded` count each call
@@ -15,7 +20,7 @@
 //! fact as stored. No instruction text is ever part of a row, a count or a fact.
 use crate::Materialized;
 use crate::engine::Engine;
-use crate::error::RdyError;
+use crate::error::{E_INTERNAL, RdyError};
 use crate::instructions::{
     self, BOUNDS, Caller, Contribution, Inventory, Layer, LoadRequest, MenuEntry, PersonHost,
     PersonPlace,
@@ -26,7 +31,8 @@ use crate::read_state::ReadState;
 use crate::session::{Scope, Session};
 use rdy_model::assessment::MAX_TEXT_BYTES;
 use rdy_model::{Block, BlockId, Hash, Op, Proposal, decision};
-use rdy_schema::instruction::{ACTS, ALL, selector_ok};
+use rdy_schema::Glob;
+use rdy_schema::instruction::{ACTS, ALL, command_parts, command_starts_with, selector_ok};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -105,16 +111,59 @@ pub fn tool_acts(tool: &str) -> BTreeSet<InstructionAct> {
     acts.iter().copied().collect()
 }
 
-/// The selector matcher of one input: its acts, and its distinct types and non-empty areas.
-struct Matcher<'a> {
-    acts: &'a BTreeSet<InstructionAct>,
-    types: BTreeSet<&'a str>,
-    areas: BTreeSet<&'a str>,
+/// What a tool call that a harness is about to make names, as the `path:` and `command:`
+/// selectors read it (D-CDC9J "Selector forms").
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ToolInput {
+    /// The files an edit names, each relative to the project root or the registered worktree
+    /// that holds it, `/`-separated.
+    paths: Vec<String>,
+    /// The parts of a shell command, each its words.
+    commands: Vec<Vec<String>>,
+}
+
+impl ToolInput {
+    /// The input of a call in the project at `root` that names the files `paths` (absolute) and
+    /// runs the shell command line `command`. A path outside the project and its worktrees is
+    /// dropped.
+    pub fn read(root: &Path, paths: &[String], command: Option<&str>) -> ToolInput {
+        ToolInput {
+            paths: crate::hooks::relative_paths(root, paths),
+            commands: command
+                .map(|line| {
+                    command_parts(line)
+                        .into_iter()
+                        .map(|words| words.into_iter().map(str::to_string).collect())
+                        .collect()
+                })
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Whether nothing in it can match a selector.
+    pub fn is_empty(&self) -> bool {
+        self.paths.is_empty() && self.commands.is_empty()
+    }
+}
+
+/// The selector matcher of one action or tool call.
+enum Matcher<'a> {
+    /// An rdy action: its acts, and its distinct types and non-empty areas.
+    Action {
+        acts: &'a BTreeSet<InstructionAct>,
+        types: BTreeSet<&'a str>,
+        areas: BTreeSet<&'a str>,
+    },
+    /// A harness's tool call: its relative paths, and its command parts.
+    Tool {
+        paths: &'a [String],
+        commands: Vec<Vec<&'a str>>,
+    },
 }
 
 impl<'a> Matcher<'a> {
-    fn new(input: &'a CoverageInput) -> Matcher<'a> {
-        Matcher {
+    fn action(input: &'a CoverageInput) -> Matcher<'a> {
+        Matcher::Action {
             acts: &input.acts,
             types: input.blocks.iter().map(|(t, _)| t.as_str()).collect(),
             areas: input
@@ -126,18 +175,38 @@ impl<'a> Matcher<'a> {
         }
     }
 
-    /// Whether `selector` matches: a valid `act:`, `type:` or `area:` selector (O12: never
-    /// `all`) that names an act, type or area of the input.
+    fn tool(input: &'a ToolInput) -> Matcher<'a> {
+        Matcher::Tool {
+            paths: &input.paths,
+            commands: input
+                .commands
+                .iter()
+                .map(|words| words.iter().map(String::as_str).collect())
+                .collect(),
+        }
+    }
+
+    /// Whether `selector` matches: a valid selector (O12: never `all`) of a form this subject
+    /// has, which names an act, type or area of the action, or a path or command of the call.
     fn matches(&self, selector: &str) -> bool {
         if selector == ALL || !selector_ok(selector) {
             return false;
         }
-        match selector.split_once(':') {
-            Some(("act", act)) => {
-                InstructionAct::parse(act).is_some_and(|a| self.acts.contains(&a))
+        let Some((form, value)) = selector.split_once(':') else {
+            return false;
+        };
+        match (self, form) {
+            (Matcher::Action { acts, .. }, "act") => {
+                InstructionAct::parse(value).is_some_and(|a| acts.contains(&a))
             }
-            Some(("type", name)) => self.types.contains(name),
-            Some(("area", name)) => self.areas.contains(name),
+            (Matcher::Action { types, .. }, "type") => types.contains(value),
+            (Matcher::Action { areas, .. }, "area") => areas.contains(value),
+            (Matcher::Tool { paths, .. }, "path") => {
+                Glob::compile(value).is_ok_and(|g| paths.iter().any(|p| g.matches(p)))
+            }
+            (Matcher::Tool { commands, .. }, "command") => {
+                commands.iter().any(|part| command_starts_with(part, value))
+            }
             _ => false,
         }
     }
@@ -146,7 +215,15 @@ impl<'a> Matcher<'a> {
 /// The rulesets of `inventory` that cover `input`: those with an instruction one of whose
 /// selectors matches. Sorted by UTF-8 bytes and distinct.
 pub fn covering(inventory: &Inventory, input: &CoverageInput) -> Vec<String> {
-    let m = Matcher::new(input);
+    matched(inventory, &Matcher::action(input))
+}
+
+/// [`covering`] for the tool call `input`: its `path:` and `command:` matches.
+pub fn covering_tool(inventory: &Inventory, input: &ToolInput) -> Vec<String> {
+    matched(inventory, &Matcher::tool(input))
+}
+
+fn matched(inventory: &Inventory, m: &Matcher) -> Vec<String> {
     let mut out: Vec<String> = inventory
         .entries()
         .iter()
@@ -165,7 +242,10 @@ pub fn covering(inventory: &Inventory, input: &CoverageInput) -> Vec<String> {
 /// The rulesets of a menu that cover `input`: a menu entry's hints are its rulesets' distinct
 /// selectors, so an entry covers when one hint matches. Sorted and distinct.
 pub fn covering_menu(menu: &[MenuEntry], input: &CoverageInput) -> Vec<String> {
-    let m = Matcher::new(input);
+    matched_menu(menu, &Matcher::action(input))
+}
+
+fn matched_menu(menu: &[MenuEntry], m: &Matcher) -> Vec<String> {
     let mut out: Vec<String> = menu
         .iter()
         .filter(|e| e.hints.iter().any(|s| m.matches(s)))
@@ -197,40 +277,63 @@ impl Rulesets {
         host: Option<&dyn PersonHost>,
         caller: &Caller,
     ) -> Option<Rulesets> {
-        let source = host?.locate().ok()?;
-        let place = instructions::place_person(Some(root), &source.path).ok()?;
+        Rulesets::try_read(state, root, host?, caller).ok()
+    }
+
+    /// [`Rulesets::read`] through `host`, with the refusal of the source that cannot be read.
+    fn try_read(
+        state: &ReadState,
+        root: &Path,
+        host: &dyn PersonHost,
+        caller: &Caller,
+    ) -> Result<Rulesets, RdyError> {
+        let source = host.locate()?;
+        let place = instructions::place_person(Some(root), &source.path)?;
         let mut stored = Vec::with_capacity(2);
         let mut person = None;
         match place {
             PersonPlace::ThisProject => {
-                stored.push(instructions::inventory(state, Layer::Person).ok()?);
+                stored.push(instructions::inventory(state, Layer::Person)?);
             }
             PersonPlace::Elsewhere(meta) => {
-                stored.push(instructions::inventory(state, Layer::Project).ok()?);
-                let part = host?.fetch(&meta, &LoadRequest::default(), caller).ok()?;
+                stored.push(instructions::inventory(state, Layer::Project)?);
+                let part = host.fetch(&meta, &LoadRequest::default(), caller)?;
                 if part.layer() != &Layer::Person {
-                    return None;
+                    return Err(RdyError::new(
+                        E_INTERNAL,
+                        "the person source is not the person layer",
+                        "report this as a bug in the host",
+                    ));
                 }
                 person = Some((meta, part));
             }
             PersonPlace::Missing(_) => {
-                stored.push(instructions::inventory(state, Layer::Project).ok()?);
+                stored.push(instructions::inventory(state, Layer::Project)?);
             }
         }
-        stored.push(instructions::cited_inventory_with(state, &BOUNDS).ok()?);
-        Some(Rulesets { stored, person })
+        stored.push(instructions::cited_inventory_with(state, &BOUNDS)?);
+        Ok(Rulesets { stored, person })
     }
 
     /// The rulesets that cover `input`, sorted by UTF-8 bytes and distinct.
     pub fn covering(&self, input: &CoverageInput) -> Vec<String> {
+        self.matched(&Matcher::action(input))
+    }
+
+    /// The rulesets that cover the tool call `input`, sorted by UTF-8 bytes and distinct.
+    pub fn covering_tool(&self, input: &ToolInput) -> Vec<String> {
+        self.matched(&Matcher::tool(input))
+    }
+
+    fn matched(&self, m: &Matcher) -> Vec<String> {
         let mut out: Vec<String> = self
             .stored
             .iter()
-            .flat_map(|inv| covering(inv, input))
+            .flat_map(|inv| matched(inv, m))
             .chain(
                 self.person
                     .iter()
-                    .flat_map(|(_, part)| covering_menu(part.menu(), input)),
+                    .flat_map(|(_, part)| matched_menu(part.menu(), m)),
             )
             .collect();
         out.sort();
@@ -508,6 +611,101 @@ pub fn count_not_loaded(
     if let (false, Some((meta, host))) = (forwarded.is_empty(), person) {
         let _ = host.record(meta, caller, &forwarded);
     }
+}
+
+/// The note the rules hook adds for the model about ruleset `handle`: its handle and the load
+/// call, and no rule text.
+pub fn tool_note(handle: &str) -> String {
+    format!(
+        "rdy: the ruleset {handle} covers this action and has not been loaded. {}",
+        warning_fix(handle)
+    )
+}
+
+/// The line of one coverage row ([`advisory`]) in the rules hook's note.
+fn row_note(row: &Value) -> String {
+    match row["ruleset"].as_str() {
+        Some(handle) => tool_note(handle),
+        None => format!(
+            "rdy: {} {}",
+            row["message"].as_str().unwrap_or_default(),
+            row["fix"].as_str().unwrap_or_default()
+        ),
+    }
+}
+
+/// What the paired session of one tool call does not hold ([`uncovered`]).
+pub struct Uncovered {
+    registry: Arc<SessionRegistry>,
+    caller: Caller,
+    missing: Vec<String>,
+    person: Option<(PathBuf, Arc<dyn PersonHost>)>,
+}
+
+impl Uncovered {
+    /// The covering rulesets the session does not hold, sorted by UTF-8 bytes.
+    pub fn rulesets(&self) -> &[String] {
+        &self.missing
+    }
+
+    /// The note of each of them, whether or not it went out before. It marks and counts nothing.
+    pub fn notes(&self) -> Vec<String> {
+        self.missing.iter().map(|h| tool_note(h)).collect()
+    }
+
+    /// The call happens: each ruleset is counted as one `not_loaded` miss through its owner
+    /// ([`count_not_loaded`]), and the notes still due go out as [`advisory`] rows do, once per
+    /// ruleset per session and at most as many as one reply carries.
+    pub fn warn(&self, serving: Option<&Recorder>) -> Vec<String> {
+        let person = self.person.as_ref().map(|(p, h)| (p.as_path(), h.as_ref()));
+        count_not_loaded(&self.missing, &self.caller, serving, person);
+        advisory(&self.registry, &self.caller, &self.missing)
+            .iter()
+            .map(row_note)
+            .collect()
+    }
+}
+
+/// The coverage query of the tool call `input` made by the harness session `harness_session` in
+/// `engine`'s project (D-CDC9J "Coverage (stage 3)"): `None` when no agent session is paired
+/// with that id ("An unpaired session"), else the covering rulesets the paired session does not
+/// hold. A ruleset source that cannot be read is its refusal. It marks and counts nothing:
+/// [`Uncovered::warn`] does.
+pub fn uncovered(
+    engine: &dyn Engine,
+    harness_session: &str,
+    input: &ToolInput,
+) -> Result<Option<Uncovered>, RdyError> {
+    let Some(registry) = engine.instruction_sessions() else {
+        return Ok(None);
+    };
+    let Some(caller) = registry.paired(harness_session) else {
+        return Ok(None);
+    };
+    let mut found = Uncovered {
+        registry,
+        caller,
+        missing: vec![],
+        person: None,
+    };
+    if input.is_empty() {
+        return Ok(Some(found));
+    }
+    let host = engine.person_host().ok_or_else(|| {
+        RdyError::new(
+            E_INTERNAL,
+            "this engine reads no person layer",
+            "ask the project's daemon",
+        )
+    })?;
+    let sets = Rulesets::try_read(&engine.read(), &engine.root(), host.as_ref(), &found.caller)?;
+    found.missing = missing(
+        sets.covering_tool(input),
+        Some(&found.registry),
+        &found.caller,
+    );
+    found.person = sets.person_meta().map(|p| (p.to_path_buf(), host.clone()));
+    Ok(Some(found))
 }
 
 /// The name of the card fact (placed right after `Change plan`).

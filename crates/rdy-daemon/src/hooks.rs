@@ -11,8 +11,9 @@
 //! - The rules hook (D-CDC9J) is two entries in Claude Code's project settings,
 //!   `.claude/settings.json`, of the main project root or one registered worktree: `SessionStart`
 //!   for every source and `PreToolUse` for edits and shell commands, each running `rdy hook
-//!   run-rules` in the same exec form. Its daemon request ([`rules_request`]) retires the kungfu
-//!   values of the session a harness session is paired with.
+//!   run-rules` in the same exec form. Its daemon requests ([`rules_request`]) retire the kungfu
+//!   values of the session a harness session is paired with, and ask which rulesets cover a
+//!   tool call that the paired session does not hold.
 //!
 //! The host knows its binary and the project root; a request names only a repo, a harness and a
 //! worktree. It creates only absent files and keeps an exact owned file. It never overwrites a
@@ -26,9 +27,12 @@
 use rdy_engine::engine::Engine;
 use rdy_engine::hooks::{
     CLAUDE_CODE, Conflict, FileResult, HookCheck, HookFile, HookHost, HookInstall, HookKind,
-    HookTarget, HookWarning, MAX_HOOK_INPUT, MAX_LAUNCHER_BYTES, PRE_TOOL_USE, RULES_MATCHER,
-    RunContext, SESSION_START, Unavailable, form_error, hook_deadline,
+    HookTarget, HookWarning, MAX_HOOK_INPUT, MAX_HOOK_PATH, MAX_HOOK_PATHS, MAX_LAUNCHER_BYTES,
+    PRE_TOOL_USE, RULES_MATCHER, RunContext, SESSION_START, Unavailable, form_error, hook_deadline,
+    limit,
 };
+use rdy_engine::instruction_coverage::{ToolInput, uncovered};
+use rdy_engine::kungfu_counts::Recorder;
 use rdy_engine::wc::state::{Place, WORKTREES_DIR, worktrees};
 use rdy_engine::{E_BAD_INPUT, E_IO, E_LIMIT, RdyError};
 use rdy_store::fileid::FileId;
@@ -60,8 +64,16 @@ pub const EDIT_MATCHER: &str = "Edit|Write";
 pub const RULES_SETTINGS_FILE: &str = "settings.json";
 /// The op of the rules hook's daemon request (D-CDC9J "Compaction (stage 2)").
 pub const RETIRE_OP: &str = "retire";
-/// Every key of the rules hook's daemon request.
+/// Every key of the rules hook's retire request.
 pub const RETIRE_KEYS: [&str; 3] = ["op", "kind", "harness_session"];
+/// The op of the rules hook's request before a tool runs (D-CDC9J "Coverage (stage 3)").
+pub const COVERAGE_OP: &str = "coverage";
+/// The op of the same query as a look, which `rdy hook check --kind rules` sends.
+pub const CHECK_OP: &str = "check";
+/// Every key of a query about one tool call.
+pub const QUERY_KEYS: [&str; 6] = ["op", "kind", "harness_session", "tool", "paths", "command"];
+/// The tool of a query that names a shell command; every other tool names files.
+pub const SHELL_TOOL: &str = "Bash";
 /// How often a waiting install tries the lock again.
 const LOCK_POLL: Duration = Duration::from_millis(10);
 
@@ -1004,25 +1016,41 @@ pub fn warn_only(kind: HookKind, result: Result<Value, RdyError>) -> Value {
 // The rules hook's daemon request (D-CDC9J "Compaction (stage 2)")
 // ---------------------------------------------------------------------------------------------
 
-/// Whether the `hook` op's `args` are the rules hook's daemon request: `op` is [`RETIRE_OP`].
+/// Whether the `hook` op's `args` are a request of the rules hook: `op` is [`RETIRE_OP`] or
+/// [`COVERAGE_OP`], or [`CHECK_OP`] of kind `rules`.
 pub fn is_rules_request(args: &Value) -> bool {
-    args.get("op").and_then(Value::as_str) == Some(RETIRE_OP)
+    match args.get("op").and_then(Value::as_str) {
+        Some(RETIRE_OP | COVERAGE_OP) => true,
+        Some(CHECK_OP) => {
+            args.get("kind").and_then(Value::as_str) == Some(HookKind::Rules.as_str())
+        }
+        _ => false,
+    }
 }
 
-/// The rules hook's daemon request `{op: "retire", kind: "rules", harness_session}`: retires the
-/// kungfu values of the session that `harness_session` is paired with in `engine`'s session
-/// registry (D-FPHWP), so its next `rdy_instructions` delivers in full. An unknown id retires
-/// nothing. The reply is `{kind: "rules", retired}`, whether a paired session was found. The form
-/// is closed: an unknown key names the nearest known one.
+/// One request of the rules hook on `engine`: [`RETIRE_OP`], or a [`RulesQuery`].
 pub fn rules_request(engine: &dyn Engine, args: &Value) -> Result<Value, RdyError> {
+    if args.get("op").and_then(Value::as_str) == Some(RETIRE_OP) {
+        retire_request(engine, args)
+    } else {
+        query_request(engine, &RulesQuery::parse(args)?)
+    }
+}
+
+/// The object `args` of a rules request, once every key is one of `keys` (an unknown key names
+/// the nearest known one), `kind` is `rules` and `harness_session` is a usable id.
+fn rules_form<'a>(
+    args: &'a Value,
+    keys: &[&str],
+) -> Result<(&'a Map<String, Value>, &'a str), RdyError> {
     let Some(map) = args.as_object() else {
         return Err(form_error("the input is not a JSON object"));
     };
     for key in map.keys() {
-        if !RETIRE_KEYS.contains(&key.as_str()) {
-            let hint = match rdy_engine::did_you_mean::nearest(key, &RETIRE_KEYS) {
+        if !keys.contains(&key.as_str()) {
+            let hint = match rdy_engine::did_you_mean::nearest(key, keys) {
                 Some(near) => format!(" (did you mean \"{near}\"?)"),
-                None => format!(" (the fields are {})", RETIRE_KEYS.join(", ")),
+                None => format!(" (the fields are {})", keys.join(", ")),
             };
             return Err(form_error(format!("unknown field \"{key}\"{hint}")));
         }
@@ -1038,8 +1066,124 @@ pub fn rules_request(engine: &dyn Engine, args: &Value) -> Result<Value, RdyErro
         Some(_) => return Err(form_error("harness_session is a string")),
     };
     rdy_engine::kungfu_session::check_harness_session(id)?;
+    Ok((map, id))
+}
+
+/// The rules hook's retire request `{op: "retire", kind: "rules", harness_session}`: retires the
+/// kungfu values of the session that `harness_session` is paired with in `engine`'s session
+/// registry (D-FPHWP), so its next `rdy_instructions` delivers in full. An unknown id retires
+/// nothing. The reply is `{kind: "rules", retired}`, whether a paired session was found. The form
+/// is closed.
+fn retire_request(engine: &dyn Engine, args: &Value) -> Result<Value, RdyError> {
+    let (_, id) = rules_form(args, &RETIRE_KEYS)?;
     let retired = engine
         .instruction_sessions()
         .is_some_and(|sessions| sessions.retire(id));
     Ok(json!({"kind": HookKind::Rules.as_str(), "retired": retired}))
+}
+
+/// A query about one tool call that a harness is about to make (D-CDC9J "Coverage (stage 3)"):
+/// `{op, kind: "rules", harness_session, tool}` with `paths` (absolute) for `Edit`, `Write`,
+/// `MultiEdit` and `NotebookEdit`, or `command` for `Bash`. The form is closed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RulesQuery {
+    /// Whether the call is about to happen ([`COVERAGE_OP`]): its notes go out and its misses
+    /// count. A look ([`CHECK_OP`]) changes nothing.
+    pub warn: bool,
+    pub harness_session: String,
+    pub paths: Vec<String>,
+    pub command: Option<String>,
+}
+
+impl RulesQuery {
+    pub fn parse(args: &Value) -> Result<RulesQuery, RdyError> {
+        let (map, id) = rules_form(args, &QUERY_KEYS)?;
+        let warn = match map.get("op").and_then(Value::as_str) {
+            Some(COVERAGE_OP) => true,
+            Some(CHECK_OP) => false,
+            _ => return Err(form_error("op is coverage or check")),
+        };
+        let tools: Vec<&str> = RULES_MATCHER.split('|').collect();
+        let Some(tool) = map
+            .get("tool")
+            .and_then(Value::as_str)
+            .filter(|t| tools.contains(t))
+        else {
+            return Err(form_error(format!("tool is one of {}", tools.join(", "))));
+        };
+        let shell = tool == SHELL_TOOL;
+        let (wanted, other) = if shell {
+            ("command", "paths")
+        } else {
+            ("paths", "command")
+        };
+        if map.contains_key(other) || !map.contains_key(wanted) {
+            return Err(form_error(format!("{tool} takes {wanted}, not {other}")));
+        }
+        let command = match map.get("command") {
+            None => None,
+            Some(Value::String(c)) if c.len() <= MAX_HOOK_INPUT => Some(c.clone()),
+            Some(Value::String(_)) => return Err(limit(MAX_HOOK_INPUT, "command bytes")),
+            Some(_) => return Err(form_error("command is a string")),
+        };
+        let paths = match map.get("paths") {
+            None => vec![],
+            Some(v) => query_paths(v)?,
+        };
+        Ok(RulesQuery {
+            warn,
+            harness_session: id.to_string(),
+            paths,
+            command,
+        })
+    }
+}
+
+/// The files a query names: at most [`MAX_HOOK_PATHS`] absolute paths of at most
+/// [`MAX_HOOK_PATH`] bytes each.
+fn query_paths(v: &Value) -> Result<Vec<String>, RdyError> {
+    let strings = || form_error("paths is a list of strings");
+    let items = v.as_array().ok_or_else(strings)?;
+    if items.len() > MAX_HOOK_PATHS {
+        return Err(limit(MAX_HOOK_PATHS, "paths"));
+    }
+    items
+        .iter()
+        .map(|item| {
+            let p = item.as_str().ok_or_else(strings)?;
+            if p.len() > MAX_HOOK_PATH {
+                return Err(limit(MAX_HOOK_PATH, "path bytes"));
+            }
+            if p.contains('\0') || !Path::new(p).is_absolute() {
+                return Err(form_error(format!("{p:?} is not an absolute native path")));
+            }
+            Ok(p.to_string())
+        })
+        .collect()
+}
+
+/// The answer to `query` on `engine`. A call about to happen ([`RulesQuery::warn`]) is
+/// `{kind, checked, paired, notes, warnings}`, the notes still due, with its misses counted
+/// through the project's recorder. A look is `{kind, checked, paired, rulesets, notes,
+/// warnings}`: every covering ruleset the paired session does not hold, and its note. A source
+/// that cannot be read is its refusal. Nothing here refuses the call it is about.
+fn query_request(engine: &dyn Engine, query: &RulesQuery) -> Result<Value, RdyError> {
+    let root = engine.root();
+    let input = ToolInput::read(&root, &query.paths, query.command.as_deref());
+    let found = uncovered(engine, &query.harness_session, &input)?;
+    let mut out = json!({"kind": HookKind::Rules.as_str(), "checked": true,
+        "paired": found.is_some(), "notes": [], "warnings": []});
+    if query.warn {
+        if let Some(found) = found {
+            let recorder = Recorder::for_project(&root.join(".rdy")).ok();
+            out["notes"] = json!(found.warn(recorder.as_ref()));
+        }
+    } else {
+        out["rulesets"] = json!([]);
+        if let Some(found) = found {
+            out["rulesets"] = json!(found.rulesets());
+            out["notes"] = json!(found.notes());
+        }
+    }
+    Ok(out)
 }

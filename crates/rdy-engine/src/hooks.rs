@@ -16,7 +16,8 @@
 //! one fixed reason. Installing and removing hooks belong to the local host ([`HookHost`]); an
 //! engine without one refuses them. Nothing here writes to the store, a working copy or Git.
 //!
-//! The rules hook (`kind: rules`, D-CDC9J) has no check here: it is installed and removed through
+//! The rules hook (`kind: rules`, D-CDC9J) has no check here (its coverage query is
+//! [`crate::instruction_coverage::uncovered`]): it is installed and removed through
 //! the local host only ([`HookRequest::from_local_value`]), never through `rdy_hook`. Its host
 //! entry prints the pairing line ([`pairing_line`]) on every `SessionStart`, and after a
 //! compaction or a clear asks the daemon to retire the paired session's kungfu values first
@@ -1358,6 +1359,46 @@ fn locate(path: &Path, copies: &[WcCopy]) -> Located {
         Some(p) if copies.iter().any(|k| p.starts_with(&k.root)) => Located::Unsafe,
         _ => Located::Outside,
     }
+}
+
+/// Each of `paths` (absolute) as a path relative to the project at `project` or to the
+/// registered worktree that holds it, `/`-separated, as a `path:` selector reads it (D-CDC9J):
+/// the deepest root wins. Only the folders above are resolved, to find the root; below it the
+/// path is taken by name. A path that is not absolute, is a root itself or lies under no root
+/// gives nothing.
+pub(crate) fn relative_paths(project: &Path, paths: &[String]) -> Vec<String> {
+    let Ok(project) = std::fs::canonicalize(project) else {
+        return vec![];
+    };
+    if paths.is_empty() {
+        return vec![];
+    }
+    let roots: Vec<PathBuf> = copies(&project).into_iter().map(|c| c.root).collect();
+    paths
+        .iter()
+        .filter_map(|p| relative_to(Path::new(p), &roots))
+        .collect()
+}
+
+/// `path` relative to its nearest ancestor that resolves to one of `roots`.
+fn relative_to(path: &Path, roots: &[PathBuf]) -> Option<String> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let root = path
+        .ancestors()
+        .skip(1)
+        .find(|a| std::fs::canonicalize(a).is_ok_and(|c| roots.contains(&c)))?;
+    let names = path
+        .strip_prefix(root)
+        .ok()?
+        .components()
+        .map(|c| match c {
+            Component::Normal(name) => name.to_str(),
+            _ => None,
+        })
+        .collect::<Option<Vec<&str>>>()?;
+    Some(names.join("/"))
 }
 
 /// The edit check (D-NNQ0A, D-GHR0Y): warns when one of `req.paths` is a working-copy member of

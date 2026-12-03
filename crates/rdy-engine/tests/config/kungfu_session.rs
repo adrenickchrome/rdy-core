@@ -7,11 +7,14 @@
 use crate::common;
 
 use rdy_engine::embedded_guide;
+use rdy_engine::engine::{Engine, Local};
 use rdy_engine::foreign_delivery::take_delivery;
+use rdy_engine::instruction_coverage::{ToolInput, covering_tool, uncovered};
 use rdy_engine::instructions::{
     self, BOUNDS, Bounds, Caller, Inventory, InventoryEntry, Layer, LoadRequest,
 };
 use rdy_engine::kungfu;
+use rdy_engine::kungfu_counts::{Hooks, Recorder};
 use rdy_engine::kungfu_session::{
     RulesetText, SECRET_BYTES, SECRET_FIX, SECRET_LOCK_NAME, SECRET_MESSAGE, SECRET_NAME,
     SessionValues,
@@ -1278,4 +1281,279 @@ fn r65010_a_later_claim_moves_the_pairing() {
     assert!(!reg.retire("h1"));
     *at.lock().unwrap() = base + SESSION_IDLE * 2;
     assert_eq!(reg.paired("h2"), None);
+}
+
+// ---------------------------------------------------------------------------------------------
+// r65013 (D-CDC9J "Coverage (stage 3)", "An unpaired session" and "Selector forms"): the
+// `path:` and `command:` selectors and the coverage query of one tool call
+// ---------------------------------------------------------------------------------------------
+
+/// A project with one landed ruleset for each `(name, selector)`, and each ruleset's handle.
+fn selected(sets: &[(&str, &str)]) -> (tempfile::TempDir, Rdy, Vec<String>) {
+    let d = tempfile::tempdir().unwrap();
+    let mut r = Rdy::init(&d.path().join("p"), "rdy-standard").unwrap();
+    let w = write(
+        &mut r,
+        "rules",
+        json!([
+            {"op": "create", "type": "doc", "id": "$d",
+             "fields": {"title": "Decisions", "doc_type": "page"}},
+            {"op": "create", "type": "section", "id": "$s", "parent": "$d",
+             "fields": {"title": "Reasons"}}
+        ]),
+    );
+    let reason = r
+        .decide(
+            &writer(),
+            "rules",
+            DecisionInput {
+                parent: w.created["$s"].clone(),
+                statement: "The rules are decided".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .created["$decision"]
+        .clone();
+    let mut ops = vec![];
+    for (i, (name, selector)) in sets.iter().enumerate() {
+        ops.push(
+            json!({"op": "create", "type": "doc", "id": format!("$d{i}"),
+            "fields": {"name": name, "title": name, "doc_type": "page"}}),
+        );
+        ops.push(
+            json!({"op": "create", "type": "instruction", "id": format!("$i{i}"),
+            "parent": format!("$d{i}"), "fields": {"applies_to": [selector]},
+            "body": "Keep it tidy.", "links": {"decided_by": [{"target": reason}]}}),
+        );
+    }
+    let w = write(&mut r, "rules", Value::Array(ops));
+    common::answer_open_items(&mut r, &writer(), "rules");
+    land(&mut r, "rules");
+    let handles = (0..sets.len())
+        .map(|i| format!("project:{}", w.created[&format!("$d{i}")]))
+        .collect();
+    (d, r, handles)
+}
+
+/// The names of `sets` whose ruleset covers `input` in `inv`.
+fn covered_names<'a>(
+    inv: &Inventory,
+    sets: &[(&'a str, &str)],
+    handles: &[String],
+    input: &ToolInput,
+) -> Vec<&'a str> {
+    let got = covering_tool(inv, input);
+    sets.iter()
+        .zip(handles)
+        .filter(|(_, h)| got.contains(*h))
+        .map(|((name, _), _)| *name)
+        .collect()
+}
+
+/// r65013: `*` and `?` stay inside one segment, `**` spans segments, matching is case-sensitive,
+/// a path is relative to the project root or to the registered worktree that holds it, and a
+/// path outside them matches nothing.
+#[test]
+fn r65013_path_glob_rules() {
+    let sets = [
+        ("star", "path:src/*.rs"),
+        ("one", "path:src/?.rs"),
+        ("deep", "path:docs/**/*.md"),
+        ("case", "path:README.md"),
+        ("all-of", "path:**"),
+    ];
+    let (d, r, handles) = selected(&sets);
+    let root = fs::canonicalize(d.path().join("p")).unwrap();
+    let outside = fs::canonicalize(d.path()).unwrap().join("other");
+    // two registered worktrees, one outside the project and one inside it
+    let away = fs::canonicalize(d.path()).unwrap().join("away");
+    let inner = root.join("trees").join("inner");
+    for (name, dir) in [("away", &away), ("inner", &inner)] {
+        fs::create_dir_all(dir).unwrap();
+        let state = root.join(".rdy/worktrees").join(name);
+        fs::create_dir_all(&state).unwrap();
+        fs::write(state.join("dir.txt"), format!("{}\n", dir.display())).unwrap();
+        fs::write(
+            dir.join(".rdy-worktree"),
+            serde_json::to_string(&json!({"project": root, "name": name})).unwrap(),
+        )
+        .unwrap();
+    }
+    let inv = instructions::inventory(&r.read(), Layer::Project).unwrap();
+    let of = |path: PathBuf| {
+        let input = ToolInput::read(&root, &[path.display().to_string()], None);
+        covered_names(&inv, &sets, &handles, &input)
+    };
+    assert_eq!(of(root.join("src/a.rs")), ["star", "one", "all-of"]);
+    assert_eq!(of(root.join("src/ab.rs")), ["star", "all-of"]);
+    assert_eq!(of(root.join("src/x/a.rs")), ["all-of"], "one segment");
+    assert_eq!(of(root.join("docs/g.md")), ["deep", "all-of"], "no segment");
+    assert_eq!(of(root.join("docs/a/b/g.md")), ["deep", "all-of"]);
+    assert_eq!(of(root.join("README.md")), ["case", "all-of"]);
+    assert_eq!(of(root.join("readme.md")), ["all-of"], "case-sensitive");
+    assert_eq!(of(root.join("Src/a.rs")), ["all-of"], "case-sensitive");
+    // outside the root: nothing, not even `**`; the root itself is no file
+    assert!(of(outside.join("src/a.rs")).is_empty());
+    assert!(of(root.clone()).is_empty());
+    // relative to the worktree that holds the file
+    assert_eq!(of(away.join("src/a.rs")), ["star", "one", "all-of"]);
+    assert_eq!(of(inner.join("src/a.rs")), ["star", "one", "all-of"]);
+    // a path that is not absolute names no file
+    let input = ToolInput::read(&root, &["src/a.rs".to_string()], None);
+    assert!(covering_tool(&inv, &input).is_empty());
+    // any one path of a call is enough
+    let input = ToolInput::read(
+        &root,
+        &[
+            outside.join("x").display().to_string(),
+            root.join("README.md").display().to_string(),
+        ],
+        None,
+    );
+    assert_eq!(
+        covered_names(&inv, &sets, &handles, &input),
+        ["case", "all-of"]
+    );
+}
+
+/// r65013: `command:<words>` matches a command whose first words are those words, once
+/// whitespace is collapsed and leading `NAME=value` assignments are dropped; the line is split
+/// on `;`, `&&`, `||`, `|` and line breaks, each part is checked, and nothing is parsed further.
+#[test]
+fn r65013_command_words_rules() {
+    let sets = [
+        ("push", "command:  git   push "),
+        ("cargo", "command:cargo"),
+    ];
+    let (d, r, handles) = selected(&sets);
+    let root = d.path().join("p");
+    let inv = instructions::inventory(&r.read(), Layer::Project).unwrap();
+    let of = |line: &str| {
+        let input = ToolInput::read(&root, &[], Some(line));
+        covered_names(&inv, &sets, &handles, &input)
+    };
+    for line in [
+        "git push",
+        "git push origin main",
+        "  git \t  push  ",
+        "A=1 B_2=x git push",
+        "_X= git push",
+        "cd x && git push",
+        "true; git push",
+        "false || git push",
+        "echo | git push",
+        "echo a|git push",
+        "echo a&&git push",
+        "echo\ngit push",
+        "echo\r\ngit push\r\n",
+        // no further parse: a quoted separator still splits
+        "echo \"a; git push now\"",
+    ] {
+        assert_eq!(of(line), ["push"], "{line:?}");
+    }
+    assert_eq!(of("cargo test && git push"), ["push", "cargo"]);
+    for line in [
+        "",
+        "git",
+        "git pushx",
+        "git -C x push",
+        "Git push",
+        "echo git push",
+        "env git push",
+        "1A=2 git push",
+        "A-B=2 git push",
+        "(git push)",
+        "echo $(git push)",
+        "sh -c 'git push'",
+        "true & git push",
+        "git\npush",
+    ] {
+        assert!(of(line).is_empty(), "{line:?}");
+    }
+}
+
+/// r65013: the coverage query of a paired harness session gives each covering ruleset it does
+/// not hold; its note goes out once per session, shared with the `rdy_*` call path's warning
+/// mark, and every miss counts as `not_loaded`. An unpaired session gets no answer, and a query
+/// that only looks changes nothing.
+#[test]
+fn r65013_the_tool_query_notes_each_ruleset_once() {
+    let sets = [("src", "path:src/**"), ("push", "command:git push")];
+    let (d, r, handles) = selected(&sets);
+    let root = fs::canonicalize(d.path().join("p")).unwrap();
+    let engine =
+        Local::new(r).with_person_host(std::sync::Arc::new(Alone(d.path().join("no-meta"))));
+    let registry = engine.instruction_sessions().unwrap();
+    let recorder = Recorder::detached(&root.join(".rdy"), Hooks::default()).unwrap();
+    let me = caller(AGENT, Some("r1"));
+    let edit = ToolInput::read(&root, &[root.join("src/a.rs").display().to_string()], None);
+    assert!(
+        uncovered(&engine, "h1", &edit).unwrap().is_none(),
+        "unpaired"
+    );
+    registry.pair("h1", &me);
+    let src = &handles[0];
+    let note = format!(
+        "rdy: the ruleset {src} covers this action and has not been loaded. Call rdy_instructions {{load: [\"{src}\"]}} and read it."
+    );
+    // looking marks nothing and counts nothing
+    let found = uncovered(&engine, "h1", &edit).unwrap().unwrap();
+    assert_eq!(found.rulesets(), std::slice::from_ref(src));
+    assert_eq!(found.notes(), std::slice::from_ref(&note));
+    assert!(registry.warning_due(&me, src));
+    assert!(recorder.rows().is_empty());
+    let warn = || {
+        uncovered(&engine, "h1", &edit)
+            .unwrap()
+            .unwrap()
+            .warn(Some(&recorder))
+    };
+    assert_eq!(warn(), std::slice::from_ref(&note));
+    assert!(warn().is_empty(), "once per session");
+    let misses: u64 = recorder
+        .rows()
+        .iter()
+        .filter(|(k, _)| k.ruleset == *src && k.actor == AGENT && k.run.as_deref() == Some("r1"))
+        .map(|(_, c)| c.not_loaded)
+        .sum();
+    assert_eq!(misses, 2, "every miss counts");
+    // the rdy call path's mark is the same mark
+    let push = ToolInput::read(&root, &[], Some("git push"));
+    assert!(registry.mark_warned(&me, &handles[1]));
+    let found = uncovered(&engine, "h1", &push).unwrap().unwrap();
+    assert_eq!(found.rulesets(), std::slice::from_ref(&handles[1]));
+    assert!(found.warn(Some(&recorder)).is_empty());
+    // a held ruleset is no miss, and a retire makes the note due again
+    registry.mark_delivered(&me, src, "kf-aaaaaaaa");
+    let found = uncovered(&engine, "h1", &edit).unwrap().unwrap();
+    assert!(found.rulesets().is_empty());
+    assert!(found.warn(Some(&recorder)).is_empty());
+    assert!(registry.retire("h1"));
+    assert_eq!(warn(), [note]);
+}
+
+/// A person host whose meta project is missing: this project's layer alone.
+struct Alone(PathBuf);
+
+impl rdy_engine::instructions::PersonHost for Alone {
+    fn locate(
+        &self,
+    ) -> Result<rdy_engine::instructions_config::PersonSource, rdy_engine::RdyError> {
+        Ok(rdy_engine::instructions_config::PersonSource {
+            path: rdy_engine::instructions_config::PersonPath::Default(self.0.clone()),
+            origin: None,
+            warnings: vec![],
+            config_file: None,
+        })
+    }
+
+    fn fetch(
+        &self,
+        _meta: &Path,
+        _load: &LoadRequest,
+        _caller: &Caller,
+    ) -> Result<instructions::Contribution, rdy_engine::RdyError> {
+        panic!("no person layer is read")
+    }
 }

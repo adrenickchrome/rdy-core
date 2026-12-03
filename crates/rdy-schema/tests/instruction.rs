@@ -271,3 +271,75 @@ fn ain1_required_is_an_optional_bool_on_docs() {
     assert_eq!(codes(&validate_block(&standard(), &d, None)), vec![]);
     assert!(!d.fields.contains_key("required"));
 }
+
+// ---------------------------------------------------------------------------------------------
+// r65013 (D-CDC9J "Selector forms"): `path:<glob>` and `command:<words>`
+// ---------------------------------------------------------------------------------------------
+
+/// r65013: the `path:` and `command:` forms validate beside the other selectors; an empty glob
+/// or command, and a glob the path glob grammar refuses, is `E_VALIDATION`.
+#[test]
+fn r65013_path_and_command_selectors_validate() {
+    use rdy_schema::instruction::selector_ok;
+    let accepted = [
+        "path:src/**",
+        "path:**",
+        "path:**/*.rs",
+        "path:src/*.rs",
+        "path:a?c.md",
+        "path:Cargo.toml",
+        "path:.github/workflows/*.yml",
+        "command:cargo",
+        "command:git push",
+        "command:  git   push ",
+        "command:rm -rf",
+        "command:npm run build:docs",
+    ];
+    let empty = ["path:", "path:  ", "command:", "command:   ", "command:\t"];
+    let refused = [
+        "path:/etc/passwd",
+        "path:src/",
+        "path:a//b",
+        "path:a***",
+        "path:x**",
+        "path:a b",
+        "Path:src/**",
+        "Command:git",
+        "path",
+        "command",
+    ];
+    let instruction = |selector: &str| {
+        let mut i = block("ai-AAAAA", "instruction", Some("d-D0C11"));
+        i.body = "Run the tests.".into();
+        i.fields.insert(
+            "applies_to".into(),
+            FieldValue::List(vec![FieldValue::Str(selector.into())]),
+        );
+        i.links.insert(
+            "decided_by".into(),
+            vec![rdy_model::Link {
+                target: BlockId::parse("D-AAAAA").unwrap(),
+                part: None,
+            }],
+        );
+        i
+    };
+    let p = standard();
+    for s in accepted {
+        assert!(selector_ok(s), "{s:?}");
+        let issues = validate_block(&p, &instruction(s), Some(&doc()));
+        assert_eq!(codes(&issues), vec![], "{s:?}");
+    }
+    for s in empty.iter().chain(&refused) {
+        assert!(!selector_ok(s), "{s:?}");
+        let issues = validate_block(&p, &instruction(s), Some(&doc()));
+        assert_eq!(
+            codes(&issues),
+            vec![(
+                "E_VALIDATION",
+                format!("instruction ai-AAAAA has invalid selector {s}")
+            )],
+            "{s:?}"
+        );
+    }
+}
