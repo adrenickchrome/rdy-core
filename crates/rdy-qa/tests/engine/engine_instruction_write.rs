@@ -93,7 +93,8 @@ fn ain1_instruction_selectors_and_reasons_are_closed() {
         "act:",
         "act:wirte",
         "act:land",
-        "path:src/**",
+        "path:",
+        "command:",
         "area:x:y",
     ] {
         let (code, msg, fix, codes) = refusal(write(
