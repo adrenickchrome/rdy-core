@@ -69,7 +69,9 @@ pub use rdy_model::foreign::ForeignSet;
 pub use rdy_model::{Block, BlockId, Hash, RepoId, Tag};
 pub use rdy_store::holder::StoreMode;
 pub use rdy_store::meta::Origin;
-pub use reads::{ReadRequest, SearchRequest};
+pub use reads::{
+    LogRequest, OverviewRequest, QueryRequest, ReadRequest, SearchRequest, TagsRequest,
+};
 pub use replay_test::{ReplayStop, ReplayStopCause, ReplayTest, ReplayedCheck};
 pub use store::{Identity, Snapshot, StoreHandle};
 pub use sync::{

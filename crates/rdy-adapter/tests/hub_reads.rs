@@ -6,13 +6,15 @@
 
 use rdy_adapter::stream::{BatchReport, KeyPage, ObjectKey, StreamPurpose, check_batch};
 use rdy_adapter::sync::{CanonMove, Moved};
+use rdy_adapter::take::UploadTarget;
 use rdy_adapter::{
-    FeatureClass, Hash, RdyError, RepoId, Snapshot, StoreFeature, StoreFeatures, StoreHandle,
+    FeatureClass, Hash, LogRequest, OverviewRequest, QueryRequest, RdyError, ReadRequest, RepoId,
+    Snapshot, StoreFeature, StoreFeatures, StoreHandle, TagsRequest,
 };
-use rdy_engine::{Rdy, Session, SessionKind, WriteRequest};
+use rdy_engine::{Rdy, Session, SessionKind, WriteRequest, stream_export, tool_reads};
 use rdy_model::{Provenance, Role};
 use rdy_store::kinds;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -690,4 +692,417 @@ fn scc8r_store_features_read_is_public() {
     let holder = StoreHandle::open_holder(&scratch.path().join("hub")).unwrap();
     assert_eq!(holder.snapshot().unwrap().features(), &stored);
     holder.close().unwrap();
+}
+
+// ---------------------------------------------------------------------------------------------
+// r6509: overview, query, tags and log as library reads
+
+/// A holder that took two tags of a project with three landings: `v1.0.0` at the first, and
+/// `v2.0.0` at the third. It has no canon.
+struct Tagged {
+    dir: tempfile::TempDir,
+    landings: [Hash; 3],
+    proposal: String,
+}
+
+impl Tagged {
+    fn holder(&self) -> PathBuf {
+        self.dir.path().join("holder")
+    }
+}
+
+fn tagged_holder() -> Tagged {
+    let dir = tempfile::tempdir().unwrap();
+    let pd = dir.path().join("p");
+    std::fs::create_dir_all(&pd).unwrap();
+    drop(Rdy::init(&pd, "rdy-standard").unwrap());
+    let mut r = Rdy::open(&pd).unwrap();
+    let repo = r.store().reader().repo_id().unwrap().unwrap();
+    doc(&mut r, "w0", "First", "The first release.");
+    let proposed = r
+        .propose(&session(Role::Writer), "w0", "w0", Some("test summary"))
+        .unwrap();
+    let l1: Hash = r
+        .land(&session(Role::Approver), &proposed.id)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let t1 = tag(&mut r, "v1.0.0");
+    let mut exports = vec![("v1.0.0", t1, l1)];
+    doc(&mut r, "w1", "Second", "Between the releases.");
+    let l2 = land(&mut r, "w1");
+    doc(&mut r, "w2", "Third", "The second release.");
+    let l3 = land(&mut r, "w2");
+    let t2 = tag(&mut r, "v2.0.0");
+    exports.push(("v2.0.0", t2, l3));
+    let holder_dir = dir.path().join("holder");
+    let mut holder = Rdy::create_holder(&holder_dir, repo).unwrap();
+    for (name, tag_hash, landing) in exports {
+        let mut out = Vec::new();
+        stream_export::write(&r.read(), tag_hash, &BTreeSet::new(), &mut out).unwrap();
+        let path = put(dir.path(), &format!("{name}.rdysync"), &out);
+        rdy_engine::stream_take::take(
+            &mut holder,
+            &[File::open(&path).unwrap()],
+            UploadTarget {
+                tag: name.into(),
+                landing,
+            },
+        )
+        .unwrap();
+    }
+    holder.close().unwrap();
+    r.close().unwrap();
+    Tagged {
+        dir,
+        landings: [l1, l2, l3],
+        proposal: proposed.r#ref,
+    }
+}
+
+fn overview(scope: &str) -> OverviewRequest {
+    OverviewRequest {
+        scope: Some(scope.into()),
+        ..Default::default()
+    }
+}
+
+fn claims(scope: &str) -> QueryRequest {
+    QueryRequest {
+        filter: "type = prose".into(),
+        scope: Some(scope.into()),
+        ..Default::default()
+    }
+}
+
+fn tags(scope: &str) -> TagsRequest {
+    TagsRequest {
+        scope: Some(scope.into()),
+        ..Default::default()
+    }
+}
+
+fn log(scope: &str) -> LogRequest {
+    LogRequest {
+        scope: Some(scope.into()),
+        ..Default::default()
+    }
+}
+
+fn landed_ids(rows: &Value) -> Vec<String> {
+    rows.as_array()
+        .unwrap_or_else(|| panic!("{rows:#}"))
+        .iter()
+        .map(|r| r["landing"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn triple(e: RdyError) -> (&'static str, String, String) {
+    (e.code, e.message, e.fix)
+}
+
+#[test]
+fn r6509_holder_reads_at_tag_and_landing_scope() {
+    let w = tagged_holder();
+    let h = StoreHandle::open_holder(&w.holder()).unwrap();
+    let snap = h.snapshot().unwrap();
+    let [l1, l2, l3] = w.landings;
+    // each scope with the landings its chain holds, newest first
+    let scopes: [(String, Vec<Hash>); 6] = [
+        ("tag:v1.0.0".into(), vec![l1]),
+        ("tag:v2.0.0".into(), vec![l3, l2, l1]),
+        (format!("landing:{l1}"), vec![l1]),
+        (format!("landing:{l2}"), vec![l2, l1]),
+        (format!("landing:{l3}"), vec![l3, l2, l1]),
+        (format!("landing:{}", &l2.to_string()[..12]), vec![l2, l1]),
+    ];
+    for (scope, chain) in &scopes {
+        let o = snap.overview(overview(scope)).unwrap();
+        assert_eq!(o["tree"].as_array().unwrap().len(), chain.len(), "{o:#}");
+        assert!(o["version_position"].is_object(), "{scope} {o:#}");
+        // a library read has no session, no process and no transport member
+        for absent in ["session", "open_report", "reminder", "next", "coverage"] {
+            assert!(o.get(absent).is_none(), "{scope} {absent}: {o:#}");
+        }
+        let q = snap.query(claims(scope)).unwrap();
+        assert_eq!(q["total"], json!(chain.len()), "{scope} {q:#}");
+        // the tags are the snapshot's, whatever the scope
+        let t = snap.read_tags(tags(scope)).unwrap();
+        assert_eq!(t["current"], json!("v2.0.0"), "{scope} {t:#}");
+        assert_eq!(t["versions"].as_array().unwrap().len(), 2, "{t:#}");
+        let rows = snap.log(log(scope)).unwrap();
+        let want: Vec<String> = chain.iter().map(Hash::to_string).collect();
+        assert_eq!(landed_ids(&rows), want, "{scope}");
+    }
+
+    // a cut query carries no cursor
+    let cut = snap
+        .query(QueryRequest {
+            max_tokens: Some(60),
+            ..claims("tag:v2.0.0")
+        })
+        .unwrap();
+    assert!(cut["matches"].as_array().unwrap().len() < 3, "{cut:#}");
+    assert!(cut.get("next").is_none(), "{cut:#}");
+
+    // log's rows are core's, and since, limit and landing read within the scope's chain
+    let since = |scope: &str, since: String| {
+        snap.log(LogRequest {
+            since: Some(since),
+            ..log(scope)
+        })
+    };
+    let rows = since("tag:v2.0.0", "tag:v1.0.0".into()).unwrap();
+    assert_eq!(landed_ids(&rows), [l3.to_string(), l2.to_string()]);
+    assert_eq!(rows[0]["tags"], json!(["v2.0.0"]));
+    let rows = since(&format!("landing:{l2}"), format!("landing:{l1}")).unwrap();
+    assert_eq!(landed_ids(&rows), [l2.to_string()]);
+    for outside in ["tag:v2.0.0".to_string(), format!("landing:{l3}")] {
+        let e = since("tag:v1.0.0", outside.clone()).unwrap_err();
+        assert_eq!(e.code, "E_NOT_FOUND", "{outside} {e:#?}");
+    }
+    let rows = snap
+        .log(LogRequest {
+            limit: Some(2),
+            ..log("tag:v2.0.0")
+        })
+        .unwrap();
+    assert_eq!(landed_ids(&rows), [l3.to_string(), l2.to_string()]);
+    let one = |scope: &str, landing: Hash, max_tokens| {
+        snap.log(LogRequest {
+            landing: Some(landing.to_string()),
+            max_tokens,
+            ..log(scope)
+        })
+    };
+    let shown = one("tag:v2.0.0", l2, None).unwrap();
+    assert_eq!(shown["landing"]["landing"], json!(l2.to_string()));
+    assert!(shown["diff"]["entries"].is_array(), "{shown:#}");
+    let cut = one("tag:v2.0.0", l2, Some(400)).unwrap();
+    assert_eq!(cut["diff"]["truncated"], json!(true), "{cut:#}");
+    assert!(cut["diff"].get("next").is_none(), "{cut:#}");
+    let e = one("tag:v1.0.0", l3, None).unwrap_err();
+    assert_eq!(e.code, "E_NOT_FOUND", "{e:#?}");
+
+    // a view scope, a proposal scope and page are refused as read refuses them
+    let read = |scope: Option<&str>, page: Option<&str>| {
+        triple(
+            snap.read(ReadRequest {
+                id: "x".into(),
+                scope: scope.map(String::from),
+                page: page.map(String::from),
+                ..Default::default()
+            })
+            .unwrap_err(),
+        )
+    };
+    let proposal = format!("proposal:{}", w.proposal);
+    for scope in ["work", "view:work", "inflight", proposal.as_str()] {
+        let refused = [
+            snap.overview(overview(scope)).map(drop),
+            snap.query(claims(scope)).map(drop),
+            snap.read_tags(tags(scope)).map(drop),
+            snap.log(log(scope)).map(drop),
+        ];
+        for got in refused {
+            let e = got.unwrap_err();
+            assert_eq!(e.code, "E_BAD_INPUT", "{scope} {e:#?}");
+            // a view's refusal says what read's says; the fix leaves proposals out
+            if scope != proposal {
+                assert_eq!(e.message, read(Some(scope), None).1, "{scope}");
+            }
+        }
+    }
+    // a holder has no canon, named or by default
+    for scope in [Some("canon"), None] {
+        let want = read(scope, None);
+        assert_eq!(want.0, "E_BAD_INPUT");
+        let scope = scope.map(String::from);
+        let refused = [
+            snap.overview(OverviewRequest {
+                scope: scope.clone(),
+                ..Default::default()
+            })
+            .map(drop),
+            snap.query(QueryRequest {
+                scope: scope.clone(),
+                ..claims("canon")
+            })
+            .map(drop),
+            snap.read_tags(TagsRequest {
+                scope: scope.clone(),
+                ..Default::default()
+            })
+            .map(drop),
+            snap.log(LogRequest {
+                scope: scope.clone(),
+                ..Default::default()
+            })
+            .map(drop),
+        ];
+        for got in refused {
+            assert_eq!(triple(got.unwrap_err()), want, "{scope:?}");
+        }
+    }
+    let cursor = format!("{}:1", "ab".repeat(32));
+    let want = read(Some("tag:v1.0.0"), Some(&cursor));
+    let page = Some(cursor.clone());
+    let refused = [
+        snap.overview(OverviewRequest {
+            page: page.clone(),
+            ..overview("tag:v1.0.0")
+        })
+        .map(drop),
+        snap.query(QueryRequest {
+            page: page.clone(),
+            ..claims("tag:v1.0.0")
+        })
+        .map(drop),
+        snap.read_tags(TagsRequest {
+            page: page.clone(),
+            ..tags("tag:v1.0.0")
+        })
+        .map(drop),
+        snap.log(LogRequest {
+            page: page.clone(),
+            ..log("tag:v1.0.0")
+        })
+        .map(drop),
+    ];
+    for got in refused {
+        assert_eq!(triple(got.unwrap_err()), want);
+    }
+    let e = snap
+        .log(LogRequest {
+            verify: Some(true),
+            ..log("tag:v1.0.0")
+        })
+        .unwrap_err();
+    assert_eq!(e.code, "E_BAD_INPUT", "{e:#?}");
+    assert!(
+        snap.log(LogRequest {
+            verify: Some(false),
+            ..log("tag:v1.0.0")
+        })
+        .is_ok()
+    );
+    // a request refuses a key it does not know
+    assert!(serde_json::from_value::<OverviewRequest>(json!({"brief": true})).is_err());
+    assert!(serde_json::from_value::<QueryRequest>(json!({"filter": "x", "brief": true})).is_err());
+    assert!(serde_json::from_value::<TagsRequest>(json!({"brief": true})).is_err());
+    assert!(serde_json::from_value::<LogRequest>(json!({"brief": true})).is_err());
+    drop(snap);
+    h.close().unwrap();
+}
+
+/// A store with a canon, a project or a holder seeded with one, reads it: each entry gives the
+/// engine builder's reply on the same state.
+#[test]
+fn r6509_canon_reads_equal_the_builders() {
+    let w = world();
+    let hub = tempfile::tempdir().unwrap();
+    let source = StoreHandle::open(&w.path()).unwrap();
+    let s = source.snapshot().unwrap();
+    let e2 = w.dir.path().join("e2.rdysync");
+    export_to(&s, CANON, w.p2, None, &e2);
+    drop(s);
+    source.close().unwrap();
+    let holder = StoreHandle::create_holder(&hub.path().join("h"), w.repo).unwrap();
+    let before = holder.snapshot().unwrap();
+    let q = before
+        .check_quarantine(&[File::open(&e2).unwrap()])
+        .unwrap();
+    holder.move_canon(&q, CanonMove::Seed, None).unwrap();
+    drop((before, q));
+    holder.close().unwrap();
+
+    for root in [w.path(), hub.path().join("h")] {
+        let r = if root == w.path() {
+            Rdy::open(&root).unwrap()
+        } else {
+            Rdy::open_holder(&root).unwrap()
+        };
+        let state = r.read();
+        let rows = tool_reads::log_reply(&state, &None, &Default::default())
+            .unwrap()
+            .reply;
+        let tags_want = tool_reads::tags_reply(&state, &None).unwrap();
+        let query_want = tool_reads::query_reply(
+            &state,
+            "canon",
+            &None,
+            &tool_reads::QueryInput {
+                filter: "type = prose",
+                page: None,
+                max_tokens: None,
+            },
+        )
+        .unwrap()
+        .reply;
+        let overview_want =
+            tool_reads::overview_reply(&state, "canon", &None, None, &Default::default()).unwrap();
+        drop(state);
+        r.close().unwrap();
+        let h = if root == w.path() {
+            StoreHandle::open(&root).unwrap()
+        } else {
+            StoreHandle::open_holder(&root).unwrap()
+        };
+        let snap = h.snapshot().unwrap();
+        assert_eq!(landed_ids(&rows), [w.p2.to_string(), w.p1.to_string()]);
+        assert_eq!(snap.log(LogRequest::default()).unwrap(), rows);
+        assert_eq!(snap.read_tags(TagsRequest::default()).unwrap(), tags_want);
+        let q = snap
+            .query(QueryRequest {
+                filter: "type = prose".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(q, query_want);
+        assert_eq!(
+            snap.overview(OverviewRequest::default()).unwrap(),
+            overview_want
+        );
+        drop(snap);
+        h.close().unwrap();
+    }
+}
+
+/// The holder at `root` as its store reads it once closed: the log end, a digest of every index
+/// table, and every ref.
+fn holder_state(root: &Path) -> (String, Hash, Vec<(String, Vec<u8>)>) {
+    let r = Rdy::open_holder(root).unwrap();
+    let reader = r.store().reader();
+    let tables = reader.index_tables_for_tests().unwrap();
+    let digest = Hash::of(format!("{tables:?}").as_bytes());
+    let refs = reader.refs_with_prefix("").unwrap();
+    let end = format!("{:?}", r.store().log_end());
+    drop(reader);
+    r.close().unwrap();
+    (end, digest, refs)
+}
+
+#[test]
+fn r6509_library_reads_write_nothing() {
+    let w = tagged_holder();
+    let before = holder_state(&w.holder());
+    assert!(!before.2.is_empty());
+    let h = StoreHandle::open_holder(&w.holder()).unwrap();
+    let snap = h.snapshot().unwrap();
+    let [l1, l2, _] = w.landings;
+    for scope in ["tag:v1.0.0".to_string(), format!("landing:{l2}")] {
+        snap.overview(overview(&scope)).unwrap();
+        snap.query(claims(&scope)).unwrap();
+        snap.read_tags(tags(&scope)).unwrap();
+        snap.log(log(&scope)).unwrap();
+        snap.log(LogRequest {
+            landing: Some(l1.to_string()),
+            ..log(&scope)
+        })
+        .unwrap();
+    }
+    snap.log(log("canon")).unwrap_err();
+    drop(snap);
+    h.close().unwrap();
+    assert_eq!(holder_state(&w.holder()), before);
 }
