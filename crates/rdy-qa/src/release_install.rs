@@ -2804,16 +2804,14 @@ mod tests {
             browser: false,
         };
         let guide = guide_windows(&input).expect("the Windows guide");
-        // the scripts whose stdout a stage reads: the checksum report
-        for (what, script) in [("checksums", &guide.checksums)] {
-            let text = script.ps.as_deref().expect("a PowerShell step");
-            assert!(
-                text.starts_with(
-                    "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)"
-                ),
-                "{what}: {text}"
-            );
-        }
+        // the scripts whose stdout a stage reads: the checksum report alone (the signer step
+        // writes its file and prints nothing; the other steps' output is not read)
+        let text = guide.checksums.ps.as_deref().expect("a PowerShell step");
+        assert!(
+            text.starts_with("[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)"),
+            "checksums: {text}"
+        );
+        assert!(guide.verify.ps.is_none() && guide.version.ps.is_none());
     }
 
     /// wx33g: the README's POSIX install blocks are text for a person on macOS or Linux, so a
