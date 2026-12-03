@@ -12,8 +12,13 @@
 //! - **Composed steps.** Settings and access come from HA2a ([`HubConfig`], [`HubCredentials`]);
 //!   discovery, state and every upload step from the typed wire ([`PublishWire`]); the history
 //!   from the history sender, the files and the final request from the file sender. The order is
-//!   fixed: request checks, settings, access, discovery, state, repo identity, profile, audience
-//!   and reference check, render and artifact check, history, files, an epoch recheck, publish.
+//!   fixed: request checks, settings, access, discovery, state, repo identity, published tag,
+//!   profile, audience and reference check, render and artifact check, history, files, an epoch
+//!   recheck, publish.
+//! - **A published tag (D-775RA, D-SV47P).** When the state reply lists the tag in
+//!   `published_tags`, the run stops there with the hub's `E_HUB_TAG_PUBLISHED`: nothing more is
+//!   sent, and a resume record of that tag on that remote is removed. A reply without the list
+//!   goes on, and the hub's refusal of the publish write stays for a tag published meanwhile.
 //! - **Current access, one claim.** Every upload request gets its context right before it is
 //!   sent: current access to the selected install ([`HubCredentials::access`], which renews an
 //!   expiring token) and then the source's redaction epoch. The install, its CA file and the
@@ -46,7 +51,8 @@
 //!   returned, never fetched or opened.
 use crate::error::{
     E_BAD_INPUT, E_IO, E_LIMIT, E_REPO_MISMATCH, E_UPSTREAM_ACTOR_CLAIM, E_UPSTREAM_UNCERTAIN,
-    RdyError, SYNC_REMOTE_MODE_FIX, SYNC_REMOTE_MODE_MESSAGE, upstream_auth, upstream_protocol,
+    RdyError, SYNC_REMOTE_MODE_FIX, SYNC_REMOTE_MODE_MESSAGE, hub_tag_published, upstream_auth,
+    upstream_protocol,
 };
 use crate::formats::formats;
 use crate::hub_config::{
@@ -550,6 +556,17 @@ fn clear_resume(path: &Path) -> Option<Issue> {
     }
 }
 
+/// Removes the record at `path` when it is of the tag `tag` on the remote at `url`, at any
+/// epoch; any other record stays. A failure is a warning, as in [`clear_resume`].
+fn clear_resume_of(path: &Path, url: &str, tag: Hash) -> Option<Issue> {
+    let record = read_resume(path)?;
+    if record.remote == url && record.tag == tag.to_string() {
+        clear_resume(path)
+    } else {
+        None
+    }
+}
+
 /// The hub's refusals of a publish write that keep the resume record: a refused write changes
 /// nothing on the hub, so the quarantine is still whole (D-YXX9Y).
 const KEEP_ON_PUBLISH: [&str; 3] = ["E_HUB_BUSY", "E_HUB_OVER_BUDGET", "E_HUB_READ_ONLY"];
@@ -809,6 +826,22 @@ impl<'a> PublishService<'a> {
         let repo_id = read.repo_id()?;
         if state.repo_id.is_some_and(|r| r != repo_id) {
             return Err(repo_mismatch());
+        }
+
+        // a published tag cannot change: the hub would refuse the publish write, so the run
+        // stops here, before the render and any upload (D-775RA)
+        if state
+            .published_tags
+            .as_ref()
+            .is_some_and(|tags| tags.contains(&u.stored.name))
+        {
+            let mut e = hub_tag_published(u.site, &u.stored.name);
+            e.issues.extend(clear_resume_of(
+                &resume_path(&self.project),
+                &t.url,
+                u.tag_hash,
+            ));
+            return Err(e);
         }
 
         // 6. the site's profile, resolved at the tag

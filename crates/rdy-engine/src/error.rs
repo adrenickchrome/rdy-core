@@ -1305,6 +1305,17 @@ pub fn upstream_auth(install: &str) -> RdyError {
     )
 }
 
+/// The hub's `E_HUB_TAG_PUBLISHED` in the hub's own words (D-SV47P; rdyhub-design tb-0YFF9), for
+/// a publish of `tag` that the state reply of the site `site` lists as published (D-775RA). It is
+/// the hub's code, so it is none of the core's.
+pub(crate) fn hub_tag_published(site: &str, tag: &str) -> RdyError {
+    RdyError::new(
+        "E_HUB_TAG_PUBLISHED",
+        format!("the site {site} already holds a publication of the tag {tag}"),
+        "publish another tag",
+    )
+}
+
 /// `E_UPSTREAM_PROTOCOL`. It never quotes the reply.
 pub fn upstream_protocol() -> RdyError {
     RdyError::new(

@@ -455,6 +455,7 @@ fn hpb7_wire_fixtures_match_every_endpoint() {
             artifact_files: 32_000,
             zstd: false,
             core_features: None,
+            published_tags: None,
         }
     );
 
@@ -1951,6 +1952,7 @@ fn hpb7_debug_never_prints_untrusted_reply_text() {
             artifact_files: 1,
             zstd: false,
             core_features: None,
+            published_tags: None,
         };
         let text = format!("{st:?}");
         assert!(!text.contains(secret), "{text}");

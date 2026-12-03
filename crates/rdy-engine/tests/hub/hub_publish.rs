@@ -555,6 +555,7 @@ fn base_state() -> PublishState {
                 .map(|f| f.name)
                 .collect(),
         ),
+        published_tags: None,
     }
 }
 
@@ -2475,4 +2476,123 @@ fn r6508_publish_checks_the_floor_first() {
     });
     run(&e, &wire, request("v1.0.0", "second", SITE)).unwrap();
     assert!(!wire.batches.lock().unwrap().is_empty());
+}
+
+// ---------------------------------------------------------------------------------------------
+// A tag the site has already published (D-775RA, D-SV47P)
+// ---------------------------------------------------------------------------------------------
+
+/// A state reply that lists the tag stops the publish right after the state step, before the
+/// profile, the render and any upload, with the hub's own refusal text; a resume record of that
+/// tag on that remote is removed, and any other record stays.
+#[test]
+fn r66012_a_listed_tag_stops_before_the_render() {
+    let mut e = env();
+    let path = resume_file(&e);
+    let listed = |s: &mut PublishState| {
+        s.published_tags = Some(vec!["v0.9.0".into(), "v1.0.0".into()]);
+        // a profile the tag does not hold: the stop comes before the profile is resolved
+        s.profile = Some(ProfileIdentity {
+            id: BlockId::parse("tb-ZZZZZ").unwrap(),
+            version: Hash::of(b"any"),
+        });
+    };
+    let refused = |e: &Env, wire: &Wire| {
+        let renderer = Renderer::default();
+        let x = run_with(
+            e,
+            &Api::default(),
+            &Clock::at(T0),
+            wire,
+            &agent(),
+            standard(),
+            &renderer,
+        )
+        .unwrap_err();
+        assert_eq!(
+            triple(&x),
+            (
+                "E_HUB_TAG_PUBLISHED",
+                "the site docs already holds a publication of the tag v1.0.0",
+                "publish another tag"
+            )
+        );
+        assert!(x.issues.is_empty(), "{:?}", x.issues);
+        assert_eq!(wire.steps(), ["discovery", "state"]);
+        assert_eq!(renderer.captures.load(Ordering::SeqCst), 0);
+        assert!(renderer.renders.lock().unwrap().is_empty());
+    };
+
+    // with no resume record
+    refused(&e, &Wire::new().with_state(listed));
+    assert!(!path.exists(), "no record is written");
+
+    // a stopped publish of the tag leaves a record, which the refusal removes
+    stopped(&e, standard());
+    assert!(path.exists());
+    refused(&e, &Wire::new().with_state(listed));
+    assert!(!path.exists(), "the record of the published tag is gone");
+
+    // a record of another tag stays
+    write(
+        &mut e.r,
+        json!([{"op": "create", "type": "prose", "parent": e.ids.b.to_string(), "body": "More of b."}]),
+    );
+    land(&mut e.r);
+    tag(&mut e.r, "v1.1.0");
+    stopped(&e, request("v1.1.0", "hub", SITE));
+    let kept = fs::read(&path).unwrap();
+    refused(&e, &Wire::new().with_state(listed));
+    assert_eq!(fs::read(&path).unwrap(), kept, "another tag's record stays");
+
+    // a record of the tag on another remote stays: that remote's hub listed nothing
+    RemoteService::new(&e.project, &e.user_file)
+        .add(
+            "second",
+            &second_remote(),
+            RemoteMode::Publish,
+            RemoteLevel::Project,
+        )
+        .unwrap();
+    stopped(&e, request("v1.0.0", "second", SITE));
+    let kept = fs::read(&path).unwrap();
+    refused(&e, &Wire::new().with_state(listed));
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        kept,
+        "another remote's record stays"
+    );
+}
+
+/// With no list, as an older hub replies, and with a list that lacks the tag, the publish runs
+/// whole; the final publish refusal of a tag published during the run stays.
+#[test]
+fn r66012_an_absent_list_runs_as_today() {
+    let e = env();
+    for published in [
+        None,
+        Some(Vec::new()),
+        Some(vec!["v0.9.0".to_string(), "v1.0.1".to_string()]),
+    ] {
+        let wire = Wire::new().with_state(|s| s.published_tags = published.clone());
+        let renderer = Renderer::default();
+        let done = run_with(
+            &e,
+            &Api::default(),
+            &Clock::at(T0),
+            &wire,
+            &agent(),
+            standard(),
+            &renderer,
+        )
+        .unwrap();
+        assert_eq!(done.state, "candidate", "{published:?}");
+        assert_eq!(renderer.renders.lock().unwrap().len(), 1, "{published:?}");
+        assert_eq!(wire.steps().last(), Some(&"publish"), "{published:?}");
+    }
+    let late = hub_refusal_of(&e, 409, "E_HUB_TAG_PUBLISHED", None);
+    let wire = Wire::new().failing("publish", late);
+    let x = run(&e, &wire, standard()).unwrap_err();
+    assert_eq!(x.code, "E_HUB_TAG_PUBLISHED");
+    assert_eq!(wire.steps().last(), Some(&"publish"));
 }

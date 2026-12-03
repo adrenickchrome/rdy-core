@@ -300,6 +300,7 @@ fn scenario() -> Scenario {
                 .map(|f| f.name)
                 .collect(),
         ),
+        published_tags: None,
     };
     state.profile = Some(ProfileIdentity {
         id: site.clone(),

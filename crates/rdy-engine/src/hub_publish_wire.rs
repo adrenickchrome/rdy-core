@@ -54,6 +54,7 @@ use crate::hub_types::{
 use crate::publication::{Audience, SelectionEntry};
 use crate::publication_manifest::{Manifest, ManifestEntry, manifest_hash};
 use crate::render_inputs::{RenderInputs, validate_inputs};
+use crate::version::parse_version;
 use rdy_model::{BlockId, Hash, RepoId};
 use rdy_schema::{Issue, Severity};
 use rdy_store::object_refs::ObjectKey;
@@ -88,6 +89,8 @@ pub const MAX_SELECTION_ROWS: usize = 100_000;
 /// The most features a state reply lists, and the longest feature name.
 pub const MAX_FEATURES: usize = 100_000;
 pub const MAX_FEATURE_NAME_BYTES: usize = 128;
+/// The most published tags a state reply lists (D-775RA).
+pub const MAX_PUBLISHED_TAGS: usize = 100_000;
 /// The longest site name.
 pub const MAX_SITE_BYTES: usize = 64;
 /// The bounds of a hub error object: its code, each message and fix, its issues and its wait.
@@ -291,6 +294,11 @@ pub struct PublishState {
     /// not checked.
     #[serde(default, deserialize_with = "present")]
     pub core_features: Option<Vec<String>>,
+    /// The names of the tags the requested site has published (D-775RA): the set for which the
+    /// hub's publish step answers `E_HUB_TAG_PUBLISHED`. Optional: absent is not known. `null`
+    /// is refused. At most [`MAX_PUBLISHED_TAGS`] names, each a tag name.
+    #[serde(default, deserialize_with = "present")]
+    pub published_tags: Option<Vec<String>>,
 }
 
 /// An objects/put reply: the push quarantine's distinct records and bytes.
@@ -1783,7 +1791,11 @@ fn check_state_with(
         limits_ok &= *value > 0;
         *value = (*value).min(cap);
     }
-    versions_ok && streams_ok && names_ok && features_ok && limits_ok
+    // A tag name is a version, as publish reads the one it is asked for.
+    let published_ok = st.published_tags.as_deref().is_none_or(|tags| {
+        tags.len() <= MAX_PUBLISHED_TAGS && tags.iter().all(|t| parse_version(t).is_ok())
+    });
+    versions_ok && streams_ok && names_ok && features_ok && limits_ok && published_ok
 }
 
 impl HttpPublishWire {
@@ -2234,6 +2246,66 @@ mod tests {
             let mut bad = base.clone();
             bad["core_features"] = wrong.clone();
             assert!(parse(&bad).is_err(), "{wrong}");
+        }
+    }
+
+    /// `published_tags` is optional (D-775RA): at most 100,000 names, each a tag name; a longer
+    /// list, a name that is no tag name and `null` break the contract.
+    #[test]
+    fn r66012_published_tags_bounds() {
+        let base = serde_json::json!({
+            "canon": null,
+            "repo_id": null,
+            "rdy": "0.66.0",
+            "stream_read": [2, 4],
+            "stream_write": [2, 4],
+            "features": [],
+            "min_rdy": null,
+            "batch_bytes": 1,
+            "batch_records": 1,
+            "quarantine_seconds": 1,
+            "profile": null,
+            "audience": null,
+            "artifact_bytes": 1,
+            "artifact_files": 1,
+        });
+        // the state step's own reading: a reply outside the contract is a protocol error
+        let read = |published: Option<serde_json::Value>| {
+            let mut v = base.clone();
+            if let Some(p) = published {
+                v["published_tags"] = p;
+            }
+            let body = serde_json::to_vec(&v).unwrap();
+            let mut st: PublishState = reply(
+                &body,
+                limits(16 * REPLY_BYTES, MAX_JSON_VALUES),
+                Effect::Read,
+                &Secret::new("bearer"),
+            )?;
+            if check_state_with(&mut st, &|_| true, None) {
+                Ok(st.published_tags)
+            } else {
+                Err(upstream_protocol())
+            }
+        };
+        let names = |n: usize| (0..n).map(|i| format!("v1.0.{i}")).collect::<Vec<_>>();
+        assert_eq!(read(None).unwrap(), None);
+        assert_eq!(read(Some(serde_json::json!([]))).unwrap(), Some(vec![]));
+        let most = read(Some(serde_json::json!(names(100_000)))).unwrap();
+        assert_eq!(most.map(|m| m.len()), Some(100_000));
+        let good = serde_json::json!(["v1.2.0", "2.0.0-rc.1"]);
+        assert!(read(Some(good)).is_ok());
+        for (case, wrong) in [
+            ("too many", serde_json::json!(names(100_001))),
+            ("not a version", serde_json::json!(["v1.0.0", "latest"])),
+            ("empty", serde_json::json!([""])),
+            ("build metadata", serde_json::json!(["v1.0.0+x"])),
+            ("null", serde_json::Value::Null),
+            ("not a list", serde_json::json!("v1.0.0")),
+            ("not a name", serde_json::json!([1])),
+        ] {
+            let code = read(Some(wrong)).map(|_| ()).map_err(|e| e.code);
+            assert_eq!(code, Err(crate::error::E_UPSTREAM_PROTOCOL), "{case}");
         }
     }
 

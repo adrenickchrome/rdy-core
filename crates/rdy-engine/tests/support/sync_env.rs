@@ -408,6 +408,7 @@ pub fn base_state() -> PublishState {
         artifact_files: 32_000,
         zstd: false,
         core_features: Some(known_features()),
+        published_tags: None,
     }
 }
 
