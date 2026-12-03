@@ -820,6 +820,12 @@ fn write_report(dir: &Path, report: &Report) -> Result<(), String> {
     std::fs::rename(&tmp, dir.join(REPORT_FILE)).map_err(|_| failed())
 }
 
+/// Checks the three variables [`measure`] reads, so a bad or missing one is known before a long
+/// run starts. It reads no file.
+pub fn check_config() -> Result<(), String> {
+    Config::from_env(&|k| std::env::var(k).ok()).map(drop)
+}
+
 /// The two sync rows, five cold repetitions each, on the frozen full dump named by
 /// `RDY_QA_SYNC_DUMP` and `RDY_QA_SYNC_DUMP_SHA256`; the supplemental report goes to
 /// `RDY_QA_SYNC_REPORT_DIR`. A missing or wrong input is an error, never a skipped row.
