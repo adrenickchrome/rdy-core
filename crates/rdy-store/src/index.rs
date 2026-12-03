@@ -935,7 +935,7 @@ pub(crate) fn check_not_held(path: &Path) -> Result<(), StoreError> {
 /// carried places.
 pub(crate) type RedactionRows = [BTreeMap<Vec<u8>, Vec<u8>>; 7];
 
-/// The landing depth rows of one apply (TASK-2340): indexes landing `landing` with `prev`. It
+/// The landing depth rows of one apply: indexes landing `landing` with `prev`. It
 /// gets its depth when `prev` has one (or it has no `prev`), else it waits for `prev`. A
 /// landing that gets its depth gives the landings that wait for it theirs, and so on down every
 /// chain that waited. A landing with a depth already keeps it (a later frame of the same
@@ -1502,7 +1502,7 @@ pub(crate) fn derive_rows(
 ) -> Result<(), StoreError> {
     // a redaction apply marks the index: its file may hold what the removal erases
     let mut applied_removal = false;
-    // the capacity counts (TASK-2340): the keys whose frame just indexed was their first,
+    // the capacity counts: the keys whose frame just indexed was their first,
     // until that frame's links are charged, and what this commit adds. A later frame of
     // the same key removes its mark, so only the first frame's links are charged however
     // the frames split across commits
