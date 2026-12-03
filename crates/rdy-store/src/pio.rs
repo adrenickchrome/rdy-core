@@ -848,7 +848,7 @@ mod tests {
     #[test]
     fn r6606_the_retry_stops_at_its_bound_with_the_last_error() {
         assert_eq!(REPLACE_TRIES, 20);
-        assert_eq!(REPLACE_WAIT, std::time::Duration::from_millis(50));
+        assert_eq!(REPLACE_WAIT.as_millis(), 50);
         // held at every try: exactly REPLACE_TRIES calls, a wait between two, the last error
         let mut calls = 0;
         let (r, waits) = with_waits(|| {
