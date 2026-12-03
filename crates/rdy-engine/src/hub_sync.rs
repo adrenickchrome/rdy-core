@@ -2246,8 +2246,9 @@ impl<'a> SyncService<'a> {
     ) -> Result<Vec<T>, RdyError> {
         // the groups to get (TASK-3869): each new group is sized from the record bytes the
         // known step named, and for a key it named none for, from the bytes per kind that the
-        // replies so far held (`GroupSizer`), within batch_records. A group whose reply still passes batch_bytes is split in two and
-        // its halves got in turn (`split`, last first), down to one key, which is refused.
+        // replies so far held (`GroupSizer`), within batch_records. A group whose reply still
+        // passes batch_bytes is split in two and its halves got in turn (`split`, last first),
+        // down to one key, which is refused.
         let mut sizer = GroupSizer::for_state(state);
         sizer.known = bytes;
         let mut split: Vec<&[ObjectKey]> = Vec::new();

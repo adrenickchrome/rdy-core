@@ -2222,6 +2222,17 @@ mod tests {
         assert_eq!(record_bytes_within(500, 500).unwrap(), 500);
         let over = record_bytes_within(501, 500).unwrap_err();
         assert_eq!(over.code, crate::error::E_UPSTREAM_PROTOCOL);
+        // the known pull page keeps the bytes of the keys that name them
+        let (a, b) = ("ab".repeat(32), "cd".repeat(32));
+        let body = format!(
+            r#"{{"keys":[{{"bytes":500,"hash":"{a}","kind":1}},{{"hash":"{b}","kind":1}}],"next":null}}"#
+        );
+        let bearer = crate::hub_types::Secret::new("<token>");
+        let page = crate::hub_sync_wire::decode_known_page(body.as_bytes(), &bearer).unwrap();
+        assert_eq!(
+            page.bytes.into_iter().collect::<Vec<_>>(),
+            [(ObjectKey::from(key("")), 500)]
+        );
     }
 
     /// `core_features` is optional: absent is none, a list of any strings is kept as given, and
