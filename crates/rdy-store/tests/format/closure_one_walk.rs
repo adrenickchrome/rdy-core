@@ -7,6 +7,7 @@
 use crate::carried_fixture;
 use crate::redaction_fixture;
 
+use rdy_model::assessment::*;
 use rdy_model::plan::{Plan, PlanSeal};
 use rdy_model::redaction::RedactTarget;
 use rdy_model::signature::Signature;
@@ -19,7 +20,7 @@ use rdy_store::kinds;
 use rdy_store::object_refs::ObjectKey;
 use rdy_store::sync_stream::{StreamHeader, StreamPurpose};
 use rdy_store::take_batch::FetchTarget;
-use rdy_store::{Store, StoreReader};
+use rdy_store::{LandRequest, Store, StoreReader};
 use redaction_fixture::{FixtureOptions, Proof, RequestSpec, authorized_batch_fixture, enc};
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
@@ -635,16 +636,118 @@ fn r6604_a_push_does_not_hide_an_attachment() {
     assert!(!records(&p).contains(&key(kinds::LANDING, ls[4])));
 }
 
+fn scores(n: u32) -> AssessmentScores {
+    AssessmentScores {
+        overall: n,
+        grounded: n,
+        consistent: n,
+        current: n,
+        connected: n,
+        complete: n,
+        governed: n,
+    }
+}
+
+/// An assessment of version `proposal` on canon `base`, as the engine's landing carries one.
+fn assessment(proposal: Hash, base: Option<Hash>) -> Assessment {
+    Assessment {
+        proposal,
+        base,
+        method: 1,
+        pack: AssessmentPack {
+            name: "rdy-qa".into(),
+            version: "1.0.0".into(),
+            digest: Hash::of(b"pack digest"),
+        },
+        config: Hash::of(b"config"),
+        policy: None,
+        facts: AssessmentFacts {
+            changes: 1,
+            consequences: 0,
+            plan: AssessmentPlanCounts {
+                open: 0,
+                closed: 0,
+                deferred: 0,
+                by_kind: vec![],
+            },
+            supersedes: vec![],
+            reaffirms: vec![],
+            reversibility: vec![],
+            exceptions: vec![],
+        },
+        tensions: vec![],
+        tensions_omitted: 0,
+        suspects: vec![],
+        suspects_omitted: 0,
+        coverage: AssessmentCoverage {
+            pages: vec![],
+            corpus: AssessmentScoreChange {
+                before: scores(50),
+                after: scores(60),
+            },
+        },
+        confidence: AssessmentConfidence {
+            level: AssessmentLevel::High,
+            reasons: vec![],
+        },
+        reach: vec![],
+        card: AssessmentCard {
+            hash: Hash::of(b"card"),
+            facts: vec!["Changes: 1".into()],
+        },
+        scope: AssessmentScope {
+            proposal,
+            blocks: vec![],
+        },
+        issues: vec![],
+    }
+}
+
+/// Lands one change that creates block `n`, with an assessment of its version on canon `tip`,
+/// as the engine lands.
+fn land_assessed(s: &mut Store, n: u32, tip: Option<Hash>) -> Hash {
+    s.commit_to_view(
+        "work",
+        change(
+            vec![Op::Create {
+                block: block(n, &format!("claim {n}")),
+            }],
+            None,
+        ),
+    )
+    .unwrap();
+    let p = s.propose("work", "p", prov(Role::Writer)).unwrap();
+    let a = s.put_assessment(&assessment(p, tip)).unwrap();
+    s.land_atomic(LandRequest {
+        proposal: p,
+        accept: None,
+        approver: prov(Role::Approver),
+        alt: None,
+        relay: None,
+        evidence: None,
+        assessment: Some(a),
+    })
+    .unwrap()
+    .landing
+}
+
 /// The record reads by kind of a pull of one new landing (no payload-naming attachment) on a
-/// project of `n` landings.
-fn reads_of_one_landing_pull(n: u32) -> BTreeMap<u8, u64> {
+/// project of `n` landings, each with an assessment when `assessed`.
+fn reads_of_one_landing_pull(n: u32, assessed: bool) -> BTreeMap<u8, u64> {
     let d = tempfile::tempdir().unwrap();
     let mut s = Store::create(&d.path().join("p")).unwrap();
-    let mut tip = land(&mut s, 1);
+    let land_one = |s: &mut Store, i: u32, tip: Option<Hash>| {
+        if assessed {
+            land_assessed(s, i, tip)
+        } else {
+            land(s, i)
+        }
+    };
+    let mut tip = land_one(&mut s, 1, None);
     for i in 2..=n {
-        tip = land(&mut s, i);
+        tip = land_one(&mut s, i, Some(tip));
     }
-    let new = land(&mut s, n + 1);
+    let new = land_one(&mut s, n + 1, Some(tip));
     let reader = s.reader();
     let none = BTreeSet::new();
     let (p, reads) = count_walk_reads_for_tests(|| {
@@ -672,19 +775,105 @@ fn r6604_held_payload_is_not_read() {
         kinds::BLOB_MANIFEST,
         kinds::BLOB_CHUNK,
     ];
-    let of = |reads: &BTreeMap<u8, u64>| -> BTreeMap<u8, u64> {
+    let of = |reads: &BTreeMap<u8, u64>, kinds: &[u8]| -> BTreeMap<u8, u64> {
         reads
             .iter()
-            .filter(|(k, _)| payload.contains(k))
+            .filter(|(k, _)| kinds.contains(k))
             .map(|(k, n)| (*k, *n))
             .collect()
     };
-    let small = reads_of_one_landing_pull(10);
-    let large = reads_of_one_landing_pull(1_000);
-    assert_eq!(of(&small), of(&large), "{small:?} and {large:?}");
+    let small = reads_of_one_landing_pull(10, false);
+    let large = reads_of_one_landing_pull(1_000, false);
+    assert_eq!(
+        of(&small, &payload),
+        of(&large, &payload),
+        "{small:?} and {large:?}"
+    );
     // the new landing's change and its block: read once each
-    assert_eq!(of(&small).get(&kinds::CHANGE), Some(&1));
-    assert_eq!(of(&small).get(&kinds::BLOCK), Some(&1));
+    assert_eq!(of(&small, &payload).get(&kinds::CHANGE), Some(&1));
+    assert_eq!(of(&small, &payload).get(&kinds::BLOCK), Some(&1));
     // the landing spine is walked
     assert!(large[&kinds::LANDING] > small[&kinds::LANDING]);
+
+    // landings that each carry an assessment, as the engine's landing does: the payload is not
+    // read; an assessment and a plan are, at most one each per held landing of the spine and
+    // the new landing's, since they place proposals and their attachments
+    let held_payload = [
+        kinds::SNAPSHOT,
+        kinds::SNAPSHOT_DELTA,
+        kinds::CHANGE,
+        kinds::BLOCK,
+        kinds::BLOB_MANIFEST,
+        kinds::BLOB_CHUNK,
+    ];
+    let small = reads_of_one_landing_pull(10, true);
+    let large = reads_of_one_landing_pull(1_000, true);
+    assert_eq!(
+        of(&small, &held_payload),
+        of(&large, &held_payload),
+        "{small:?} and {large:?}"
+    );
+    assert_eq!(of(&small, &held_payload).get(&kinds::CHANGE), Some(&1));
+    assert_eq!(of(&small, &held_payload).get(&kinds::BLOCK), Some(&1));
+    for (n, reads) in [(10u64, &small), (1_000, &large)] {
+        for kind in [kinds::ASSESSMENT, kinds::PLAN] {
+            let read = reads.get(&kind).copied().unwrap_or(0);
+            assert!(read <= n + 1, "{n} landings: {reads:?}");
+        }
+    }
+    assert!(small[&kinds::ASSESSMENT] > 1, "{small:?}");
+}
+
+#[test]
+fn r6604_superseded_replay_keeps_late_check() {
+    let d = tempfile::tempdir().unwrap();
+    let mut s = Store::create(&d.path().join("p")).unwrap();
+    land(&mut s, 1);
+    // change A in a view of its own, and B, its replay, in `work`
+    let mut a = change(
+        vec![Op::Create {
+            block: block(50, "a claim"),
+        }],
+        None,
+    );
+    a.view = "src".into();
+    let a = s.commit_to_view("src", a).unwrap();
+    let mut b = change(
+        vec![Op::Create {
+            block: block(50, "a claim"),
+        }],
+        None,
+    );
+    b.links.replayed_from = Some(a);
+    let b = s.commit_to_view("work", b).unwrap();
+    // P1 holds B; its next version P2 holds only C, independent of B; P2 lands as L
+    let p1 = s
+        .propose_changes("work", "p", None, prov(Role::Writer), vec![b], None)
+        .unwrap();
+    let c = s
+        .commit_to_view(
+            "work",
+            change(
+                vec![Op::Create {
+                    block: block(51, "c claim"),
+                }],
+                None,
+            ),
+        )
+        .unwrap();
+    let p2 = s
+        .propose_next(&p1, vec![c], "p", None, prov(Role::Writer), None)
+        .unwrap();
+    let l = s.land(&p2, prov(Role::Approver)).unwrap();
+    let none = BTreeSet::new();
+    pull(&s.reader(), CANON, l, None, &none).unwrap();
+    // then a check request on A, and its review
+    let q = s
+        .put(kinds::CHECK_REQUEST, &check_request(Some(a), None))
+        .unwrap();
+    let r = s.put(kinds::REVIEW, &check_review(q)).unwrap();
+    // the next pull, from the tip, carries both, as the full walk does
+    let p = pull(&s.reader(), CANON, l, Some(l), &none).unwrap();
+    assert!(records(&p).contains(&key(kinds::CHECK_REQUEST, q)), "{p:?}");
+    assert!(records(&p).contains(&key(kinds::REVIEW, r)), "{p:?}");
 }

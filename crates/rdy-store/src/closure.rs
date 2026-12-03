@@ -103,7 +103,11 @@
 //!   it when its `LANDED` landing is one of those landings, and a block version when one of its
 //!   producers is: a check request of such a change (and its reviews) joins in the check
 //!   request pass, and the removal request whose carrier it is in one pass over the requests.
-//!   A record the walk reaches from outside that payload is held by the same test.
+//!   A record the walk reaches from outside that payload is held by the same test. Assessments
+//!   and plans are walked below a held landing, since they place proposals and their
+//!   attachments, which that test cannot place. A held landing whose proposal history (any
+//!   version, a superseded one too) holds a change with no `LANDED` landing on that chain has
+//!   its payload walked in full, as an off-chain landing's is.
 //!
 //!   The walk goes into all payload when an exact answer needs it: in a view history; when the
 //!   store may mask a frame or holds a removal apply (an apply can name a blob manifest or a
@@ -1280,12 +1284,13 @@ struct OneWalk {
     /// The held landings of the canon chain whose payload the walk does not go into: the base
     /// and its `prev` chain, when (d) applies ([`held_spine`]); else none.
     spine: HashSet<Hash>,
-    /// The snapshot deltas of the landings of `spine`: held (each held landing comes with its
-    /// one delta), and payload the walk does not go into, though a later delta names one as
-    /// its base.
-    deltas: HashSet<Hash>,
-    /// The held proposal versions that a landing of `spine`, or such a version, names.
-    proposals: HashSet<Hash>,
+    /// The snapshot deltas of the landings of `spine`, each with its landing: held (each held
+    /// landing comes with its one delta), and payload the walk does not go into, though a later
+    /// delta names one as its base.
+    deltas: HashMap<Hash, Hash>,
+    /// The held proposal versions that a landing of `spine`, or such a version, names, each
+    /// with that landing.
+    proposals: HashMap<Hash, Hash>,
     /// The held payload keys the walk met and did not read.
     skipped: BTreeSet<ObjectKey>,
     /// The landings [`held_spine`] read, which the walk's expansion takes instead of reading
@@ -1310,7 +1315,7 @@ impl OneWalk {
             spine: spine.landings,
             deltas: spine.deltas,
             cache: spine.cache,
-            proposals: HashSet::new(),
+            proposals: HashMap::new(),
             skipped: BTreeSet::new(),
             held: None,
             order: Vec::new(),
@@ -1326,7 +1331,7 @@ impl OneWalk {
 #[derive(Default)]
 struct HeldSpine {
     landings: HashSet<Hash>,
-    deltas: HashSet<Hash>,
+    deltas: HashMap<Hash, Hash>,
     cache: HashMap<ObjectKey, StreamRecord>,
 }
 
@@ -1460,10 +1465,10 @@ fn held_spine(
     if !below {
         spine.clear();
     }
-    let mut deltas = HashSet::new();
+    let mut deltas = HashMap::new();
     for h in &spine {
         if let Some(d) = source.snapshot_delta_of(h)? {
-            deltas.insert(d);
+            deltas.insert(d, *h);
         }
     }
     Ok(HeldSpine {
@@ -1634,19 +1639,37 @@ impl<'a> Walk<'a> {
         proof: Option<ObjectKey>,
     ) -> Result<(), StreamError> {
         let o = self.one.as_ref().expect("a one walk");
-        let skip: &[u8] = if k.kind == kinds::LANDING && o.spine.contains(&k.hash) {
-            &[kinds::CHANGE, kinds::BLOCK, kinds::SNAPSHOT]
-        } else if k.kind == kinds::PROPOSAL && o.proposals.contains(&k.hash) {
-            &[kinds::CHANGE]
+        let mut owner = if k.kind == kinds::LANDING && o.spine.contains(&k.hash) {
+            Some(k.hash)
+        } else if k.kind == kinds::PROPOSAL {
+            o.proposals.get(&k.hash).copied()
         } else {
-            &[]
+            None
+        };
+        // a held version (a superseded one too) can hold a change that did not land on the
+        // spine, whose closure no index places: that landing's payload is walked in full
+        if k.kind == kinds::PROPOSAL
+            && let Some(l) = owner
+        {
+            for c in children.iter().filter(|c| c.kind == kinds::CHANGE) {
+                if !self.skipped_change(&c.hash)? {
+                    self.walk_payload_of(l)?;
+                    owner = None;
+                    break;
+                }
+            }
+        }
+        let skip: &[u8] = match owner {
+            Some(_) if k.kind == kinds::LANDING => &[kinds::CHANGE, kinds::BLOCK, kinds::SNAPSHOT],
+            Some(_) => &[kinds::CHANGE],
+            None => &[],
         };
         for c in children.iter().chain(&proof) {
             let held_delta = c.kind == kinds::SNAPSHOT_DELTA
                 && self
                     .one
                     .as_ref()
-                    .is_some_and(|o| o.deltas.contains(&c.hash));
+                    .is_some_and(|o| o.deltas.contains_key(&c.hash));
             if (held_delta || skip.contains(&c.kind))
                 && !self.seen.contains(c)
                 && self.source.holds(c.kind, &c.hash)?
@@ -1658,12 +1681,14 @@ impl<'a> Walk<'a> {
                 continue;
             }
             // a proposal version a held landing or version names is held: its changes too
-            if !skip.is_empty() && c.kind == kinds::PROPOSAL {
+            if let Some(l) = owner
+                && c.kind == kinds::PROPOSAL
+            {
                 self.one
                     .as_mut()
                     .expect("a one walk")
                     .proposals
-                    .insert(c.hash);
+                    .insert(c.hash, l);
             }
             self.reach(*c)?;
         }
@@ -1685,6 +1710,57 @@ impl<'a> Walk<'a> {
             },
         );
         self.one.as_mut().expect("a one walk").order.push(k);
+        Ok(())
+    }
+
+    /// The one walk goes into the payload of held landing `l` after all, as into an off-chain
+    /// landing's: `l` leaves the spine with its delta and the versions it names, and each key
+    /// skipped below them is reached. What the walk decided while `l` was on the spine still
+    /// holds: a change the index placed on `l` is in `l`'s closure, which the walk now reads.
+    fn walk_payload_of(&mut self, l: Hash) -> Result<(), StreamError> {
+        let o = self.one.as_mut().expect("a one walk");
+        if !o.spine.remove(&l) {
+            return Ok(());
+        }
+        let mut parents = vec![ObjectKey {
+            kind: kinds::LANDING,
+            hash: l,
+        }];
+        o.proposals.retain(|p, at| {
+            let mine = *at == l;
+            if mine {
+                parents.push(ObjectKey {
+                    kind: kinds::PROPOSAL,
+                    hash: *p,
+                });
+            }
+            !mine
+        });
+        let mut keys: Vec<ObjectKey> = Vec::new();
+        o.deltas.retain(|d, at| {
+            let mine = *at == l;
+            if mine {
+                keys.push(ObjectKey {
+                    kind: kinds::SNAPSHOT_DELTA,
+                    hash: *d,
+                });
+            }
+            !mine
+        });
+        // the held keys follow from the graph again, at the next fixed point
+        o.held = None;
+        for p in &parents {
+            if let Some(n) = self.nodes.get(p) {
+                keys.extend(n.children.iter().chain(&n.proof).copied());
+            }
+        }
+        for c in keys {
+            let o = self.one.as_mut().expect("a one walk");
+            if o.skipped.remove(&c) {
+                self.seen.remove(&c);
+                self.reach(c)?;
+            }
+        }
         Ok(())
     }
 
