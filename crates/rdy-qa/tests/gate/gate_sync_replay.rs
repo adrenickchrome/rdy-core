@@ -544,11 +544,17 @@ const READERS: [(&str, &str, Reads); 37] = [
 /// gate fix after Task 1b (D-TVC38, D-08SPN: `through_replay` in `landed_as`), and Task 4's
 /// re-chained view onto a current base, which drops its landed changes (`view_rebase_rechained`),
 /// and the partial-history writer lookup, which keeps a producer only when a canon landing carries
-/// it while history is incomplete (`writer_of`).
-const ADDED: [(&str, &str); 3] = [
+/// it while history is incomplete (`writer_of`). The closure walk that skips held payload reads
+/// current canon as well: it skips only when a canon history walk's root is on the canon chain of
+/// the walk's read (`held_spine`), and counts a change in the closure only when its current
+/// landing is on that chain (`skipped_change`); a root off canon and a view history walk all of
+/// the held payload.
+const ADDED: [(&str, &str); 5] = [
     ("crates/rdy-engine/src/gate.rs", "propose_relayed"),
     ("crates/rdy-store/src/view.rs", "view_rebase_rechained"),
     ("crates/rdy-engine/src/history.rs", "writer_of"),
+    ("crates/rdy-store/src/closure.rs", "held_spine"),
+    ("crates/rdy-store/src/closure.rs", "skipped_change"),
 ];
 
 fn workspace() -> std::path::PathBuf {
