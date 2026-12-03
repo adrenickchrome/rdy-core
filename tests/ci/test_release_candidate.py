@@ -619,9 +619,14 @@ class rsig4_Candidate(Fixture):
                 self.assertIn('artifact-ids: ${{ needs.' + build + '.outputs.checker_artifact_id }}', job)
                 self.assertIn('rdy-' + ('$env:VERSION' if target == WINDOWS else '$VERSION') + '-' + target + '.tar.gz',
                               job)
+                if target == WINDOWS:
+                    # the checker's flags are in the shared install script (r6506 pins its call)
+                    self.assertIn('-Version $env:VERSION', job)
+                    self.assertIn('-Commit $env:COMMIT', job)
+                    continue
                 self.assertIn('--target ' + target, job)
-                self.assertIn('--version ' + ('$env:VERSION' if target == WINDOWS else '"$VERSION"'), job)
-                self.assertIn('--commit ' + ('$env:COMMIT' if target == WINDOWS else '"$COMMIT"'), job)
+                self.assertIn('--version "$VERSION"', job)
+                self.assertIn('--commit "$COMMIT"', job)
         self.assertIn('signature_artifact_id: ${{ steps.signature.outputs.artifact-id }}', jobs['sign'])
         # the assembly reads the same three build artifacts as before: the candidate is unchanged
         self.assertNotIn('checker', jobs['assemble'])
@@ -691,6 +696,39 @@ class rsig4_Candidate(Fixture):
                 self.assertEqual(job.count('digest-mismatch: error'), 3)
                 self.assertIn('artifact-ids: ${{ needs.assemble.outputs.artifact_id }}', job)
                 self.assertIn('artifact-ids: ${{ needs.sign.outputs.signature_artifact_id }}', job)
+
+    def test_r6506_candidate_and_proof_share_the_install_script(self):
+        # The candidate's Windows install step and the hosted install proof run one script: the candidate puts
+        # its three files into DOWNLOAD, and the script runs the checker on them.
+        job = workflow_jobs(WORKFLOW)['install-windows']
+        step = job[job.index('      - name: Install the signed archive and run it\n'):]
+        self.assertIn('        shell: pwsh\n', step)
+        self.assertIn('scripts/release/install-windows.ps1', step)
+        for parameter in ('-Download $download', "-Checker (Join-Path $env:RUNNER_TEMP 'checker\\qa-release-install.exe')",
+                          '-Version $env:VERSION', '-Commit $env:COMMIT', '-Work $work'):
+            self.assertIn(parameter, step)
+        for copied in ("candidate\\SHA256SUMS'", 'candidate\\rdy-$env:VERSION-x86_64-pc-windows-msvc.tar.gz',
+                       "signature\\*'"):
+            self.assertIn(copied, step)
+        self.assertIn('if ($LASTEXITCODE -ne 0) { exit 1 }', step)
+        # the checker run moved into the script: the step names no checker flag of its own
+        for flag in ('--signer-line', '--download', 'kms_sshsig'):
+            self.assertNotIn(flag, step)
+        # its digest checks and its condition stay
+        self.assertEqual(job.count('digest-mismatch: error'), 3)
+        self.assertIn("    if: ${{ !cancelled() && needs.sign.result == 'success' }}\n", job)
+        script = (ROOT / 'scripts/release/install-windows.ps1').read_text()
+        for parameter in ('$Download', '$Checker', '$Version', '$Commit', '$Work'):
+            self.assertIn(parameter, script)
+        self.assertIn('kms_sshsig.ALLOWED_SIGNERS', script)
+        for flag in ('--download $Download', '--signer-line $line', '--version $Version', '--commit $Commit',
+                     '--target x86_64-pc-windows-msvc', "--unpack (Join-Path $Work 'unpack')",
+                     '--prefix (Join-Path $Work "rdy-$Version")'):
+            self.assertIn(flag, script)
+        self.assertIn('if ($LASTEXITCODE -ne 0) { exit 1 }', script)
+        # it copies nothing: the caller puts the files into DOWNLOAD
+        for word in ('Copy-Item', 'Move-Item', 'Invoke-WebRequest', 'gh release'):
+            self.assertNotIn(word, script)
 
     def test_rsig4_host_paths_refuse_the_candidate(self):
         flags = CANDIDATE.remap_flags(home='/Users/runner', cargo_home='/Users/runner/.cargo',

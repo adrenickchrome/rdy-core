@@ -735,9 +735,7 @@ jobs:
           Copy-Item (Join-Path $env:RUNNER_TEMP 'candidate\SHA256SUMS') $download
           Copy-Item (Join-Path $env:RUNNER_TEMP "candidate\rdy-$env:VERSION-x86_64-pc-windows-msvc.tar.gz") $download
           Copy-Item (Join-Path $env:RUNNER_TEMP 'signature\*') $download
-          $line = python -I -B -c "import sys; sys.path.insert(0, 'scripts/release'); import kms_sshsig; print(kms_sshsig.ALLOWED_SIGNERS)"
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          $checker = Join-Path $env:RUNNER_TEMP 'checker\qa-release-install.exe'
-          & $checker --download $download --signer-line $line --version $env:VERSION --commit $env:COMMIT `
-            --target x86_64-pc-windows-msvc --unpack (Join-Path $work 'unpack') --prefix (Join-Path $work "rdy-$env:VERSION")
+          # the same script as the hosted install proof (install-proof.yml)
+          & ./scripts/release/install-windows.ps1 -Download $download -Checker (Join-Path $env:RUNNER_TEMP 'checker\qa-release-install.exe') `
+            -Version $env:VERSION -Commit $env:COMMIT -Work $work
           if ($LASTEXITCODE -ne 0) { exit 1 }

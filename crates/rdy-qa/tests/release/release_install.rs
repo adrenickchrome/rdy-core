@@ -575,6 +575,87 @@ fn r6401_failed_input_names_its_check() {
     assert!(out.stdout.is_empty());
 }
 
+#[test]
+fn r6506_checksums_names_its_failed_check() {
+    // Native qualification: no skip path. A missing tool or target fails the test.
+    let target = platform::release_target().expect("a native release archive target");
+    assert!(
+        release_install::install_tools_available(target),
+        "{}",
+        release_install::INSTALL_SKIP_REASON
+    );
+    let work = tempfile::tempdir().expect("tempdir");
+    let parent = platform::open_dir(work.path()).expect("open the work directory");
+    platform::create_private_dir_at(&parent, "download".as_ref()).expect("private download");
+    let download = work.path().join("download");
+    // the selected archive is there (any bytes: the run stops before extraction), and the
+    // signed manifest lists the other two archives and the sample, but not the selected one
+    let selected = release_install::archive_name(V, target);
+    fs::write(download.join(&selected), b"a stand-in archive\n").expect("archive");
+    let lines: String = listed()
+        .iter()
+        .filter(|t| **t != target)
+        .map(|t| release_install::archive_name(V, t))
+        .chain([release_install::SAMPLE_FILE.to_string()])
+        .map(|name| format!("{}  {name}\n", "ab".repeat(32)))
+        .collect();
+    let manifest = download.join(release_install::MANIFEST_FILE);
+    fs::write(&manifest, &lines).expect("manifest");
+    // signed by a disposable test key, which is never a release key
+    let key = work.path().join("test-key");
+    tool(
+        "ssh-keygen",
+        &[
+            OsStr::new("-q"),
+            "-t".as_ref(),
+            "ed25519".as_ref(),
+            "-N".as_ref(),
+            "".as_ref(),
+            "-C".as_ref(),
+            "".as_ref(),
+            "-f".as_ref(),
+            key.as_os_str(),
+        ],
+    );
+    tool(
+        "ssh-keygen",
+        &[
+            OsStr::new("-Y"),
+            "sign".as_ref(),
+            "-f".as_ref(),
+            key.as_os_str(),
+            "-n".as_ref(),
+            release_install::RELEASE_NAMESPACE.as_ref(),
+            "-O".as_ref(),
+            "hashalg=sha512".as_ref(),
+            manifest.as_os_str(),
+        ],
+    );
+    let public = fs::read_to_string(format!("{}.pub", key.display())).expect("public key");
+    let words: Vec<&str> = public.split_whitespace().take(2).collect();
+    let input = InstallInput {
+        download,
+        signer_line: format!(
+            "rdy-release namespaces=\"rdy-release-v1\" {} {}",
+            words[0], words[1]
+        ),
+        version: V.into(),
+        commit: COMMIT.into(),
+        target: target.into(),
+        unpack: work.path().join("unpack"),
+        prefix: work.path().join(format!("rdy-{V}")),
+        browser: false,
+    };
+    let out = install(&flags(&input));
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "release install failed: checksums\nchecksums check: line_missing\n"
+    );
+    assert!(out.stdout.is_empty());
+    assert!(!input.unpack.exists() && !input.prefix.exists());
+}
+
 /// A guide command that runs `program` in `/tmp`.
 fn command_of(program: &OsStr) -> GuideCommand {
     GuideCommand {

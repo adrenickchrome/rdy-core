@@ -835,8 +835,14 @@ pub enum InstallFailure {
     InputCheck(&'static str),
     Signature,
     Checksums,
+    /// A checksums check failed: its closed name, on its own line. Its stage is `checksums`.
+    ChecksumsCheck(&'static str),
     Install,
+    /// An install check failed: its closed name, on its own line. Its stage is `install`.
+    InstallCheck(&'static str),
     Version,
+    /// A version check failed: its closed name, on its own line. Its stage is `version`.
+    VersionCheck(&'static str),
     Daemon,
     Mcp,
     OutputLimit,
@@ -850,9 +856,9 @@ impl InstallFailure {
         match self {
             InstallFailure::Input | InstallFailure::InputCheck(_) => "input",
             InstallFailure::Signature => "signature",
-            InstallFailure::Checksums => "checksums",
-            InstallFailure::Install => "install",
-            InstallFailure::Version => "version",
+            InstallFailure::Checksums | InstallFailure::ChecksumsCheck(_) => "checksums",
+            InstallFailure::Install | InstallFailure::InstallCheck(_) => "install",
+            InstallFailure::Version | InstallFailure::VersionCheck(_) => "version",
             InstallFailure::Daemon => "daemon",
             InstallFailure::Mcp => "mcp",
             InstallFailure::OutputLimit => "output_limit",
@@ -861,12 +867,16 @@ impl InstallFailure {
         }
     }
 
-    /// The failure's text, without its final LF: `release install failed: STAGE`, and for an
-    /// input check a second line, `input check: NAME`.
+    /// The failure's text, without its final LF: `release install failed: STAGE`, and for a
+    /// named check a second line, `STAGE check: NAME`.
     pub fn message(self) -> String {
-        let line = format!("release install failed: {}", self.stage());
+        let stage = self.stage();
+        let line = format!("release install failed: {stage}");
         match self {
-            InstallFailure::InputCheck(name) => format!("{line}\ninput check: {name}"),
+            InstallFailure::InputCheck(name)
+            | InstallFailure::ChecksumsCheck(name)
+            | InstallFailure::InstallCheck(name)
+            | InstallFailure::VersionCheck(name) => format!("{line}\n{stage} check: {name}"),
             _ => line,
         }
     }
@@ -1111,6 +1121,10 @@ fn ps_text(text: &str) -> String {
     ps_literal(text).unwrap_or_else(|_| "''".to_string())
 }
 
+/// The first statement of each Windows guide script whose stdout a stage reads: Windows
+/// PowerShell 5.1 writes redirected output in the console's code page otherwise.
+const UTF8_OUTPUT: &str = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)";
+
 /// Checks the grammar of the Windows target's arguments (no filesystem access) and builds its
 /// guide.
 fn guide_windows(input: &InstallInput) -> Result<Guide, InstallFailure> {
@@ -1177,10 +1191,11 @@ fn guide_windows(input: &InstallInput) -> Result<Guide, InstallFailure> {
     );
     verify.stdin = Some(PathBuf::from(&manifest));
     // `sha256sum -c --ignore-missing` in PowerShell: one `name: OK` line (LF) per archive that
-    // is there; a hash that differs, or no archive at all, throws
+    // is there; a hash that differs, or no archive at all, throws. Its output is UTF-8 with no
+    // byte-order mark, whatever the console's code page is, since the checksums stage reads it.
     let checksums = GuideCommand::script(
         format!(
-            "$n = 0; foreach ($line in [IO.File]::ReadAllLines({q_manifest})) {{ $want = $line.Substring(0, 64); $name = $line.Substring(66); $file = [IO.Path]::Combine({q_dl}, $name); if (Test-Path -LiteralPath $file) {{ $got = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLower(); if ($got -cne $want) {{ throw ($name + ': FAILED') }}; [Console]::Out.Write($name + ': OK' + [char]10); $n++ }} }}; if ($n -eq 0) {{ throw 'no archive was checked' }}"
+            "{UTF8_OUTPUT}; $n = 0; foreach ($line in [IO.File]::ReadAllLines({q_manifest})) {{ $want = $line.Substring(0, 64); $name = $line.Substring(66); $file = [IO.Path]::Combine({q_dl}, $name); if (Test-Path -LiteralPath $file) {{ $got = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLower(); if ($got -cne $want) {{ throw ($name + ': FAILED') }}; [Console]::Out.Write($name + ': OK' + [char]10); $n++ }} }}; if ($n -eq 0) {{ throw 'no archive was checked' }}"
         ),
         download,
     );
@@ -2197,7 +2212,7 @@ fn inspect(input: &InstallInput) -> Result<(Download, Owned), InstallFailure> {
 /// hexadecimal digits, two spaces, the file name and LF. A missing archive, an extra, repeated or
 /// reordered line, a path, a CR and a preview name are all refused.
 fn check_manifest(bytes: &[u8], version: &str) -> Result<(), InstallFailure> {
-    let bad = InstallFailure::Checksums;
+    let bad = InstallFailure::ChecksumsCheck("manifest_read");
     let text = std::str::from_utf8(bytes).map_err(|_| bad)?;
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
     let names = manifest_names(version);
@@ -2214,6 +2229,42 @@ fn check_manifest(bytes: &[u8], version: &str) -> Result<(), InstallFailure> {
         if !hex || rest != format!("  {name}") {
             return Err(bad);
         }
+    }
+    Ok(())
+}
+
+/// Whether the manifest's bytes name each file in `present` on a line of its own: 64 bytes,
+/// two spaces and the name, before LF (or CR LF, or the end). The hash and the line ends are
+/// [`check_manifest`]'s to judge; this only finds a present file that no line names.
+fn manifest_lists(bytes: &[u8], present: &[&str]) -> bool {
+    present.iter().all(|name| {
+        let named = format!("  {name}");
+        bytes.split(|&b| b == b'\n').any(|line| {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            line.len() == 64 + named.len() && line[64..] == *named.as_bytes()
+        })
+    })
+}
+
+/// Checks the checksum tool's report `stdout` against the files `present` in DOWNLOAD: the
+/// report is UTF-8 (`guide_output`); one leading U+FEFF, which Windows PowerShell may write
+/// first, is dropped, and nothing else is; each present file has its exact `name: OK` line
+/// (`line_missing`), and no `OK` line names another file (`line_extra`).
+fn checksum_report(stdout: &[u8], present: &[&str]) -> Result<(), InstallFailure> {
+    use InstallFailure::ChecksumsCheck;
+    let text = std::str::from_utf8(stdout).map_err(|_| ChecksumsCheck("guide_output"))?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let lines: Vec<&str> = text.split('\n').collect();
+    let listed = |name: &str| lines.iter().any(|line| *line == format!("{name}: OK"));
+    if present.is_empty() || !present.iter().all(|name| listed(name)) {
+        return Err(ChecksumsCheck("line_missing"));
+    }
+    let extra = lines.iter().any(|line| {
+        line.strip_suffix(": OK")
+            .is_some_and(|name| !present.contains(&name))
+    });
+    if extra {
+        return Err(ChecksumsCheck("line_extra"));
     }
     Ok(())
 }
@@ -2349,7 +2400,13 @@ fn install_stages(
         return Err(Signature);
     }
 
-    // Checksums: the manifest's grammar, then the native tool, one OK line per present archive.
+    // Checksums: a line for each present file, the manifest's grammar, then the native tool,
+    // one OK line per present file.
+    let present: Vec<String> = dl.archives.iter().map(|(name, _)| name.clone()).collect();
+    let present: Vec<&str> = present.iter().map(String::as_str).collect();
+    if !manifest_lists(&dl.manifest.bytes, &present) {
+        return Err(ChecksumsCheck("line_missing"));
+    }
     check_manifest(&dl.manifest.bytes, &input.version)?;
     let out = run_guide(
         setup,
@@ -2359,38 +2416,37 @@ fn install_stages(
         owned,
         &installed,
         &[("LC_ALL", "C")],
-        Checksums,
+        ChecksumsCheck("guide_failed"),
     )?;
-    let checked = dl.archives.iter().all(|(name, _)| {
-        out.stdout
-            .split(|&b| b == b'\n')
-            .any(|line| line == format!("{name}: OK").as_bytes())
-    });
+    checksum_report(&out.stdout, &present)?;
     let hashed = unchanged(
         &dl.dir,
         MANIFEST_FILE,
         &mut dl.manifest.file,
         &dl.manifest.bytes,
     );
-    if dl.archives.is_empty() || !checked || !hashed {
-        return Err(Checksums);
+    if !hashed {
+        return Err(ChecksumsCheck("manifest_read"));
     }
 
     // Install: the quarantine attribute (browser only), then the guide's directories,
-    // extraction, the extracted binary's check and the install.
+    // extraction, the extracted binary's check and the install. Each check has its name.
     if let Some(remove) = &guide.unquarantine {
         let probe = GuideCommand::new("xattr", &[guide.archive.as_os_str()], &input.download);
-        let names = run_guide(setup, input, &probe, dl, owned, &installed, &[], Install)?;
+        let probed = InstallCheck("quarantine_probe");
+        let names = run_guide(setup, input, &probe, dl, owned, &installed, &[], probed)?;
         if names_quarantine(&names.stdout) {
-            run_guide(setup, input, remove, dl, owned, &installed, &[], Install)?;
+            let removed = InstallCheck("quarantine_remove");
+            run_guide(setup, input, remove, dl, owned, &installed, &[], removed)?;
         }
     }
-    let name_of = |p: &Path| p.file_name().map(OsStr::to_os_string).ok_or(Install);
+    let bad_name = InstallCheck("output_names");
+    let name_of = |p: &Path| p.file_name().map(OsStr::to_os_string).ok_or(bad_name);
     let (unpack_name, prefix_name) = (name_of(&input.unpack)?, name_of(&input.prefix)?);
     // a directory that stands there now was made by another process: the guide's mkdir would
     // fail, and it is never this run's
     if !(absent_at(&dl.unpack_parent, &unpack_name) && absent_at(&dl.prefix_parent, &prefix_name)) {
-        return Err(Install);
+        return Err(InstallCheck("outputs_absent"));
     }
     // a failed mkdir does not say which directory it made: neither is claimed then
     run_guide(
@@ -2401,7 +2457,7 @@ fn install_stages(
         owned,
         &installed,
         &[],
-        Install,
+        InstallCheck("make_dirs"),
     )?;
     // the mkdir's own check found both parents still the checked ones (`run_guide`); each
     // directory is claimed only when both are found as that mkdir leaves them, else neither is
@@ -2409,12 +2465,14 @@ fn install_stages(
         MadeDir::claim(&dl.unpack_parent, &unpack_name),
         MadeDir::claim(&dl.prefix_parent, &prefix_name),
     );
+    let unclaimed = InstallCheck("dirs_claim");
     let (Some(unpack), Some(prefix)) = claimed else {
-        return Err(Install);
+        return Err(unclaimed);
     };
     (owned.unpack, owned.prefix) = (Some(unpack), Some(prefix));
+    let moved = InstallCheck("paths_intact");
     if !intact(input, dl, owned, &installed) {
-        return Err(Install);
+        return Err(moved);
     }
     run_guide(
         setup,
@@ -2424,7 +2482,7 @@ fn install_stages(
         owned,
         &installed,
         &[],
-        Install,
+        InstallCheck("extract"),
     )?;
     run_guide(
         setup,
@@ -2434,20 +2492,23 @@ fn install_stages(
         owned,
         &installed,
         &[],
-        Install,
+        InstallCheck("make_bin"),
     )?;
-    let prefix = owned.prefix.as_ref().ok_or(Install)?;
-    installed.bin =
-        Some(rdy_store::pio::open_dir_at(&prefix.dir, OsStr::new("bin")).map_err(|_| Install)?);
+    let prefix = owned.prefix.as_ref().ok_or(unclaimed)?;
+    installed.bin = Some(
+        rdy_store::pio::open_dir_at(&prefix.dir, OsStr::new("bin"))
+            .map_err(|_| InstallCheck("bin_open"))?,
+    );
     // the extracted binary: a regular file, not a link, within its bound, before install
-    let unpack = owned.unpack.as_ref().ok_or(Install)?;
+    let unpack = owned.unpack.as_ref().ok_or(unclaimed)?;
     let exe = binary_name(&input.target);
-    let stem =
-        rdy_store::pio::open_dir_at(&unpack.dir, guide.stem.as_ref()).map_err(|_| Install)?;
-    let extracted = open_regular_at(&stem, exe, BINARY_MAX).ok_or(Install)?;
-    let len = extracted.metadata().map_err(|_| Install)?.len();
+    let stem = rdy_store::pio::open_dir_at(&unpack.dir, guide.stem.as_ref())
+        .map_err(|_| InstallCheck("extracted_dir"))?;
+    let unextracted = InstallCheck("extracted_file");
+    let extracted = open_regular_at(&stem, exe, BINARY_MAX).ok_or(unextracted)?;
+    let len = extracted.metadata().map_err(|_| unextracted)?.len();
     if !intact(input, dl, owned, &installed) {
-        return Err(Install);
+        return Err(moved);
     }
     run_guide(
         setup,
@@ -2457,17 +2518,19 @@ fn install_stages(
         owned,
         &installed,
         &[],
-        Install,
+        InstallCheck("install_copy"),
     )?;
-    let bin = installed.bin.as_ref().ok_or(Install)?;
+    let uninstalled = InstallCheck("installed_file");
+    let bin = installed.bin.as_ref().ok_or(uninstalled)?;
     installed.rdy = Some(
         open_regular_at(bin, exe, BINARY_MAX)
             .filter(|f| f.metadata().is_ok_and(|m| m.len() == len))
-            .ok_or(Install)?,
+            .ok_or(uninstalled)?,
     );
 
     // Version: the exact text the archive's stem calls for, from the absolute installed path.
-    let want = version_text_of(&guide.stem, &input.version, &input.target).ok_or(Version)?;
+    let want = version_text_of(&guide.stem, &input.version, &input.target)
+        .ok_or(VersionCheck("version_expected"))?;
     let out = run_guide(
         setup,
         input,
@@ -2476,10 +2539,10 @@ fn install_stages(
         owned,
         &installed,
         &[],
-        Version,
+        VersionCheck("version_run"),
     )?;
     if out.stdout != want.as_bytes() || !out.stderr.is_empty() {
-        return Err(Version);
+        return Err(VersionCheck("version_text"));
     }
 
     // The installed check's own steps, after the guide's last command.
@@ -2682,6 +2745,76 @@ pub fn install_tools_available(target: &str) -> bool {
 mod tests {
     use super::*;
     use crate::platform::run_bounded;
+
+    #[test]
+    fn r6506_one_leading_bom_is_read_as_absent() {
+        let present = ["name"];
+        // Windows PowerShell may start redirected output with one byte-order mark
+        assert_eq!(
+            checksum_report("\u{feff}name: OK\n".as_bytes(), &present),
+            Ok(())
+        );
+        assert_eq!(checksum_report(b"name: OK\n", &present), Ok(()));
+        // nothing else is dropped: a second mark, or one at the end of the line, is refused
+        for refused in ["\u{feff}\u{feff}name: OK\n", "name: OK\u{feff}\n"] {
+            assert!(
+                checksum_report(refused.as_bytes(), &present).is_err(),
+                "{refused:?}"
+            );
+        }
+        // the other named checks of the report
+        assert_eq!(
+            checksum_report(b"\xffname: OK\n", &present),
+            Err(InstallFailure::ChecksumsCheck("guide_output"))
+        );
+        assert_eq!(
+            checksum_report(b"", &present),
+            Err(InstallFailure::ChecksumsCheck("line_missing"))
+        );
+        assert_eq!(
+            checksum_report(b"name: OK\nother: OK\n", &present),
+            Err(InstallFailure::ChecksumsCheck("line_extra"))
+        );
+        assert_eq!(
+            InstallFailure::ChecksumsCheck("line_missing").message(),
+            "release install failed: checksums\nchecksums check: line_missing"
+        );
+        assert_eq!(
+            InstallFailure::InstallCheck("extract").message(),
+            "release install failed: install\ninstall check: extract"
+        );
+        assert_eq!(
+            InstallFailure::VersionCheck("version_text").message(),
+            "release install failed: version\nversion check: version_text"
+        );
+    }
+
+    #[test]
+    fn r6506_windows_guides_write_utf8() {
+        let input = InstallInput {
+            download: PathBuf::from(r"C:\dl"),
+            signer_line: format!(
+                "{SIGNER_PREFIX}ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA11UHVOCACl0jfu9YJgNXZrmz5aFYaKlAqyiZWHiOOw"
+            ),
+            version: "0.14.0".into(),
+            commit: "0".repeat(40),
+            target: WINDOWS_TARGET.into(),
+            unpack: PathBuf::from(r"C:\un"),
+            prefix: PathBuf::from(r"C:\rdy-0.14.0"),
+            browser: false,
+        };
+        let guide = guide_windows(&input).expect("the Windows guide");
+        // the scripts whose stdout a stage reads: the checksum report
+        for (what, script) in [("checksums", &guide.checksums)] {
+            let text = script.ps.as_deref().expect("a PowerShell step");
+            assert!(
+                text.starts_with(
+                    "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)"
+                ),
+                "{what}: {text}"
+            );
+        }
+    }
 
     /// wx33g: the README's POSIX install blocks are text for a person on macOS or Linux, so a
     /// Windows host renders them with `/` and the same words.
@@ -3749,7 +3882,7 @@ mod tests {
         let good = text(&refs);
         assert!(good.len() < MANIFEST_MAX as usize);
         assert_eq!(check_manifest(good.as_bytes(), "0.14.0"), Ok(()));
-        let bad = InstallFailure::Checksums;
+        let bad = InstallFailure::ChecksumsCheck("manifest_read");
         let refused = |what: &str, t: String| {
             assert_eq!(check_manifest(t.as_bytes(), "0.14.0"), Err(bad), "{what}");
         };
@@ -3831,7 +3964,7 @@ mod tests {
         let two = format!("{}{}", target_line(TARGETS[0]), target_line(TARGETS[1]));
         assert_eq!(
             check_manifest(two.as_bytes(), "0.14.0"),
-            Err(InstallFailure::Checksums)
+            Err(InstallFailure::ChecksumsCheck("manifest_read"))
         );
         let unsorted = format!(
             "{}{}{}{}",
@@ -4235,7 +4368,13 @@ mod tests {
         let before = kit.names();
         let input = kit.input(&kit.signer);
         let (result, ran) = check_logged(&kit, &input);
-        assert_eq!(result, Err(InstallFailure::Checksums));
+        // the one line is the macOS archive's: on another host the selected archive has no line
+        let check = if kit.target == MAC_TARGET {
+            "manifest_read"
+        } else {
+            "line_missing"
+        };
+        assert_eq!(result, Err(InstallFailure::ChecksumsCheck(check)));
         assert_eq!(ran.len(), 2, "{ran:?}");
         assert!(ran[1].starts_with("ssh-keygen"), "{ran:?}");
         nothing_made(&kit, &input, &before);
@@ -4266,7 +4405,11 @@ mod tests {
         kit.write_manifest(&manifest_of(kit.target, &kit.archive), RELEASE_NAMESPACE);
         let (result, ran) = check_logged(&kit, &input);
         // the stand-in is not an archive: the extraction fails, after signature and hash
-        assert_eq!(result, Err(InstallFailure::Install), "{ran:?}");
+        assert_eq!(
+            result,
+            Err(InstallFailure::InstallCheck("extract")),
+            "{ran:?}"
+        );
         assert!(ran.len() >= 4, "{ran:?}");
     }
 
@@ -4343,7 +4486,7 @@ mod tests {
             lines[5],
             "if ($LASTEXITCODE -ne 0) { throw 'a step failed' }"
         );
-        assert!(lines[6].starts_with("$n = 0; foreach ($line in [IO.File]::ReadAllLines('C:\\Users\\person\\down load\\SHA256SUMS'))"));
+        assert!(lines[6].starts_with("[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $n = 0; foreach ($line in [IO.File]::ReadAllLines('C:\\Users\\person\\down load\\SHA256SUMS'))"));
         assert_eq!(
             lines[8],
             r"& (Join-Path $env:SystemRoot 'System32\tar.exe') '-xzf' 'C:\Users\person\down load\rdy-0.14.0-x86_64-pc-windows-msvc.tar.gz' '-C' 'C:\Users\person\un pack'"

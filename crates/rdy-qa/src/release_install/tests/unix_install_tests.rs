@@ -458,8 +458,8 @@ fn pre3_retargeted_download_cannot_substitute_checked_files() {
     // files. A moved link fails the stage that was running, and neither binary runs or is
     // installed.
     for (when, want) in [
-        ("sha256sum", InstallFailure::Checksums),
-        ("tar", InstallFailure::Install),
+        ("sha256sum", InstallFailure::ChecksumsCheck("guide_failed")),
+        ("tar", InstallFailure::InstallCheck("extract")),
     ] {
         let kit = Kit::new(target);
         let other = Kit::new(target);
@@ -639,7 +639,7 @@ fn pre3_hash_failures_never_extract_or_execute() {
                 bytes.push(0);
                 fs::write(&a, bytes).expect("write");
             },
-            InstallFailure::Checksums,
+            InstallFailure::ChecksumsCheck("guide_failed"),
         ),
         (
             "the selected line omitted",
@@ -649,7 +649,7 @@ fn pre3_hash_failures_never_extract_or_execute() {
                 let _ = sel;
                 kit.write_manifest(lines.concat().as_bytes());
             },
-            InstallFailure::Checksums,
+            InstallFailure::ChecksumsCheck("line_missing"),
         ),
         (
             "a line duplicated",
@@ -660,7 +660,7 @@ fn pre3_hash_failures_never_extract_or_execute() {
                     format!("{}{}", lines.concat(), lines[Kit::at(kit.target)]).as_bytes(),
                 );
             },
-            InstallFailure::Checksums,
+            InstallFailure::ChecksumsCheck("manifest_read"),
         ),
         (
             "the lines reordered",
@@ -669,7 +669,7 @@ fn pre3_hash_failures_never_extract_or_execute() {
                 lines.swap(0, 2);
                 kit.write_manifest(lines.concat().as_bytes());
             },
-            InstallFailure::Checksums,
+            InstallFailure::ChecksumsCheck("manifest_read"),
         ),
         (
             "a fifth line",
@@ -678,14 +678,14 @@ fn pre3_hash_failures_never_extract_or_execute() {
                 text.push_str(&format!("{}  extra.tar.gz\n", "cd".repeat(32)));
                 kit.write_manifest(text.as_bytes());
             },
-            InstallFailure::Checksums,
+            InstallFailure::ChecksumsCheck("manifest_read"),
         ),
         (
             "CRLF line ends",
             |kit, _| {
                 kit.write_manifest(kit.lines().concat().replace('\n', "\r\n").as_bytes());
             },
-            InstallFailure::Checksums,
+            InstallFailure::ChecksumsCheck("manifest_read"),
         ),
         (
             "no final LF",
@@ -693,7 +693,7 @@ fn pre3_hash_failures_never_extract_or_execute() {
                 let text = kit.lines().concat();
                 kit.write_manifest(text.trim_end_matches('\n').as_bytes());
             },
-            InstallFailure::Checksums,
+            InstallFailure::ChecksumsCheck("manifest_read"),
         ),
         (
             "the selected archive missing",
@@ -719,7 +719,7 @@ fn pre3_hash_failures_never_extract_or_execute() {
                 fs::write(kit.archive(TARGETS[1 - sel]), b"not the archive\n").expect("write");
                 kit.write_manifest(lines.concat().as_bytes());
             },
-            InstallFailure::Checksums,
+            InstallFailure::ChecksumsCheck("guide_failed"),
         ),
     ];
     for (what, spoil, want) in cases {
@@ -1267,9 +1267,14 @@ fn pre3_browser_quarantine_removal_follows_both_checks() {
             }
             stand_in(c, r"com.apple.quarantine\n")
         };
+        let check = if failing == "probe" {
+            "quarantine_probe"
+        } else {
+            "quarantine_remove"
+        };
         assert_eq!(
             check_kit(&kit, &input, &process, |_| {}).map(|_| ()),
-            Err(InstallFailure::Install),
+            Err(InstallFailure::InstallCheck(check)),
             "a failed {failing}"
         );
         kit.assert_untouched(&input, failing);
@@ -1684,7 +1689,7 @@ fn pre3_bounds_and_owned_cleanup() {
         let input = kit.input();
         assert_eq!(
             check_plain(&kit, &input).map(|_| ()),
-            Err(Install),
+            Err(InstallCheck("extracted_file")),
             "an extracted rdy that is {what}"
         );
         kit.assert_untouched(&input, what);
@@ -1693,7 +1698,10 @@ fn pre3_bounds_and_owned_cleanup() {
     // An extracted rdy of exactly the cap is installed and runs (its version is wrong); one
     // byte more is refused before it is installed. Each is the fake `rdy`, ended by `exit
     // 0` and padded with zeros (a sparse file) to its length.
-    for (len, want) in [(BINARY_MAX, Version), (BINARY_MAX + 1, Install)] {
+    for (len, want) in [
+        (BINARY_MAX, VersionCheck("version_text")),
+        (BINARY_MAX + 1, InstallCheck("extracted_file")),
+    ] {
         let kit = Kit::new(target);
         let rdy = kit.source(target).join("rdy");
         let script = format!("{}exit 0\n", fake_rdy(&kit.marker, "rdy 0.15.0", 0));
@@ -1711,7 +1719,7 @@ fn pre3_bounds_and_owned_cleanup() {
             Err(want),
             "an extracted rdy of {len} bytes"
         );
-        if want == Version {
+        if want == VersionCheck("version_text") {
             assert!(log.ran("install"), "the binary at the cap is installed");
             assert_eq!(kit.ran(), ["--version"], "the binary at the cap ran");
         } else {
@@ -1765,7 +1773,11 @@ fn pre3_bounds_and_owned_cleanup() {
     platform::symlink(&prefix_parent, &prefix_alias).expect("symlink");
     input.unpack = unpack_alias.join("un pack");
     input.prefix = prefix_alias.join("rdy-0.14.0");
-    assert_eq!(check_plain(&kit, &input).map(|_| ()), Err(Version));
+    // the links move while the version runs: the run's own path check fails
+    assert_eq!(
+        check_plain(&kit, &input).map(|_| ()),
+        Err(VersionCheck("version_run"))
+    );
     assert_eq!(
         fs::read_link(&prefix_alias).ok(),
         Some(elsewhere.clone()),
@@ -1805,7 +1817,7 @@ fn pre3_bounds_and_owned_cleanup() {
         };
         assert_eq!(
             check_kit(&kit, &input, &process, |_| {}).map(|_| ()),
-            Err(Install),
+            Err(InstallCheck("outputs_absent")),
             "{what} made by another process"
         );
         assert!(
@@ -1841,7 +1853,7 @@ fn pre3_bounds_and_owned_cleanup() {
         };
         assert_eq!(
             check_kit(&kit, &input, &process, |_| {}).map(|_| ()),
-            Err(Install),
+            Err(InstallCheck("make_dirs")),
             "{what} made as mkdir starts"
         );
         assert_eq!(
@@ -1905,7 +1917,7 @@ fn pre3_bounds_and_owned_cleanup() {
         };
         assert_eq!(
             check_kit(&kit, &input, &process, |_| {}).map(|_| ()),
-            Err(Install),
+            Err(InstallCheck("make_dirs")),
             "{what} ({their_file}): its parent's link moved as mkdir starts"
         );
         assert!(
@@ -1959,7 +1971,7 @@ fn pre3_bounds_and_owned_cleanup() {
         };
         assert_eq!(
             check_kit(&kit, &input, &process, |_| {}).map(|_| ()),
-            Err(Install),
+            Err(InstallCheck("dirs_claim")),
             "{what} replaced after mkdir"
         );
         assert_eq!(
@@ -1984,7 +1996,10 @@ fn pre3_bounds_and_owned_cleanup() {
     let kit = Kit::with_rdy(target, "rdy 0.15.0", 0);
     let input = kit.input();
     fs::write(kit.dir.path().join("pre fix").join("keep"), b"sentinel\n").expect("sentinel");
-    assert_eq!(check_plain(&kit, &input).map(|_| ()), Err(Version));
+    assert_eq!(
+        check_plain(&kit, &input).map(|_| ()),
+        Err(VersionCheck("version_text"))
+    );
     assert_eq!(kit.ran(), ["--version"], "only the version check ran");
     assert!(
         absent(&input.unpack) && absent(&input.prefix),
@@ -2210,9 +2225,15 @@ fn relc1_four_entry_manifest_verifies_before_extract() {
         spoil(&kit);
         let before = kit.download_state();
         let log = Log::new();
+        // the preview name leaves the selected archive with no line of its own
+        let check = if what == "a preview archive name" {
+            "line_missing"
+        } else {
+            "manifest_read"
+        };
         assert_eq!(
             check_logged(&kit, &input, &log).map(|_| ()),
-            Err(InstallFailure::Checksums),
+            Err(InstallFailure::ChecksumsCheck(check)),
             "{what}"
         );
         assert!(!log.touched_the_archive(), "{what}: {:?}", log.all());
@@ -2260,7 +2281,7 @@ fn relc1_sample_hash_is_separate_from_six_install_checks() {
     let log = Log::new();
     assert_eq!(
         check_logged(&kit, &input, &log).map(|_| ()),
-        Err(InstallFailure::Checksums)
+        Err(InstallFailure::ChecksumsCheck("guide_failed"))
     );
     assert!(!log.touched_the_archive(), "{:?}", log.all());
     kit.assert_untouched(&input, "a changed sample");

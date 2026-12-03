@@ -1,0 +1,68 @@
+# The hosted Windows install proof. It installs a published release on a hosted Windows runner through the
+# whole install path (input, signature, checksums, install, version) with the install checker built from this
+# commit, and the same install script as the candidate's Windows install job. A push to an install-proof
+# branch runs it against the default version; a manual run names the version. It reads the published files
+# with the job's own read-only token: no secret, no OIDC token, no upload.
+name: install-proof
+on:
+  push:
+    branches:
+      - 'install-proof/**'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: The published release to install, as 0.<minor>.0
+        required: false
+        default: '0.64.0'
+        type: string
+permissions:
+  contents: read
+jobs:
+  install-proof:
+    name: Native install proof (x86_64-pc-windows-msvc)
+    runs-on: windows-2025
+    # a hang guard, not a budget verdict
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      VERSION: ${{ inputs.version || '0.64.0' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.13"
+      - name: Toolchain
+        shell: pwsh
+        run: rustup toolchain install 1.99.0 --profile minimal
+      - name: Default toolchain
+        shell: pwsh
+        run: rustup default 1.99.0
+      - name: Build the install checker
+        shell: pwsh
+        run: cargo build --locked --release -p rdy-qa --bin qa-release-install
+      - name: Install the published release and run it
+        # The three files of the published release go into a new folder in the runner's profile, which only
+        # that account and the administrators reach. The commit is the release tag's commit.
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:VERSION -cnotmatch '^0\.[0-9]+\.0$') { throw "not a release version: $env:VERSION" }
+          $work = Join-Path $env:USERPROFILE "rdy-install-proof-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $download = Join-Path $work 'download'
+          New-Item -ItemType Directory -Path $download | Out-Null
+          gh release download "v$env:VERSION" --repo $env:GITHUB_REPOSITORY --dir $download --pattern SHA256SUMS --pattern SHA256SUMS.sig --pattern "rdy-$env:VERSION-x86_64-pc-windows-msvc.tar.gz"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          git fetch --no-tags --depth=1 origin "+refs/tags/v$($env:VERSION):refs/tags/v$($env:VERSION)"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $commit = git rev-list -n1 "v$env:VERSION"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          & ./scripts/release/install-windows.ps1 -Download $download -Checker (Join-Path $env:GITHUB_WORKSPACE 'target\release\qa-release-install.exe') -Version $env:VERSION -Commit $commit -Work $work
+          if ($LASTEXITCODE -ne 0) { exit 1 }
