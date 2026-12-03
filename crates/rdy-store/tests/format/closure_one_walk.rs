@@ -617,7 +617,7 @@ fn r6604_a_push_does_not_hide_an_attachment() {
         &[std::fs::File::open(&file).unwrap()],
         &FetchTarget {
             remote: "alice".into(),
-            url: "https://127.0.0.1:9/r/demo".into(),
+            url: "https://127.0.0.1/r/demo".into(),
             purpose: CANON,
             root: l11,
             view: None,
