@@ -51,8 +51,7 @@
 //!   returned, never fetched or opened.
 use crate::error::{
     E_BAD_INPUT, E_IO, E_LIMIT, E_REPO_MISMATCH, E_UPSTREAM_ACTOR_CLAIM, E_UPSTREAM_UNCERTAIN,
-    RdyError, SYNC_REMOTE_MODE_FIX, SYNC_REMOTE_MODE_MESSAGE, hub_tag_published, upstream_auth,
-    upstream_protocol,
+    RdyError, SYNC_REMOTE_MODE_FIX, SYNC_REMOTE_MODE_MESSAGE, upstream_auth, upstream_protocol,
 };
 use crate::formats::formats;
 use crate::hub_config::{
@@ -464,6 +463,19 @@ fn in_phase(e: RdyError, push: &PushId, phase: Phase) -> RdyError {
     out
 }
 
+/// The hub's refusal of a publication of a tag the site already holds.
+const E_HUB_TAG_PUBLISHED: &str = "E_HUB_TAG_PUBLISHED";
+
+/// [`E_HUB_TAG_PUBLISHED`] in the hub's own words (D-SV47P; rdyhub-design tb-0YFF9), for a
+/// publish of `tag` that the state reply of the site `site` lists as published (D-775RA).
+fn tag_published(site: &str, tag: &str) -> RdyError {
+    RdyError::new(
+        E_HUB_TAG_PUBLISHED,
+        format!("the site {site} already holds a publication of the tag {tag}"),
+        "publish another tag",
+    )
+}
+
 /// The hub's actor-claim refusal code (hub tb-68J50).
 const E_HUB_ACTOR_CLAIM: &str = "E_HUB_ACTOR_CLAIM";
 
@@ -835,7 +847,7 @@ impl<'a> PublishService<'a> {
             .as_ref()
             .is_some_and(|tags| tags.contains(&u.stored.name))
         {
-            let mut e = hub_tag_published(u.site, &u.stored.name);
+            let mut e = tag_published(u.site, &u.stored.name);
             e.issues.extend(clear_resume_of(
                 &resume_path(&self.project),
                 &t.url,
