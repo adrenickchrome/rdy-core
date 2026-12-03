@@ -4,7 +4,9 @@
 //! `write_history_keys` of the same keys.
 
 use crate::hub_world::{doc, land, project};
-use rdy_adapter::stream::{BodyEncoding, ObjectKey, StreamPurpose, check_batch};
+use rdy_adapter::stream::{
+    BodyEncoding, KeyRow, ObjectKey, RowPage, StreamPurpose, StreamReader, check_batch,
+};
 use rdy_adapter::{Hash, StoreHandle};
 use std::io::Read;
 use std::path::Path;
@@ -149,6 +151,94 @@ fn r59012_adapter_get_encoding_keeps_raw_checks() {
     }
     drop(pull);
     drop(reply);
+    drop(snap);
+    h.close().unwrap();
+}
+
+/// The bytes of the frame that holds the object `hash` in the segment files of `dir`: a 4-byte
+/// payload length, a kind byte, the hash and the payload.
+fn stored_frame_len(dir: &Path, hash: &Hash) -> u64 {
+    const HEADER: usize = 4 + 1 + 32;
+    let mut found = Vec::new();
+    for f in segments(dir) {
+        let bytes = std::fs::read(&f).unwrap();
+        for at in 5..bytes.len().saturating_sub(31) {
+            if bytes[at..at + 32] != hash.0 {
+                continue;
+            }
+            let len = u32::from_le_bytes(bytes[at - 5..at - 1].try_into().unwrap()) as usize;
+            let body = bytes.get(at + 32..(at + 32).saturating_add(len));
+            if body.is_some_and(|b| Hash::of(b) == *hash) {
+                found.push((HEADER + len) as u64);
+            }
+        }
+    }
+    found.dedup();
+    assert_eq!(found.len(), 1, "one frame length for {hash}: {found:?}");
+    found[0]
+}
+
+#[test]
+fn r6603_pull_page_gives_each_record_bytes() {
+    let (dir, tip) = world();
+    let pd = dir.path().join("p");
+    let h = StoreHandle::open(&pd).unwrap();
+    let snap = h.snapshot().unwrap();
+    let first = snap
+        .history_page(CANON, tip, None, None, 1000)
+        .unwrap()
+        .keys
+        .into_iter()
+        .find(|k| k.kind == rdy_store::kinds::LANDING && k.hash != tip)
+        .expect("the first landing");
+    for base in [None, Some(first.hash)] {
+        let pull = snap.prepare_pull_with_base(CANON, tip, base).unwrap();
+        let reply = snap.prepare_pull_reply_with_base(CANON, tip, base).unwrap();
+        for limit in [1, 7, 1000] {
+            let mut after = None;
+            loop {
+                // the rows are the page's keys, with the same cursor
+                let page = pull.page(after, limit).unwrap();
+                let rows: RowPage = pull.page_rows(after, limit).unwrap();
+                assert_eq!(rows.next, page.next);
+                assert_eq!(
+                    rows.rows.iter().map(|r| r.key).collect::<Vec<_>>(),
+                    page.keys
+                );
+                assert_eq!(reply.page_rows(after, limit).unwrap(), rows);
+                for KeyRow { key, bytes } in &rows.rows {
+                    assert_eq!(*bytes, stored_frame_len(&pd, &key.hash), "{key:?}");
+                }
+                after = page.next;
+                if after.is_none() {
+                    break;
+                }
+            }
+        }
+        // the bytes of a get's keys are the object frames of its batch
+        let rows = pull.page_rows(None, 1000).unwrap().rows;
+        let keys: Vec<ObjectKey> = rows.iter().map(|r| r.key).collect();
+        let mut raw = Vec::new();
+        pull.write_keys(&keys, &mut raw).unwrap();
+        let (mut stream, _) = StreamReader::open_history(&raw[..]).unwrap();
+        let mut sum = 0;
+        while let Some(record) = stream.next().unwrap() {
+            sum += 37 + record.frame_len();
+        }
+        assert_eq!(sum, rows.iter().map(|r| r.bytes).sum::<u64>());
+    }
+    // the refusals are the page's
+    let pull = snap.prepare_pull(CANON, tip).unwrap();
+    let outside = ObjectKey {
+        kind: rdy_store::kinds::BLOCK,
+        hash: Hash([9; 32]),
+    };
+    for (after, limit) in [(Some(outside), 10), (None, 0)] {
+        let want = pull.page(after, limit).unwrap_err();
+        let got = pull.page_rows(after, limit).unwrap_err();
+        assert_eq!((got.code, got.message), (want.code, want.message));
+    }
+    drop(pull);
     drop(snap);
     h.close().unwrap();
 }

@@ -760,3 +760,239 @@ fn missing_dependency_refuses_at_prepare() {
     let e = stream_export::write_history_keys(&read, CANON, p, &[], Vec::new()).unwrap_err();
     same_error(&old, &e);
 }
+
+// ---------------------------------------------------------------------------------------------
+// r6603: the selection keeps what its walk found of each record
+
+/// A batch's sink that notes the store's frame reads when the batch's first byte goes out.
+struct AtFirstByte<'a> {
+    read: &'a ReadState,
+    first: Option<u64>,
+    out: Vec<u8>,
+}
+
+impl std::io::Write for AtFirstByte<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let read = self.read;
+        self.first
+            .get_or_insert_with(|| read.reader().frames_read());
+        self.out.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// An earlier op of the view history of `head`: a base the view's receiver could hold.
+fn earlier_op(read: &ReadState, head: Hash) -> Hash {
+    old_whole(read, VIEW, head)
+        .unwrap()
+        .records
+        .iter()
+        .find(|k| k.kind == kinds::VIEW_OP && k.hash != head)
+        .expect("a view of two ops")
+        .hash
+}
+
+/// The pulls of a world: the whole canon histories and view history, and one above a base each.
+fn pulls(read: &ReadState, w: &World) -> Vec<(StreamPurpose, Hash, Option<Hash>)> {
+    vec![
+        (CANON, w.p2, None),
+        (CANON, w.p1, None),
+        (CANON, w.p2, Some(w.p1)),
+        (CANON, w.p2, Some(w.p2)),
+        (VIEW, w.draft_head, None),
+        (VIEW, w.draft_head, Some(earlier_op(read, w.draft_head))),
+    ]
+}
+
+#[test]
+fn r6603_subset_reads_no_record() {
+    let _clock = pin_clock(1_000_000);
+    let w = world();
+    let read = w.r.read();
+    for (purpose, root, base) in pulls(&read, &w) {
+        let prepared = PreparedPull::with_base(Arc::clone(&read), purpose, root, base).unwrap();
+        let whole = all_pages(&prepared, 100);
+        assert!(!whole.is_empty());
+        let mut sets: Vec<Vec<ObjectKey>> = vec![whole.clone()];
+        sets.extend(whole.chunks(3).map(<[_]>::to_vec));
+        for keys in &sets {
+            let mut sink = AtFirstByte {
+                read: &read,
+                first: None,
+                out: Vec::new(),
+            };
+            let before = read.reader().frames_read();
+            let report = prepared.write_keys(keys, &mut sink).unwrap();
+            let after = read.reader().frames_read();
+            assert_eq!(report.keys.len(), keys.len());
+            // the batch's first byte goes out after the subset is planned and before the first
+            // record is read for the write
+            assert_eq!(
+                sink.first.expect("a batch has bytes") - before,
+                0,
+                "planning the subset reads no record ({purpose:?}, base {base:?})"
+            );
+            assert_eq!(
+                after - before,
+                keys.len() as u64,
+                "one read for each record the batch holds ({purpose:?}, base {base:?})"
+            );
+        }
+    }
+}
+
+/// The old batch of `keys` from the pull above `base`: [`old_keys`]'s bytes when there is no
+/// base; above one, the walk of the whole history with the unnamed keys known, with the features
+/// of the incremental walk in its header.
+fn old_batch(
+    read: &ReadState,
+    purpose: StreamPurpose,
+    root: Hash,
+    base: Option<Hash>,
+    keys: &[ObjectKey],
+) -> Vec<u8> {
+    let Some(base) = base else {
+        return old_keys(read, purpose, root, keys).unwrap();
+    };
+    let reader = read.reader();
+    let end = read.seq();
+    let above =
+        history_closure_before(reader, purpose, root, &BTreeSet::new(), Some(base), end).unwrap();
+    let mut whole = old_keys(read, purpose, root, keys).unwrap();
+    let report = check_batch(&whole[..]).unwrap();
+    let header = match purpose {
+        StreamPurpose::ViewHistory => StreamHeader::view_history(
+            above.features,
+            reader.repo_id().unwrap().unwrap(),
+            root,
+            report.header.prerequisites.clone(),
+        ),
+        _ => StreamHeader::canon_history(
+            above.features,
+            reader.repo_id().unwrap().unwrap(),
+            root,
+            report.header.prerequisites.clone(),
+        ),
+    };
+    whole.clear();
+    let mut source = StoreSource { reader, end };
+    write_batch(&mut source, &header, &report.keys, &mut whole).unwrap();
+    whole
+}
+
+#[test]
+fn r6603_batches_equal_the_base_subset() {
+    let _clock = pin_clock(1_000_000);
+    let mut w = world();
+    for removed in [false, true] {
+        if removed {
+            remove(&mut w.r, w.secret.clone());
+        }
+        let read = w.r.read();
+        for (purpose, root, base) in pulls(&read, &w) {
+            let prepared = PreparedPull::with_base(Arc::clone(&read), purpose, root, base).unwrap();
+            let want = history_closure_before(
+                read.reader(),
+                purpose,
+                root,
+                &BTreeSet::new(),
+                base,
+                read.seq(),
+            )
+            .unwrap()
+            .records;
+            for limit in [1, 2, 5, want.len(), MAX_KEYS] {
+                let mut after = None;
+                let mut start = 0;
+                loop {
+                    let page = prepared.page(after, limit).unwrap();
+                    let end = want.len().min(start + limit);
+                    assert_eq!(page.keys, want[start..end], "page at {start} of {limit}");
+                    assert_eq!(page.next, (end < want.len()).then(|| want[end - 1]));
+                    // each page's batch is the old selection's, byte for byte
+                    let (bytes, report) = get(&prepared, &page.keys);
+                    assert_eq!(
+                        bytes,
+                        old_batch(&read, purpose, root, base, &page.keys),
+                        "{purpose:?} base {base:?} removed {removed} page at {start} of {limit}"
+                    );
+                    assert_eq!(check_batch(&bytes[..]).unwrap(), report);
+                    start = end;
+                    after = page.next;
+                    if after.is_none() {
+                        break;
+                    }
+                }
+                assert_eq!(start, want.len());
+            }
+            // batches that are no page: spread keys, and the history backwards
+            for keys in [
+                want.iter().copied().step_by(3).collect::<Vec<_>>(),
+                want.iter().rev().copied().collect(),
+            ] {
+                let (bytes, _) = get(&prepared, &keys);
+                assert_eq!(bytes, old_batch(&read, purpose, root, base, &keys));
+            }
+        }
+    }
+}
+
+/// For each record of the pulls of `read`: the keys the base's subset resolved its links to are
+/// the keys the walk kept. Returns the kind-less links seen, and those that name a record the
+/// pull does not hold.
+fn resolutions(read: &ReadState, pulls: &[(StreamPurpose, Hash, Option<Hash>)]) -> (usize, usize) {
+    let (mut kindless, mut outside) = (0, 0);
+    for &(purpose, root, base) in pulls {
+        let found = stream_export::resolutions_for_tests(read, purpose, root, base).unwrap();
+        let held: BTreeSet<ObjectKey> = found.iter().map(|r| r.key).collect();
+        assert!(!found.is_empty());
+        for r in &found {
+            assert_eq!(
+                r.selection, r.walk,
+                "{:?} in {purpose:?} base {base:?}",
+                r.key
+            );
+            kindless += r.kindless.len();
+            outside += r.kindless.iter().filter(|k| !held.contains(k)).count();
+        }
+    }
+    (kindless, outside)
+}
+
+#[test]
+fn r6603_resolutions_agree() {
+    let _clock = pin_clock(1_000_000);
+    let mut w = world();
+    for removed in [false, true] {
+        if removed {
+            remove(&mut w.r, w.secret.clone());
+        }
+        let read = w.r.read();
+        let (kindless, outside) = resolutions(&read, &pulls(&read, &w));
+        assert!(kindless > 0, "the corpus has kind-less links");
+        assert!(
+            outside > 0,
+            "a pull above a base resolves a link to a record it leaves out"
+        );
+    }
+    // the one-landing corpus of the refusal tests
+    let dir = tempfile::tempdir().unwrap();
+    let mut r = Rdy::init(dir.path(), "rdy-standard").unwrap();
+    write(
+        &mut r,
+        "work",
+        json!([
+            {"op": "create", "type": "doc", "id": "$d", "fields": {"name": "a", "title": "A", "doc_type": "page"}},
+            {"op": "create", "type": "prose", "id": "$s", "parent": "$d", "body": format!("The launch code is {CANARY}.")}
+        ]),
+    );
+    let p = land(&mut r, "work");
+    sign(&mut r, p, 3);
+    r.invalidate();
+    let (kindless, _) = resolutions(&r.read(), &[(CANON, p, None)]);
+    assert!(kindless > 0);
+}

@@ -18,8 +18,8 @@ use crate::read_state::ReadState;
 use crate::stream_error::to_rdy;
 use rdy_model::Hash;
 use rdy_store::closure::{
-    HistoryClosure, StoreSource, closure_before, dependency_order, history_closure_before,
-    write_batch,
+    ClosureRecord, HistoryClosure, PreparedClosure, StoreSource, closure_before, dependency_order,
+    prepared_history_closure_before, write_batch,
 };
 use rdy_store::object_refs::{ObjectKey, ObjectRef};
 use rdy_store::segment::Location;
@@ -111,7 +111,9 @@ pub fn write_history(
     read.ensure_current_epoch()?;
     let reader = read.reader();
     let end = read.seq();
-    let found = walk_history(reader, purpose, root, known, base, end).map_err(to_rdy)?;
+    let found = walk_history(reader, purpose, root, known, base, end)
+        .map_err(to_rdy)?
+        .history;
     emit_history(read, purpose, root, found, out)
 }
 
@@ -200,7 +202,9 @@ pub fn history_page(
     }
     // an incremental page keeps its own walk, which charges only what the pull holds; it
     // never builds the whole history's closure and key set
-    let found = walk_history(reader, purpose, root, &BTreeSet::new(), base, end).map_err(to_rdy)?;
+    let found = walk_history(reader, purpose, root, &BTreeSet::new(), base, end)
+        .map_err(to_rdy)?
+        .history;
     let start = match after {
         None => 0,
         Some(k) => match found.records.iter().position(|r| *r == k) {
@@ -267,7 +271,8 @@ fn count_selection() {
     WALKS.set((walks, selections + 1));
 }
 
-/// [`history_closure_before`], counted.
+/// [`prepared_history_closure_before`] (the walk of `history_closure_before`, with what it
+/// found of each record), counted.
 fn walk_history(
     reader: &rdy_store::StoreReader,
     purpose: StreamPurpose,
@@ -275,9 +280,9 @@ fn walk_history(
     known: &BTreeSet<ObjectKey>,
     base: Option<Hash>,
     end: Location,
-) -> Result<HistoryClosure, StreamError> {
+) -> Result<PreparedClosure, StreamError> {
     count_walk();
-    history_closure_before(reader, purpose, root, known, base, end)
+    prepared_history_closure_before(reader, purpose, root, known, base, end)
 }
 
 /// The frame header of a segment frame: a length, a kind and a hash.
@@ -297,15 +302,36 @@ pub(crate) fn batch_bytes(manifest: usize, prereqs: usize, frames: u64, payload:
         + TRAILER_LEN as u64
 }
 
+/// One key of a prepared pull's page with the size of its record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyRow {
+    pub key: ObjectKey,
+    /// The record's frame length: its frame header and payload, as the store holds it and a
+    /// batch sends it. A removed record's is that of the placeholder that travels for it.
+    pub bytes: u64,
+}
+
+/// One page of a prepared pull's key rows (see [`PreparedPull::page_rows`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RowPage {
+    /// The page's keys with their bytes, in the order [`KeyPage::keys`] gives them.
+    pub rows: Vec<KeyRow>,
+    /// The last key of `rows` when more keys follow it; None at the end.
+    pub next: Option<ObjectKey>,
+}
+
 /// One history, walked once as `read` captured it: its records in dependency order (the
 /// closure of its root with nothing known, less the link closure of the base when there is
-/// one), the features they need, and the index of each record's place. Nothing else of a record
-/// is kept. A pull reads pages and subsets from it, and writes the subsets' records from the
-/// store at the captured end.
+/// one), the features they need, what the walk found of each record, and the index of each
+/// record's place. A pull reads pages and plans subsets from it with no read of a record, and
+/// writes the subsets' records from the store at the captured end. What the walk found lives as
+/// long as the selection, within one upload's record and edge bounds.
 struct Selection {
     purpose: StreamPurpose,
     root: Hash,
     found: HistoryClosure,
+    /// One per record of `found.records`, in that order.
+    facts: Vec<ClosureRecord>,
     index: HashMap<ObjectKey, usize>,
     /// Whether a base's link closure is left out: a link may then name a record of the history
     /// that the selection does not hold.
@@ -333,8 +359,10 @@ impl Selection {
             }),
             _ => base,
         };
-        let found =
-            walk_history(reader, purpose, root, &BTreeSet::new(), base, end).map_err(to_rdy)?;
+        let PreparedClosure {
+            history: found,
+            records: facts,
+        } = walk_history(reader, purpose, root, &BTreeSet::new(), base, end).map_err(to_rdy)?;
         count_selection();
         let grow = |_| to_rdy(StreamError::allocation(None, 0));
         let mut index = HashMap::new();
@@ -347,9 +375,19 @@ impl Selection {
             purpose,
             root,
             found,
+            facts,
             index,
             incremental: base.is_some(),
         })
+    }
+
+    /// What the walk found of the record `k`; a key outside the history is E_UNRESOLVED_REF.
+    fn fact(&self, k: ObjectKey) -> Result<&ClosureRecord, RdyError> {
+        let i = self
+            .index
+            .get(&k)
+            .ok_or_else(|| to_rdy(StreamError::unresolved(0, 0, k)))?;
+        Ok(&self.facts[*i])
     }
 
     fn root_key(&self) -> ObjectKey {
@@ -388,6 +426,27 @@ impl Selection {
         Ok(KeyPage { keys, next })
     }
 
+    /// [`Selection::page`] with each key's record bytes.
+    fn page_rows(
+        &self,
+        read: &ReadState,
+        after: Option<ObjectKey>,
+        limit: usize,
+    ) -> Result<RowPage, RdyError> {
+        let page = self.page(read, after, limit)?;
+        let mut rows = Vec::with_capacity(page.keys.len());
+        for key in page.keys {
+            rows.push(KeyRow {
+                key,
+                bytes: self.fact(key)?.frame_len,
+            });
+        }
+        Ok(RowPage {
+            rows,
+            next: page.next,
+        })
+    }
+
     /// The batch of exactly the records `keys` name: in the dependency order of that set
     /// alone, with the root and every link or proof a record needs and the set leaves out as
     /// prerequisites, and the features of the whole history. A key a landing's delta shares
@@ -403,10 +462,7 @@ impl Selection {
             return Err(key_limit());
         }
         read.ensure_current_epoch()?;
-        if let Some(k) = wanted.iter().find(|k| !self.index.contains_key(k)) {
-            return Err(to_rdy(StreamError::unresolved(0, 0, *k)));
-        }
-        let (found, bytes) = self.subset(read, &wanted)?;
+        let (found, bytes) = self.subset(&wanted)?;
         read.ensure_current_epoch()?;
         let report = emit_history(read, self.purpose, self.root, found, out)?;
         debug_assert_eq!(
@@ -417,37 +473,18 @@ impl Selection {
         Ok(report)
     }
 
-    /// The records of `wanted` (keys of this history) as a batch: each read for its links and
-    /// proof, no other record; and the batch's size, which is checked against the stream bound.
-    fn subset(
-        &self,
-        read: &ReadState,
-        wanted: &BTreeSet<ObjectKey>,
-    ) -> Result<(HistoryClosure, u64), RdyError> {
-        let reader = read.reader();
-        let end = read.seq();
-        let features = reader.store_features()?;
-        let mut source = StoreSource { reader, end };
+    /// The records of `wanted` as a batch, planned from what the walk found of each (no record
+    /// is read), and the batch's size, which is checked against the stream bound. A key the
+    /// history does not hold is E_UNRESOLVED_REF, the smallest such key named.
+    fn subset(&self, wanted: &BTreeSet<ObjectKey>) -> Result<(HistoryClosure, u64), RdyError> {
         let mut children: BTreeMap<ObjectKey, Vec<ObjectKey>> = BTreeMap::new();
         let mut proofs: Vec<Option<ObjectKey>> = Vec::with_capacity(wanted.len());
         let mut payload = 0u64;
         for k in wanted {
-            let record = source
-                .record(*k)
-                .map_err(to_rdy)?
-                .ok_or_else(|| to_rdy(StreamError::unresolved(0, 0, *k)))?;
-            let refs = record
-                .refs(&features)
-                .map_err(|e| to_rdy(StreamError::from_record(0, 0, &e).with_object(Some(*k))))?;
-            let mut kids = Vec::with_capacity(refs.len());
-            for r in refs {
-                kids.push(self.resolve(&source, *k, r).map_err(to_rdy)?);
-            }
-            kids.sort_unstable();
-            kids.dedup();
-            payload += record.frame_len();
-            proofs.push(record.proof());
-            children.insert(*k, kids);
+            let fact = self.fact(*k)?;
+            payload += fact.frame_len - FRAME_HEADER;
+            proofs.push(fact.proof);
+            children.insert(*k, fact.refs.clone());
         }
         let records = dependency_order(self.root_key(), &children).map_err(to_rdy)?;
         // what the batch's records need or name as a proof, and the batch leaves out
@@ -491,6 +528,10 @@ impl Selection {
         ))
     }
 
+    /// The older way to the keys that the walk keeps ([`ClosureRecord::refs`]) and the subset
+    /// takes, from a record read again; only [`resolutions_for_tests`] calls it, to compare the
+    /// two.
+    ///
     /// The key a link of record `from` names: its own kind, or for a kind-None link the one
     /// kind of its hash that the captured history holds (the walk has refused an ambiguous or
     /// foreign link already). A hash the history does not hold is kind 0, a prerequisite. In an
@@ -534,6 +575,67 @@ impl Selection {
             hash: r.hash,
         }))
     }
+}
+
+/// For tests: one record of a selection, with its links' keys as both resolutions give them.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct ResolutionForTests {
+    pub key: ObjectKey,
+    /// The keys that the record's kind-less links name.
+    pub kindless: Vec<ObjectKey>,
+    /// The record's links, read again and resolved as the selection resolves them
+    /// (`Selection::resolve`): sorted, no repeats.
+    pub selection: Vec<ObjectKey>,
+    /// The record's links as the walk resolved and kept them.
+    pub walk: Vec<ObjectKey>,
+}
+
+/// For tests: both resolutions of the links of every record of the pull of `root` above `base`.
+/// The subset takes the walk's keys; reading each record again and resolving its links in the
+/// selection is the older way, kept here to compare the two.
+#[doc(hidden)]
+pub fn resolutions_for_tests(
+    read: &ReadState,
+    purpose: StreamPurpose,
+    root: Hash,
+    base: Option<Hash>,
+) -> Result<Vec<ResolutionForTests>, RdyError> {
+    let selection = Selection::build(read, purpose, root, base)?;
+    let reader = read.reader();
+    let features = reader.store_features()?;
+    let mut source = StoreSource {
+        reader,
+        end: read.seq(),
+    };
+    let mut out = Vec::new();
+    for (i, key) in selection.found.records.iter().enumerate() {
+        let record = source
+            .record(*key)
+            .map_err(to_rdy)?
+            .ok_or_else(|| to_rdy(StreamError::unresolved(0, 0, *key)))?;
+        let refs = record
+            .refs(&features)
+            .map_err(|e| to_rdy(StreamError::from_record(0, 0, &e).with_object(Some(*key))))?;
+        let mut kindless = Vec::new();
+        let mut resolved = Vec::with_capacity(refs.len());
+        for r in refs {
+            let target = selection.resolve(&source, *key, r).map_err(to_rdy)?;
+            if r.kind.is_none() {
+                kindless.push(target);
+            }
+            resolved.push(target);
+        }
+        resolved.sort_unstable();
+        resolved.dedup();
+        out.push(ResolutionForTests {
+            key: *key,
+            kindless,
+            selection: resolved,
+            walk: selection.facts[i].refs.clone(),
+        });
+    }
+    Ok(out)
 }
 
 /// One caller-owned read operation of a history: a first pull, or an incremental pull above a
@@ -597,6 +699,13 @@ impl PreparedPull {
     /// last key when more follow. An `after` outside the history is `E_UNRESOLVED_REF`.
     pub fn page(&self, after: Option<ObjectKey>, limit: usize) -> Result<KeyPage, RdyError> {
         self.selection.page(&self.read, after, limit)
+    }
+
+    /// [`PreparedPull::page`] with each key's record bytes ([`KeyRow::bytes`]), from the one
+    /// walk: no record is read. A caller groups its gets under a batch's byte bound with them.
+    /// The keys, the cursor and the refusals are the page's.
+    pub fn page_rows(&self, after: Option<ObjectKey>, limit: usize) -> Result<RowPage, RdyError> {
+        self.selection.page_rows(&self.read, after, limit)
     }
 
     /// Writes exactly the records that `keys` name as one complete format-4 batch, in the

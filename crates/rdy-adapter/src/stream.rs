@@ -14,7 +14,7 @@
 use crate::store::Snapshot;
 pub use rdy_engine::canon_state_export::PreparedCanonState;
 pub use rdy_engine::hub_http::BodyEncoding;
-pub use rdy_engine::stream_export::{EncodedHistory, KeyPage, PreparedPull};
+pub use rdy_engine::stream_export::{EncodedHistory, KeyPage, KeyRow, PreparedPull, RowPage};
 use rdy_engine::{RdyError, stream_check, stream_export};
 use rdy_model::{Hash, RepoId};
 use std::collections::BTreeSet;
@@ -191,6 +191,12 @@ impl PullReply {
     /// A page of at most `limit` keys after `after`, as [`PreparedPull::page`].
     pub fn page(&self, after: Option<ObjectKey>, limit: usize) -> Result<KeyPage, RdyError> {
         self.pull.page(after, limit)
+    }
+
+    /// [`PullReply::page`] with each key's record bytes, as [`PreparedPull::page_rows`]: what a
+    /// hub's known step gives a client that groups its gets by size.
+    pub fn page_rows(&self, after: Option<ObjectKey>, limit: usize) -> Result<RowPage, RdyError> {
+        self.pull.page_rows(after, limit)
     }
 
     /// The batch of exactly the records `keys` name as a get reply, as
