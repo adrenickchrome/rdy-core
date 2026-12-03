@@ -66,10 +66,31 @@ fn issue_rows(e: &RdyError) -> Vec<(&'static str, String, String)> {
         .collect()
 }
 
-const SELECTOR_FIX: &str =
-    "use all, area:<name>, type:<name>, or act:<write|decide|propose|relay|review|publish|redact>";
+const SELECTOR_FIX: &str = "use all, area:<name>, type:<name>, act:<write|decide|propose|relay|review|publish|redact>, path:<glob>, or command:<words>";
 const REASON_FIX: &str = "link the instruction to its reason with decided_by: rdy_write / rdy new instruction --reason <decision>";
 const LIMIT_FIX: &str = "write 1 to 1024 selectors in applies_to, each at most 256 bytes";
+
+/// r6607: the fix of an invalid selector names all six forms.
+#[test]
+fn r6607_selector_fix_lists_six_forms() {
+    let (_dir, mut r) = project();
+    let (doc, _, _, d) = rules(&mut r);
+    let (code, _, fix, _) = refusal(write(
+        &mut r,
+        "w",
+        create(
+            &doc,
+            json!({"applies_to": ["nope"]}),
+            "Run the tests.",
+            reason(&d),
+        ),
+    ));
+    assert_eq!(code, "E_VALIDATION");
+    assert_eq!(
+        fix,
+        "use all, area:<name>, type:<name>, act:<write|decide|propose|relay|review|publish|redact>, path:<glob>, or command:<words>"
+    );
+}
 
 #[test]
 fn ain1_instruction_selectors_and_reasons_are_closed() {

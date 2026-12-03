@@ -1405,8 +1405,9 @@ fn r65010_session_start_prints_the_pairing_line() {
         br#"{"hook_event_name":"SessionStart","session_id":"h1","source":"startup"}"#,
     );
     assert_eq!(start_context(&out), pairing_line("h1"));
-    // compact and clear, with the daemon running
+    // compact and clear of a paired session, with the daemon running
     h.start_daemon();
+    let _paired = pair(&h, "h-2", "r1");
     for (source, event) in [("compact", "compacted"), ("clear", "cleared")] {
         let out = run_rules(&h, &start_event("h-2", source));
         assert_eq!(
@@ -1424,6 +1425,50 @@ fn r65010_session_start_prints_the_pairing_line() {
     assert_eq!(text.lines().count(), 1, "{text}");
     assert!(text.starts_with("W_HOOK_UNAVAILABLE: "), "{text}");
     assert!(text.contains("invalid event"), "{text}");
+}
+
+/// An MCP session of `agent:hooked` run `run` on the project of `h`, paired with the harness
+/// session `id`.
+fn pair(h: &Hooked, id: &str, run: &str) -> McpClient {
+    let mut m = h.w.mcp(h.project.path());
+    m.call(
+        "rdy_session",
+        json!({"actor": "agent:hooked", "run": run, "harness_session": id}),
+    )
+    .ok();
+    m
+}
+
+/// r6607: a compaction or a clear of a harness session that was never paired retires nothing,
+/// so only the pairing line prints.
+#[test]
+fn r6607_an_unpaired_compaction_prints_only_the_pairing_line() {
+    let h = Hooked::new();
+    h.start_daemon();
+    // another session is paired: it does not make this one paired
+    let _other = pair(&h, "h-other", "r1");
+    for source in ["compact", "clear"] {
+        let out = run_rules(&h, &start_event("h-unpaired", source));
+        assert_eq!(start_context(&out), pairing_line("h-unpaired"), "{source}");
+    }
+}
+
+/// r6607: a compaction of a paired harness session prints the retired line, then the pairing
+/// line.
+#[test]
+fn r6607_a_paired_compaction_prints_the_retired_line() {
+    let h = Hooked::new();
+    h.start_daemon();
+    let _paired = pair(&h, "h-paired", "r1");
+    let out = run_rules(&h, &start_event("h-paired", "compact"));
+    assert_eq!(
+        start_context(&out),
+        format!(
+            "{}\n{}",
+            retired_line("compacted"),
+            pairing_line("h-paired")
+        )
+    );
 }
 
 /// r65010: with no daemon running, a compaction's `SessionStart` prints one `W_HOOK_UNAVAILABLE`

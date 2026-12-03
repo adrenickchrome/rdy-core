@@ -898,8 +898,19 @@ mod tests {
         assert_eq!(start_lines(&start("resume"), never), [pairing_line("h1")]);
         let clean = |id: &str| {
             assert_eq!(id, "h1");
-            json!({"kind": "rules", "checked": true, "warnings": []})
+            json!({"kind": "rules", "checked": true, "warnings": [], "retired": true})
         };
+        // a session no pairing was found for retired nothing: only the pairing line
+        for reply in [
+            json!({"kind": "rules", "checked": true, "warnings": [], "retired": false}),
+            json!({"kind": "rules", "checked": true, "warnings": []}),
+        ] {
+            assert_eq!(
+                start_lines(&start("compact"), |_| reply.clone()),
+                [pairing_line("h1")],
+                "{reply}"
+            );
+        }
         assert_eq!(
             start_lines(&start("compact"), clean),
             [retired_line("compact").unwrap(), pairing_line("h1")]

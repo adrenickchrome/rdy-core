@@ -573,7 +573,7 @@ fn rtc1_selectors_and_handles_use_existing_validation() {
         );
         assert_eq!(
             e.fix,
-            "use all, area:<name>, type:<name>, or act:<write|decide|propose|relay|review|publish|redact>"
+            "use all, area:<name>, type:<name>, act:<write|decide|propose|relay|review|publish|redact>, path:<glob>, or command:<words>"
         );
         assert_eq!(e.issues.len(), 1);
         assert_eq!(e.issues[0].code, E_VALIDATION);
