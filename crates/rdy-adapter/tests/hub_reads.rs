@@ -883,6 +883,14 @@ fn r6509_holder_reads_at_tag_and_landing_scope() {
     assert!(cut["diff"].get("next").is_none(), "{cut:#}");
     let e = one("tag:v1.0.0", l3, None).unwrap_err();
     assert_eq!(e.code, "E_NOT_FOUND", "{e:#?}");
+    // a tag off the chain names no landing of it either
+    let e = snap
+        .log(LogRequest {
+            landing: Some("tag:v2.0.0".into()),
+            ..log("tag:v1.0.0")
+        })
+        .unwrap_err();
+    assert_eq!(e.code, "E_NOT_FOUND", "{e:#?}");
 
     // a view scope, a proposal scope and page are refused as read refuses them
     let read = |scope: Option<&str>, page: Option<&str>| {

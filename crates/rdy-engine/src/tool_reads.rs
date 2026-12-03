@@ -1,8 +1,8 @@
-//! The replies of `rdy_read`, `rdy_search`, `rdy_overview`, `rdy_query`, `rdy_tags` and `rdy_log`, built from a read state, a scope
-//! and the parameters (rpl38). The MCP tools keep the session, the session view, the cursor
-//! cache, brief registration and the facts of their process; the adapter calls the same builders,
-//! so a reply is one value whichever door asks for it. A reply here carries no transport
-//! `reminder`.
+//! The replies of `rdy_read`, `rdy_search`, `rdy_overview`, `rdy_query`, `rdy_tags` and
+//! `rdy_log`, built from a read state, a scope and the parameters (rpl38). The MCP tools keep the
+//! session, the session view, the cursor cache, brief registration and the facts of their
+//! process; the adapter calls the same builders, so a reply is one value whichever door asks for
+//! it. A reply here carries no transport `reminder`.
 
 pub mod markdown;
 
