@@ -541,6 +541,23 @@ class GitHub(object):
         if not (value.get('id') == run_id and value.get('run_attempt') == attempt
                 and type(value.get('id')) is int and type(value.get('run_attempt')) is int):
             raise Malformed(operation, 'the answer is not run ' + str(run_id) + ' attempt ' + str(attempt))
+        return self._run(operation, value, digest, run_id, attempt)
+
+    def workflow_run(self, run_id):
+        """One run by its id, never found in a list: the row a run list would hold, with the latest attempt."""
+        operation = 'workflow run'
+        need_id(run_id, 'run id')
+        value, digest = self._object(operation, self.root + '/actions/runs/' + str(run_id))
+        if not (value.get('id') == run_id and type(value.get('id')) is int):
+            raise Malformed(operation, 'the answer is not run ' + str(run_id))
+        run = self._run(operation, value, digest, run_id,
+                        field(value, 'run_attempt', int, operation, 'run attempt'))
+        return ListedRunFact(run_id=run.run_id, run_attempt=run.run_attempt, path=run.path, head_sha=run.head_sha,
+                             head_branch=run.head_branch, event=run.event, status=run.status,
+                             conclusion=run.conclusion, html_url=run.html_url)
+
+    def _run(self, operation, value, digest, run_id, attempt):
+        """The facts of one run answer whose run id and attempt the caller checked: of rdy-core, no fork head."""
         repository_id = nested_id(value, 'repository', operation, 'repository id')
         if repository_id != REPOSITORY_ID:
             raise Malformed(operation, 'the run is not in rdy-core')

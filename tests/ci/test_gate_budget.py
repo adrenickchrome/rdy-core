@@ -61,15 +61,28 @@ def listed(run_id, sha=S, branch='rel/' + V, event='push', status='completed', c
 
 
 class FakeClient(object):
-    """Answers workflow_runs from a table keyed by workflow file. Records every query."""
+    """Answers workflow_runs from a table keyed by workflow file. Records every query. workflow_run answers
+    from `direct` (run id -> fact) first, then from the listed rows; a run in neither is GitHub's 404."""
 
     def __init__(self, runs=None):
         self.runs = runs or {}
         self.queries = []
+        self.direct = {}
+        self.single = []
 
     def workflow_runs(self, workflow_file, **query):
         self.queries.append((workflow_file, query))
         return list(self.runs.get(workflow_file, []))
+
+    def workflow_run(self, run_id):
+        self.single.append(run_id)
+        if run_id in self.direct:
+            return self.direct[run_id]
+        for rows in self.runs.values():
+            for run in rows:
+                if run.run_id == run_id:
+                    return run
+        raise GITHUB.Absent('workflow run', 'not found', 404)
 
 
 class GateRun(unittest.TestCase):
@@ -211,6 +224,47 @@ class ClientReads(unittest.TestCase):
             with self.assertRaises(GITHUB.Malformed) as caught:
                 client.attempt_job_times(11, 2)
             self.assertEqual(str(caught.exception), 'GitHub job times: ' + reason)
+
+
+    def test_r6507_workflow_run_reads_one_run(self):
+        path = ROOT_PATH + '/actions/runs/11'
+
+        def one_run(**changes):
+            row = run_row(11, run_attempt=2, status='in_progress', conclusion=None, workflow_id=81,
+                          path='.github/workflows/release-candidate.yml', head_branch='candidate/v' + V,
+                          actor={'id': 5001}, triggering_actor={'id': 5002})
+            row.update(changes)
+            return row
+
+        client, transport = self.client({path: Reply(200, one_run())})
+        self.assertEqual(client.workflow_run(11), GITHUB.ListedRunFact(
+            run_id=11, run_attempt=2, path='.github/workflows/release-candidate.yml', head_sha=S,
+            head_branch='candidate/v' + V, event='push', status='in_progress', conclusion=None,
+            html_url='https://github.com/' + REPO + '/actions/runs/11'))
+        self.assertEqual(transport.calls, [ROOT_PATH, path])
+        for value, reason in ((one_run(id=12), 'the answer is not run 11'),
+                              (one_run(id='11'), 'the answer is not run 11'),
+                              ([one_run()], 'the answer is malformed'),
+                              (one_run(repository={'id': 99}), 'the run is not in rdy-core'),
+                              (one_run(head_repository={'id': 99}), 'the run head is a fork'),
+                              (one_run(run_attempt=0), 'the run attempt is malformed'),
+                              (one_run(workflow_id=None), 'the workflow id is malformed'),
+                              (one_run(actor={'id': True}), 'the actor id is malformed'),
+                              (one_run(head_sha='abc'), 'the head SHA is malformed')):
+            with self.subTest(reason=reason):
+                client, _ = self.client({path: Reply(200, value)})
+                with self.assertRaises(GITHUB.Malformed) as caught:
+                    client.workflow_run(11)
+                self.assertEqual(str(caught.exception), 'GitHub workflow run: ' + reason)
+        client, _ = self.client({})
+        with self.assertRaises(GITHUB.Absent) as caught:
+            client.workflow_run(11)
+        self.assertEqual(str(caught.exception), 'GitHub workflow run: not found')
+        client, transport = self.client({})
+        with self.assertRaises(ControllerError) as caught:
+            client.workflow_run(True)
+        self.assertEqual(str(caught.exception), 'the run id is not a positive integer')
+        self.assertEqual(transport.calls, [])
 
 
 # ---------------------------------------------------------------------------------------------
@@ -881,6 +935,60 @@ class GateTime(unittest.TestCase):
         for job_id in names:
             self.assertIn('sign', jobs[job_id]['needs'])
             self.assertEqual(jobs[job_id]['if'], "${{ !cancelled() && needs.sign.result == 'success' }}")
+
+    def test_r6507_a_named_run_is_read_directly(self):
+        # GitHub's listing by branch can omit the run being signed; the run read by its id is the evidence.
+        for final in (False, True):
+            with self.subTest(final=final):
+                holds = self.final_release()
+                expected = self.check(holds, candidate=(5, 2), final=final)
+                omits = self.final_release()
+                omits.direct[5] = omits.runs['release-candidate.yml'][0]
+                omits.runs['release-candidate.yml'] = []
+                record = self.check(omits, candidate=(5, 2), final=final)
+                self.assertEqual(record, expected)
+                self.assertEqual(record['candidate_run'], {'run_id': 5, 'attempt': 2})
+                self.assertEqual(omits.single, [5])
+                # a listing that holds the run counts it once, and the listing queries stay as they were
+                self.assertEqual(sorted(omits.read), sorted(holds.read))
+                self.assertEqual(omits.queries, holds.queries)
+        # a listing row older than the run read by its id gives way to it: the attempt being signed exists
+        stale = self.final_release()
+        stale.direct[5] = stale.runs['release-candidate.yml'][0]
+        stale.runs['release-candidate.yml'] = [listed(5, branch='candidate/v' + V, attempt=1,
+                                                      workflow='release-candidate.yml')]
+        self.assertEqual(self.check(stale, candidate=(5, 2), final=True),
+                         self.check(self.final_release(), candidate=(5, 2), final=True))
+        # without a run id nothing is read by id: the newest successful run comes from the listing
+        client = self.final_release()
+        self.assertEqual(self.check(client)['candidate_run'], {'run_id': 5, 'attempt': 2})
+        self.assertEqual(client.single, [])
+
+    def test_r6507_a_named_run_must_match_path_branch_and_commit(self):
+        not_ours = 'candidate run 5 is not a release-candidate.yml run of v' + V
+        not_at_s = 'candidate run 5 is not at the release commit'
+
+        def fact(**changes):
+            fields = dict({'branch': 'candidate/v' + V, 'attempt': 2, 'workflow': 'release-candidate.yml'}, **changes)
+            return listed(5, **fields)
+
+        for wrong, reason in ((fact(workflow='gate.yml'), not_ours),
+                              (fact(workflow='release-candidate.yml@main'), not_ours),
+                              (fact(branch='candidate/v0.58.0'), not_ours),
+                              (fact(branch='rel/' + V), not_ours),
+                              (fact(branch=None), not_ours),
+                              (fact(sha=OTHER), not_at_s),
+                              (None, not_ours)):
+            with self.subTest(wrong=wrong):
+                client = self.final_release()
+                if wrong is None:
+                    client.runs['release-candidate.yml'] = []  # no run has this id
+                else:
+                    client.direct[5] = wrong  # the listing holds a good row: the run read by its id decides
+                with self.assertRaises(ControllerError) as caught:
+                    self.check(client, candidate=(5, 2), final=True)
+                self.assertEqual(str(caught.exception), reason)
+                self.assertEqual(client.read, [])
 
     def test_r6201_final_needs_the_candidate_pair(self):
         def refused(extra):

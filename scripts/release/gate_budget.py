@@ -8,7 +8,9 @@ arguments exit 2):
   check     the gate time of release V at release commit S (--commit, the commit the candidate's
             check job verified) against its budget. It reads every gate.yml and security.yml run on
             rel/<V> and every release-candidate.yml run on candidate/v<V>; a run at another commit is
-            left out and listed in excluded_runs.
+            left out and listed in excluded_runs. The run that --candidate-run-id names is read by its id,
+            so a branch list that omits it changes nothing; it must be a release-candidate.yml run of
+            candidate/v<V> at S.
             The verdict reads one pass: the newest passing gate.yml push attempt at S, and the
             candidate run being signed (--candidate-run-id and --candidate-attempt; without them, the
             newest successful candidate run at S). A job that a rerun of the failed jobs copied counts
@@ -239,19 +241,38 @@ def line_of(workflow, job_name):
     return None
 
 
-def release_attempts(client, version, commit, now):
+def named_run(client, version, commit, run_id):
+    """The candidate run being signed, read by its id: GitHub's list of a branch can omit it. It is accepted
+    only as a release-candidate.yml run of candidate/v<version> at `commit`."""
+    not_ours = 'candidate run ' + str(run_id) + ' is not a ' + CANDIDATE_WORKFLOW + ' run of v' + version
+    try:
+        run = client.workflow_run(run_id)
+    except gh.Absent:
+        raise ControllerError(not_ours)
+    if (run.path, run.head_branch) != ('.github/workflows/' + CANDIDATE_WORKFLOW, 'candidate/v' + version):
+        raise ControllerError(not_ours)
+    if run.head_sha != commit:
+        raise ControllerError('candidate run ' + str(run_id) + ' is not at the release commit')
+    return run
+
+
+def release_attempts(client, version, commit, now, named=None):
     """Every attempt of every run of `version` at release commit `commit`: (rows, excluded, listed, timed).
     rows: one per attempt, with the run and queue intervals of its jobs (a copied job adds none: its time
     is the earlier attempt's). excluded: the runs at another commit, which do not count (by run id).
-    listed: workflow -> every listed run of its branch. timed: (workflow, run id) -> attempt -> its jobs as
-    (job, kind, run interval, queue interval)."""
+    listed: workflow -> every listed run of its branch; `named`, the candidate run `named_run` read,
+    takes the place of its row or joins the list that omits it. timed: (workflow, run id) -> attempt ->
+    its jobs as (job, kind, run interval, queue interval)."""
     branch = gate_branch(version)
     full_commit(commit)
     rows, excluded, listed, timed = [], [], {}, {}
     for workflow, ref in ((GATE_WORKFLOW, branch), (SECURITY_WORKFLOW, branch),
                           (CANDIDATE_WORKFLOW, 'candidate/v' + version)):
         listed[workflow] = []
-        for run in client.workflow_runs(workflow, branch=ref):
+        found = client.workflow_runs(workflow, branch=ref)
+        if workflow == CANDIDATE_WORKFLOW and named is not None:
+            found = [run for run in found if run.run_id != named.run_id] + [named]
+        for run in found:
             if run.head_branch != ref:
                 raise ControllerError('GitHub listed a ' + workflow + ' run of another branch')
             if run.run_attempt > ATTEMPTS_MAX:
@@ -306,17 +327,13 @@ def executed(attempts, attempt, entry):
 
 def candidate_selection(listed, version, commit, candidate):
     """The candidate run and attempt whose time is measured: the one named (being signed), or the newest
-    successful candidate run at S, or None."""
+    successful candidate run at S, or None. `listed` holds the named run as `named_run` accepted it."""
     if candidate is None:
         run = newest_passed(listed[CANDIDATE_WORKFLOW], commit, 'candidate/v' + version)
         return None if run is None else (run.run_id, run.run_attempt)
     run_id, attempt = candidate
-    found = [run for run in listed[CANDIDATE_WORKFLOW] if run.run_id == run_id]
-    if not found:
-        raise ControllerError('candidate run ' + str(run_id) + ' is not a ' + CANDIDATE_WORKFLOW + ' run of v' + version)
-    if found[0].head_sha != commit:
-        raise ControllerError('candidate run ' + str(run_id) + ' is not at the release commit')
-    if attempt > found[0].run_attempt:
+    run = next(run for run in listed[CANDIDATE_WORKFLOW] if run.run_id == run_id)
+    if attempt > run.run_attempt:
         raise ControllerError('candidate run ' + str(run_id) + ' has no attempt ' + str(attempt))
     return run_id, attempt
 
@@ -388,7 +405,8 @@ def check(client, version, commit, budget, literals, target_variable, ceiling_va
     if final and candidate is None:
         raise ControllerError('pass candidate-run-id and candidate-attempt with --final')
     target, ceiling = agreed_lines(budget, literals, target_variable, ceiling_variable)
-    rows, excluded, listed, timed = release_attempts(client, version, commit, now)
+    named = None if candidate is None else named_run(client, version, commit, candidate[0])
+    rows, excluded, listed, timed = release_attempts(client, version, commit, now, named)
     selected, missing, gate, chosen = select(listed, timed, version, commit, candidate, final)
     invalid = sorted({job_id for row in rows for job_id in row['invalid']})
     complete = not missing and not invalid
