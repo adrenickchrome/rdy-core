@@ -2,10 +2,11 @@
 use clap::Parser;
 use rdy_qa::gate_steps::{
     Allowances, AreaEnv, BINARY_JOBS, BUILD_STEP, CEILING_FACTOR, ChildOutput, Clock, GateStep,
-    SERIAL_AREAS, Stages, TestBinary, TestExe, UNBOUNDED, budget_row, build_steps, cargo,
-    discover_command, fail_tail, fmt_step, gate_exit, heavy_jobs, is_heavy, launch_area,
-    not_started, on_real_disk, over_target_row, parse_test_binaries, probe_envs, run_areas,
-    run_areas_capped, run_bounded, run_stage, stale_units, start_guarded_listing,
+    SERIAL_AREAS, Stages, TestBinary, TestExe, UNBOUNDED, UNBUDGETED_BINARY_DEADLINE, budget_row,
+    build_steps, cargo, deadline_line, discover_command, fail_tail, fmt_step, gate_exit,
+    heavy_jobs, is_heavy, launch_area, not_started, on_real_disk, over_target_row,
+    parse_test_binaries, probe_envs, run_areas, run_areas_capped, run_bounded, run_stage,
+    stale_units, start_guarded_listing,
 };
 use rdy_qa::perf::{self, Baseline, Measure};
 use rdy_qa::report::{self, Area, Gate, Report, StageRecord, Timing};
@@ -391,12 +392,41 @@ struct Launch<'a> {
     args: &'a Args,
     envs: &'a BTreeMap<PathBuf, AreaEnv>,
     tmp_root: Option<&'a Path>,
+    /// The deadline of each binary in a run with no budget: [`UNBUDGETED_BINARY_DEADLINE`],
+    /// which only a test shortens.
+    unbudgeted: Duration,
+}
+
+/// The deadline of one test binary, from the time `left` on the run's clock: that time, and
+/// `unbudgeted` when the clock has no ceiling.
+fn binary_deadline(left: Duration, unbudgeted: Duration) -> Duration {
+    if left == UNBOUNDED { unbudgeted } else { left }
 }
 
 impl Launch<'_> {
+    /// The failed row of the binary that ran for the report row `label`, when the fixed deadline
+    /// of a run with no budget ended it: the timeout and the last 20 lines of its output. A run
+    /// with a budget has none, because its `BUDGET` row names the stage.
+    fn hung_row(&self, label: &str, out: &ChildOutput) -> Option<Gate> {
+        if !out.timed_out || left() != UNBOUNDED {
+            return None;
+        }
+        // the gate's own deadline line is not the binary's output
+        let line = deadline_line(label, self.unbudgeted);
+        let stderr = out.stderr.trim_end();
+        let stderr = stderr.strip_suffix(&line).unwrap_or(stderr);
+        let mut detail = format!("timed out after {} s", self.unbudgeted.as_secs());
+        let tail = report::tail(&format!("{}{stderr}", out.stdout), 20);
+        if !tail.is_empty() {
+            detail = format!("{detail}\n{tail}");
+        }
+        Some(Gate::ran(label, false, detail))
+    }
+
     /// Runs the test binary `bin` directly, as `cargo test` would, for the report row `label`:
     /// Cargo's environment for it, `RDY_QA_REQUIRE_ALL` and `RDY_QA_DEEP` when the gate runs
-    /// with them, and the temp root unless the binary is a real-disk binary.
+    /// with them, and the temp root unless the binary is a real-disk binary. Its deadline is
+    /// [`binary_deadline`].
     fn run(&self, bin: &TestBinary, label: &str) -> (ChildOutput, Duration) {
         let Some(env) = self.envs.get(&canonical(&bin.path)) else {
             let out = ChildOutput {
@@ -427,7 +457,8 @@ impl Launch<'_> {
         if let Some(out) = budget_spent(label) {
             return (out, Duration::ZERO);
         }
-        let run = launch_area(&bin.path, &env, &[], label, left());
+        let deadline = binary_deadline(left(), self.unbudgeted);
+        let run = launch_area(&bin.path, &env, &[], label, deadline);
         record(label, run.elapsed.as_secs_f64(), run.out.ok);
         note_spent(label, &run.out);
         if let Ok(mut t) = BINARY_TIMES.lock() {
@@ -515,6 +546,7 @@ fn retry(args: &Args, path: &Path, first: &serde_json::Value, tmp_root: Option<&
         args,
         envs: &envs,
         tmp_root,
+        unbudgeted: UNBUDGETED_BINARY_DEADLINE,
     };
     let mut rows: Vec<Retried> = vec![];
     let mut failures = vec![];
@@ -880,6 +912,7 @@ fn main() {
         args: &args,
         envs: &envs,
         tmp_root: tmp_root.as_deref(),
+        unbudgeted: UNBUDGETED_BINARY_DEADLINE,
     };
     // A platform tier runs only the binaries its list names; the nightly run runs the rest.
     let in_tier = |key: &str| tier_keys.as_ref().is_none_or(|k| k.contains(key));
@@ -1063,10 +1096,16 @@ fn main() {
         Job::Area(a) => is_heavy("rdy-qa", "test", a),
         Job::Lib => false,
     };
+    // the name of a job's run, in the log and in the row of a binary that hung
+    let label = |j: &Job| match j {
+        Job::Workspace(b) => format!("workspace {}", b.key()),
+        Job::Area(a) => area_step(a).id,
+        Job::Lib => lib.id.clone(),
+    };
     let ran = run_areas_capped(&jobs, alone, BINARY_JOBS, heavy, heavy_cap, |j| match j {
-        Job::Workspace(b) => launch.run(b, &format!("workspace {}", b.key())).0,
+        Job::Workspace(b) => launch.run(b, &label(j)).0,
         Job::Area(binary) => {
-            let id = area_step(binary).id;
+            let id = label(j);
             let exe = qa_exes
                 .iter()
                 .find(|e| e.name == *binary)
@@ -1096,10 +1135,12 @@ fn main() {
     let mut ws_out: Vec<(&TestBinary, ChildOutput)> = vec![];
     let mut area_out: BTreeMap<String, ChildOutput> = BTreeMap::new();
     let mut lib_out: Option<ChildOutput> = None;
+    let mut hung: Vec<Gate> = vec![];
     for (j, out) in jobs.iter().zip(ran) {
         if !out.ok {
             failed_binaries.push(job_key(j));
         }
+        hung.extend(launch.hung_row(&label(j), &out));
         match j {
             Job::Workspace(b) => ws_out.push((b, out)),
             Job::Area(a) => {
@@ -1195,6 +1236,8 @@ fn main() {
             }
         }
     }
+
+    gates.extend(hung);
 
     if let Some(out) = lib_out {
         let text = out.combined();
@@ -1614,5 +1657,97 @@ mod tests {
             notes.contains(&"The baseline was not rewritten: qa-perf failed.".to_string()),
             "{notes:?}"
         );
+    }
+
+    /// A test binary that writes 30 lines to stdout and one to stderr, then sleeps well past the
+    /// shortened deadline. With an argument it ends at once.
+    const HUNG_STUB: &str = r#"
+        fn main() {
+            if std::env::args().len() > 1 {
+                return;
+            }
+            for n in 1..=30 {
+                println!("stuck line {n}");
+            }
+            eprintln!("last words");
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        }
+    "#;
+
+    /// Builds [`HUNG_STUB`] in `dir` and starts it once, so that its first start under the
+    /// deadline is not the system's first sight of it.
+    fn hung_stub(dir: &Path) -> PathBuf {
+        let source = dir.join("hung_stub.rs");
+        std::fs::write(&source, HUNG_STUB).expect("write the stub");
+        let exe = dir.join(format!("hung_stub{}", std::env::consts::EXE_SUFFIX));
+        let built = Command::new(std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into()))
+            .arg("--edition=2021")
+            .arg(&source)
+            .arg("-o")
+            .arg(&exe)
+            .status()
+            .expect("run rustc");
+        assert!(built.success(), "the stub did not build");
+        let warm = Command::new(&exe).arg("warm").status().expect("warm start");
+        assert!(warm.success());
+        exe
+    }
+
+    #[test]
+    fn r65017_a_binary_past_the_unbudgeted_deadline_fails_by_name() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let bin = TestBinary {
+            package: "rdy-qa".into(),
+            kind: "test".into(),
+            name: "mcp".into(),
+            path: hung_stub(dir.path()),
+        };
+        let env = AreaEnv {
+            cwd: dir.path().to_path_buf(),
+            ..AreaEnv::default()
+        };
+        let envs = BTreeMap::from([(canonical(&bin.path), env)]);
+        let args = parse(&[]).expect("a run with no budget");
+        let launch = Launch {
+            args: &args,
+            envs: &envs,
+            tmp_root: None,
+            unbudgeted: Duration::from_secs(5),
+        };
+        let (out, _) = launch.run(&bin, "rdy-qa mcp");
+        assert!(out.timed_out && !out.ok, "{}", out.combined());
+
+        let row = launch.hung_row("rdy-qa mcp", &out).expect("a row");
+        assert_eq!(row.name, "rdy-qa mcp");
+        assert_eq!(report::gate_result(&row), "FAIL");
+        // the timeout, then the last 20 lines of the binary's output, without the gate's own line
+        let mut want = vec!["timed out after 5 s".to_string()];
+        want.extend((12..=30).map(|n| format!("stuck line {n}")));
+        want.push("last words".into());
+        assert_eq!(row.detail, want.join("\n"));
+
+        let mut areas = vec![];
+        let run = report::parse_cargo_test(&out.combined());
+        report::add_run_with_exit(&mut areas, "mcp", out.ok, &out.status_text(), run);
+        assert!(!report::area_ok(&areas[0]));
+        // a binary that ended by itself has no such row
+        assert!(
+            launch
+                .hung_row("rdy-qa mcp", &ChildOutput::default())
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn r65017_a_budget_keeps_the_clock_as_the_deadline() {
+        let fixed = Duration::from_secs(5);
+        assert_eq!(binary_deadline(UNBOUNDED, fixed), fixed);
+        for left in [
+            Duration::ZERO,
+            Duration::from_secs(1),
+            Duration::from_secs(7200),
+        ] {
+            assert_eq!(binary_deadline(left, fixed), left);
+        }
     }
 }

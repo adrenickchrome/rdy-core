@@ -231,6 +231,11 @@ pub fn process_elapsed() -> Option<Duration> {
 /// The deadline of a child with no clock above it: [`run_stage`] then waits for it to end.
 pub const UNBOUNDED: Duration = Duration::MAX;
 
+/// The deadline of each test binary of the pool in a run with no budget, so one hung binary
+/// fails by name and the others still report. A fixed limit by judgement, far above the slowest
+/// area binary.
+pub const UNBUDGETED_BINARY_DEADLINE: Duration = Duration::from_secs(3600);
+
 /// The gate's exit code when the run's budget is spent.
 pub const BUDGET_EXIT: i32 = 30;
 
@@ -2150,6 +2155,11 @@ mod tests {
             deadline_line("rdy-qa swarm", Duration::from_secs(1)),
             "deadline 1s passed in stage rdy-qa swarm"
         );
+    }
+
+    #[test]
+    fn r65017_an_unbudgeted_test_binary_has_a_fixed_deadline() {
+        assert_eq!(UNBUDGETED_BINARY_DEADLINE, Duration::from_secs(3600));
     }
 
     #[test]
