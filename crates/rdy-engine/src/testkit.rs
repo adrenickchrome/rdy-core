@@ -160,6 +160,158 @@ pub fn generate_tree(
     docs
 }
 
+/// The default shape of [`generate_dense`], like a decision-heavy design corpus: about 5,000
+/// blocks, about 32,000 links, and about 85 decisions that reach each requirement or prose block
+/// only through the entities it describes.
+pub const DENSE_DOCS: usize = 53;
+/// The requirement and prose blocks of each doc of the default dense shape.
+pub const DENSE_BLOCKS_PER_DOC: usize = 55;
+/// The entities of the default dense shape.
+pub const DENSE_ENTITIES: usize = 600;
+/// The accepted decisions that affect each entity of the default dense shape.
+pub const DENSE_DECISIONS_PER_ENTITY: usize = 43;
+
+/// The entities each decision of [`generate_dense`] affects (fewer when the project has fewer).
+const DENSE_AFFECTS: usize = 18;
+/// Where [`generate_dense`] pins its clock: 5 October 2026, 09:00 UTC.
+const DENSE_CLOCK_MS: i64 = 1_791_190_800_000;
+/// The seed of [`generate_dense`]'s block ids.
+const DENSE_ID_SEED: u64 = 0x4445_4e53_4546_5831;
+
+/// A synthetic project in which blocks and decisions meet at entities, landed in canon.
+///
+/// Each of the `docs` docs holds `blocks_per_doc` blocks (four requirements to each prose
+/// block), and its share of the `entities` entities and of the decisions. Each requirement and
+/// prose block `describes` one, two or three entities, in turn. Each entity is affected by
+/// `decisions_per_entity` accepted decisions, and each decision affects up to
+/// [`DENSE_AFFECTS`] entities. Returns the doc paths.
+///
+/// The same arguments give the same log on every run: the work runs on a thread of its own with
+/// a pinned clock and seeded block ids, so the caller's clock and ids stay as they were.
+pub fn generate_dense(
+    project: &Path,
+    docs: usize,
+    blocks_per_doc: usize,
+    entities: usize,
+    decisions_per_entity: usize,
+) -> Vec<String> {
+    assert!(docs > 0 && entities > 0, "a doc and an entity at least");
+    std::thread::scope(|scope| {
+        let built = scope.spawn(|| {
+            let _clock = crate::pin_clock(DENSE_CLOCK_MS);
+            rdy_model::seed_ids_for_tests(DENSE_ID_SEED);
+            dense_project(
+                project,
+                docs,
+                blocks_per_doc,
+                entities,
+                decisions_per_entity,
+            )
+        });
+        built
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
+}
+
+fn dense_project(
+    project: &Path,
+    docs: usize,
+    blocks_per_doc: usize,
+    entities: usize,
+    decisions_per_entity: usize,
+) -> Vec<String> {
+    let mut r = Rdy::init(project, "rdy-standard").expect("init");
+    // the approver, since only a session that can land writes an accepted decision
+    let s = Session::human("human:bench".into(), Role::Approver).expect("session");
+    let w = |r: &mut Rdy, ops: Vec<serde_json::Value>| {
+        r.write(
+            &s,
+            WriteRequest {
+                view: "work".into(),
+                ops: serde_json::from_value(json!(ops)).unwrap(),
+                justification: None,
+                message: String::new(),
+            },
+        )
+        .expect("write")
+    };
+    // item `i` of a kind that is dealt out over the docs in turn belongs to doc `i % docs`
+    let dealt = |d: usize, count: usize| (d..count).step_by(docs);
+
+    // the docs, their sections and the entities
+    let mut paths = vec![];
+    let mut sections: Vec<[String; 2]> = vec![];
+    let mut entity_ids = vec![String::new(); entities];
+    for d in 0..docs {
+        let name = format!("area-{d}");
+        let mut ops = vec![
+            json!({"op": "create", "type": "doc", "id": "$d", "fields": {"name": name, "title": format!("Area {d}"), "doc_type": "page"}}),
+            json!({"op": "create", "type": "section", "id": "$terms", "parent": "$d", "fields": {"title": "Entities"}}),
+            json!({"op": "create", "type": "section", "id": "$rules", "parent": "$d", "fields": {"title": "Rules"}}),
+            json!({"op": "create", "type": "section", "id": "$log", "parent": "$d", "fields": {"title": "Decisions"}}),
+        ];
+        for e in dealt(d, entities) {
+            ops.push(json!({"op": "create", "type": "entity", "id": format!("$e{e}"), "parent": "$terms", "fields": {"name": format!("Entity {e}")}}));
+        }
+        let res = w(&mut r, ops);
+        for e in dealt(d, entities) {
+            entity_ids[e] = res.created[&format!("$e{e}")].clone();
+        }
+        sections.push([res.created["$rules"].clone(), res.created["$log"].clone()]);
+        paths.push(name);
+    }
+
+    // the requirement and prose blocks, each describing entities spread a third apart, so the
+    // decisions of one block's entities do not overlap
+    let apart = (entities / 3).max(1);
+    for (d, [rules, _]) in sections.iter().enumerate() {
+        let ops = (0..blocks_per_doc)
+            .map(|c| {
+                let n = d * blocks_per_doc + c;
+                let first = n * 7 % entities;
+                let described: Vec<_> = (0..(1 + n % 3).min(entities))
+                    .map(|i| json!({"target": entity_ids[(first + i * apart) % entities]}))
+                    .collect();
+                let block_type = if n % 5 == 4 { "prose" } else { "requirement" };
+                json!({"op": "create", "type": block_type, "parent": rules,
+                    "body": format!("Rule {c} of area {d} keeps entity {first} current."),
+                    "links": {"describes": described}})
+            })
+            .collect();
+        w(&mut r, ops);
+    }
+
+    // the accepted decisions: the affects slots run over the entities in turn, so each entity
+    // gets exactly `decisions_per_entity` and no decision names one twice
+    let slots = entities * decisions_per_entity;
+    let affects = DENSE_AFFECTS.min(entities);
+    let decisions = slots.div_ceil(affects);
+    for (d, [_, log]) in sections.iter().enumerate() {
+        let ops: Vec<_> = dealt(d, decisions)
+            .map(|j| {
+                let targets: Vec<_> = (j * affects..slots.min((j + 1) * affects))
+                    .map(|slot| json!({"target": entity_ids[slot % entities]}))
+                    .collect();
+                let at = format!("2026-{:02}-{:02}T09:00:00Z", 1 + j % 9, 1 + j % 28);
+                json!({"op": "create", "type": "decision", "parent": log,
+                    "fields": {"statement": format!("Ruling {j} holds for the entities of area {d}"),
+                        "status": "accepted", "decided_at": at, "recorded_at": at},
+                    "links": {"affects": targets}})
+            })
+            .collect();
+        if !ops.is_empty() {
+            w(&mut r, ops);
+        }
+    }
+
+    let proposal = r
+        .propose(&s, "work", "The dense corpus", Some("A synthetic corpus."))
+        .expect("propose");
+    r.land(&s, &proposal.id).expect("land");
+    paths
+}
+
 /// Test hook: builds view `view`'s entry on `st`'s canon head with `merged` as its merge (its
 /// included changes are `merged.order`), through the one build function, and returns the
 /// materialization and the conflicts.

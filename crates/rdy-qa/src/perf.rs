@@ -303,7 +303,9 @@ pub fn target_class(op: &str) -> Option<TargetClass> {
         | "mcp_params_9mib"
         | "mcp_write_9mib"
         | "render_cold"
+        | "render_dense"
         | "site_build_live"
+        | "site_build_live_dense"
         | "site_fanout_32"
         | "site_profile_build"
         | "site_profile_review"
@@ -5771,6 +5773,33 @@ fn tier_site_build(out: &mut Vec<Measure>, r: &Rdy, sfx: &str, runs: usize) {
     }));
 }
 
+/// `render_dense` and `site_build_live_dense`: the render and the live build of the dense
+/// fixture ([`testkit::generate_dense`]), where many accepted decisions reach each block through
+/// the entities it describes, on a project of its own under `parent`. `scale` multiplies the
+/// docs and the entities, so the blocks and links grow and each block's fan-out stays. Both ops
+/// are informational ([`TargetClass::NoTarget`]).
+fn tier_render_dense(
+    out: &mut Vec<Measure>,
+    parent: &std::path::Path,
+    sfx: &str,
+    scale: usize,
+    runs: usize,
+) {
+    let proj = parent.join(format!("p-dense{sfx}"));
+    std::fs::create_dir_all(&proj).expect("mkdir");
+    testkit::generate_dense(
+        &proj,
+        scale * testkit::DENSE_DOCS,
+        testkit::DENSE_BLOCKS_PER_DOC,
+        scale * testkit::DENSE_ENTITIES,
+        testkit::DENSE_DECISIONS_PER_ENTITY,
+    );
+    let r = Rdy::open(&proj).expect("open");
+    let sfx = format!("_dense{sfx}");
+    tier_render(out, &r, parent, &sfx, runs);
+    tier_site_build(out, &r, &sfx, runs);
+}
+
 /// Waits for the `Reload` of an open page's stream (any `Label` before it is skipped). A stream
 /// that ends, or a `Reload` that does not come in a minute, fails the op.
 fn await_reload(rt: &tokio::runtime::Runtime, sub: &mut Subscription) {
@@ -7642,6 +7671,9 @@ pub fn run_workload() -> Vec<Measure> {
     sweep_scratch(dir.path(), &TYPICAL_KEEP);
     tier_snapshot_delta(&mut out, dir.path());
     sweep_scratch(dir.path(), &TYPICAL_KEEP);
+    // on a project of its own
+    tier_render_dense(&mut out, dir.path(), "", 1, 5);
+    sweep_scratch(dir.path(), &TYPICAL_KEEP);
     // the large `rdy_write` last, on a reopened project: its 6,000 blocks move nothing above
     tier_mcp(&mut out, &proj);
     // nothing below reads the typical project or its index snapshot
@@ -9062,6 +9094,10 @@ fn run_large_tier(parent: &std::path::Path) -> Vec<Measure> {
         LARGE_RUNS.landing,
         crate::snapshot_delta_fixture::PERF_UPGRADE,
     );
+    sweep_scratch(parent, &LARGE_KEEP);
+    // the dense fixture at ten times its docs and entities: ~50k blocks, on a project of its own
+    tier_render_dense(&mut out, parent, LARGE_SUFFIX, 10, 3);
+    sweep_scratch(parent, &LARGE_KEEP);
     out
 }
 
