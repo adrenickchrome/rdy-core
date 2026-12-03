@@ -456,7 +456,7 @@ fn r65012_status_lists_each_hub_floor() {
     };
     let (missing, listed) = features.split_first().expect("the project has features");
     for (name, mode) in [("shared", "share"), ("site", "publish")] {
-        let url = "https://127.0.0.1:1/acme/docs";
+        let url = "https://hub.invalid/acme/docs";
         json(dir.path(), &["remote", "add", name, url, "--mode", mode]);
     }
     let hub_lines = || -> Vec<String> {
