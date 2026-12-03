@@ -25,7 +25,7 @@ const CURRENT_SHA: &str = "e65653b123aea1307a9e2ab9728f3b5d18e25b33b8f7ca8aa9fb2
 
 /// The successors of [`CURRENT`], in order. Each is frozen since its own successor, and each
 /// has the sha256 that its successor copied.
-const NEXT: [(&str, &str); 7] = [
+const NEXT: [(&str, &str); 8] = [
     (
         "m5b-v1.json",
         "d00807ccc5ed37448eb81fec8addd240633596f73aa288b1dc54d26256d2fb41",
@@ -54,10 +54,14 @@ const NEXT: [(&str, &str); 7] = [
         "rdy-0630-v1.json",
         "621c533499f9d6a37e88dc2751d96fc12c0227d1b1dbeaf47236baa54f154518",
     ),
+    (
+        "rdy-0640-v1.json",
+        "f1000facd7846b7a56cd56f7ab1f20ebd35677bb697388b4ee13fd0092e7ae6e",
+    ),
 ];
 
 /// The successor of the last of [`NEXT`], which every selector names now.
-const SELECTED: &str = "rdy-0640-v1.json";
+const SELECTED: &str = "rdy-0650-v1.json";
 
 /// The source file of each current-fixture selector, from the workspace root.
 const SELECTORS: [&str; 3] = [
