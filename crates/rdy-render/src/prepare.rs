@@ -8,8 +8,8 @@ use crate::site::Site;
 use crate::{changes, disagree, review, version};
 use rdy_engine::reader::review::figure_blobs;
 use rdy_engine::{
-    BlobState, DiagramCache, E_REDACTED, Materialized, RdyError, ReadState, Scope, VersionInfo,
-    VersionPosition,
+    BlobState, DiagramCache, Diff, E_REDACTED, Materialized, RdyError, ReadState, Scope,
+    VersionInfo, VersionPosition,
 };
 use rdy_graph::Graph;
 use rdy_model::{BlockId, Hash};
@@ -249,6 +249,10 @@ pub(crate) struct History {
     /// removed line, a removed page's row) read their references through it. None for the
     /// source, whose removed text reads against the scope's site.
     pub old: Option<Arc<Materialized>>,
+    /// The change summaries a whole build still owes: it words them on its one site, and until
+    /// then `changes`, `since` and `inline_diffs` are empty. None in a review preparation, which
+    /// keeps its summaries worded and not the states they were read from.
+    pub owed: Option<Box<Owed>>,
 }
 
 impl History {
@@ -263,6 +267,124 @@ impl History {
             since: None,
             warnings: vec![],
             old: None,
+            owed: None,
+        }
+    }
+
+    /// Words the summaries this history owes on a site of `m` built here and dropped.
+    fn summarize(&mut self, m: &Materialized, pack: &Pack, site_name: &str) {
+        let Some(owed) = self.owed.take() else {
+            return;
+        };
+        let site = Site::new(m, pack, site_name);
+        let made = owed.summaries(&site, pack, site_name, self.listed.as_ref());
+        self.changes = made.changes;
+        self.since = made.since;
+        self.inline_diffs = made.inline_diffs;
+    }
+}
+
+/// What [`history`] read of the store for the change summaries of a scope: all their words need
+/// but the site of the paged state ([`Owed::summaries`]).
+pub(crate) struct Owed {
+    review: Option<OwedReview>,
+    since: Option<OwedSince>,
+}
+
+/// The reads of the review's change summary, against the base [`History::listed`] reads.
+struct OwedReview {
+    /// The engine's diff from the base; none for the empty project.
+    diff: Option<Diff>,
+    /// The base's blocks; empty for the empty project.
+    from: Arc<Materialized>,
+    kind: version::ReviewedKind,
+}
+
+/// The reads of the summary of the landings since a tag.
+struct OwedSince {
+    tag: String,
+    landings: u32,
+    listed: review::Review,
+    diff: Diff,
+    from: Arc<Materialized>,
+    /// The state the position counts to; none when it is the paged state.
+    to: Option<Arc<Materialized>>,
+}
+
+/// The change summaries [`Owed::summaries`] words (see the [`History`] fields of these names).
+pub(crate) struct Summaries {
+    pub changes: Option<changes::Summary>,
+    pub since: Option<changes::Summary>,
+    pub inline_diffs: BTreeMap<BlockId, String>,
+}
+
+impl Owed {
+    /// The summaries, worded on `site`, the site of the paged state; `listed` is what its
+    /// review changes.
+    pub(crate) fn summaries(
+        self,
+        site: &Site,
+        pack: &Pack,
+        site_name: &str,
+        listed: Option<&review::Review>,
+    ) -> Summaries {
+        use rdy_engine::site_scope::{CHANGES_PAGE, SINCE_PAGE, summary_page_taken};
+        // the change summary of a review render (sr6): against its base, or, for a proposal
+        // version made on the empty project that no scope names, against that empty project. A
+        // top-level doc that owns the path leaves out only the page (and its chip's link): the
+        // review pages keep each edited block's inline diff.
+        let mut changes_summary = None;
+        let mut inline_diffs = BTreeMap::new();
+        if let (Some(r), Some(rv)) = (self.review, listed) {
+            let sides = changes::Sides {
+                from: &r.from,
+                to: site.m,
+                text: site,
+                from_text: None,
+            };
+            let (s, inline) = changes::summary(
+                site,
+                CHANGES_PAGE,
+                rv,
+                r.diff.as_ref(),
+                &sides,
+                &changes::Of::Review(r.kind),
+            );
+            // a top-level doc that owns the page keeps it (`scope_warnings` says so)
+            if !summary_page_taken(site.m, CHANGES_PAGE) {
+                changes_summary = Some(s);
+            }
+            // only a page with review marks shows an edited block's diff: those a base names
+            if r.diff.is_some() {
+                inline_diffs = inline;
+            }
+        }
+        let since = self.since.map(|o| {
+            // both sides read against the `to` side's site (O4)
+            let to_site = o.to.as_ref().map(|tm| Site::new(tm, pack, site_name));
+            let sides = changes::Sides {
+                from: &o.from,
+                to: o.to.as_deref().unwrap_or(site.m),
+                text: to_site.as_ref().unwrap_or(site),
+                from_text: None,
+            };
+            let (s, _) = changes::summary(
+                site,
+                SINCE_PAGE,
+                &o.listed,
+                Some(&o.diff),
+                &sides,
+                &changes::Of::Since {
+                    tag: o.tag,
+                    landings: o.landings,
+                },
+            );
+            s
+        });
+        Summaries {
+            changes: changes_summary,
+            since,
+            inline_diffs,
         }
     }
 }
@@ -313,9 +435,12 @@ fn source_reading(
     let pack = rdy.pack().clone();
     let g = rdy.graph(scope)?;
     let disagreements = disagree::list(rdy, scope)?;
-    let history = history(
-        rdy, reads, scope, purpose, &m, &pack, &site_name, &position, &mut blobs,
-    )?;
+    let mut history = history(rdy, reads, scope, purpose, &m, &position, &mut blobs)?;
+    // a whole build words its summaries on the one site it pages; a review preparation keeps
+    // its summaries between requests, so it words them now
+    if keep != Keep::Bytes {
+        history.summarize(&m, &pack, &site_name);
+    }
     let scope_text = scope_text(&versions, scope);
     // a source output marks planned content and shows no since label (D-69YCN: no profile, off)
     let ids: Vec<BlockId> = m.ids().cloned().collect();
@@ -362,23 +487,19 @@ fn scope_text(versions: &[VersionInfo], scope: &Scope) -> String {
     }
 }
 
-/// The history an output of `scope` shows. The site reads its review, its change summary and
-/// the summary since its tag; the print only its label's view or proposal version and the
-/// warnings. Each summary reads against a site built here and dropped.
-#[allow(clippy::too_many_arguments)]
+/// The history an output of `scope` shows. The site reads its review and what its change
+/// summary and the summary since its tag are worded from ([`History::owed`]); the print only its
+/// label's view or proposal version and the warnings. No site is built here.
 fn history(
     rdy: &ReadState,
     reads: &dyn BlobReads,
     scope: &Scope,
     purpose: Purpose,
     m: &Materialized,
-    pack: &Pack,
-    site_name: &str,
     position: &VersionPosition,
     blobs: &mut FigureBlobs,
 ) -> Result<History, RdyError> {
-    use rdy_engine::site_scope::{CHANGES_PAGE, SINCE_PAGE, summary_page_taken};
-    let site = Site::new(m, pack, site_name);
+    use rdy_engine::site_scope::{SINCE_PAGE, summary_page_taken};
     // what the scope changes: its chip, its change summary, the home page's list and the menu's
     // count all read it (O12). A proposal version with no base here (made on the empty project,
     // read once canon has landed) still names itself and counts against that empty base
@@ -394,9 +515,8 @@ fn history(
         None => None,
     };
     let since_of = since_of(rdy, scope, position);
-    let warnings = crate::scope_warnings(
+    let warnings = crate::shape_warnings(
         m,
-        &site,
         reviewed.is_some() && listed.is_some(),
         since_of.as_ref().map(|(name, ..)| name.as_str()),
     );
@@ -410,85 +530,57 @@ fn history(
     }
     let review_marks = base.is_some();
 
-    // the change summary of a review render (sr6): against its base, or, for a proposal version
-    // made on the empty project that no scope names, against that empty project. A top-level
-    // doc that owns its path leaves out only the page (and its chip's link): the review pages
-    // keep each edited block's inline diff.
-    let mut changes_summary: Option<changes::Summary> = None;
-    let mut inline_diffs: BTreeMap<BlockId, String> = BTreeMap::new();
-    if let (Some(r), Some(rv)) = (&reviewed, listed.as_ref()) {
-        let (diff, from) = match &base {
-            Some(b) => (
-                Some(rdy.diff(b, scope)?),
-                blobs.side(rdy, reads, b, Keep::States)?,
-            ),
-            None => (None, Default::default()),
-        };
-        let sides = changes::Sides {
-            from: &from,
-            to: m,
-            text: &site,
-            from_text: None,
-        };
-        let (s, inline) = changes::summary(
-            &site,
-            CHANGES_PAGE,
-            rv,
-            diff.as_ref(),
-            &sides,
-            &changes::Of::Review(r.kind),
-        );
-        // a top-level doc that owns the page keeps it (`scope_warnings` says so)
-        if !summary_page_taken(m, CHANGES_PAGE) {
-            changes_summary = Some(s);
+    let owed_review = match (&reviewed, &listed) {
+        (Some(r), Some(_)) => {
+            let (diff, from) = match &base {
+                Some(b) => (
+                    Some(rdy.diff(b, scope)?),
+                    blobs.side(rdy, reads, b, Keep::States)?,
+                ),
+                None => (None, Default::default()),
+            };
+            Some(OwedReview {
+                diff,
+                from,
+                kind: r.kind,
+            })
         }
-        // only a page with review marks shows an edited block's diff
-        if review_marks {
-            inline_diffs = inline;
-        }
-    }
+        _ => None,
+    };
     // the summary of the landings since the tag (sr6): from the tag to the state the position
     // counts to; a top-level doc that owns the page keeps it (`scope_warnings` says so)
-    let mut since_summary: Option<changes::Summary> = None;
+    let mut owed_since = None;
     if let Some((name, landings, tag, to)) = since_of
         && !summary_page_taken(m, SINCE_PAGE)
     {
-        let rv = review::between(rdy, &tag, &to)?;
+        let listed = review::between(rdy, &tag, &to)?;
         let diff = rdy.diff(&tag, &to)?;
         let from = blobs.side(rdy, reads, &tag, Keep::States)?;
-        // both sides read against the `to` side's site (O4)
-        let to_m = (to != *scope)
+        let to = (to != *scope)
             .then(|| blobs.side(rdy, reads, &to, Keep::States))
             .transpose()?;
-        let to_site = to_m.as_ref().map(|tm| Site::new(tm, pack, site_name));
-        let sides = changes::Sides {
-            from: &from,
-            to: to_m.as_deref().unwrap_or(m),
-            text: to_site.as_ref().unwrap_or(&site),
-            from_text: None,
-        };
-        let (s, _) = changes::summary(
-            &site,
-            SINCE_PAGE,
-            &rv,
-            Some(&diff),
-            &sides,
-            &changes::Of::Since {
-                tag: name,
-                landings,
-            },
-        );
-        since_summary = Some(s);
+        owed_since = Some(OwedSince {
+            tag: name,
+            landings,
+            listed,
+            diff,
+            from,
+            to,
+        });
     }
+    let owed = (owed_review.is_some() || owed_since.is_some()).then(|| {
+        Box::new(Owed {
+            review: owed_review,
+            since: owed_since,
+        })
+    });
     Ok(History {
         listed,
         review_marks,
         reviewed,
-        inline_diffs,
-        changes: changes_summary,
-        since: since_summary,
         warnings,
-        old: None,
+        owed,
+        ..History::empty()
     })
 }
 
@@ -840,7 +932,10 @@ mod dgm2 {
         for build in 1..=2u32 {
             let p =
                 source_reading(&st, &scope, Purpose::Site, &reads, Keep::Bytes).expect("prepare");
-            assert!(p.history.since.is_some(), "the tag's history is read");
+            assert!(
+                p.history.owed.as_ref().is_some_and(|o| o.since.is_some()),
+                "the tag's history is read"
+            );
             assert_eq!(p.blobs.bytes.keys().collect::<Vec<_>>(), vec![&shared]);
             // one byte read and one metadata read of the shared blob per build; the history-only
             // blob's state is read once and its bytes never

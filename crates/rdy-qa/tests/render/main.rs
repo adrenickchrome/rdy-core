@@ -3,6 +3,7 @@
 //! (`tlay1_` checks). Keep the list sorted.
 mod dogfood061_export;
 mod render;
+mod render_anchors;
 mod render_approver;
 mod render_asbuilt;
 mod render_blob_state;

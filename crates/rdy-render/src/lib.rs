@@ -789,14 +789,13 @@ fn since_doc_kept(tag: &str) -> String {
     )
 }
 
-/// The render's warning about a top-level doc named `glossary`, when the site has one (D-Y4884).
-fn glossary_warning(site: &Site) -> Option<&'static str> {
-    site.glossary_doc_dropped
-        .then_some(if site.terms.is_empty() {
-            GLOSSARY_DOC_DROPPED_NO_TERMS
-        } else {
-            GLOSSARY_DOC_DROPPED
-        })
+/// The render's warning about a top-level doc named `glossary`, when the site has one
+/// (`dropped`, D-Y4884). `terms` says whether the site has a glossary page; it is asked only then.
+fn glossary_warning(dropped: bool, terms: impl FnOnce() -> bool) -> Option<&'static str> {
+    dropped.then(|| match terms() {
+        true => GLOSSARY_DOC_DROPPED,
+        false => GLOSSARY_DOC_DROPPED_NO_TERMS,
+    })
 }
 
 /// The site build's warnings for a scope, in order: the change summary a top-level doc named
@@ -806,6 +805,40 @@ fn glossary_warning(site: &Site) -> Option<&'static str> {
 fn scope_warnings(
     m: &rdy_engine::Materialized,
     site: &Site,
+    reviewed: bool,
+    since: Option<&str>,
+) -> Vec<String> {
+    let glossary = glossary_warning(site.glossary_doc_dropped, || !site.terms.is_empty());
+    warnings_with(m, glossary, reviewed, since)
+}
+
+/// [`scope_warnings`] of a state no [`Site`] was built of: the glossary's warning reads the
+/// state's shape, and a term in any doc of it, one that gave way to the glossary included.
+fn shape_warnings(
+    m: &rdy_engine::Materialized,
+    reviewed: bool,
+    since: Option<&str>,
+) -> Vec<String> {
+    use rdy_engine::reader::shape::{self, Shape};
+    let shape = Shape::build(m);
+    let glossary = glossary_warning(!shape.glossary_docs().is_empty(), || {
+        let paged = shape
+            .docs()
+            .iter()
+            .flat_map(|d| shape.blocks_of(d))
+            .copied();
+        let hidden = shape.glossary_docs().iter();
+        paged
+            .chain(hidden.flat_map(|d| shape::doc_blocks(m, d)))
+            .any(|b| b.block_type == "term")
+    });
+    warnings_with(m, glossary, reviewed, since)
+}
+
+/// The warnings of [`scope_warnings`], the glossary's as `glossary`.
+fn warnings_with(
+    m: &rdy_engine::Materialized,
+    glossary: Option<&'static str>,
     reviewed: bool,
     since: Option<&str>,
 ) -> Vec<String> {
@@ -819,7 +852,7 @@ fn scope_warnings(
     {
         warnings.push(since_doc_kept(tag));
     }
-    warnings.extend(glossary_warning(site).map(String::from));
+    warnings.extend(glossary.map(String::from));
     warnings
 }
 
@@ -1616,13 +1649,15 @@ fn with_shared<R>(
     mode: Mode,
     f: impl FnOnce(&page::Shared<'_>, &minijinja::Environment<'static>, Extras) -> Result<R, RdyError>,
 ) -> Result<(R, BTreeMap<Hash, Vec<u8>>), RdyError> {
-    let (inputs, scoped) = prepared.split();
+    let (mut inputs, scoped) = prepared.split();
     let prepare::Scoped {
         bytes,
         menu_url,
         diagram_cache,
     } = scoped;
-    let out = with_inputs(&inputs, mode, menu_url.as_deref(), diagram_cache, f)?;
+    // taken, so that the states the summaries read drop once they are worded
+    let owed = inputs.history.owed.take();
+    let out = with_inputs_owing(&inputs, owed, mode, menu_url.as_deref(), diagram_cache, f)?;
     Ok((out, bytes))
 }
 
@@ -1630,9 +1665,24 @@ fn with_shared<R>(
 /// lends to its pages once, and a review target lends to each requested file. The site, the
 /// template environment, the header, the authored local targets and the [`page::Shared`] are
 /// made here and live only while `f` runs; `d` is only borrowed. `menu_url` and `diagram_cache`
-/// are the build's or the request's own.
+/// are the build's or the request's own. `d` owes no change summary: a review preparation words
+/// its own, and a whole build lends what it owes to [`with_inputs_owing`].
 fn with_inputs<R>(
     d: &prepare::Detached,
+    mode: Mode,
+    menu_url: Option<&str>,
+    diagram_cache: Option<rdy_engine::DiagramCache>,
+    f: impl FnOnce(&page::Shared<'_>, &minijinja::Environment<'static>, Extras) -> Result<R, RdyError>,
+) -> Result<R, RdyError> {
+    debug_assert!(d.history.owed.is_none(), "an owed summary would be lost");
+    with_inputs_owing(d, None, mode, menu_url, diagram_cache, f)
+}
+
+/// [`with_inputs`], wording the change summaries `owed` ([`prepare::History::owed`]) on the one
+/// site made here.
+fn with_inputs_owing<R>(
+    d: &prepare::Detached,
+    owed: Option<Box<prepare::Owed>>,
     mode: Mode,
     menu_url: Option<&str>,
     diagram_cache: Option<rdy_engine::DiagramCache>,
@@ -1687,7 +1737,13 @@ fn with_inputs<R>(
         since: since_summary,
         warnings,
         old,
+        owed: _,
     } = history;
+    let made = owed.map(|o| o.summaries(&site, pack, site_name, listed.as_ref()));
+    let (changes_summary, since_summary, inline_diffs) = match &made {
+        Some(s) => (&s.changes, &s.since, &s.inline_diffs),
+        None => (changes_summary, since_summary, inline_diffs),
+    };
     // a named profile's review base: the words only it holds read through its selected state
     let old_site = old
         .as_deref()
@@ -2794,6 +2850,143 @@ mod label_tests {
         let t = env.get_template("t.html").unwrap();
         let e = t.render(serde_json::json!({"a": "v1"})).unwrap_err();
         assert!(e.to_string().contains("version label"), "{e}");
+    }
+}
+
+/// A build makes one [`Site`] of the state it pages: the history reads no site of its own, and
+/// the change summaries are worded on the build's.
+#[cfg(test)]
+mod one_site_tests {
+    use super::*;
+    use rdy_engine::{Rdy, Session, WriteRequest};
+    use rdy_model::Role;
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    fn session(role: Role) -> Session {
+        Session::human("human:qa".into(), role).expect("a session")
+    }
+
+    fn write(r: &mut Rdy, view: &str, ops: serde_json::Value) -> BTreeMap<String, String> {
+        r.write(
+            &session(Role::Writer),
+            WriteRequest {
+                view: view.into(),
+                ops: serde_json::from_value(ops).expect("ops"),
+                justification: None,
+                message: String::new(),
+            },
+        )
+        .expect("write")
+        .created
+        .into_iter()
+        .collect()
+    }
+
+    fn land(r: &mut Rdy, view: &str) {
+        let p = r
+            .propose(&session(Role::Writer), view, view, Some("test summary"))
+            .expect("propose");
+        r.land(&session(Role::Approver), &p.id).expect("land");
+    }
+
+    /// Canon with a doc and a term, and a top-level doc named `glossary` that gives way to the
+    /// generated glossary, so the build has the glossary warning.
+    fn project() -> (tempfile::TempDir, Rdy, BTreeMap<String, String>) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut r = Rdy::init(dir.path(), "rdy-standard").expect("init");
+        let ids = write(
+            &mut r,
+            "w1",
+            json!([
+                {"op": "create", "type": "doc", "id": "$a", "fields": {"name": "a", "title": "Doc A", "doc_type": "page"}},
+                {"op": "create", "type": "prose", "id": "$p", "parent": "$a", "body": "A words."},
+                {"op": "create", "type": "doc", "id": "$g", "fields": {"name": "glossary", "title": "Glossary", "doc_type": "page"}},
+                {"op": "create", "type": "term", "parent": "$g", "fields": {"name": "Ledger"}, "body": "Balances."},
+            ]),
+        );
+        land(&mut r, "w1");
+        (dir, r, ids)
+    }
+
+    /// The build of `scope`, and the sites it made.
+    fn built(r: &Rdy, scope: &Scope) -> (SiteFiles, u64) {
+        let before = site::site_builds();
+        let files = build_site(&r.read(), scope, Mode::Static).expect("build");
+        (files, site::site_builds() - before)
+    }
+
+    #[test]
+    fn r6608_one_site_per_build() {
+        let (_d, r, _ids) = project();
+        let (b, sites) = built(&r, &Scope::Canon);
+        assert_eq!(b.summary.warnings, [GLOSSARY_DOC_DROPPED]);
+        assert!(!b.files.contains_key("changes.html"));
+        assert_eq!(sites, 1);
+    }
+
+    #[test]
+    fn r6608_the_change_summaries_are_worded_on_the_builds_site() {
+        let (_d, mut r, ids) = project();
+        write(
+            &mut r,
+            "work",
+            json!([{"op": "update", "id": ids["$p"], "body": "A words, edited."}]),
+        );
+        let (b, sites) = built(&r, &Scope::View("work".into()));
+        assert!(b.files.contains_key("changes.html"));
+        assert_eq!(sites, 1, "a review build");
+        // canon one landing after a tag: the summary since it reads canon's own site
+        r.tag(&session(Role::Approver), "v1.0.0", None, None)
+            .expect("tag");
+        land(&mut r, "work");
+        let (b, sites) = built(&r, &Scope::Canon);
+        assert!(b.files.contains_key("changes-since.html"));
+        assert_eq!(sites, 1, "a since build");
+    }
+
+    /// The glossary warning a history reads from the state's shape is the one its site gives:
+    /// with a term only in the doc that gave way, with one only elsewhere, with none, and with
+    /// no such doc.
+    #[test]
+    fn r6608_the_glossary_warning_read_from_the_shape_is_the_sites() {
+        let doc = |name: &str| json!({"op": "create", "type": "doc", "id": format!("${name}"), "fields": {"name": name, "title": name, "doc_type": "page"}});
+        let term = |doc: &str| json!({"op": "create", "type": "term", "parent": format!("${doc}"), "fields": {"name": "Ledger"}, "body": "Balances."});
+        for (ops, want) in [
+            (
+                json!([doc("glossary"), term("glossary")]),
+                Some(GLOSSARY_DOC_DROPPED),
+            ),
+            (
+                json!([doc("glossary"), doc("a"), term("a")]),
+                Some(GLOSSARY_DOC_DROPPED),
+            ),
+            (
+                json!([doc("glossary"), doc("a")]),
+                Some(GLOSSARY_DOC_DROPPED_NO_TERMS),
+            ),
+            (json!([doc("a"), term("a")]), None),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let mut r = Rdy::init(dir.path(), "rdy-standard").expect("init");
+            write(&mut r, "w1", ops);
+            let read = r.read();
+            let m = read.materialized(&Scope::View("w1".into())).expect("view");
+            let site = Site::new(&m, read.pack(), "Project");
+            let of_site = scope_warnings(&m, &site, false, None);
+            assert_eq!(of_site, Vec::from_iter(want.map(String::from)));
+            assert_eq!(shape_warnings(&m, false, None), of_site);
+        }
+    }
+
+    /// The print's history reads no site; the print makes its one.
+    #[test]
+    fn r6608_one_site_per_print() {
+        let (_d, r, _ids) = project();
+        let before = site::site_builds();
+        let print = print::build(&r.read(), &Scope::Canon).expect("print");
+        assert_eq!(print.warnings, [GLOSSARY_DOC_DROPPED]);
+        assert_eq!(site::site_builds() - before, 1);
     }
 }
 

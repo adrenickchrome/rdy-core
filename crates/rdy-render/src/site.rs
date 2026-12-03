@@ -39,6 +39,89 @@ pub fn rel(from: &str, to: &str) -> String {
 /// The most characters an anchor keeps of the text it is made from.
 const ANCHOR_MAX: usize = 48;
 
+/// The most characters of a block's summary words an anchor reads.
+const ANCHOR_READ: usize = 80;
+
+/// The most words an anchor keeps of them.
+const ANCHOR_WORDS: usize = 6;
+
+/// The words an anchor keeps of the summary words `words`.
+fn first_words(words: &str) -> String {
+    words
+        .chars()
+        .take(ANCHOR_READ)
+        .collect::<String>()
+        .split_whitespace()
+        .take(ANCHOR_WORDS)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The anchor words of the prose body `body`, read as plain text up to its first
+/// [`ANCHOR_READ`] characters or [`ANCHOR_WORDS`] words and no further. None where only the
+/// parsed body can say:
+/// - a `\`, a backtick, `*`, `[` or `{` comes first: an escape, code, emphasis, a link or a
+///   reference may start there (what follows cannot change the plain text before it);
+/// - a `!` stands right before a `[`: an image;
+/// - a line may start a list item, whose marker is no word;
+/// - the body holds no word: the words then come from the alt text or caption.
+fn plain_words(body: &str) -> Option<String> {
+    // the words so far, one space between two of them
+    let mut out = String::new();
+    let (mut chars, mut words) = (0, 0);
+    'lines: for line in body.lines() {
+        if may_start_item(line) {
+            return None;
+        }
+        // a line break ends a word, as white space does
+        let mut gap = true;
+        let mut rest = line.chars().peekable();
+        while let Some(c) = rest.next() {
+            if c.is_whitespace() {
+                gap = true;
+                if words == ANCHOR_WORDS {
+                    break 'lines;
+                }
+                continue;
+            }
+            if matches!(c, '\\' | '`' | '*' | '[' | '{') || (c == '!' && rest.peek() == Some(&'['))
+            {
+                return None;
+            }
+            if std::mem::take(&mut gap) {
+                if words > 0 {
+                    out.push(' ');
+                    chars += 1;
+                }
+                words += 1;
+            }
+            out.push(c);
+            chars += 1;
+            if chars >= ANCHOR_READ {
+                break 'lines;
+            }
+        }
+        if words == ANCHOR_WORDS {
+            break;
+        }
+    }
+    (words > 0).then(|| first_words(&out))
+}
+
+/// Whether `line` may be a list item's marker line: after spaces and tabs, a `-` or `*`, or one
+/// to three digits and a `.`, then a space or tab.
+fn may_start_item(line: &str) -> bool {
+    let rest = line.trim_start_matches([' ', '\t']);
+    let after = rest.strip_prefix(['-', '*']).or_else(|| {
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        (1..=3)
+            .contains(&digits)
+            .then(|| rest[digits..].strip_prefix('.'))
+            .flatten()
+    });
+    after.is_some_and(|a| a.starts_with([' ', '\t']))
+}
+
 /// The shape of a block id (`d-7KQ2M`): an anchor never takes it, because a visible id is a leak.
 static ID_SHAPED: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z]{1,3}-[0-9A-HJKMNP-TV-Z]{5}$").expect("a pattern"));
@@ -79,6 +162,18 @@ pub struct OutsideQuestions {
     /// The folder's label, or the project's name.
     pub label: String,
     pub questions: Vec<BlockId>,
+}
+
+// The sites built on this thread (see `site_builds`); test builds only.
+#[cfg(test)]
+thread_local! {
+    static SITE_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many [`Site`]s this thread made so far. Tests count the sites an output builds with it.
+#[cfg(test)]
+pub(crate) fn site_builds() -> u64 {
+    SITE_BUILDS.get()
 }
 
 pub struct Site<'a> {
@@ -179,6 +274,8 @@ impl<'a> Site<'a> {
         unavailable: Option<&'static str>,
         dropped_decisions: BTreeSet<BlockId>,
     ) -> Site<'a> {
+        #[cfg(test)]
+        SITE_BUILDS.set(SITE_BUILDS.get() + 1);
         let shape = Shape::build(m);
         let order = shape.docs().to_vec();
         let tree_order = shape.tree();
@@ -855,15 +952,32 @@ impl<'a> Site<'a> {
         match named.filter(|t| !t.trim().is_empty()) {
             Some(t) => self.words(t),
             None => self
-                .summary_words(b, 0, false)
-                .chars()
-                .take(80)
-                .collect::<String>()
-                .split_whitespace()
-                .take(6)
-                .collect::<Vec<_>>()
-                .join(" "),
+                .short_anchor(b)
+                .unwrap_or_else(|| first_words(&self.summary_words(b, 0, false))),
         }
+    }
+
+    /// The anchor words of `b`'s summary read from the start of its body alone
+    /// ([`plain_words`]), so that a long body is not parsed for six words. None, besides the
+    /// cases of [`plain_words`], where the summary is not the body's text:
+    /// - a publication profile or a removed block;
+    /// - a block with a statement, prompt, name or title, which come first;
+    /// - code, a diagram or a figure: source, not Markdown;
+    /// - a site that drops references: a dropped one takes the parentheses around it and the
+    ///   space before them, which may lie past where the reading stops.
+    fn short_anchor(&self, b: &Block) -> Option<String> {
+        let said = ["statement", "prompt", "name", "title"]
+            .iter()
+            .any(|f| b.field_str(f).is_some_and(|t| !t.is_empty()));
+        if said
+            || is_profile(b)
+            || b.is_redacted()
+            || !self.dropped_decisions.is_empty()
+            || matches!(b.block_type.as_str(), "code" | "diagram" | "figure")
+        {
+            return None;
+        }
+        plain_words(&b.body)
     }
 
     /// The folders and doc from the top level down to `id`, top first.
@@ -1339,5 +1453,181 @@ mod tests {
         let coded = site.label_coded(&prose).expect("a summary label");
         assert!(coded.iter().all(|c| c.1 == 0), "{coded:?}");
         assert_eq!(crate::toc::change_label_coded(&coded), "A … and … and … id");
+    }
+
+    /// A prose block of a generated project, to set other bodies and fields on, and its state.
+    fn prose_state() -> (tempfile::TempDir, std::sync::Arc<Materialized>, Pack, Block) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        rdy_engine::testkit::generate_tree(dir.path(), 1, 1, 1);
+        let r = rdy_engine::Rdy::open(dir.path()).expect("open");
+        let read = r.read();
+        let m = read
+            .materialized(&rdy_engine::Scope::View("work".into()))
+            .expect("the view");
+        let mut b = m
+            .iter()
+            .find(|b| b.block_type == "claim")
+            .expect("a claim")
+            .clone();
+        b.block_type = "prose".into();
+        let pack = read.pack().clone();
+        (dir, m, pack, b)
+    }
+
+    /// The anchor words as the whole parse gives them.
+    fn whole(site: &Site, b: &Block) -> String {
+        first_words(&labels::summary_words(site, b, 0, false))
+    }
+
+    /// Wherever the short reader decides, it gives the words of the whole parse: over many
+    /// bodies of plain text mixed with everything that can start markup.
+    #[test]
+    fn r6608_the_short_reader_equals_the_whole_summary() {
+        const PLAIN: &[&str] = &[
+            "a",
+            "word",
+            "longlonglonglonglonglonglong",
+            "é",
+            "e\u{301}",
+            "日本語",
+            "🎉",
+            " ",
+            " ",
+            " ",
+            " ",
+            ".",
+            ",",
+            "(",
+            ")",
+            "]",
+            "|",
+            "_",
+            "<b>",
+            "#",
+            "-",
+            "!",
+            "\n",
+            "\r\n",
+            "\r",
+            "\t",
+            "\u{a0}",
+            "\u{3000}",
+            "\u{200b}",
+        ];
+        const MARKUP: &[&str] = &[
+            "\n\n",
+            "- ",
+            "\n- ",
+            "\n  - ",
+            "1. ",
+            "\n12. ",
+            "\n2026. ",
+            "*",
+            "**",
+            "* ",
+            "`",
+            "```",
+            "\n~~~\n",
+            "[",
+            "](x)",
+            "![",
+            "{",
+            "}",
+            "{{",
+            "}}",
+            "{{p-ZZZZZ}}",
+            "{{p-ZZZZZ|shown}}",
+            "\\",
+            "\\{{",
+            "> ",
+        ];
+        let (_d, m, pack, template) = prose_state();
+        let site = Site::new(&m, &pack, "Project");
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let (mut decided, mut left) = (0, 0);
+        for _ in 0..20_000 {
+            let mut b = template.clone();
+            b.body = (0..next(60))
+                .map(|_| match next(20) {
+                    0 => MARKUP[next(MARKUP.len())],
+                    _ => PLAIN[next(PLAIN.len())],
+                })
+                .collect();
+            match site.short_anchor(&b) {
+                Some(words) => {
+                    assert_eq!(words, whole(&site, &b), "{:?}", b.body);
+                    decided += 1;
+                }
+                None => left += 1,
+            }
+        }
+        assert!(decided > 5_000 && left > 1_000, "{decided} and {left}");
+    }
+
+    /// The short reader stops at six words or 80 characters, whatever follows, and leaves to the
+    /// whole parse each case it cannot decide.
+    #[test]
+    fn r6608_the_short_reader_stops_early_and_knows_what_it_cannot_decide() {
+        let long = "x".repeat(90);
+        for (body, words) in [
+            (
+                "one two three four five six *seven",
+                "one two three four five six",
+            ),
+            (
+                "one two three four five six\n- seven",
+                "one two three four five six",
+            ),
+            (long.as_str(), &long[..80]),
+            (&format!("{long} `code`"), &long[..80]),
+            ("short\n\nbody", "short body"),
+        ] {
+            assert_eq!(plain_words(body).as_deref(), Some(words), "{body:?}");
+        }
+        for body in [
+            "",
+            " \n ",
+            "a `code` span",
+            "an *emphasis*",
+            "a [link](x)",
+            "a {{p-ZZZZZ}}",
+            "an \\* escape",
+            "an ![image](https://example.org/a.png)",
+            "- an item",
+            "text\n  12. an item",
+            "sixwo*rd",
+        ] {
+            assert_eq!(plain_words(body), None, "{body:?}");
+        }
+        let (_d, m, pack, mut b) = prose_state();
+        b.body = "Plain words.".into();
+        let site = Site::new(&m, &pack, "Project");
+        assert_eq!(site.short_anchor(&b).as_deref(), Some("Plain words."));
+        for kind in ["code", "diagram", "figure"] {
+            let mut source = b.clone();
+            source.block_type = kind.into();
+            assert_eq!(site.short_anchor(&source), None, "{kind}");
+        }
+        for field in ["statement", "prompt", "name", "title"] {
+            let mut said = b.clone();
+            said.fields.insert(
+                field.into(),
+                rdy_model::FieldValue::Str("Said first".into()),
+            );
+            assert_eq!(site.short_anchor(&said), None, "{field}");
+        }
+        // a site that drops a reference takes the parentheses around it with the space before
+        // them, which lie past where the short reader would stop
+        let gone = BlockId::parse("D-ZZZZZ").expect("an id");
+        let profile = Site::for_profile(&m, &pack, "Project", &BTreeSet::from([gone]));
+        b.body = "one two three four five six ({{D-ZZZZZ}})th".into();
+        assert_eq!(profile.short_anchor(&b), None);
+        assert_eq!(whole(&profile, &b), "one two three four five sixth");
     }
 }
