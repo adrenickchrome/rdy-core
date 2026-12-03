@@ -14,7 +14,7 @@ use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// One line of a block's trail: when it happened and what, as plain words.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Event {
     /// `8 February 2021`, `Undated` or `Open`.
     pub when: String,
@@ -26,7 +26,7 @@ pub struct Event {
     pub open: bool,
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Trail {
     pub events: Vec<Event>,
     /// HTML, empty for none: the closing line that names the entities `b` describes through
@@ -100,6 +100,30 @@ fn stop(raw: &str) -> &'static str {
 /// Sorts a trail: dated events by day, then the old giving way before the new ruling, then by
 /// decision; open events last, proposals before questions.
 type Key = (u8, String, u8, String, String);
+
+/// What the trails of one build derive once. It belongs to one graph, state and selection, as
+/// the [`GoverningCache`] beside it does.
+#[derive(Default)]
+pub struct Memo {
+    /// Each decision's derived status, kept for the whole build.
+    statuses: BTreeMap<BlockId, Option<DerivedStatus>>,
+    /// How many statuses were derived. Test support only.
+    derivations: usize,
+    /// The page `events` was read from: an event's links are relative to it.
+    page: String,
+    /// The events of each decision that is a row on `page`.
+    events: BTreeMap<BlockId, Vec<(Key, Event)>>,
+}
+
+impl Memo {
+    /// Drops the events of another page.
+    fn turn_to(&mut self, page: &str) {
+        if self.page != page {
+            self.events.clear();
+            self.page = page.to_string();
+        }
+    }
+}
 
 struct Cx<'a> {
     g: &'a Graph,
@@ -186,52 +210,41 @@ impl Cx<'_> {
         })
     }
 
-    /// Every decision that governs `b`, by the graph's one route query, split in two (D-CMXNP):
-    /// those that reach `b` through `decided_by`, `implements` or a direct `affects`, and those
-    /// that reach it only through an entity it describes. Every status is kept (the trail tells
-    /// what became of a ruling). A decision or an entity that the selection holds back is not in
-    /// `m`, so it adds no route. `cache` is the one every trail read from `g` shares.
-    fn governing(
-        &self,
-        b: &Block,
-        cache: &mut GoverningCache,
-    ) -> (BTreeSet<BlockId>, BTreeSet<BlockId>) {
-        let (mut direct, mut through) = (BTreeSet::new(), BTreeSet::new());
-        for r in self.g.governing_routes(
-            &b.id,
-            GoverningStatuses::All,
-            |id| self.is_entity(id),
-            cache,
-        ) {
-            if self.decision(&r.decision).is_none() {
-                continue;
-            }
-            // a direct route outranks an entity route, so `entity` is set only for the latter
-            match r.entity {
-                Some(_) => through.insert(r.decision),
-                None => direct.insert(r.decision),
-            };
-        }
-        (direct, through)
+    /// The decisions that reach `b` through `decided_by`, `implements` or a direct `affects`
+    /// (D-CMXNP). Every status is kept (the trail tells what became of a ruling). A decision
+    /// that the selection holds back is not in `m`, so it adds no route.
+    fn direct(&self, b: &Block) -> BTreeSet<BlockId> {
+        self.g
+            .direct_governing_routes(&b.id, GoverningStatuses::All)
+            .into_iter()
+            .map(|r| r.decision)
+            .filter(|d| self.decision(d).is_some())
+            .collect()
     }
 
-    /// The closing line of `b`'s trail (D-CMXNP): the entities `b` describes that a decision in
-    /// `through` affects, each linked to its home, by label, at most five, then how many more.
-    /// Empty when there are none.
-    fn through_line(&self, b: &Block, through: &BTreeSet<BlockId>) -> String {
-        let affected: BTreeSet<&BlockId> = through
-            .iter()
-            .flat_map(|d| self.g.outgoing(d))
-            .filter(|e| matches!(&e.kind, EdgeKind::Link(n) if n == decision::AFFECTS))
-            .map(|e| &e.to)
-            .collect();
+    /// The closing line of `b`'s trail (D-CMXNP): the entities `b` describes that a decision
+    /// which is no row (not in `rows`) affects, each linked to its home, by label, at most five,
+    /// then how many more. Empty when there are none. An entity that the selection holds back is
+    /// not in `m`, so it is not named. `cache` is the one every trail read from `g` shares.
+    fn through_line(
+        &self,
+        b: &Block,
+        rows: &BTreeSet<BlockId>,
+        cache: &mut GoverningCache,
+    ) -> String {
         let described: BTreeSet<&BlockId> = self
             .g
             .outgoing(&b.id)
             .iter()
             .filter(|e| matches!(&e.kind, EdgeKind::Link(n) if n == decision::DESCRIBES))
             .map(|e| &e.to)
-            .filter(|e| affected.contains(e) && self.is_entity(e))
+            .filter(|e| {
+                self.is_entity(e)
+                    && cache
+                        .entity_decisions(self.g, e)
+                        .iter()
+                        .any(|d| !rows.contains(d) && self.decision(d).is_some())
+            })
             .collect();
         // by label, then by id; the anchor last
         let mut named: Vec<(String, &BlockId, String)> = described
@@ -304,16 +317,29 @@ impl Cx<'_> {
         )
     }
 
-    fn events_of(&self, id: &BlockId, out: &mut BTreeMap<Key, Event>) {
-        let (Some(d), Some(status)) = (self.decision(id), self.g.status(id)) else {
-            return;
+    /// Adds the events of the decision `id` to `out`, derived once per page.
+    fn events_of(&self, id: &BlockId, memo: &mut Memo, out: &mut BTreeMap<Key, Event>) {
+        if !memo.events.contains_key(id) {
+            let status = memo.statuses.entry(id.clone()).or_insert_with(|| {
+                memo.derivations += 1;
+                self.g.status(id)
+            });
+            let derived = self.derive_events(id, status.as_ref());
+            memo.events.insert(id.clone(), derived);
+        }
+        out.extend(memo.events[id].iter().cloned());
+    }
+
+    /// What became of the decision `id`, whose derived status is `status`, as this page reads it.
+    fn derive_events(&self, id: &BlockId, status: Option<&DerivedStatus>) -> Vec<(Key, Event)> {
+        let mut out = vec![];
+        let (Some(d), Some(status)) = (self.decision(id), status) else {
+            return out;
         };
         let raw = self.statement(d);
         let said = self.html(d, &raw);
-        let mut put = |(k, e): (Key, Event)| {
-            out.insert(k, e);
-        };
-        match &status {
+        let mut put = |e: (Key, Event)| out.push(e);
+        match status {
             DerivedStatus::Proposed => put((
                 (1, String::new(), 0, id.to_string(), String::new()),
                 Event {
@@ -349,7 +375,7 @@ impl Cx<'_> {
                         format!("Ruled: {said}{}", stop(&raw)),
                     ));
                 }
-                match &status {
+                match status {
                     DerivedStatus::Superseded { by } => {
                         for y in by.iter().filter_map(|y| self.decision(y)) {
                             let new = self.statement(y);
@@ -400,6 +426,7 @@ impl Cx<'_> {
                 }
             }
         }
+        out
     }
 }
 
@@ -430,7 +457,8 @@ fn link_in<'a>(
 /// mention it, read from `g`, the site's state and `pack` alone (a named profile's selected graph
 /// and state). A block with nothing to tell has no events. `unavailable` and `local_link` read references and
 /// authored links as [`inline::Ctx`] does. `cache` holds the governing route query's entity
-/// scans: share one across every trail read from `g`, and start a new one for another graph.
+/// scans and `memo` the derived statuses and the page's events: share both across every trail
+/// read from `g` for one site, and start new ones for another graph or site.
 #[allow(clippy::too_many_arguments)]
 pub fn for_block(
     b: &Block,
@@ -441,6 +469,7 @@ pub fn for_block(
     unavailable: &str,
     local_link: Option<inline::LocalLink>,
     cache: &mut GoverningCache,
+    memo: &mut Memo,
 ) -> Trail {
     // the site holds the state it was built from
     let m = site.m;
@@ -459,13 +488,11 @@ pub fn for_block(
         local_link,
     };
     let mut events: BTreeMap<Key, Event> = BTreeMap::new();
-    let (direct, through) = cx.governing(b, cache);
-    let rows = cx.chain(direct);
+    memo.turn_to(from);
+    let rows = cx.chain(cx.direct(b));
     for id in &rows {
-        cx.events_of(id, &mut events);
+        cx.events_of(id, memo, &mut events);
     }
-    // a decision the chain made a row is named by no entity
-    let through: BTreeSet<BlockId> = through.difference(&rows).cloned().collect();
     for e in g.incoming(&b.id) {
         if e.kind != EdgeKind::References {
             continue;
@@ -501,7 +528,8 @@ pub fn for_block(
     }
     Trail {
         events: events.into_values().collect(),
-        through: cx.through_line(b, &through),
+        // a decision the chain made a row is named by no entity
+        through: cx.through_line(b, &rows, cache),
     }
 }
 
@@ -541,6 +569,97 @@ pub fn ref_attrs(b: &Block, site: &Site, pin: Option<&str>, m: &Materialized) ->
     let head = head(&b.id.to_string(), pin, &path);
     let line = format_ref(&head, &snippet(&primary_text(b, site), 80));
     (head, line)
+}
+
+/// Test support for the render tests of rdy-qa, which compare a build's trails with their own
+/// computation. It is no part of the crate's interface.
+pub mod support {
+    pub use super::{Event, Trail};
+    use super::{Link, link_in};
+    use crate::{Mode, html, inline, page, page_kinds, prepare, publication, with_shared};
+    use rdy_engine::{Materialized, RdyError, ReadState, Scope};
+    use rdy_graph::Graph;
+    use rdy_model::BlockId;
+    use rdy_schema::Pack;
+
+    /// What a build reads: a source scope, or the publication profile of this key at canon.
+    pub enum Source<'a> {
+        Scope(&'a Scope),
+        Profile(&'a str),
+    }
+
+    /// One built page that holds blocks: the trail of each, and what the build read them from.
+    pub struct BuiltPage<'a> {
+        pub url: &'a str,
+        pub m: &'a Materialized,
+        pub g: &'a Graph,
+        pub pack: &'a Pack,
+        pub unavailable: &'a str,
+        /// Whether the build shows trails at all (a named profile may not).
+        pub trail_on: bool,
+        /// Where a reference leads from this page, as a trail reads it.
+        pub link: &'a dyn Fn(&BlockId) -> Option<Link>,
+        /// The href, from this page, of the page of the doc that holds a block.
+        pub doc_page: &'a dyn Fn(&BlockId) -> String,
+        pub local_link: Option<inline::LocalLink<'a>>,
+        /// A superseded part's words as a named profile shows them.
+        pub words: &'a dyn Fn(&str) -> String,
+        pub anchor: fn(&Link) -> String,
+        pub trails: &'a [(BlockId, Trail)],
+    }
+
+    /// Builds every page of a static site of `source` as a render does, hands each page with
+    /// blocks to `each`, and returns how many decision statuses the build's trails derived.
+    pub fn build(
+        read: &ReadState,
+        source: Source,
+        mut each: impl FnMut(&BuiltPage),
+    ) -> Result<usize, RdyError> {
+        let prepared = match source {
+            Source::Scope(scope) => prepare::source(read, scope, prepare::Purpose::Site)?,
+            Source::Profile(key) => {
+                publication::prepare(read, "canon", key, prepare::Purpose::Site)?
+            }
+        };
+        let (derivations, _) = with_shared(prepared, Mode::Static, |sh, _, _| {
+            for kind in page_kinds(sh.site, sh.m) {
+                let ctx = page::build(sh, kind);
+                let trails: Vec<(BlockId, Trail)> = ctx
+                    .items
+                    .iter()
+                    .filter_map(|i| Some((BlockId::parse(&i.id).ok()?, i.trail.clone())))
+                    .collect();
+                if trails.is_empty() {
+                    continue;
+                }
+                let url = ctx.page_url.as_str();
+                let link = link_in(sh.m, sh.site, url);
+                let doc_page =
+                    |id: &BlockId| match sh.m.doc_of(id).and_then(|d| sh.site.page(&d.id)) {
+                        Some(p) if p != url => crate::site::rel(url, &p),
+                        _ => String::new(),
+                    };
+                let local = |h: &str| sh.local?.href(url, h);
+                let words = |part: &str| html::words_html(part, &link, sh.unavailable);
+                each(&BuiltPage {
+                    url,
+                    m: sh.m,
+                    g: sh.g,
+                    pack: sh.pack,
+                    unavailable: sh.unavailable,
+                    trail_on: sh.profile.is_none_or(|p| p.trail),
+                    link: &link,
+                    doc_page: &doc_page,
+                    local_link: sh.local.map(|_| &local as inline::LocalLink),
+                    words: &words,
+                    anchor: html::anchor,
+                    trails: &trails,
+                });
+            }
+            Ok(sh.trails.borrow().derivations)
+        })?;
+        Ok(derivations)
+    }
 }
 
 #[cfg(test)]
@@ -617,9 +736,12 @@ mod tests {
         let g = Graph::build_from(m.iter());
         let site = Site::new(&m, &pack, "Project");
         let mut cache = GoverningCache::default();
+        let mut memo = Memo::default();
         for i in 0..n {
             let b = m.get(&id(&format!("p-A{i:04}"))).expect("the block");
-            let t = for_block(b, &g, &pack, &site, "doc.html", "", None, &mut cache);
+            let t = for_block(
+                b, &g, &pack, &site, "doc.html", "", None, &mut cache, &mut memo,
+            );
             // D-CMXNP: the decision reaches p-A{i:04} only through the entity, so it is no
             // row: the trail's closing line names the entity instead
             assert!(t.events.is_empty(), "{:?}", t.events);
@@ -690,6 +812,7 @@ mod tests {
             "",
             None,
             &mut GoverningCache::default(),
+            &mut Memo::default(),
         )
     }
 

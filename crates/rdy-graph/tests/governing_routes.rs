@@ -439,3 +439,141 @@ fn rf3_direct_inverse_does_not_follow_entities() {
     );
     assert!(!g.governed_by(&id("D-AAAAA")).contains(&id("n-ZZZZZ")));
 }
+
+/// An accepted decision with a recorded upstream adoption: superseded, by the cited decision.
+fn adopted(i: &str) -> Block {
+    use rdy_model::engine_fields::{ADOPTED_AS, AdoptedAs, encode_adopted_as};
+    use rdy_model::foreign::{ForeignId, ForeignPin};
+    let mut d = dec(i, "accepted");
+    d.fields.insert(
+        ADOPTED_AS.into(),
+        encode_adopted_as(&AdoptedAs {
+            target: ForeignId::new(rdy_model::RepoId([7; 16]), id("D-XPSTR")),
+            pin: ForeignPin {
+                content: Hash::of(b"upstream"),
+                encoding: 1,
+            },
+        }),
+    );
+    d
+}
+
+#[test]
+fn r6602_all_statuses_admit_exactly_the_decisions_with_a_status() {
+    // one decision of each status kind, the blocks that retire three of them, a status field
+    // that names no status and a block that is no decision
+    let live = dec("D-AAAA1", "accepted");
+    let proposed = dec("D-PRAAA", "proposed");
+    let rejected = dec("D-RJAAA", "rejected");
+    let partly = dec("D-PTAAA", "accepted");
+    let whole = dec("D-SPAAA", "accepted");
+    let gone = dec("D-RVAAA", "accepted");
+    let upstream = adopted("D-ADAAA");
+    let unknown = dec("D-XNAAA", "draft");
+    let plain = b("n-PPPPP", "paragraph");
+    let mut part = dec("D-BYPTA", "accepted");
+    part.links
+        .entry("supersedes".into())
+        .or_default()
+        .push(Link {
+            target: id("D-PTAAA"),
+            part: Some("one part".into()),
+        });
+    let mut superseder = dec("D-BYSPA", "accepted");
+    link(&mut superseder, "supersedes", "D-SPAAA");
+    let mut revoker = dec("D-BYRVA", "accepted");
+    link(&mut revoker, "revokes", "D-RVAAA");
+    let decisions = [
+        &live,
+        &proposed,
+        &rejected,
+        &partly,
+        &whole,
+        &gone,
+        &upstream,
+        &unknown,
+        &plain,
+        &part,
+        &superseder,
+        &revoker,
+    ];
+    // the probe block is decided by every block of the graph, itself included
+    let mut probe = b("n-XXXXX", "paragraph");
+    for d in decisions {
+        link(&mut probe, "decided_by", d.id.as_str());
+    }
+    link(&mut probe, "decided_by", "n-XXXXX");
+    link(&mut probe, "decided_by", "D-MSSNG");
+    let mut blocks: Vec<&Block> = decisions.to_vec();
+    blocks.push(&probe);
+    let g = graph(&blocks);
+
+    let tags: std::collections::BTreeSet<&str> = blocks
+        .iter()
+        .filter_map(|b| g.status(&b.id))
+        .map(|s| s.tag())
+        .collect();
+    assert_eq!(tags.len(), 6, "every status kind: {tags:?}");
+    assert!(matches!(
+        g.status(&upstream.id),
+        Some(DerivedStatus::Superseded { .. })
+    ));
+
+    let mut want: Vec<String> = blocks
+        .iter()
+        .filter(|b| g.status(&b.id).is_some())
+        .map(|b| b.id.to_string())
+        .collect();
+    want.sort();
+    assert_eq!(want.len(), 10);
+    let got: Vec<String> = g
+        .direct_governing_routes(&probe.id, GoverningStatuses::All)
+        .into_iter()
+        .map(|r| r.decision.to_string())
+        .collect();
+    assert_eq!(got, want);
+    // the full query admits the same through its direct routes
+    let full: Vec<String> = routes(
+        &g,
+        "n-XXXXX",
+        GoverningStatuses::All,
+        &mut GoverningCache::default(),
+    )
+    .into_iter()
+    .map(|r| r.0)
+    .collect();
+    assert_eq!(full, want);
+}
+
+#[test]
+fn r6602_direct_routes_are_the_full_query_without_the_entity_route() {
+    let mut x = b("n-XXXXX", "paragraph");
+    link(&mut x, "decided_by", "D-AAAAA");
+    link(&mut x, "implements", "D-AAAAA");
+    link(&mut x, "implements", "D-BBBBB");
+    link(&mut x, "describes", "e-EEEE1");
+    let e1 = b("e-EEEE1", "entity");
+    let mut a = dec("D-AAAAA", "accepted");
+    link(&mut a, "affects", "n-XXXXX");
+    let mut bb = dec("D-BBBBB", "proposed");
+    link(&mut bb, "affects", "n-XXXXX");
+    let mut c = dec("D-CCCCC", "rejected");
+    link(&mut c, "affects", "n-XXXXX");
+    link(&mut c, "affects", "e-EEEE1");
+    let mut d = dec("D-DDDDD", "accepted");
+    link(&mut d, "affects", "e-EEEE1");
+    let g = graph(&[&x, &e1, &a, &bb, &c, &d]);
+    for st in [
+        GoverningStatuses::Live,
+        GoverningStatuses::LiveOrProposed,
+        GoverningStatuses::All,
+    ] {
+        let want: Vec<GoverningRoute> = g
+            .governing_routes(&x.id, st, is_entity, &mut GoverningCache::default())
+            .into_iter()
+            .filter(|r| r.entity.is_none())
+            .collect();
+        assert!(!want.is_empty());
+        assert_eq!(g.direct_governing_routes(&x.id, st), want, "{st:?}");
+    }
+}

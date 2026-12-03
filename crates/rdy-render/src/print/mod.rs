@@ -650,6 +650,7 @@ fn build_from_as(prepared: Prepared, single: bool) -> Result<(Print, single_md::
         draw_diagrams: false,
         diagrams: std::cell::RefCell::new(page::DiagramAssets::with_cache(diagram_cache)),
         governing: Default::default(),
+        trails: Default::default(),
         mode: Mode::Static,
         inline_diffs: &BTreeMap::new(),
         changes_page: false,

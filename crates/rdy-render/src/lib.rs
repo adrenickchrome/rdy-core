@@ -64,6 +64,8 @@ pub use one_page::{RenderedPage, render_publication_page};
 /// Diagrams drawn as SVG, behind the one pinned crate (D-FY4VF).
 pub use rdy_diagram as diagram;
 pub use review_publication::build_review_publication;
+#[doc(hidden)]
+pub use trail::support as trail_support;
 
 /// The diagram cache's key of `source`, a Mermaid diagram's resolved plain source (D-XM8MP):
 /// the key of its admitted drawing input; none when a pre-draw refusal refuses it.
@@ -1728,6 +1730,7 @@ fn with_inputs<R>(
         draw_diagrams: true,
         diagrams: std::cell::RefCell::new(page::DiagramAssets::with_cache(diagram_cache)),
         governing: Default::default(),
+        trails: Default::default(),
         mode,
         inline_diffs,
         changes_page: changes_summary.is_some(),

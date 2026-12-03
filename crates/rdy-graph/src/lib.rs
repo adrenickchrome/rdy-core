@@ -173,15 +173,16 @@ impl GoverningCache {
         self.scans
     }
 
-    /// The sorted ids of the decisions that affect `entity`, scanned once.
-    fn entity_decisions(&mut self, g: &Graph, entity: &BlockId) -> &[BlockId] {
+    /// The sorted ids of the decisions that affect `entity`, scanned once: each block with a
+    /// status and an `affects` link to it. `g` is the cache's one graph.
+    pub fn entity_decisions(&mut self, g: &Graph, entity: &BlockId) -> &[BlockId] {
         if !self.entities.contains_key(entity) {
             self.scans += 1;
             let ids: BTreeSet<BlockId> = g
                 .incoming(entity)
                 .iter()
                 .filter(|e| matches!(&e.kind, EdgeKind::Link(n) if n == decision::AFFECTS))
-                .filter(|e| g.status(&e.from).is_some())
+                .filter(|e| g.has_status(&e.from))
                 .map(|e| e.from.clone())
                 .collect();
             self.entities
@@ -189,6 +190,26 @@ impl GoverningCache {
         }
         &self.entities[entity]
     }
+}
+
+/// The routes found so far, by decision, each with the priority of its route.
+type Routes = BTreeMap<BlockId, (u8, GoverningRoute)>;
+
+/// Keeps the route to `d` when it is the first one or beats the one kept: a lower rank wins, and
+/// within `describes/affects` the lower entity id. A route that loses is never built.
+fn offer(found: &mut Routes, rank: u8, d: &BlockId, via: &'static str, entity: Option<&BlockId>) {
+    if found
+        .get(d)
+        .is_some_and(|(r, old)| (*r, old.entity.as_ref()) <= (rank, entity))
+    {
+        return;
+    }
+    let route = GoverningRoute {
+        decision: d.clone(),
+        via,
+        entity: entity.cloned(),
+    };
+    found.insert(d.clone(), (rank, route));
 }
 
 /// The key of one difference between two maps.
@@ -700,36 +721,43 @@ impl Graph {
         is_entity: impl Fn(&BlockId) -> bool,
         cache: &mut GoverningCache,
     ) -> Vec<GoverningRoute> {
-        let mut found: BTreeMap<BlockId, (u8, GoverningRoute)> = BTreeMap::new();
-        let mut offer = |rank: u8, d: &BlockId, via: &'static str, entity: Option<&BlockId>| {
-            let route = GoverningRoute {
-                decision: d.clone(),
-                via,
-                entity: entity.cloned(),
-            };
-            match found.get(d) {
-                // a lower rank wins; within describes/affects the lower entity id wins
-                Some((r, old)) if (*r, &old.entity) <= (rank, &route.entity) => {}
-                _ => {
-                    found.insert(d.clone(), (rank, route));
+        let mut found = Routes::new();
+        self.offer_direct(id, statuses, &mut found);
+        for e in self.outgoing(id) {
+            if matches!(&e.kind, EdgeKind::Link(n) if n == decision::DESCRIBES) && is_entity(&e.to)
+            {
+                for d in cache.entity_decisions(self, &e.to) {
+                    if self.governs_in(d, statuses) {
+                        offer(&mut found, 3, d, DESCRIBES_AFFECTS, Some(&e.to));
+                    }
                 }
             }
-        };
+        }
+        found.into_values().map(|(_, r)| r).collect()
+    }
+
+    /// [`Graph::governing_routes`] without the `describes/affects` route: the decisions that
+    /// reach `id` through `decided_by`, `implements` or a direct `affects`, each once, by decision
+    /// id, with the first of those routes. It reads no entity's decisions.
+    pub fn direct_governing_routes(
+        &self,
+        id: &BlockId,
+        statuses: GoverningStatuses,
+    ) -> Vec<GoverningRoute> {
+        let mut found = Routes::new();
+        self.offer_direct(id, statuses, &mut found);
+        found.into_values().map(|(_, r)| r).collect()
+    }
+
+    fn offer_direct(&self, id: &BlockId, statuses: GoverningStatuses, found: &mut Routes) {
         for e in self.outgoing(id) {
             let EdgeKind::Link(n) = &e.kind else { continue };
             match n.as_str() {
                 decision::DECIDED_BY if self.governs_in(&e.to, statuses) => {
-                    offer(0, &e.to, decision::DECIDED_BY, None);
+                    offer(found, 0, &e.to, decision::DECIDED_BY, None);
                 }
                 decision::IMPLEMENTS if self.governs_in(&e.to, statuses) => {
-                    offer(1, &e.to, decision::IMPLEMENTS, None);
-                }
-                decision::DESCRIBES if is_entity(&e.to) => {
-                    for d in cache.entity_decisions(self, &e.to) {
-                        if self.governs_in(d, statuses) {
-                            offer(3, d, DESCRIBES_AFFECTS, Some(&e.to));
-                        }
-                    }
+                    offer(found, 1, &e.to, decision::IMPLEMENTS, None);
                 }
                 _ => {}
             }
@@ -738,10 +766,9 @@ impl Graph {
             if matches!(&e.kind, EdgeKind::Link(n) if n == decision::AFFECTS)
                 && self.governs_in(&e.from, statuses)
             {
-                offer(2, &e.from, decision::AFFECTS, None);
+                offer(found, 2, &e.from, decision::AFFECTS, None);
             }
         }
-        found.into_values().map(|(_, r)| r).collect()
     }
 
     /// rf3: the inverse of [`Graph::governing_routes`]: the blocks decision `d` governs, by id,
@@ -775,8 +802,18 @@ impl Graph {
         out.into_iter().collect()
     }
 
+    /// Whether [`Graph::status`] of `id` is `Some`, without deriving it: it is for exactly the
+    /// blocks with a decision status.
+    fn has_status(&self, id: &BlockId) -> bool {
+        self.decision_status.contains_key(id)
+    }
+
     /// Whether `id` is a decision whose derived status `statuses` admits.
     fn governs_in(&self, id: &BlockId, statuses: GoverningStatuses) -> bool {
+        // every status is admitted, so none is derived
+        if statuses == GoverningStatuses::All {
+            return self.has_status(id);
+        }
         match self.status(id) {
             None => false,
             Some(DerivedStatus::Live | DerivedStatus::PartiallySuperseded { .. }) => true,

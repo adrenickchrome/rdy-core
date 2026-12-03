@@ -65,6 +65,9 @@ pub struct Shared<'a> {
     /// The governing route query's entity scans, shared by every trail read from `g`: an entity
     /// that many blocks describe is scanned once per render. It belongs to `g` alone.
     pub governing: RefCell<GoverningCache>,
+    /// What the trails derive once: each decision's status for the build, and the events of
+    /// each decision for the page being built. It belongs to `g` and `site` alone.
+    pub trails: RefCell<trail::Memo>,
     /// A static site, or a live one whose pages carry the label and header slots.
     pub mode: Mode<'a>,
     /// The word diff of each changed block of a review render, by id: an edited block on its
@@ -1561,6 +1564,7 @@ fn doc_parts(
                     sh.unavailable,
                     sh.local_link(&local),
                     &mut sh.governing.borrow_mut(),
+                    &mut sh.trails.borrow_mut(),
                 )
             },
             ref_head,
