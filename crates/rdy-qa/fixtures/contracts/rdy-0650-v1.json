@@ -15049,6 +15049,18 @@
             },
             {
               "action": "set",
+              "choices": [
+                "claude-code"
+              ],
+              "id": "rules_hook",
+              "long": "rules-hook",
+              "num_args": "1",
+              "value_names": [
+                "HARNESS"
+              ]
+            },
+            {
+              "action": "set",
               "id": "mcp_tools",
               "long": "mcp-tools",
               "num_args": "1",
@@ -15105,7 +15117,8 @@
               "args": [
                 "code_hook",
                 "edit_hook",
-                "mcp_tools"
+                "mcp_tools",
+                "rules_hook"
               ],
               "id": "SetupArgs",
               "multiple": true,
@@ -15178,7 +15191,8 @@
                   "action": "set",
                   "choices": [
                     "code",
-                    "edit"
+                    "edit",
+                    "rules"
                   ],
                   "id": "kind",
                   "long": "kind",
@@ -15262,7 +15276,8 @@
                   "action": "set",
                   "choices": [
                     "code",
-                    "edit"
+                    "edit",
+                    "rules"
                   ],
                   "id": "kind",
                   "long": "kind",
@@ -15368,7 +15383,8 @@
                   "action": "set",
                   "choices": [
                     "code",
-                    "edit"
+                    "edit",
+                    "rules"
                   ],
                   "id": "kind",
                   "long": "kind",
@@ -15618,6 +15634,78 @@
                 }
               ],
               "name": "run-edit",
+              "subcommands": []
+            },
+            {
+              "args": [
+                {
+                  "action": "set",
+                  "choices": [
+                    "claude-code"
+                  ],
+                  "id": "harness",
+                  "long": "harness",
+                  "num_args": "1",
+                  "required": true,
+                  "value_names": [
+                    "HARNESS"
+                  ]
+                },
+                {
+                  "action": "set_true",
+                  "defaults": [
+                    "false"
+                  ],
+                  "global": true,
+                  "id": "json",
+                  "long": "json",
+                  "num_args": "0",
+                  "value_names": [
+                    "JSON"
+                  ]
+                },
+                {
+                  "action": "set",
+                  "global": true,
+                  "id": "project",
+                  "long": "project",
+                  "num_args": "1",
+                  "value_names": [
+                    "PROJECT"
+                  ]
+                },
+                {
+                  "action": "set_true",
+                  "defaults": [
+                    "false"
+                  ],
+                  "global": true,
+                  "id": "no_daemon",
+                  "long": "no-daemon",
+                  "num_args": "0",
+                  "value_names": [
+                    "NO_DAEMON"
+                  ]
+                },
+                {
+                  "action": "help",
+                  "id": "help",
+                  "long": "help",
+                  "num_args": "0",
+                  "short": "h"
+                }
+              ],
+              "groups": [
+                {
+                  "args": [
+                    "harness"
+                  ],
+                  "id": "RunEditArgs",
+                  "multiple": true,
+                  "required": false
+                }
+              ],
+              "name": "run-rules",
               "subcommands": []
             }
           ]
@@ -21576,6 +21664,8 @@
       "HOOK_NO_CITATION_MESSAGE": "\"This commit touches code anchored to a decision and has no Implements trailer.\"",
       "HOOK_UNAVAILABLE_FIX": "\"Continue your work. Run the hook check again when rdy and the project are available.\"",
       "HOOK_UNAVAILABLE_MESSAGE": "\"The rdy hook could not check this action: <reason>.\"",
+      "HUB_FLOOR_FIX": "\"ask the hub's owner to upgrade the hub; your work stays in the local project\"",
+      "HUB_FLOOR_MESSAGE": "\"hub repo <name> runs rdy <hub rdy>, which does not know store feature <feature> (rdy <required_rdy>)\"",
       "HUB_LIMIT_FIX": "\"reduce the input to the stated limit\"",
       "HUMAN_RELAY_FIX": "\"if you are the person, drop the relay flags. If you relay for the person, set RDY_ACTOR=agent:<name> to your own actor and pass that actor in --relayed-by with the person's words in --evidence\"",
       "KEPT_CHANGED_FIX": "\"this write kept its pin on the old version of the target. Check that it still holds, then repin it with a repin op.\"",
@@ -30848,6 +30938,13 @@
               },
               "type": [
                 "array",
+                "null"
+              ]
+            },
+            "harness_session": {
+              "description": "The harness session id the rules hook printed: rdy pairs it with this actor and run, so a compaction retires the session's rules.",
+              "type": [
+                "string",
                 "null"
               ]
             },

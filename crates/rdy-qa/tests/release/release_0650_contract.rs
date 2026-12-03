@@ -5,8 +5,8 @@
 //! names the successor. The tests here keep every earlier fixture as it was, pin the leaf delta
 //! from the predecessor to the tasks of this release, and pin that nothing vanishes: no
 //! parameter type, required set, error code or result member of the predecessor is removed.
-//! The live comparison of the fixture with this build is ok14's, in `release_contract.rs` and in
-//! rdy-cli's `contract` module, which both select this fixture.
+//! The whole comparison of the fixture with this build is ok14's, in `release_contract.rs` and
+//! in rdy-cli's `contract` module, which both select this fixture.
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -211,19 +211,38 @@ fn delta(was: &str, now: &str) -> BTreeMap<String, (String, Value)> {
 }
 
 /// The leaves of this release's delta from [`PREDECESSOR`], each an addition owned by an
-/// integrated task of the release.
-const RELEASE_DELTA: [&str; 3] = [
+/// integrated task of the release. A `changed` leaf is a list that gained members only.
+///
+/// - Task 8, the hub floor check: the two `E_STORE_FORMAT` texts of a push that needs a store
+///   feature the hub's core does not know.
+/// - Task 10, the rules hook: the kind `rules` of `rdy hook install` and `remove`, the hidden
+///   work of `rdy hook run-rules`, `rdy setup --rules-hook`, and the `harness_session` parameter
+///   of `rdy_session`.
+/// - Task 13, the coverage note: `rdy hook check --kind rules`.
+///
+/// The capture holds no leaf for the `_meta` key `rdy/harness_session`, the `hub_floors` member
+/// of `rdy status` (present only with a recorded floor), the `path:` and `command:` selector
+/// forms or the check lines of the install checker.
+const RELEASE_DELTA: [&str; 9] = [
+    // Tasks 10 and 13
+    "changed /cli/tree/subcommands/name=hook/subcommands/name=check/args/id=kind/choices",
+    // Task 10
+    "changed /cli/tree/subcommands/name=hook/subcommands/name=install/args/id=kind/choices",
+    // Task 10
+    "changed /cli/tree/subcommands/name=hook/subcommands/name=remove/args/id=kind/choices",
     // Task 10
     "added /cli/tree/subcommands/name=hook/subcommands/name=run-rules",
     // Task 10
     "added /cli/tree/subcommands/name=setup/args/id=rules_hook",
     // Task 10
+    "changed /cli/tree/subcommands/name=setup/groups/id=SetupArgs/args",
+    // Task 8
+    "added /errors_warnings/templates/HUB_FLOOR_FIX",
+    // Task 8
+    "added /errors_warnings/templates/HUB_FLOOR_MESSAGE",
+    // Task 10
     "added /mcp/tools/rdy_session/input_schema/properties/harness_session",
 ];
-
-/// The derived identities this release replaces, each as (predecessor path, successor path).
-/// This release replaces none.
-const RELEASE_REPLACED: [(&str, &str); 0] = [];
 
 /// The value at a `/`-separated path of a keyed fixture, if it is there.
 fn at<'v>(v: &'v Value, path: &str) -> Option<&'v Value> {
@@ -276,40 +295,49 @@ fn r65014_contract_0650_names_its_predecessor() {
     );
 }
 
-/// r65014: the leaf delta of the captured build from [`PREDECESSOR`] is exactly the closed set [`RELEASE_DELTA`], each
-/// leaf traced to an integrated task of this release, and nothing of the predecessor vanishes:
-/// no leaf is removed, and every top-level row of the predecessor is there, in order.
+/// r65014: the leaf delta of the captured build from [`PREDECESSOR`] is exactly the closed set
+/// [`RELEASE_DELTA`], each leaf traced to an integrated task of this release, and each an
+/// addition: no leaf is removed, a changed list keeps every member it had, in order, and every
+/// top-level row of the predecessor is there, in order. The captured error texts are this
+/// build's constants; every other row is compared with this build by ok14.
 #[test]
 fn r65014_contract_0650_matches_the_build() {
-    let mut ours: Vec<String> = delta(PREDECESSOR, SELECTED)
-        .into_iter()
+    let found = delta(PREDECESSOR, SELECTED);
+    let mut ours: Vec<String> = found
+        .iter()
         .map(|(path, (kind, _))| format!("{kind} {path}"))
         .collect();
     ours.sort();
-    let vanished: Vec<&str> = ours
-        .iter()
-        .filter_map(|l| l.strip_prefix("removed "))
-        .collect();
-    let replaced: Vec<&str> = RELEASE_REPLACED.iter().map(|(old, _)| *old).collect();
-    assert_eq!(
-        vanished, replaced,
-        "nothing vanishes but the replaced derived identities"
-    );
-    let (was, now) = (keyed(&read(PREDECESSOR)), keyed(&read(SELECTED)));
-    for (old, new) in RELEASE_REPLACED {
-        let before = at(&was, old).unwrap_or_else(|| panic!("{PREDECESSOR} holds {old}"));
-        let after = at(&now, new).unwrap_or_else(|| panic!("{SELECTED} holds {new}"));
-        assert!(at(&now, old).is_none(), "{SELECTED} no longer holds {old}");
-        assert_eq!(before, after, "{new} keeps the value of {old}");
-        assert_eq!(after, "open", "{new} is open");
-    }
-    let mut want: Vec<String> = RELEASE_DELTA.iter().map(|s| s.to_string()).collect();
+    let mut want: Vec<&str> = RELEASE_DELTA.to_vec();
     want.sort();
     assert_eq!(
         ours, want,
         "the delta from {PREDECESSOR} is this release's own"
     );
-    let (Value::Object(was), Value::Object(now)) = (read(PREDECESSOR), read(SELECTED)) else {
+    let before = keyed(&read(PREDECESSOR));
+    for (path, (kind, now)) in &found {
+        if kind != "changed" {
+            continue;
+        }
+        let was = at(&before, path).unwrap_or_else(|| panic!("{PREDECESSOR} holds {path}"));
+        let (Some(was), Some(now)) = (was.as_array(), now.as_array()) else {
+            panic!("{path} is a list");
+        };
+        let kept: Vec<&Value> = now.iter().filter(|v| was.contains(v)).collect();
+        assert_eq!(kept, was.iter().collect::<Vec<_>>(), "{path} only gains");
+    }
+    let now = read(SELECTED);
+    for (name, text) in [
+        ("HUB_FLOOR_FIX", rdy_engine::HUB_FLOOR_FIX),
+        ("HUB_FLOOR_MESSAGE", rdy_engine::HUB_FLOOR_MESSAGE),
+    ] {
+        assert_eq!(
+            now["errors_warnings"]["templates"][name].as_str(),
+            Some(format!("\"{text}\"").as_str()),
+            "{name} is the text of this build"
+        );
+    }
+    let (Value::Object(was), Value::Object(now)) = (read(PREDECESSOR), now) else {
         panic!("the fixtures are objects");
     };
     assert_eq!(
