@@ -1971,6 +1971,53 @@ class NightlyPolicy(unittest.TestCase):
         subprocess.run([sys.executable, '-c', script], env=env, check=True, capture_output=True)
         self.assertFalse((root / 'args').exists())
 
+    LABELS = ('FAIL', 'REGRESSED', 'OVER CEILING', 'UNBASELINED', 'RECORDED, NOT COMPARED')
+
+    def _nightly_failures(self, report):
+        """What the bench's `Failing tests` step prints and the night's issue holds for `report`."""
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        (root / 'target/qa').mkdir(parents=True)
+        (root / 'target/qa/report.md').write_text(report)
+        step = step_named({'jobs': {'b': self.doc['jobs']['bench']}}, 'Failing tests')
+        printed = subprocess.run(['bash', '-e', '-c', step['run']], cwd=root, check=True, capture_output=True,
+                                 text=True).stdout
+        (root / 'reports/qa-report-nightly-bench').mkdir(parents=True)
+        (root / 'reports/qa-report-nightly-bench/report.md').write_text(report)
+        bin_ = root / 'bin'
+        bin_.mkdir()
+        (bin_ / 'gh').write_text('#!/bin/sh\nprintf \'%s\\n\' "$@" > "$GH_ARGS"\n')
+        (bin_ / 'gh').chmod(0o755)
+        script = self.doc['jobs']['report']['steps'][1]['run'].split("<<'PY'\n", 1)[1].rsplit('PY', 1)[0]
+        env = dict(os.environ, RUNNER_TEMP=str(root), RESULTS=json.dumps({'bench': {'result': 'failure'}}),
+                   SHA='a' * 40, RUN_URL='https://example.invalid/run', GITHUB_REPOSITORY='o/r',
+                   GH_ARGS=str(root / 'args'), PATH=f'{bin_}{os.pathsep}{os.environ["PATH"]}')
+        subprocess.run([sys.executable, '-c', script], env=env, check=True, capture_output=True)
+        return printed, (root / 'args').read_text()
+
+    def test_r65016_every_failing_label_is_a_failing_row(self):
+        rows = [f'| op_{n} | 1.000 | {label} | - |' for n, label in enumerate(self.LABELS)]
+        report = '\n'.join(['# rdy QA gate: FAIL', '', '## Perf', '', 'the perf note', '', *rows,
+                            '| op_ok | 1.000 | PASS | - |', '| op_new | 1.000 | RECORDED | - |', ''])
+        for text in self._nightly_failures(report):
+            for row in rows:
+                self.assertIn(row, text)
+            for absent in ('op_ok', 'op_new', 'the perf note'):
+                self.assertNotIn(absent, text)
+
+    def test_r65016_a_failed_report_with_no_failing_row_prints_the_perf_note(self):
+        body = ['', '## Perf', '', 'qa-perf exited with exit 1: the reason', 'its second line', '',
+                '| Op | Result |', '|---|---|', '| op_ok | PASS |', '', 'The tail note.', '', '## Notes', '']
+        for text in self._nightly_failures('\n'.join(['# rdy QA gate: FAIL', *body])):
+            self.assertIn('qa-perf exited with exit 1: the reason\nits second line\n', text)
+            for absent in ('op_ok', 'The tail note.', '## Notes'):
+                self.assertNotIn(absent, text)
+        # a passing report has nothing to explain
+        passed = '\n'.join(['# rdy QA gate: PASS', *body])
+        for text in self._nightly_failures(passed):
+            self.assertNotIn('the reason', text)
+
 
 if __name__ == '__main__':
     unittest.main()

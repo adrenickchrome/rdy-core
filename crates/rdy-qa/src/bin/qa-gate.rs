@@ -2,10 +2,11 @@
 use clap::Parser;
 use rdy_qa::gate_steps::{
     Allowances, AreaEnv, BINARY_JOBS, BUILD_STEP, CEILING_FACTOR, ChildOutput, Clock, GateStep,
-    SERIAL_AREAS, Stages, TestBinary, TestExe, UNBOUNDED, budget_row, build_steps, cargo,
-    discover_command, fail_tail, fmt_step, gate_exit, heavy_jobs, is_heavy, launch_area,
-    not_started, on_real_disk, over_target_row, parse_test_binaries, probe_envs, run_areas,
-    run_areas_capped, run_bounded, run_stage, stale_units, start_guarded_listing,
+    SERIAL_AREAS, Stages, TestBinary, TestExe, UNBOUNDED, UNBUDGETED_BINARY_DEADLINE, budget_row,
+    build_steps, cargo, deadline_line, discover_command, fail_tail, fmt_step, gate_exit,
+    heavy_jobs, is_heavy, launch_area, not_started, on_real_disk, over_target_row,
+    parse_test_binaries, probe_envs, run_areas, run_areas_capped, run_bounded, run_stage,
+    stale_units, start_guarded_listing,
 };
 use rdy_qa::perf::{self, Baseline, Measure};
 use rdy_qa::report::{self, Area, Gate, Report, StageRecord, Timing};
@@ -238,13 +239,24 @@ fn write_baselines(classes: &Classes) -> std::io::Result<()> {
     std::fs::write(baseline_path(), text + "\n")
 }
 
+/// What the perf tier gives: the verdicts, the note and whether it passed.
+type PerfResult = (Vec<perf::Verdict>, String, bool);
+
+/// The exit code of a qa-perf run that has rows and a failure.
+const PERF_ROWS_AND_FAILURE: i32 = 3;
+
+/// `result` as it joins the gates. A failed perf run whose rows all pass, or that has none, adds
+/// a failed `## Build gates` row with the note, so every failed run has a failing row.
+fn join_perf(result: PerfResult, gates: &mut Vec<Gate>) -> PerfResult {
+    let (verdicts, note, ok) = &result;
+    if !ok && verdicts.iter().all(|v| v.pass) {
+        gates.push(Gate::ran("perf (qa-perf)", false, note.clone()));
+    }
+    result
+}
+
 /// Runs the perf workload and compares it; returns (verdicts, note, ok).
-fn perf_tier(
-    rebaseline: bool,
-    deep: bool,
-    machine: &str,
-    notes: &mut Vec<String>,
-) -> (Vec<perf::Verdict>, String, bool) {
+fn perf_tier(rebaseline: bool, deep: bool, machine: &str, notes: &mut Vec<String>) -> PerfResult {
     let mut c = cargo(&["run", "-q", "-p", "rdy-qa", "--release", "--bin", "qa-perf"]);
     if deep {
         // the large tier (about 50k blocks, the `_50k` ops)
@@ -252,15 +264,64 @@ fn perf_tier(
     }
     let out = step_out("perf (qa-perf)", c, left());
     eprint!("{}", out.stderr);
-    if !out.ok {
-        let why = if out.timed_out {
-            report::tail(&out.stderr, 1)
-        } else {
-            format!("qa-perf exited with {}", out.status_text())
-        };
+    perf_result(
+        &out,
+        rebaseline,
+        deep,
+        machine,
+        read_baselines,
+        write_baselines,
+        notes,
+    )
+}
+
+/// What a finished qa-perf child gives. After exit 3 its rows are compared as usual and the run
+/// still fails; after any other failure there are no rows. A failed run never writes the
+/// baseline.
+fn perf_result(
+    out: &ChildOutput,
+    rebaseline: bool,
+    deep: bool,
+    machine: &str,
+    read: impl FnOnce() -> Result<Classes, String>,
+    write: impl FnOnce(&Classes) -> std::io::Result<()>,
+    notes: &mut Vec<String>,
+) -> PerfResult {
+    if out.ok {
+        return compare_rows(&out.stdout, rebaseline, deep, machine, read, write, notes);
+    }
+    if out.timed_out {
+        return (vec![], report::tail(&out.stderr, 1), false);
+    }
+    let mut why = format!("qa-perf exited with {}", out.status_text());
+    let last = report::tail(&out.stderr, 1);
+    if !last.is_empty() {
+        why = format!("{why}: {last}");
+    }
+    if out.code != Some(PERF_ROWS_AND_FAILURE) {
         return (vec![], why, false);
     }
-    let stdout = out.stdout;
+    if rebaseline {
+        notes.push("The baseline was not rewritten: qa-perf failed.".into());
+    }
+    let (verdicts, note, _) = compare_rows(&out.stdout, false, deep, machine, read, write, notes);
+    if verdicts.is_empty() {
+        // why there is nothing to compare
+        notes.push(note);
+    }
+    (verdicts, why, false)
+}
+
+/// Compares the measurements on the last line of qa-perf's stdout, or writes them as the baseline.
+fn compare_rows(
+    stdout: &str,
+    rebaseline: bool,
+    deep: bool,
+    machine: &str,
+    read: impl FnOnce() -> Result<Classes, String>,
+    write: impl FnOnce(&Classes) -> std::io::Result<()>,
+    notes: &mut Vec<String>,
+) -> PerfResult {
     let measures: Vec<Measure> = match stdout
         .lines()
         .rev()
@@ -274,7 +335,7 @@ fn perf_tier(
     if measures.is_empty() {
         return (vec![], "qa-perf measured nothing".into(), false);
     }
-    let mut classes = match read_baselines() {
+    let mut classes = match read() {
         Ok(c) => c,
         Err(e) => {
             return (
@@ -298,7 +359,7 @@ fn perf_tier(
         // rebaseline never deletes the `_50k` baseline
         let merged = perf::merge_baseline(classes.get(machine), machine, &measures);
         classes.insert(machine.to_string(), merged);
-        if let Err(e) = write_baselines(&classes) {
+        if let Err(e) = write(&classes) {
             return (
                 verdicts,
                 format!("could not write the baseline: {e}"),
@@ -331,12 +392,41 @@ struct Launch<'a> {
     args: &'a Args,
     envs: &'a BTreeMap<PathBuf, AreaEnv>,
     tmp_root: Option<&'a Path>,
+    /// The deadline of each binary in a run with no budget: [`UNBUDGETED_BINARY_DEADLINE`],
+    /// which only a test shortens.
+    unbudgeted: Duration,
+}
+
+/// The deadline of one test binary, from the time `left` on the run's clock: that time, and
+/// `unbudgeted` when the clock has no ceiling.
+fn binary_deadline(left: Duration, unbudgeted: Duration) -> Duration {
+    if left == UNBOUNDED { unbudgeted } else { left }
 }
 
 impl Launch<'_> {
+    /// The failed row of the binary that ran for the report row `label`, when the fixed deadline
+    /// of a run with no budget ended it: the timeout and the last 20 lines of its output. A run
+    /// with a budget has none, because its `BUDGET` row names the stage.
+    fn hung_row(&self, label: &str, out: &ChildOutput) -> Option<Gate> {
+        if !out.timed_out || left() != UNBOUNDED {
+            return None;
+        }
+        // the gate's own deadline line is not the binary's output
+        let line = deadline_line(label, self.unbudgeted);
+        let stderr = out.stderr.trim_end();
+        let stderr = stderr.strip_suffix(&line).unwrap_or(stderr);
+        let mut detail = format!("timed out after {} s", self.unbudgeted.as_secs());
+        let tail = report::tail(&format!("{}{stderr}", out.stdout), 20);
+        if !tail.is_empty() {
+            detail = format!("{detail}\n{tail}");
+        }
+        Some(Gate::ran(label, false, detail))
+    }
+
     /// Runs the test binary `bin` directly, as `cargo test` would, for the report row `label`:
     /// Cargo's environment for it, `RDY_QA_REQUIRE_ALL` and `RDY_QA_DEEP` when the gate runs
-    /// with them, and the temp root unless the binary is a real-disk binary.
+    /// with them, and the temp root unless the binary is a real-disk binary. Its deadline is
+    /// [`binary_deadline`].
     fn run(&self, bin: &TestBinary, label: &str) -> (ChildOutput, Duration) {
         let Some(env) = self.envs.get(&canonical(&bin.path)) else {
             let out = ChildOutput {
@@ -367,7 +457,8 @@ impl Launch<'_> {
         if let Some(out) = budget_spent(label) {
             return (out, Duration::ZERO);
         }
-        let run = launch_area(&bin.path, &env, &[], label, left());
+        let deadline = binary_deadline(left(), self.unbudgeted);
+        let run = launch_area(&bin.path, &env, &[], label, deadline);
         record(label, run.elapsed.as_secs_f64(), run.out.ok);
         note_spent(label, &run.out);
         if let Ok(mut t) = BINARY_TIMES.lock() {
@@ -455,6 +546,7 @@ fn retry(args: &Args, path: &Path, first: &serde_json::Value, tmp_root: Option<&
         args,
         envs: &envs,
         tmp_root,
+        unbudgeted: UNBUDGETED_BINARY_DEADLINE,
     };
     let mut rows: Vec<Retried> = vec![];
     let mut failures = vec![];
@@ -820,6 +912,7 @@ fn main() {
         args: &args,
         envs: &envs,
         tmp_root: tmp_root.as_deref(),
+        unbudgeted: UNBUDGETED_BINARY_DEADLINE,
     };
     // A platform tier runs only the binaries its list names; the nightly run runs the rest.
     let in_tier = |key: &str| tier_keys.as_ref().is_none_or(|k| k.contains(key));
@@ -1003,10 +1096,16 @@ fn main() {
         Job::Area(a) => is_heavy("rdy-qa", "test", a),
         Job::Lib => false,
     };
+    // the name of a job's run, in the log and in the row of a binary that hung
+    let label = |j: &Job| match j {
+        Job::Workspace(b) => format!("workspace {}", b.key()),
+        Job::Area(a) => area_step(a).id,
+        Job::Lib => lib.id.clone(),
+    };
     let ran = run_areas_capped(&jobs, alone, BINARY_JOBS, heavy, heavy_cap, |j| match j {
-        Job::Workspace(b) => launch.run(b, &format!("workspace {}", b.key())).0,
+        Job::Workspace(b) => launch.run(b, &label(j)).0,
         Job::Area(binary) => {
-            let id = area_step(binary).id;
+            let id = label(j);
             let exe = qa_exes
                 .iter()
                 .find(|e| e.name == *binary)
@@ -1036,10 +1135,12 @@ fn main() {
     let mut ws_out: Vec<(&TestBinary, ChildOutput)> = vec![];
     let mut area_out: BTreeMap<String, ChildOutput> = BTreeMap::new();
     let mut lib_out: Option<ChildOutput> = None;
+    let mut hung: Vec<Gate> = vec![];
     for (j, out) in jobs.iter().zip(ran) {
         if !out.ok {
             failed_binaries.push(job_key(j));
         }
+        hung.extend(launch.hung_row(&label(j), &out));
         match j {
             Job::Workspace(b) => ws_out.push((b, out)),
             Job::Area(a) => {
@@ -1136,6 +1237,8 @@ fn main() {
         }
     }
 
+    gates.extend(hung);
+
     if let Some(out) = lib_out {
         let text = out.combined();
         let run = report::parse_cargo_test(&text);
@@ -1175,7 +1278,8 @@ fn main() {
         gates.push(stages.skip(&perf_step, root.clone()));
         (vec![], format!("SKIPPED (after {root} failed)"), false)
     } else {
-        perf_tier(args.rebaseline, args.deep, &machine, &mut notes)
+        let result = perf_tier(args.rebaseline, args.deep, &machine, &mut notes);
+        join_perf(result, &mut gates)
     };
 
     // The guarded listing started after discovery; its notes keep their place in the report.
@@ -1426,5 +1530,226 @@ mod tests {
             .as_u64()
             .unwrap_or(0);
         assert!(secs > 0, "the windows mcp allowance must be positive");
+    }
+
+    /// A qa-perf child that ended with `code`.
+    fn perf_child(code: i32, stdout: &str, stderr: &str) -> ChildOutput {
+        ChildOutput {
+            ok: code == 0,
+            code: Some(code),
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+            dropped: 0,
+            timed_out: false,
+        }
+    }
+
+    const PERF_ROWS: &str = r#"[{"op":"cold_open","median_ms":1.0,"p95_ms":1.0,"runs":5}]"#;
+
+    /// A baseline of class `m` in which `cold_open` took `median_ms`.
+    fn perf_classes(median_ms: f64) -> Classes {
+        let m = Measure {
+            op: "cold_open".into(),
+            median_ms,
+            p95_ms: median_ms,
+            runs: 5,
+        };
+        let base = perf::merge_baseline(None, "m", &[m]);
+        Classes::from([("m".to_string(), base)])
+    }
+
+    /// The perf result of `out` as it joins the gates, and the gates and notes it added; a run
+    /// that writes the baseline panics.
+    fn judged(
+        out: &ChildOutput,
+        rebaseline: bool,
+        base_ms: f64,
+    ) -> (PerfResult, Vec<Gate>, Vec<String>) {
+        let (mut gates, mut notes) = (Vec::new(), Vec::new());
+        let result = perf_result(
+            out,
+            rebaseline,
+            false,
+            "m",
+            || Ok(perf_classes(base_ms)),
+            |_| panic!("the baseline was written"),
+            &mut notes,
+        );
+        let result = join_perf(result, &mut gates);
+        (result, gates, notes)
+    }
+
+    fn rows_of(gates: &[Gate]) -> Vec<(&str, String, &str)> {
+        gates
+            .iter()
+            .map(|g| (g.name.as_str(), report::gate_result(g), g.detail.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn r65016_exit_3_compares_the_rows_and_fails_a_perf_gate_row() {
+        let out = perf_child(3, PERF_ROWS, "working\nthe sync error\n\n");
+        let ((verdicts, note, ok), gates, _) = judged(&out, false, 1.0);
+        let why = "qa-perf exited with exit 3: the sync error";
+        assert_eq!(verdicts.len(), 1);
+        assert_eq!(
+            (
+                verdicts[0].op.as_str(),
+                verdicts[0].status,
+                verdicts[0].baseline_ms
+            ),
+            ("cold_open", perf::Status::Pass, Some(1.0))
+        );
+        assert_eq!((note.as_str(), ok), (why, false));
+        assert_eq!(
+            rows_of(&gates),
+            [("perf (qa-perf)", "FAIL".to_string(), why)]
+        );
+    }
+
+    /// A failing perf row names the failure itself, so no gate row is added.
+    #[test]
+    fn r65016_a_failing_perf_row_needs_no_gate_row() {
+        let out = perf_child(3, PERF_ROWS, "the sync error\n");
+        let ((verdicts, _, ok), gates, _) = judged(&out, false, 0.1);
+        assert_eq!(verdicts[0].status, perf::Status::Regressed);
+        assert!(!ok);
+        assert!(gates.is_empty(), "{gates:?}");
+        let out = perf_child(0, PERF_ROWS, "");
+        let ((_, _, ok), gates, _) = judged(&out, false, 1.0);
+        assert!(ok);
+        assert!(gates.is_empty(), "{gates:?}");
+    }
+
+    #[test]
+    fn r65016_exit_1_fails_a_perf_gate_row() {
+        let out = perf_child(1, PERF_ROWS, "working\nthe workload error\n");
+        let ((verdicts, note, ok), gates, _) = judged(&out, false, 1.0);
+        let why = "qa-perf exited with exit 1: the workload error";
+        assert!(verdicts.is_empty(), "exit 1 has no rows");
+        assert_eq!((note.as_str(), ok), (why, false));
+        assert_eq!(
+            rows_of(&gates),
+            [("perf (qa-perf)", "FAIL".to_string(), why)]
+        );
+        let ((_, note, _), _, _) = judged(&perf_child(1, "", ""), false, 1.0);
+        assert_eq!(note, "qa-perf exited with exit 1", "no stderr, no colon");
+    }
+
+    /// Exit 3 with nothing to compare keeps the reason in the report's notes.
+    #[test]
+    fn r65016_exit_3_without_rows_keeps_both_reasons() {
+        let out = perf_child(3, "[]", "the sync error\n");
+        let ((verdicts, note, ok), gates, notes) = judged(&out, false, 1.0);
+        assert!(verdicts.is_empty() && !ok);
+        assert_eq!(note, "qa-perf exited with exit 3: the sync error");
+        assert_eq!(notes, ["qa-perf measured nothing"]);
+        assert_eq!(gates.len(), 1);
+    }
+
+    #[test]
+    fn r65016_a_failed_run_never_rewrites_the_baseline() {
+        let out = perf_child(3, PERF_ROWS, "the sync error\n");
+        let ((verdicts, _, ok), _, notes) = judged(&out, true, 1.0);
+        assert_eq!(verdicts[0].status, perf::Status::Pass);
+        assert!(!ok);
+        assert!(
+            notes.contains(&"The baseline was not rewritten: qa-perf failed.".to_string()),
+            "{notes:?}"
+        );
+    }
+
+    /// A test binary that writes 30 lines to stdout and one to stderr, then sleeps well past the
+    /// shortened deadline. With an argument it ends at once.
+    const HUNG_STUB: &str = r#"
+        fn main() {
+            if std::env::args().len() > 1 {
+                return;
+            }
+            for n in 1..=30 {
+                println!("stuck line {n}");
+            }
+            eprintln!("last words");
+            // test-hygiene: allow wait the stub must outlive the deadline, and ends if nothing stops it
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        }
+    "#;
+
+    /// Builds [`HUNG_STUB`] in `dir` and starts it once, so that its first start under the
+    /// deadline is not the system's first sight of it.
+    fn hung_stub(dir: &Path) -> PathBuf {
+        let source = dir.join("hung_stub.rs");
+        std::fs::write(&source, HUNG_STUB).expect("write the stub");
+        let exe = dir.join(format!("hung_stub{}", std::env::consts::EXE_SUFFIX));
+        let built = Command::new(std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into()))
+            .arg("--edition=2021")
+            .arg(&source)
+            .arg("-o")
+            .arg(&exe)
+            .status()
+            .expect("run rustc");
+        assert!(built.success(), "the stub did not build");
+        let warm = Command::new(&exe).arg("warm").status().expect("warm start");
+        assert!(warm.success());
+        exe
+    }
+
+    #[test]
+    fn r65017_a_binary_past_the_unbudgeted_deadline_fails_by_name() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let bin = TestBinary {
+            package: "rdy-qa".into(),
+            kind: "test".into(),
+            name: "mcp".into(),
+            path: hung_stub(dir.path()),
+        };
+        let env = AreaEnv {
+            cwd: dir.path().to_path_buf(),
+            ..AreaEnv::default()
+        };
+        let envs = BTreeMap::from([(canonical(&bin.path), env)]);
+        let args = parse(&[]).expect("a run with no budget");
+        let launch = Launch {
+            args: &args,
+            envs: &envs,
+            tmp_root: None,
+            // test-hygiene: allow wait the deadline under test; the stub writes at once and never ends in it
+            unbudgeted: Duration::from_secs(5),
+        };
+        let (out, _) = launch.run(&bin, "rdy-qa mcp");
+        assert!(out.timed_out && !out.ok, "{}", out.combined());
+
+        let row = launch.hung_row("rdy-qa mcp", &out).expect("a row");
+        assert_eq!(row.name, "rdy-qa mcp");
+        assert_eq!(report::gate_result(&row), "FAIL");
+        // the timeout, then the last 20 lines of the binary's output, without the gate's own line
+        let mut want = vec!["timed out after 5 s".to_string()];
+        want.extend((12..=30).map(|n| format!("stuck line {n}")));
+        want.push("last words".into());
+        assert_eq!(row.detail, want.join("\n"));
+
+        let mut areas = vec![];
+        let run = report::parse_cargo_test(&out.combined());
+        report::add_run_with_exit(&mut areas, "mcp", out.ok, &out.status_text(), run);
+        assert!(!report::area_ok(&areas[0]));
+        // a binary that ended by itself has no such row
+        assert!(
+            launch
+                .hung_row("rdy-qa mcp", &ChildOutput::default())
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn r65017_a_budget_keeps_the_clock_as_the_deadline() {
+        let fixed = Duration::from_secs(600);
+        assert_eq!(binary_deadline(UNBOUNDED, fixed), fixed);
+        for left in [
+            Duration::ZERO,
+            Duration::from_secs(60),
+            Duration::from_secs(7200),
+        ] {
+            assert_eq!(binary_deadline(left, fixed), left);
+        }
     }
 }

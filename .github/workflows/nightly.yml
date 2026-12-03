@@ -285,7 +285,11 @@ jobs:
         if: failure()
         run: |
           test -f target/qa/report.md || { echo "No qa report at target/qa/report.md"; exit 0; }
-          grep -E '^\|.*\| (FAIL|REGRESSED) \|' target/qa/report.md || true
+          if ! grep -E '^\|.*\| (FAIL|REGRESSED|OVER CEILING|UNBASELINED|RECORDED, NOT COMPARED) \|' target/qa/report.md &&
+              grep -q '^# rdy QA gate: FAIL' target/qa/report.md; then
+            # no row names the failure: the note under `## Perf`, up to its first blank line
+            awk '/^## Perf$/ { perf = 1; next } perf && /^$/ { if (seen) exit; next } perf { print; seen = 1 }' target/qa/report.md
+          fi
           sed -n '/^Failing in/,/^## Perf/p' target/qa/report.md
       - name: Upload the qa report
         if: always()
@@ -395,8 +399,13 @@ jobs:
                    'Run: ' + os.environ['RUN_URL'], '']
           root = pathlib.Path(os.environ['RUNNER_TEMP']) / 'reports'
           for report in sorted(root.glob('*/report.md')) if root.is_dir() else []:
-              rows = [line for line in report.read_text(errors='replace').splitlines()
-                      if re.match(r'^\|.*\| (FAIL|REGRESSED) \|', line)]
+              text = report.read_text(errors='replace')
+              rows = [line for line in text.splitlines()
+                      if re.match(r'^\|.*\| (FAIL|REGRESSED|OVER CEILING|UNBASELINED|RECORDED, NOT COMPARED) \|', line)]
+              if not rows and text.startswith('# rdy QA gate: FAIL'):
+                  # no row names the failure: the note under `## Perf`, up to its first blank line
+                  note = re.search(r'^## Perf\n\n((?:.+\n)+)', text, re.M)
+                  rows = note.group(1).splitlines() if note else []
               if rows:
                   lines += ['## ' + report.parent.name, ''] + rows[:40] + ['']
           body = '\n'.join(lines)[:60000]
