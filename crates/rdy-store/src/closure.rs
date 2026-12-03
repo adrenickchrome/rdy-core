@@ -78,6 +78,40 @@
 //! signature, answer or removal proof) still travels unless a known key names it. Each emitted
 //! record keeps its original raw encoding.
 //!
+//! # One walk of a pull with a base (D-5Y276)
+//!
+//! The batch is the full walk's: [`full_closure_for_test`] keeps that walk (the base's link
+//! closure, then a walk from the root through every held key) as the tests' oracle. The walk of
+//! [`prepared_history_closure_before`] finds the same batch in one walk from the root:
+//!
+//! - (a) It keeps every record's links, held or not. Once its forward links reach their fixed
+//!   point, the held keys are `known` and the base's link closure over the walk's own graph,
+//!   with the same rules (forward links only; a dropped record's links are no part of it; each
+//!   held landing with its delta). The attachments follow as above, with each held landing's
+//!   delta left out. The records that are not held are charged to [`WalkBounds`] after the walk,
+//!   in the order it read them; the keys it meets are bounded by the upload's bound and
+//!   [`MAX_RECORDS`] more for the base's closure. A base the forward links do not reach has its
+//!   link closure walked apart.
+//! - (d) In a canon pull it does not go into held payload. When the root is on canon's chain
+//!   (a change it carries has it as its `LANDED` landing) and the base is on the root's `prev`
+//!   chain, the base and its `prev` chain are held landings of canon's chain: their changes,
+//!   policy blocks, state maps and deltas, and the changes of the proposal versions they name,
+//!   are held and not read, and neither is what those hold. The spine, each proposal version and
+//!   every attachment that targets a landing, a tag, a dispute or a proposal version are walked
+//!   as above, since a held key still does not mean that its later attachments are held. An
+//!   attachment that names a change of that payload is found by the index (O2): a change is in
+//!   it when its `LANDED` landing is one of those landings, and a block version when one of its
+//!   producers is: a check request of such a change (and its reviews) joins in the check
+//!   request pass, and the removal request whose carrier it is in one pass over the requests.
+//!   A record the walk reaches from outside that payload is held by the same test.
+//!
+//!   The walk goes into all payload when an exact answer needs it: in a view history; when the
+//!   store may mask a frame or holds a removal apply (an apply can name a blob manifest or a
+//!   chunk, which no index places), an alternative set (which can name a landing), a carried
+//!   span no apply covers, or only part of its history; when the root carries no change; and,
+//!   after a walk, when a record that is not held is an intent, a blob manifest or a chunk,
+//!   which the skipped payload could hold too.
+//!
 //! The header of a format-4 batch lists only the features that the emitted records need
 //! (`format::required_features`), so a push raises the receiver's minimum rdy only when the
 //! pushed records need it.
@@ -105,8 +139,9 @@ use crate::sync_stream::{
     MAX_STREAM_BYTES, StreamHeader, StreamPurpose, StreamRecord, StreamTotals, StreamWriter,
     TRAILER_LEN, depth_of,
 };
-use rdy_model::{Answer, AnswerAct, Hash, Tag};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use rdy_model::{Answer, AnswerAct, Hash, LandingRecord, Tag};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
 
 /// The end of every log: a closure read with it sees everything the reader's index holds.
@@ -275,6 +310,89 @@ pub fn prepared_history_closure_before(
     base: Option<Hash>,
     end: Location,
 ) -> Result<PreparedClosure, StreamError> {
+    if !ORACLE.get() {
+        return one_walk(reader, purpose, root, known, base, end);
+    }
+    // the oracle of the tests (r6604): the full walk gives the same batch, or the same refusal
+    let one = one_walk(reader, purpose, root, known, base, end);
+    let full = full_closure_for_test(reader, purpose, root, known, base, end);
+    match (&one, &full) {
+        (Ok(a), Ok(b)) => assert_eq!(a, b, "the one walk and the full walk differ"),
+        (Err(a), Err(b)) => assert_eq!(
+            (a.code, &a.message),
+            (b.code, &b.message),
+            "the one walk and the full walk refuse differently"
+        ),
+        (a, b) => panic!("the one walk gives {a:?} and the full walk {b:?}"),
+    }
+    one
+}
+
+thread_local! {
+    /// Whether this thread's history walks also run the full walk and require the same result.
+    static ORACLE: Cell<bool> = const { Cell::new(false) };
+    /// The records this thread's walks read, by kind, while a test counts them.
+    static READS: RefCell<Option<BTreeMap<u8, u64>>> = const { RefCell::new(None) };
+}
+
+/// For tests (r6604): runs `f` with the full-walk oracle on for this thread. Each
+/// [`prepared_history_closure_before`] (and [`history_closure_before`]) that `f` makes also runs
+/// [`full_closure_for_test`] and panics unless both give the same batch, prerequisites and
+/// features, or the same refusal code and text.
+#[doc(hidden)]
+pub fn with_full_walk_oracle_for_tests<R>(f: impl FnOnce() -> R) -> R {
+    let was = ORACLE.replace(true);
+    let out = f();
+    ORACLE.set(was);
+    out
+}
+
+/// For tests (r6604): runs `f` and returns what it returns with the records the closure walks
+/// on this thread read while it ran, by kind (each read of a stored record or its dropped
+/// identity, the attachment passes' reads included).
+#[doc(hidden)]
+pub fn count_walk_reads_for_tests<R>(f: impl FnOnce() -> R) -> (R, BTreeMap<u8, u64>) {
+    let was = READS.replace(Some(BTreeMap::new()));
+    let out = f();
+    let counted = READS.replace(was).unwrap_or_default();
+    (out, counted)
+}
+
+/// Notes a read of a record of `kind` while a test counts them.
+fn count_read(kind: u8) {
+    READS.with_borrow_mut(|r| {
+        if let Some(r) = r {
+            *r.entry(kind).or_insert(0) += 1;
+        }
+    });
+}
+
+/// The full walk of [`prepared_history_closure_before`], as it was before the one walk (kept
+/// one release as the tests' oracle): the link closure of `base` first, then a walk from the
+/// root through every held key. The same checks, refusals and result.
+#[doc(hidden)]
+pub fn full_closure_for_test(
+    reader: &StoreReader,
+    purpose: StreamPurpose,
+    root: Hash,
+    known: &BTreeSet<ObjectKey>,
+    base: Option<Hash>,
+    end: Location,
+) -> Result<PreparedClosure, StreamError> {
+    let root = history_root(purpose, root)?;
+    let source = WalkSource::new(reader, end)?;
+    if !source.holds(root.kind, &root.hash)? {
+        return Err(StreamError::unresolved(0, 0, root));
+    }
+    let base = base.map(|hash| ObjectKey {
+        kind: purpose.root_kind(),
+        hash,
+    });
+    full_walk(source, purpose, root, known, base)
+}
+
+/// The root key of a canon or view history; another purpose is E_STREAM_PURPOSE.
+fn history_root(purpose: StreamPurpose, root: Hash) -> Result<ObjectKey, StreamError> {
     if !matches!(
         purpose,
         StreamPurpose::CanonHistory | StreamPurpose::ViewHistory
@@ -286,31 +404,85 @@ pub fn prepared_history_closure_before(
             StreamPurpose::CanonHistory.name(),
         ));
     }
-    let root = ObjectKey {
+    Ok(ObjectKey {
         kind: purpose.root_kind(),
         hash: root,
-    };
-    let mut source = WalkSource::new(reader, end)?;
-    if !source.holds(root.kind, &root.hash)? {
-        return Err(StreamError::unresolved(0, 0, root));
-    }
+    })
+}
+
+/// The full walk from a held root: `base`'s link closure joins `known`, then the walk from the
+/// root goes through every key, held or not.
+fn full_walk(
+    mut source: WalkSource,
+    purpose: StreamPurpose,
+    root: ObjectKey,
+    known: &BTreeSet<ObjectKey>,
+    base: Option<ObjectKey>,
+) -> Result<PreparedClosure, StreamError> {
     let mut held: BTreeSet<ObjectKey> = known.clone();
     if let Some(base) = base {
-        let base = ObjectKey {
-            kind: purpose.root_kind(),
-            hash: base,
-        };
         link_closure(&mut source, base, &mut held)?;
     }
     let b = batch_of(source, purpose, root, &[], &held, WalkBounds::UPLOAD)?;
-    Ok(PreparedClosure {
+    Ok(prepared(b))
+}
+
+fn prepared(b: Batch) -> PreparedClosure {
+    PreparedClosure {
         history: HistoryClosure {
             records: b.records,
             prerequisites: b.prerequisites,
             features: b.features,
         },
         records: b.facts,
-    })
+    }
+}
+
+/// [`prepared_history_closure_before`] by the one walk (D-5Y276 (a) and (d)); see the module
+/// docs.
+fn one_walk(
+    reader: &StoreReader,
+    purpose: StreamPurpose,
+    root: Hash,
+    known: &BTreeSet<ObjectKey>,
+    base: Option<Hash>,
+    end: Location,
+) -> Result<PreparedClosure, StreamError> {
+    let root = history_root(purpose, root)?;
+    let mut source = WalkSource::new(reader, end)?;
+    if !source.holds(root.kind, &root.hash)? {
+        return Err(StreamError::unresolved(0, 0, root));
+    }
+    // with no base the held keys are `known`: one walk already
+    let Some(base) = base else {
+        return full_walk(source, purpose, root, known, None);
+    };
+    let base = ObjectKey {
+        kind: purpose.root_kind(),
+        hash: base,
+    };
+    if !source.holds(base.kind, &base.hash)? {
+        return Err(StreamError::unresolved(0, 0, base));
+    }
+    let spine = held_spine(&mut source, purpose, root, base)?;
+    let skipping = !spine.landings.is_empty();
+    let mut one = OneWalk::new(base, spine);
+    let (source, out) = one_walk_from(source, purpose, root, known, one)?;
+    let (source, out) = match out {
+        // what the held payload holds cannot be told without its walk: walk it in full
+        OneOutcome::Undecided if skipping => {
+            one = OneWalk::new(base, HeldSpine::default());
+            one_walk_from(source, purpose, root, known, one)?
+        }
+        out => (source, out),
+    };
+    match out {
+        OneOutcome::Done(b) => Ok(prepared(*b)),
+        // the base is not in the walk's own graph: its link closure is walked apart
+        OneOutcome::Unreached | OneOutcome::Undecided => {
+            full_walk(source, purpose, root, known, Some(base))
+        }
+    }
 }
 
 /// [`history_closure_before`] with no base, for a batch of chosen records: every key of the
@@ -440,12 +612,26 @@ fn batch_of(
 ) -> Result<Batch, StreamError> {
     let mut roots = vec![root];
     roots.extend_from_slice(extra);
-    let w = walk_from(source, purpose, &roots, known, bounds, false)?;
+    let w = walk_from(source, purpose, &roots, known, bounds, false, None)?;
     let needs = crate::format::StoreFeatures::of(w.needs);
+    assemble(purpose, root, &w.features, needs, w.nodes, known)
+}
+
+/// The batch of the records `nodes` holds less `known` ([`batch_of`]), with the features the
+/// records need: their dependency order, prerequisites and facts, within the batch's byte
+/// bound.
+fn assemble(
+    purpose: StreamPurpose,
+    root: ObjectKey,
+    store: &crate::format::StoreFeatures,
+    needs: crate::format::StoreFeatures,
+    nodes: BTreeMap<ObjectKey, Node>,
+    known: &BTreeSet<ObjectKey>,
+) -> Result<Batch, StreamError> {
     // the header names the source store's features (sync format 2), or the records' needs
     // (format 4)
     let manifest = if purpose == StreamPurpose::TagHistory {
-        w.features.to_json().len()
+        store.to_json().len()
     } else {
         needs.to_json().len()
     };
@@ -453,7 +639,7 @@ fn batch_of(
     // the walk's nodes (each node's frame length and proof kept beside them)
     let mut children: BTreeMap<ObjectKey, Vec<ObjectKey>> = BTreeMap::new();
     let mut facts: BTreeMap<ObjectKey, (u64, Option<ObjectKey>)> = BTreeMap::new();
-    for (k, n) in w.nodes {
+    for (k, n) in nodes {
         if known.contains(&k) {
             continue;
         }
@@ -561,6 +747,7 @@ pub(crate) fn history_keys_before(
         &known,
         unbounded,
         true,
+        None,
     )?;
     Ok(w.nodes.keys().copied().collect())
 }
@@ -605,12 +792,14 @@ fn walk<'a>(
     known: &'a BTreeSet<ObjectKey>,
     bounds: WalkBounds,
 ) -> Result<Walk<'a>, StreamError> {
-    walk_from(source, purpose, &[root], known, bounds, false)
+    walk_from(source, purpose, &[root], known, bounds, false, None)
 }
 
 /// [`walk`] from every key of `roots` (one at least; the first is the walk's root). A `lenient`
 /// walk is [`history_landings_before`]'s: it leaves out what an export refuses and keeps no
-/// links.
+/// links. With `one`, it is the one walk of a pull with a base ([`OneWalk`]): it keeps every
+/// record's links, charges nothing as it goes, finds the held keys once its forward links reach
+/// their fixed point, and stops there when the base is not in its graph.
 fn walk_from<'a>(
     source: WalkSource<'a>,
     purpose: StreamPurpose,
@@ -618,6 +807,7 @@ fn walk_from<'a>(
     known: &'a BTreeSet<ObjectKey>,
     bounds: WalkBounds,
     lenient: bool,
+    one: Option<Box<OneWalk>>,
 ) -> Result<Walk<'a>, StreamError> {
     let root = roots[0];
     let features = source
@@ -648,6 +838,7 @@ fn walk_from<'a>(
         asked: HashSet::new(),
         carried,
         lenient,
+        one,
     };
     for r in roots {
         w.reach(*r)?;
@@ -657,6 +848,17 @@ fn walk_from<'a>(
         loop {
             while let Some(k) = w.queue.pop() {
                 w.expand(k)?;
+            }
+            // the one walk: the held keys, once the forward links from the root (and so from
+            // the base, when the walk reached it) are all in the graph
+            if w.one.as_ref().is_some_and(|o| o.held.is_none()) {
+                let base = w.one.as_ref().map(|o| o.base).expect("a one walk");
+                if !w.nodes.contains_key(&base) {
+                    w.one.as_mut().expect("a one walk").unreached = true;
+                    return Ok(w);
+                }
+                let held = w.held_closure()?;
+                w.one.as_mut().expect("a one walk").held = Some(held);
             }
             let fresh: Vec<ObjectKey> = w
                 .nodes
@@ -684,7 +886,8 @@ fn walk_from<'a>(
             .collect();
         let carried = w.attach_carried()?;
         let tagged = w.attach_tags()?;
-        if ask.is_empty() && !carried && !tagged {
+        let requested = w.attach_requests()?;
+        if ask.is_empty() && !carried && !tagged && !requested {
             break;
         }
         w.attach_answers(&ask)?;
@@ -903,6 +1106,7 @@ fn record_in(
     let Some(loc) = at_in(read, end, key.kind, &key.hash)? else {
         return Ok(None);
     };
+    count_read(key.kind);
     let err = |e| store_error(e, Some(key));
     if let Some(s) = read.redaction_span_at(&loc).map_err(err)? {
         // the removed frame's encoding, from the raw kind its header keeps
@@ -1065,6 +1269,221 @@ struct Walk<'a> {
     /// Whether the walk is fsck's read of landings ([`history_landings_before`]): it leaves out
     /// what an export refuses and keeps no links.
     lenient: bool,
+    /// The one walk's state, for a pull with a base.
+    one: Option<Box<OneWalk>>,
+}
+
+/// The one walk of a pull with a base (D-5Y276 (a) and (d)): its own state beside the walk's.
+struct OneWalk {
+    /// The base: the held keys are its link closure over the walk's graph, with `known`.
+    base: ObjectKey,
+    /// The held landings of the canon chain whose payload the walk does not go into: the base
+    /// and its `prev` chain, when (d) applies ([`held_spine`]); else none.
+    spine: HashSet<Hash>,
+    /// The snapshot deltas of the landings of `spine`: held (each held landing comes with its
+    /// one delta), and payload the walk does not go into, though a later delta names one as
+    /// its base.
+    deltas: HashSet<Hash>,
+    /// The held proposal versions that a landing of `spine`, or such a version, names.
+    proposals: HashSet<Hash>,
+    /// The held payload keys the walk met and did not read.
+    skipped: BTreeSet<ObjectKey>,
+    /// The landings [`held_spine`] read, which the walk's expansion takes instead of reading
+    /// them again.
+    cache: HashMap<ObjectKey, StreamRecord>,
+    /// The held keys, once the walk's forward links first reached their fixed point.
+    held: Option<BTreeSet<ObjectKey>>,
+    /// The records in the order the walk expanded them: the bounds are charged in that order.
+    order: Vec<ObjectKey>,
+    /// Whether the pass over the removal requests ran.
+    requested: bool,
+    /// Whether a pass met what it cannot decide without the payload walk.
+    undecided: bool,
+    /// Whether the forward links from the root did not reach the base.
+    unreached: bool,
+}
+
+impl OneWalk {
+    fn new(base: ObjectKey, spine: HeldSpine) -> Box<OneWalk> {
+        Box::new(OneWalk {
+            base,
+            spine: spine.landings,
+            deltas: spine.deltas,
+            cache: spine.cache,
+            proposals: HashSet::new(),
+            skipped: BTreeSet::new(),
+            held: None,
+            order: Vec::new(),
+            requested: false,
+            undecided: false,
+            unreached: false,
+        })
+    }
+}
+
+/// What [`held_spine`] finds: the held landings of the canon chain, their snapshot deltas, and
+/// the landings it read.
+#[derive(Default)]
+struct HeldSpine {
+    landings: HashSet<Hash>,
+    deltas: HashSet<Hash>,
+    cache: HashMap<ObjectKey, StreamRecord>,
+}
+
+/// How a one walk ended.
+enum OneOutcome {
+    /// The batch, the same as the full walk's.
+    Done(Box<Batch>),
+    /// The base is not in the walk's graph: the full walk finds its link closure apart.
+    Unreached,
+    /// What the skipped payload holds cannot be told without its walk.
+    Undecided,
+}
+
+/// The one walk from `root` with `one`'s base; returns the walk's source for a walk again.
+fn one_walk_from<'a>(
+    source: WalkSource<'a>,
+    purpose: StreamPurpose,
+    root: ObjectKey,
+    known: &'a BTreeSet<ObjectKey>,
+    one: Box<OneWalk>,
+) -> Result<(WalkSource<'a>, OneOutcome), StreamError> {
+    let w = walk_from(
+        source,
+        purpose,
+        &[root],
+        known,
+        WalkBounds::UPLOAD,
+        false,
+        Some(one),
+    )?;
+    w.finish_one()
+}
+
+/// The held landings of the canon chain whose payload a canon pull with `base` need not walk
+/// (D-5Y276 (d), O2): `base` and its `prev` chain, when the root is on canon's chain as the
+/// walk's read transaction holds it (a change it carries has it as its `LANDED` landing) and
+/// `base` is on the root's `prev` chain. Then a change of that payload is exactly one whose
+/// `LANDED` landing is one of them, and a block version one that such a change produces.
+///
+/// None (and the walk goes into all payload) for a view history; when the store may mask a
+/// frame, holds a carried span no apply covers, a removal apply, an alternative set, or only
+/// part of its history; or when the root carries no change. Returns the landings read on the
+/// root's `prev` chain too, which the walk takes instead of reading them again.
+fn held_spine(
+    source: &mut WalkSource,
+    purpose: StreamPurpose,
+    root: ObjectKey,
+    base: ObjectKey,
+) -> Result<HeldSpine, StreamError> {
+    let none = || Ok(HeldSpine::default());
+    if purpose != StreamPurpose::CanonHistory || source.read.may_mask() {
+        return none();
+    }
+    let features = source
+        .reader
+        .store_features_in(&source.read)
+        .map_err(|e| store_error(e, Some(root)))?;
+    if features.has(crate::format::FEATURE_PARTIAL_HISTORY) {
+        return none();
+    }
+    for kind in [kinds::REDACTION_APPLY, kinds::ALT_SET] {
+        if holds_any(&source.read, kind)? {
+            return none();
+        }
+    }
+    if !uncovered_carried(source)?.is_empty() {
+        return none();
+    }
+    let mut cache: HashMap<ObjectKey, StreamRecord> = HashMap::new();
+    let mut spine: HashSet<Hash> = HashSet::new();
+    let mut at = Some(root.hash);
+    let mut on_canon = false;
+    let mut below = false;
+    let mut steps = 0u64;
+    while let Some(h) = at {
+        let key = ObjectKey {
+            kind: kinds::LANDING,
+            hash: h,
+        };
+        steps += 1;
+        if steps > MAX_RECORDS || cache.contains_key(&key) {
+            return Ok(HeldSpine {
+                cache,
+                ..HeldSpine::default()
+            });
+        }
+        let Some(record @ StreamRecord::Present { .. }) = source.record(key)? else {
+            return Ok(HeldSpine {
+                cache,
+                ..HeldSpine::default()
+            });
+        };
+        let StreamRecord::Present { payload, .. } = &record else {
+            return Ok(HeldSpine {
+                cache,
+                ..HeldSpine::default()
+            });
+        };
+        let Ok(landing) = crate::codec::decode_bounded::<LandingRecord>(record.raw_kind(), payload)
+        else {
+            return Ok(HeldSpine {
+                cache,
+                ..HeldSpine::default()
+            });
+        };
+        if key == root {
+            for c in &landing.changes {
+                let at = source
+                    .read
+                    .landing_of(c)
+                    .map_err(|e| store_error(e, Some(key)))?;
+                if at == Some(root.hash) {
+                    on_canon = true;
+                    break;
+                }
+            }
+            if !on_canon {
+                return Ok(HeldSpine {
+                    cache,
+                    ..HeldSpine::default()
+                });
+            }
+        }
+        below |= key == base;
+        if below {
+            spine.insert(h);
+        }
+        cache.insert(key, record);
+        at = landing.prev;
+    }
+    if !below {
+        spine.clear();
+    }
+    let mut deltas = HashSet::new();
+    for h in &spine {
+        if let Some(d) = source.snapshot_delta_of(h)? {
+            deltas.insert(d);
+        }
+    }
+    Ok(HeldSpine {
+        landings: spine,
+        deltas,
+        cache,
+    })
+}
+
+/// Whether `read` holds any object of `kind`, wherever its frame lies.
+fn holds_any(read: &IndexRead, kind: u8) -> Result<bool, StreamError> {
+    let mut any = false;
+    let walked = read.for_each_object_of(kind, |_| {
+        any = true;
+        Err(StoreError::Refused("one is enough".into()))
+    });
+    if !any {
+        walked.map_err(|e| store_error(e, None))?;
+    }
+    Ok(any)
 }
 
 /// One record of the closure.
@@ -1077,12 +1496,16 @@ struct Node {
     len: u64,
     /// Whether its attachments were taken.
     attached: bool,
+    /// The one walk's facts: whether it is a dropped identity (its links are its removal
+    /// proof's, which no held record vouches for), and the features its payload needs.
+    dropped: bool,
+    needs: Vec<crate::format::StoreFeature>,
 }
 
 /// The most objects a carried pass names: an upload's records and its prerequisites.
 const MAX_SEEN: usize = MAX_RECORDS as usize + MAX_PREREQUISITES;
 
-impl Walk<'_> {
+impl<'a> Walk<'a> {
     /// Notes `k`: a key met for the first time is queued. The bound (the record bound and the
     /// header's prerequisites) is checked before the sets grow; a known key is not charged to
     /// it, so the keys met stay within that bound and the size of `known`.
@@ -1091,9 +1514,17 @@ impl Walk<'_> {
             return Ok(());
         }
         let charged = !self.known.contains(&k);
+        // the one walk meets the held keys of the base's link closure too, which that closure
+        // bounds apart (`link_closure`)
+        let held = if self.one.is_some() {
+            MAX_RECORDS as usize
+        } else {
+            0
+        };
         let bound = usize::try_from(self.bounds.records)
             .unwrap_or(usize::MAX)
-            .saturating_add(MAX_PREREQUISITES);
+            .saturating_add(MAX_PREREQUISITES)
+            .saturating_add(held);
         if charged && self.met >= bound {
             return Err(StreamError::limit(None, 0, LIMIT_OBJECT_RECORDS));
         }
@@ -1111,7 +1542,7 @@ impl Walk<'_> {
     /// edges it carries are charged to the bounds ([`WalkBounds`]); a known record is not.
     fn expand(&mut self, k: ObjectKey) -> Result<(), StreamError> {
         let charged = !self.known.contains(&k);
-        if charged && self.records >= self.bounds.records {
+        if self.one.is_none() && charged && self.records >= self.bounds.records {
             return Err(StreamError::limit(None, 0, LIMIT_OBJECT_RECORDS));
         }
         if let Some(carried) = self.carried.get(&k) {
@@ -1124,7 +1555,12 @@ impl Walk<'_> {
         if k.kind == kinds::FOREIGN {
             return Err(outside_closure(k));
         }
-        let Some(record) = self.source.record(k)? else {
+        let cached = self.one.as_mut().and_then(|o| o.cache.remove(&k));
+        let record = match cached {
+            Some(r) => Some(r),
+            None => self.source.record(k)?,
+        };
+        let Some(record) = record else {
             if !charged {
                 return Ok(());
             }
@@ -1143,6 +1579,9 @@ impl Walk<'_> {
         children.sort_unstable();
         children.dedup();
         let proof = record.proof();
+        if self.one.is_some() {
+            return self.expand_one(k, record, children, proof);
+        }
         if charged {
             self.edges += children.len() as u64 + u64::from(proof.is_some());
             if self.edges > self.bounds.edges {
@@ -1175,9 +1614,322 @@ impl Walk<'_> {
                 proof,
                 len,
                 attached: false,
+                dropped: false,
+                needs: Vec::new(),
             },
         );
         Ok(())
+    }
+
+    /// The one walk's [`Walk::expand`] of record `k`, read with its links `children` and its
+    /// `proof`: it keeps them, whoever holds `k`, and charges nothing yet ([`Walk::finish_one`]
+    /// charges the records that are not held). Below a held landing of the canon chain the
+    /// walk does not go into payload: the landing's changes, policy block and state map, and
+    /// the changes of each proposal version that landing names, are held, and stay unread.
+    fn expand_one(
+        &mut self,
+        k: ObjectKey,
+        record: StreamRecord,
+        children: Vec<ObjectKey>,
+        proof: Option<ObjectKey>,
+    ) -> Result<(), StreamError> {
+        let o = self.one.as_ref().expect("a one walk");
+        let skip: &[u8] = if k.kind == kinds::LANDING && o.spine.contains(&k.hash) {
+            &[kinds::CHANGE, kinds::BLOCK, kinds::SNAPSHOT]
+        } else if k.kind == kinds::PROPOSAL && o.proposals.contains(&k.hash) {
+            &[kinds::CHANGE]
+        } else {
+            &[]
+        };
+        for c in children.iter().chain(&proof) {
+            let held_delta = c.kind == kinds::SNAPSHOT_DELTA
+                && self
+                    .one
+                    .as_ref()
+                    .is_some_and(|o| o.deltas.contains(&c.hash));
+            if (held_delta || skip.contains(&c.kind))
+                && !self.seen.contains(c)
+                && self.source.holds(c.kind, &c.hash)?
+            {
+                let grow = |_| StreamError::allocation(None, 0);
+                self.seen.try_reserve(1).map_err(grow)?;
+                self.seen.insert(*c);
+                self.one.as_mut().expect("a one walk").skipped.insert(*c);
+                continue;
+            }
+            // a proposal version a held landing or version names is held: its changes too
+            if !skip.is_empty() && c.kind == kinds::PROPOSAL {
+                self.one
+                    .as_mut()
+                    .expect("a one walk")
+                    .proposals
+                    .insert(c.hash);
+            }
+            self.reach(*c)?;
+        }
+        let needs = match &record {
+            StreamRecord::Present { payload, .. } => {
+                crate::format::required_features(record.raw_kind(), payload)
+            }
+            StreamRecord::Dropped { .. } => Vec::new(),
+        };
+        self.nodes.insert(
+            k,
+            Node {
+                children,
+                proof,
+                len: record.frame_len(),
+                attached: false,
+                dropped: matches!(record, StreamRecord::Dropped { .. }),
+                needs,
+            },
+        );
+        self.one.as_mut().expect("a one walk").order.push(k);
+        Ok(())
+    }
+
+    /// Whether the change `h` is in the closure though the walk did not read it: a held change
+    /// the walk skipped, or one whose landing (`LANDED`, with its replays) is a held landing of
+    /// the canon chain, whose payload the walk did not go into (O2).
+    fn skipped_change(&self, h: &Hash) -> Result<bool, StreamError> {
+        let Some(o) = self.one.as_ref() else {
+            return Ok(false);
+        };
+        if o.spine.is_empty() {
+            return Ok(false);
+        }
+        let key = ObjectKey {
+            kind: kinds::CHANGE,
+            hash: *h,
+        };
+        if o.skipped.contains(&key) {
+            return Ok(true);
+        }
+        let landing = self
+            .source
+            .read
+            .landing_of(h)
+            .map_err(|e| store_error(e, Some(key)))?;
+        Ok(landing.is_some_and(|l| o.spine.contains(&l)))
+    }
+
+    /// Whether the block version `h` is in the closure though the walk did not read it: a held
+    /// version the walk skipped, or one that a skipped change produces (O2: one of its
+    /// `producers` passes [`Walk::skipped_change`]).
+    fn skipped_block(&self, h: &Hash) -> Result<bool, StreamError> {
+        let Some(o) = self.one.as_ref() else {
+            return Ok(false);
+        };
+        if o.spine.is_empty() {
+            return Ok(false);
+        }
+        let key = ObjectKey {
+            kind: kinds::BLOCK,
+            hash: *h,
+        };
+        if o.skipped.contains(&key) {
+            return Ok(true);
+        }
+        let producers = self
+            .source
+            .read
+            .producers(h)
+            .map_err(|e| store_error(e, Some(key)))?;
+        for p in producers {
+            if self.skipped_change(&p)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The one walk's held keys: `known`, and the link closure of the base over the walk's own
+    /// graph, with `link_closure`'s rules (forward links only; a dropped record's links are no
+    /// part of it; each held landing with its one snapshot delta). Below a held landing the
+    /// skipped payload is held, and so is each change and block version of the graph that it
+    /// holds ([`Walk::skipped_change`], [`Walk::skipped_block`]). At most [`MAX_RECORDS`] keys
+    /// of the base's closure, as `link_closure`.
+    fn held_closure(&mut self) -> Result<BTreeSet<ObjectKey>, StreamError> {
+        let o = self.one.as_ref().expect("a one walk");
+        let mut queue: Vec<ObjectKey> = vec![o.base];
+        queue.extend(o.skipped.iter().copied());
+        if !o.spine.is_empty() {
+            for k in self.nodes.keys() {
+                let payload = match k.kind {
+                    kinds::CHANGE => self.skipped_change(&k.hash)?,
+                    kinds::BLOCK => self.skipped_block(&k.hash)?,
+                    _ => false,
+                };
+                if payload {
+                    queue.push(*k);
+                }
+            }
+        }
+        let o = self.one.as_ref().expect("a one walk");
+        let mut seen: HashSet<ObjectKey> = queue.iter().copied().collect();
+        let mut held: BTreeSet<ObjectKey> = BTreeSet::new();
+        while let Some(k) = queue.pop() {
+            let node = self.nodes.get(&k);
+            if node.is_none() && !o.skipped.contains(&k) {
+                continue;
+            }
+            held.insert(k);
+            if held.len() as u64 > MAX_RECORDS {
+                return Err(StreamError::limit(None, 0, LIMIT_OBJECT_RECORDS));
+            }
+            let Some(n) = node else {
+                continue;
+            };
+            if k.kind == kinds::LANDING
+                && let Some(d) = self.source.snapshot_delta_of(&k.hash)?
+            {
+                held.insert(ObjectKey {
+                    kind: kinds::SNAPSHOT_DELTA,
+                    hash: d,
+                });
+            }
+            if n.dropped {
+                continue;
+            }
+            for c in n.children.iter() {
+                if seen.insert(*c) {
+                    queue.push(*c);
+                }
+            }
+        }
+        held.extend(self.known.iter().copied());
+        Ok(held)
+    }
+
+    /// The one walk's end: the batch of the records it found that are not held, charged to the
+    /// bounds in the order the walk expanded them, as the full walk charges them. Undecided
+    /// when a record that is not held could still be in the skipped payload (an intent, a blob
+    /// manifest or a chunk the walk reached from outside it), or when a pass met what it cannot
+    /// decide.
+    fn finish_one(mut self) -> Result<(WalkSource<'a>, OneOutcome), StreamError> {
+        let o = self.one.take().expect("a one walk");
+        if o.unreached {
+            return Ok((self.source, OneOutcome::Unreached));
+        }
+        self.one = Some(o);
+        let held = self.held_closure()?;
+        let o = self.one.take().expect("a one walk");
+        let undecided = o.undecided
+            || (!o.spine.is_empty()
+                && self.nodes.keys().any(|k| {
+                    !held.contains(k)
+                        && matches!(
+                            k.kind,
+                            kinds::INTENT
+                                | kinds::ALT_SET
+                                | kinds::BLOB_MANIFEST
+                                | kinds::BLOB_CHUNK
+                        )
+                }));
+        if undecided {
+            return Ok((self.source, OneOutcome::Undecided));
+        }
+        let (mut records, mut edges) = (0u64, 0u64);
+        let mut needs: Vec<crate::format::StoreFeature> = Vec::new();
+        for k in &o.order {
+            if held.contains(k) {
+                continue;
+            }
+            if records >= self.bounds.records {
+                return Err(StreamError::limit(None, 0, LIMIT_OBJECT_RECORDS));
+            }
+            let n = &self.nodes[k];
+            edges += n.children.len() as u64 + u64::from(n.proof.is_some());
+            if edges > self.bounds.edges {
+                return Err(StreamError::limit(None, 0, LIMIT_GRAPH_EDGES).with_object(Some(*k)));
+            }
+            records += 1;
+            for f in &n.needs {
+                if !needs.iter().any(|g| g.name == f.name) {
+                    needs.push(f.clone());
+                }
+            }
+        }
+        let needs = crate::format::StoreFeatures::of(needs);
+        let b = assemble(
+            self.purpose,
+            self.root,
+            &self.features,
+            needs,
+            std::mem::take(&mut self.nodes),
+            &held,
+        )?;
+        Ok((self.source, OneOutcome::Done(Box::new(b))))
+    }
+
+    /// The one walk's pass over the removal requests, once, when it skips held payload: each
+    /// REDACTION whose carrier is a change in the skipped payload, as [`Walk::attachments`]
+    /// takes the request of a change it read (the first request the index keeps for that
+    /// carrier). Returns whether one joined. A request that does not decode leaves the walk
+    /// undecided.
+    fn attach_requests(&mut self) -> Result<bool, StreamError> {
+        let Some(o) = self.one.as_ref() else {
+            return Ok(false);
+        };
+        if o.spine.is_empty() || o.requested {
+            return Ok(false);
+        }
+        self.one.as_mut().expect("a one walk").requested = true;
+        let mut hashes: Vec<Hash> = Vec::new();
+        self.source.reader.note_kind_walk();
+        self.source
+            .read
+            .for_each_object_of(kinds::REDACTION, |h| {
+                hashes.push(h);
+                Ok(())
+            })
+            .map_err(|e| store_error(e, None))?;
+        let mut found = Vec::new();
+        for h in hashes {
+            let key = ObjectKey {
+                kind: kinds::REDACTION,
+                hash: h,
+            };
+            if self.seen.contains(&key) {
+                continue;
+            }
+            let Some(r @ StreamRecord::Present { .. }) =
+                record_in(self.source.reader, &self.source.read, self.source.end, key)?
+            else {
+                continue;
+            };
+            let StreamRecord::Present { payload, .. } = &r else {
+                continue;
+            };
+            let Ok(request) = crate::codec::decode_bounded::<rdy_model::redaction::Redaction>(
+                r.raw_kind(),
+                payload,
+            ) else {
+                self.one.as_mut().expect("a one walk").undecided = true;
+                continue;
+            };
+            let carrier = ObjectKey {
+                kind: kinds::CHANGE,
+                hash: request.carrier,
+            };
+            // a carrier the walk read takes its request through its own attachments
+            if self.nodes.contains_key(&carrier) || !self.skipped_change(&carrier.hash)? {
+                continue;
+            }
+            let first = self
+                .source
+                .read
+                .redaction_carrier(&carrier.hash)
+                .map_err(|e| store_error(e, Some(carrier)))?;
+            if first == Some(h) {
+                found.push(key);
+            }
+        }
+        let joined = !found.is_empty();
+        for k in found {
+            self.reach(k)?;
+        }
+        Ok(joined)
     }
 
     /// A lenient walk's [`Walk::expand`]: record `k` reaches the keys it links, and keeps none.
@@ -1223,6 +1975,8 @@ impl Walk<'_> {
                 proof: None,
                 len: 0,
                 attached: false,
+                dropped: false,
+                needs: Vec::new(),
             },
         );
         Ok(())
@@ -1327,7 +2081,13 @@ impl Walk<'_> {
                 // not name it, so it follows as a reverse attachment and adds no prerequisite;
                 // a known landing's delta is the receiver's, and an emitted landing with no
                 // delta is refused, as the receiver would refuse it
-                if k.kind == kinds::LANDING && self.deltas && !self.known.contains(&k) {
+                let held = self.known.contains(&k)
+                    || self
+                        .one
+                        .as_ref()
+                        .and_then(|o| o.held.as_ref())
+                        .is_some_and(|h| h.contains(&k));
+                if k.kind == kinds::LANDING && self.deltas && !held {
                     let Some(d) = self.source.snapshot_delta_of(&k.hash)? else {
                         if self.lenient {
                             return Ok(out);
@@ -1433,7 +2193,13 @@ impl Walk<'_> {
     /// change or proposal version, and each REVIEW of a closure check request joins the walk.
     /// Returns whether one joined.
     fn attach_carried(&mut self) -> Result<bool, StreamError> {
-        let has = |w: &Self, kind: u8| w.nodes.keys().any(|k| k.kind == kind);
+        // the one walk's skipped payload holds changes too ([`Walk::skipped_change`])
+        let has = |w: &Self, kind: u8| {
+            w.nodes.keys().any(|k| k.kind == kind)
+                || w.one
+                    .as_ref()
+                    .is_some_and(|o| !o.spine.is_empty() && kind == kinds::CHANGE)
+        };
         let mut joined = false;
         let passes: [(u8, &[u8]); 4] = [
             (kinds::DISPUTE, &[kinds::LANDING]),
@@ -1450,6 +2216,7 @@ impl Walk<'_> {
             let mut failed: Option<StreamError> = None;
             let nodes = &self.nodes;
             let seen = &self.seen;
+            let this = &*self;
             let mut visit = |h: Hash| -> Result<(), StreamError> {
                 let key = ObjectKey { kind, hash: h };
                 if seen.contains(&key) {
@@ -1480,8 +2247,11 @@ impl Walk<'_> {
                     kinds::CHECK_REQUEST => {
                         let c: rdy_model::check_request::CheckRequest =
                             crate::codec::decode_bounded(r.raw_kind(), payload).map_err(bad)?;
-                        c.subject.change.is_some_and(|h| held(kinds::CHANGE, h))
-                            || c.subject.version.is_some_and(|h| held(kinds::PROPOSAL, h))
+                        let change = match c.subject.change {
+                            Some(h) => held(kinds::CHANGE, h) || this.skipped_change(&h)?,
+                            None => false,
+                        };
+                        change || c.subject.version.is_some_and(|h| held(kinds::PROPOSAL, h))
                     }
                     _ => {
                         let v: rdy_model::Review =

@@ -9,7 +9,8 @@ use carried_fixture::copy_store;
 use rdy_model::signature::Signature;
 use rdy_model::*;
 use rdy_store::closure::{
-    END_OF_LOG, StoreSource, closure_before, history_closure_before, write_batch,
+    END_OF_LOG, StoreSource, closure_before, history_closure_before,
+    with_full_walk_oracle_for_tests, write_batch,
 };
 use rdy_store::format::{
     FEATURE_SNAPSHOT_DELTA, FEATURE_SYNC_STATE, FeatureClass, RdyVersion, StoreFeature,
@@ -115,7 +116,9 @@ fn history() -> (tempfile::TempDir, PathBuf, Store, [Hash; 3]) {
     (d, path, s, ls)
 }
 
-/// The format-4 batch of `purpose` from `root`, less `known` and `base`'s link closure.
+/// The format-4 batch of `purpose` from `root`, less `known` and `base`'s link closure. The
+/// walk runs with the full-walk oracle on (r6604): the one walk and the full walk must give the
+/// same batch, or the same refusal.
 fn export(
     reader: &StoreReader,
     purpose: StreamPurpose,
@@ -123,7 +126,9 @@ fn export(
     base: Option<Hash>,
     known: &BTreeSet<ObjectKey>,
 ) -> Result<(Vec<u8>, StreamHeader, Vec<ObjectKey>), StreamError> {
-    let found = history_closure_before(reader, purpose, root, known, base, END_OF_LOG)?;
+    let found = with_full_walk_oracle_for_tests(|| {
+        history_closure_before(reader, purpose, root, known, base, END_OF_LOG)
+    })?;
     let header = match purpose {
         StreamPurpose::ViewHistory => StreamHeader::view_history(
             found.features,

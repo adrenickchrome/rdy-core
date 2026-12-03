@@ -2025,19 +2025,7 @@ impl Index {
 
     /// The changes with an op that produces `version`, in ascending hash order.
     pub fn producers(&self, version: &Hash) -> Result<Vec<Hash>, StoreError> {
-        let r = self.view()?;
-        let t = r.table(PRODUCERS).map_err(db)?;
-        let mut out = vec![];
-        for item in t.range(&version.0[..]..).map_err(db)? {
-            let (k, _) = item.map_err(db)?;
-            let key = k.value();
-            if !key.starts_with(&version.0) {
-                break;
-            }
-            // every key is a version and a change, 64 bytes; anything else is damage
-            out.push(hash_from(&key[32..], "producer entry")?);
-        }
-        Ok(out)
+        producers_in(&self.view()?, version)
     }
 
     /// Calls `f` with the hash of every stored object of `kind`, once each, in ascending hash
@@ -2103,6 +2091,31 @@ impl Index {
         // an apply sets the flag before its commit, so a row this transaction sees is flagged
         let redacted = self.any_redaction_active();
         Ok(IndexRead { txn, redacted })
+    }
+}
+
+/// [`Index::producers`] in the read transaction `r`.
+fn producers_in(r: &impl ReadTables, version: &Hash) -> Result<Vec<Hash>, StoreError> {
+    let t = r.table(PRODUCERS).map_err(db)?;
+    let mut out = vec![];
+    for item in t.range(&version.0[..]..).map_err(db)? {
+        let (k, _) = item.map_err(db)?;
+        let key = k.value();
+        if !key.starts_with(&version.0) {
+            break;
+        }
+        // every key is a version and a change, 64 bytes; anything else is damage
+        out.push(hash_from(&key[32..], "producer entry")?);
+    }
+    Ok(out)
+}
+
+/// [`Index::landing_of`] in the read transaction `r`.
+fn landing_of_in(r: &impl ReadTables, change: &Hash) -> Result<Option<Hash>, StoreError> {
+    let t = r.table(LANDED).map_err(db)?;
+    match t.get(&change.0[..]).map_err(db)? {
+        Some(v) => Ok(Some(hash_from(v.value(), "landed entry")?)),
+        None => Ok(None),
     }
 }
 
@@ -2256,12 +2269,7 @@ impl Index {
     /// change whose `replayed_from` chain reaches it (D-NME32); None for any other change. A
     /// reader that needs the first carrier in log order reads the log.
     pub fn landing_of(&self, change: &Hash) -> Result<Option<Hash>, StoreError> {
-        let r = self.view()?;
-        let t = r.table(LANDED).map_err(db)?;
-        match t.get(&change.0[..]).map_err(db)? {
-            Some(v) => Ok(Some(hash_from(v.value(), "landed entry")?)),
-            None => Ok(None),
-        }
+        landing_of_in(&self.view()?, change)
     }
 
     /// Every landing whose LANDING frame carries `change`, on canon or not, in ascending hash
@@ -3689,6 +3697,23 @@ pub(crate) struct IndexRead {
 impl IndexRead {
     pub(crate) fn typed(&self, kind: u8, h: &Hash) -> Result<Option<Location>, StoreError> {
         typed_in(&self.txn, kind, h)
+    }
+
+    /// [`Index::producers`] in this transaction.
+    pub(crate) fn producers(&self, version: &Hash) -> Result<Vec<Hash>, StoreError> {
+        producers_in(&self.txn, version)
+    }
+
+    /// [`Index::landing_of`] in this transaction: the oldest landing of current canon's chain,
+    /// as this transaction reads canon, that carries `change` or a replay of it.
+    pub(crate) fn landing_of(&self, change: &Hash) -> Result<Option<Hash>, StoreError> {
+        landing_of_in(&self.txn, change)
+    }
+
+    /// Whether the active mask may hold a row ([`Index::any_redaction_active`] as the
+    /// transaction began): false means no frame this transaction reads is masked.
+    pub(crate) fn may_mask(&self) -> bool {
+        self.redacted
     }
 
     pub(crate) fn for_each_object_of(

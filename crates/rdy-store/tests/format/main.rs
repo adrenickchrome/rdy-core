@@ -11,6 +11,7 @@ mod blob_state;
 mod chain;
 mod closure;
 mod closure_metadata;
+mod closure_one_walk;
 mod display_path;
 mod encoding;
 mod fileid;
