@@ -1696,6 +1696,10 @@ fn guide_process(c: &GuideCommand) -> Command {
         // the same text the block prints, as the encoded command that PowerShell runs: it needs
         // no argument quoting
         let mut cmd = Command::new(platform::powershell_program());
+        // Windows PowerShell builds its own module path when none is set. A checker started
+        // from PowerShell 7 inherits PowerShell 7's PSModulePath, and with it Windows PowerShell
+        // cannot load its own modules: Get-FileHash is then not found (hosted proof, 0.65.0).
+        cmd.env_remove("PSModulePath");
         cmd.args([
             "-NoProfile",
             "-NonInteractive",
@@ -2812,6 +2816,19 @@ mod tests {
             "checksums: {text}"
         );
         assert!(guide.verify.ps.is_none() && guide.version.ps.is_none());
+    }
+
+    /// r6506b: a guide script runs in Windows PowerShell with no inherited PSModulePath, so it
+    /// finds its own modules when the checker was started from PowerShell 7; a native program
+    /// keeps the environment as it is.
+    #[test]
+    fn r6506_guide_scripts_drop_the_inherited_module_path() {
+        let script = GuideCommand::script("exit 0".to_string(), Path::new(r"C:\dl"));
+        let cmd = guide_process(&script);
+        let envs: Vec<_> = cmd.get_envs().collect();
+        assert_eq!(envs, vec![(OsStr::new("PSModulePath"), None)]);
+        let native = GuideCommand::new("ssh-keygen", &[OsStr::new("-V")], Path::new(r"C:\dl"));
+        assert_eq!(guide_process(&native).get_envs().count(), 0);
     }
 
     /// wx33g: the README's POSIX install blocks are text for a person on macOS or Linux, so a
@@ -4569,6 +4586,7 @@ mod tests {
     #[cfg(windows)]
     fn run_block(block: &str) -> Output {
         let mut cmd = Command::new(platform::powershell_program());
+        cmd.env_remove("PSModulePath"); // as guide_process does
         cmd.args([
             "-NoProfile",
             "-NonInteractive",
