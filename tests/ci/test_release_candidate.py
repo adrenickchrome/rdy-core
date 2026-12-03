@@ -868,7 +868,9 @@ class agi6_Candidate(Fixture):
             'mode = %r\n'
             'op = args[1] if args[:1] == ["--json"] else args[0]\n'
             'if mode == "signal" and op == "load":\n'
-            '    os.kill(os.getpid(), signal.SIGILL)\n'
+            # the same pid dies by SIGILL as /bin/sh, not as Python: on macOS a Python.app crash
+            # opens a "Python quit unexpectedly" dialog on every run
+            '    os.execv("/bin/sh", ["sh", "-c", "kill -ILL $$"])\n'
             'if mode == "nonzero" and op == "load":\n'
             '    sys.exit(4)\n'
             'if mode == "sleep" and op == "load":\n'
