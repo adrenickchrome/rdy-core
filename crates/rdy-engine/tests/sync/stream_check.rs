@@ -1246,11 +1246,8 @@ fn harness_name(name: &str) -> String {
 /// none, and one that refuses at most the one landing it stops at: the delta check never
 /// refuses a landing the base check passes.
 fn both_paths(r: &Rdy, bytes: &[u8]) -> (Result<(), RdyError>, u64) {
-    let read = |bytes: &[u8]| {
-        RenderSource::read(bytes, capture(&r.read()).unwrap())
-            .map(|_| ())
-            .map_err(|e| (serde_json::to_value(&e).unwrap(), e))
-    };
+    let read = |bytes: &[u8]| RenderSource::read(bytes, capture(&r.read()).unwrap()).map(|_| ());
+    let json = |e: &RdyError| serde_json::to_value(e).unwrap();
     let rechecks = render_source::landing_rechecks_for_tests();
     let delta = read(bytes);
     let rechecked = render_source::landing_rechecks_for_tests() - rechecks;
@@ -1260,19 +1257,19 @@ fn both_paths(r: &Rdy, bytes: &[u8]) -> (Result<(), RdyError>, u64) {
     };
     match (&delta, &base) {
         (Ok(()), Ok(())) => {}
-        (Err((d, _)), Err((b, _))) => assert_eq!(d, b, "the same first error"),
+        (Err(d), Err(b)) => assert_eq!(json(d), json(b), "the same first error"),
         _ => panic!(
             "the same verdict: delta {:?}, base {:?}",
-            delta.as_ref().map_err(|e| &e.0),
-            base.as_ref().map_err(|e| &e.0)
+            delta.as_ref().map_err(json),
+            base.as_ref().map_err(json)
         ),
     }
     assert!(
         rechecked <= u64::from(delta.is_err()),
         "{rechecked} landings refused by the delta check: {:?}",
-        delta.as_ref().map_err(|e| &e.0)
+        delta.as_ref().map_err(json)
     );
-    (delta.map_err(|(_, e)| e), rechecked)
+    (delta, rechecked)
 }
 
 /// One closed limit row: its part and unit as the error names them, its default and how a test
@@ -1433,7 +1430,6 @@ fn sweep(r: &Rdy, bytes: &[u8], what: &str) {
 struct Forge {
     _dir: tempfile::TempDir,
     r: Rdy,
-    tag: Hash,
     /// The tag's landing, its record, map and delta.
     l0: Hash,
     l0_rec: LandingRecord,
@@ -1500,7 +1496,6 @@ impl Forge {
             doc: bid(&w.created["$d"]),
             _dir: dir,
             r,
-            tag,
             l0,
             l0_rec,
             l0_map,
@@ -1866,14 +1861,14 @@ fn r6605_each_limit_crossed_at_each_landing() {
                 "{} at {at}: the landing check refuses it",
                 row.part
             );
-            // at the landing's own need it passes
+            // at the landing's own need it passes (a later landing may not): both paths agree
             let _g = publication::override_limits_for_tests(limits_at(&row, least[k]));
-            both_paths(&f.r, &h.bytes);
+            let _ = both_paths(&f.r, &h.bytes);
         }
-        // every value either side of every landing's need
+        // every value either side of every landing's need: both paths agree
         for n in least.iter().flat_map(|n| [n.saturating_sub(1), *n]) {
             let _g = publication::override_limits_for_tests(limits_at(&row, n));
-            both_paths(&f.r, &h.bytes);
+            let _ = both_paths(&f.r, &h.bytes);
         }
     }
     // the tree, the relational rule with no bound: invalid first at each landing in turn
