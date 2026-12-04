@@ -157,6 +157,10 @@ pub const WINDOWS_TEST_FILES: &[(&str, &str)] = &[
         "links and an exclusive open on Windows",
     ),
     (
+        "crates/rdy-qa/holdout/windows_runtime.rs",
+        "a positioned write that moves the cursor clones of a handle share",
+    ),
+    (
         "crates/rdy-qa/tests/release/release_install.rs",
         "an unpaired surrogate in a token",
     ),
