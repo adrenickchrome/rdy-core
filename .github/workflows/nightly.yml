@@ -262,6 +262,18 @@ jobs:
           bin="${CARGO_HOME:-$HOME/.cargo}/bin"
           test -x "$bin/rustup" || { echo "no rustup in $bin for $(id -un)"; exit 1; }
           echo "$bin" >> "$GITHUB_PATH"
+      - name: Scratch home
+        # The build, the perf tier and the tests get an empty home; Cargo and rustup keep the runner
+        # account's own homes. The account's own rdy and user config are never read.
+        run: |
+          set -eu
+          cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+          {
+            echo "CARGO_HOME=$cargo_home"
+            echo "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}"
+            echo "HOME=$RUNNER_TEMP/home"
+          } >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/home"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
