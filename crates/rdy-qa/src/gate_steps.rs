@@ -1521,6 +1521,33 @@ pub struct AreaEnv {
     pub vars: BTreeMap<String, String>,
 }
 
+/// Gives the test binary of `env` an empty person whose home is `home`: every variable that
+/// places a home or a config points below it, and there is no agent socket. Tests host servers in
+/// their own process, so without this such a server reads the person layer of the account that
+/// runs the gate. Cargo's and rustup's homes keep the account's places, which default below the
+/// account's home.
+pub fn isolate_area_person(env: &mut AreaEnv, home: &Path) {
+    let platform = rdy_engine::instructions_config::Platform::HOST;
+    let account = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    if let Some(account) = env.vars.get(account).cloned() {
+        for (var, dir) in [("CARGO_HOME", ".cargo"), ("RUSTUP_HOME", ".rustup")] {
+            env.vars
+                .entry(var.to_string())
+                .or_insert_with(|| Path::new(&account).join(dir).to_string_lossy().into_owned());
+        }
+    }
+    let vars = crate::instructions::person_env(platform, Some(home), &home.join(".config"));
+    for (name, value) in crate::instructions::person_pairs(&vars) {
+        match value {
+            Some(v) => env
+                .vars
+                .insert(name.to_string(), v.to_string_lossy().into_owned()),
+            None => env.vars.remove(name),
+        };
+    }
+    env.vars.remove("SSH_AUTH_SOCK");
+}
+
 /// One area binary run by [`launch_area`].
 #[derive(Clone, Debug)]
 pub struct AreaRun {

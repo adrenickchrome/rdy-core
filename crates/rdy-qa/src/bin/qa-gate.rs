@@ -4,9 +4,9 @@ use rdy_qa::gate_steps::{
     Allowances, AreaEnv, BINARY_JOBS, BUILD_STEP, CEILING_FACTOR, ChildOutput, Clock, GateStep,
     SERIAL_AREAS, Stages, TestBinary, TestExe, UNBOUNDED, UNBUDGETED_BINARY_DEADLINE, budget_row,
     build_steps, cargo, deadline_line, discover_command, fail_tail, fmt_step, gate_exit,
-    heavy_jobs, is_heavy, launch_area, not_started, on_real_disk, over_target_row,
-    parse_test_binaries, probe_envs, run_areas, run_areas_capped, run_bounded, run_stage,
-    stale_units, start_guarded_listing,
+    heavy_jobs, is_heavy, isolate_area_person, launch_area, not_started, on_real_disk,
+    over_target_row, parse_test_binaries, probe_envs, run_areas, run_areas_capped, run_bounded,
+    run_stage, stale_units, start_guarded_listing,
 };
 use rdy_qa::perf::{self, Baseline, Measure};
 use rdy_qa::report::{self, Area, Gate, Report, StageRecord, Timing};
@@ -424,9 +424,9 @@ impl Launch<'_> {
     }
 
     /// Runs the test binary `bin` directly, as `cargo test` would, for the report row `label`:
-    /// Cargo's environment for it, `RDY_QA_REQUIRE_ALL` and `RDY_QA_DEEP` when the gate runs
-    /// with them, and the temp root unless the binary is a real-disk binary. Its deadline is
-    /// [`binary_deadline`].
+    /// Cargo's environment for it with an empty person home of its own ([`isolate_area_person`]),
+    /// `RDY_QA_REQUIRE_ALL` and `RDY_QA_DEEP` when the gate runs with them, and the temp root
+    /// unless the binary is a real-disk binary. Its deadline is [`binary_deadline`].
     fn run(&self, bin: &TestBinary, label: &str) -> (ChildOutput, Duration) {
         let Some(env) = self.envs.get(&canonical(&bin.path)) else {
             let out = ChildOutput {
@@ -440,6 +440,9 @@ impl Launch<'_> {
             return (out, Duration::ZERO);
         };
         let mut env = env.clone();
+        // short, for the sockets of a meta project below it; removed when the binary has ended
+        let home = rdy_qa::daemon::short_tempdir();
+        isolate_area_person(&mut env, home.path());
         if self.args.require_all {
             env.vars
                 .insert(rdy_qa::skip::REQUIRE_ALL.to_string(), "1".to_string());
@@ -1698,9 +1701,14 @@ mod tests {
     /// Builds [`HUNG_STUB`] in `dir` and starts it once, so that its first start under the
     /// deadline is not the system's first sight of it.
     fn hung_stub(dir: &Path) -> PathBuf {
-        let source = dir.join("hung_stub.rs");
-        std::fs::write(&source, HUNG_STUB).expect("write the stub");
-        let exe = dir.join(format!("hung_stub{}", std::env::consts::EXE_SUFFIX));
+        stub(dir, "hung_stub", HUNG_STUB)
+    }
+
+    /// Builds `program`, which ends at once when it gets an argument, as `name` in `dir`.
+    fn stub(dir: &Path, name: &str, program: &str) -> PathBuf {
+        let source = dir.join(format!("{name}.rs"));
+        std::fs::write(&source, program).expect("write the stub");
+        let exe = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
         let built = Command::new(std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into()))
             .arg("--edition=2021")
             .arg(&source)
@@ -1712,6 +1720,76 @@ mod tests {
         let warm = Command::new(&exe).arg("warm").status().expect("warm start");
         assert!(warm.success());
         exe
+    }
+
+    /// A test binary that prints the variables that place a person and their toolchain, and
+    /// whether the home it was given holds a meta project.
+    const PERSON_STUB: &str = r#"
+        fn main() {
+            if std::env::args().len() > 1 {
+                return;
+            }
+            let get = |k: &str| std::env::var(k).unwrap_or_else(|_| "<unset>".into());
+            for k in ["HOME", "USERPROFILE", "XDG_CONFIG_HOME", "CARGO_HOME", "RUSTUP_HOME", "SSH_AUTH_SOCK"] {
+                println!("{k}={}", get(k));
+            }
+            println!("meta={}", std::path::Path::new(&get("HOME")).join(".rdy").join("meta").exists());
+        }
+    "#;
+
+    #[test]
+    fn r66023_the_gate_gives_each_test_binary_an_empty_person_home() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let bin = TestBinary {
+            package: "rdy-qa".into(),
+            kind: "test".into(),
+            name: "mcp".into(),
+            path: stub(dir.path(), "person_stub", PERSON_STUB),
+        };
+        // the account that runs the gate: its home holds a person layer and an agent
+        let account = dir.path().join("account");
+        std::fs::create_dir_all(account.join(".rdy").join("meta")).expect("a meta project");
+        let at = account.to_string_lossy().into_owned();
+        let mut env = AreaEnv {
+            cwd: dir.path().to_path_buf(),
+            ..AreaEnv::default()
+        };
+        for k in ["HOME", "USERPROFILE", "XDG_CONFIG_HOME", "SSH_AUTH_SOCK"] {
+            env.vars.insert(k.into(), at.clone());
+        }
+        env.vars.insert("RUSTUP_HOME".into(), "kept-rustup".into());
+        let envs = BTreeMap::from([(canonical(&bin.path), env)]);
+        let args = parse(&[]).expect("a run with no budget");
+        let launch = Launch {
+            args: &args,
+            envs: &envs,
+            tmp_root: None,
+            unbudgeted: UNBUDGETED_BINARY_DEADLINE,
+        };
+        let (out, _) = launch.run(&bin, "rdy-qa mcp");
+        assert!(out.ok, "{}", out.combined());
+        let seen: BTreeMap<&str, &str> = out
+            .stdout
+            .lines()
+            .filter_map(|l| l.split_once('='))
+            .collect();
+        assert_ne!(seen["HOME"], at, "{seen:?}");
+        assert_eq!(seen["USERPROFILE"], seen["HOME"], "{seen:?}");
+        assert!(
+            Path::new(seen["XDG_CONFIG_HOME"]).starts_with(seen["HOME"]),
+            "{seen:?}"
+        );
+        assert_eq!(seen["meta"], "false", "{seen:?}");
+        assert_eq!(seen["SSH_AUTH_SOCK"], "<unset>", "{seen:?}");
+        // the toolchain stays where the account had it, named or by its default place
+        assert_eq!(
+            Path::new(seen["CARGO_HOME"]),
+            account.join(".cargo"),
+            "{seen:?}"
+        );
+        assert_eq!(seen["RUSTUP_HOME"], "kept-rustup", "{seen:?}");
+        // the home goes with the run
+        assert!(!Path::new(seen["HOME"]).exists(), "{seen:?}");
     }
 
     #[test]

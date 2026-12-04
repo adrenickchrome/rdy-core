@@ -285,6 +285,23 @@ pub(crate) struct Wire {
     r: BufReader<ReadHalf<DuplexStream>>,
     w: WriteHalf<DuplexStream>,
     next: u64,
+    /// How long one read waits for the server before the test fails: a hang guard.
+    guard: Duration,
+}
+
+#[tokio::test]
+#[should_panic(expected = "the server sent no line")]
+async fn r66023_a_silent_server_fails_the_wire_instead_of_hanging() {
+    // the other end stays open and says nothing, so no guard is too short for this read
+    let (stream, _server) = tokio::io::duplex(64);
+    let (r, w) = tokio::io::split(stream);
+    let mut c = Wire {
+        r: BufReader::new(r),
+        w,
+        next: 0,
+        guard: Duration::ZERO,
+    };
+    c.recv(json!(1)).await;
 }
 
 impl Wire {
@@ -294,6 +311,7 @@ impl Wire {
             r: BufReader::new(r),
             w,
             next: 0,
+            guard: DEADLINE,
         };
         c.send(
             json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
@@ -337,7 +355,10 @@ impl Wire {
     async fn recv(&mut self, id: Value) -> Value {
         loop {
             let mut line = String::new();
-            let n = self.r.read_line(&mut line).await.unwrap();
+            let n = tokio::time::timeout(self.guard, self.r.read_line(&mut line))
+                .await
+                .unwrap_or_else(|_| panic!("the server sent no line within {:?}", self.guard))
+                .unwrap();
             assert!(n > 0, "the session closed");
             let v: Value = serde_json::from_str(&line).unwrap();
             if v["id"] == id {

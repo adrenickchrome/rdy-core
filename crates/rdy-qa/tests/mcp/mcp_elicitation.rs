@@ -142,6 +142,8 @@ struct Client {
     supply: bool,
     /// The kungfu values real instructions calls delivered, per claim.
     kungfu: rdy_qa::mcp::KungfuCache,
+    /// How long one read waits for the server before the test fails: a hang guard.
+    guard: Duration,
 }
 
 impl Client {
@@ -155,6 +157,7 @@ impl Client {
             claim: json!({"rdy/actor": "agent:relay", "rdy/run": "r1"}),
             supply: true,
             kungfu: Default::default(),
+            guard: rdy_qa::mcp::DEADLINE,
         }
     }
 
@@ -205,7 +208,10 @@ impl Client {
 
     async fn recv(&mut self) -> Value {
         let mut line = String::new();
-        let n = self.r.read_line(&mut line).await.unwrap();
+        let n = tokio::time::timeout(self.guard, self.r.read_line(&mut line))
+            .await
+            .unwrap_or_else(|_| panic!("the server sent no line within {:?}", self.guard))
+            .unwrap();
         assert!(n > 0, "the session closed");
         serde_json::from_str(&line).unwrap()
     }
@@ -292,6 +298,16 @@ impl Client {
         assert_eq!(msg["id"], id, "{msg}");
         done(&msg["result"]).unwrap_or_else(|e| panic!("{name}: {e}"))
     }
+}
+
+#[tokio::test]
+#[should_panic(expected = "the server sent no line")]
+async fn r66023_a_silent_session_fails_the_client_instead_of_hanging() {
+    // the other end stays open and says nothing, so no guard is too short for this read
+    let (stream, _server) = tokio::io::duplex(64);
+    let mut c = Client::over(stream, None);
+    c.guard = Duration::ZERO;
+    c.recv().await;
 }
 
 /// A tool result's value, or its refusal.
@@ -1921,6 +1937,9 @@ async fn ui10_signing_cancellation_keeps_elicited_local() {
         release.lock().unwrap().recv().unwrap();
     });
     let (w, section) = signed_world(agent.clone());
+    // owned after the world, so a failed assert drops it first: that ends the signing worker,
+    // which the drop of the world and of the runtime would otherwise wait for without end
+    let release_tx = release_tx;
     local_config(w.dir.path(), "always", Some(person_ed()), None);
     let p = proposal(&*w.engine, &section, "cancelled");
     let item = w.card(&p.r#ref);
@@ -1928,7 +1947,10 @@ async fn ui10_signing_cancellation_keeps_elicited_local() {
     let mut c = Client::inline(&w, 1, form_caps());
     let h = handle_of(&mut c, ask(&item)).await;
     let id = c.start(ask(&item), retry(&h, choice("approve"))).await;
-    entered_rx.await.unwrap();
+    tokio::time::timeout(rdy_qa::mcp::DEADLINE, entered_rx)
+        .await
+        .expect("the agent is asked to sign")
+        .unwrap();
     c.send(
         json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
         "params": {"requestId": id, "reason": "stop"}}),
