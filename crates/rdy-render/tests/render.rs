@@ -141,7 +141,9 @@ fn renders_docs_decisions_diagrams_and_assets() {
     let file = format!("assets/diagrams/{}.svg", Hash::of(&bytes));
     assert!(doc.contains(&format!("<a href=\"{file}\">open full size</a>")));
     assert!(String::from_utf8(bytes).unwrap().contains(">A<"));
-    assert!(!doc.contains("mermaid.min.js") && !doc.contains("cdn"));
+    // a CDN by its host name or by a script URL: the bare letters can turn up in a random name
+    assert!(!doc.contains("mermaid.min.js"));
+    assert!(!doc.contains("cdn.jsdelivr.net") && !doc.contains("https://cdn"));
     assert!(doc.contains(&format!("src=\"assets/{blob}.png\"")) && doc.contains("alt=\"logo\""));
     assert!(!out.path().join("_decision").exists() && !doc.contains("_decision"));
 

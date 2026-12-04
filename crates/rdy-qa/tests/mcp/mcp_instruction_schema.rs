@@ -81,13 +81,13 @@ fn ain1_schema_example_creates_a_complete_instruction() {
     );
     let rule = s["instruction"].as_str().unwrap();
     for word in [
-        "all, area:<name>, type:<name> or act:<write|decide|propose|relay|review|publish|redact>",
+        "all, area:<name>, type:<name>, act:<write|decide|propose|relay|review|publish|redact>, path:<glob> or command:<words>",
         "1 to 1024 selectors",
         "W_INSTRUCTION_SELECTOR",
         "decided_by",
         "locked",
         "no key",
-        "never filters",
+        "the rules hook uses path: and command: to warn before a covered edit or command",
     ] {
         assert!(rule.contains(word), "{word}: {rule}");
     }

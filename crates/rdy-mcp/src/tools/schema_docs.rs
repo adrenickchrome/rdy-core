@@ -96,7 +96,7 @@ pub(super) fn supporting_example(block_type: &str) -> Option<Value> {
 }
 
 /// ain1 (D-4W1ZR, D-8X04F): what an instruction is, in `rdy_schema {block_type: "instruction"}`.
-pub const INSTRUCTION_DOC: &str = "An instruction holds one rule for agents. Keep the rule, its why and how to apply it in one body. Put it under a doc or a section. A doc that holds instructions is a ruleset: its title names the ruleset, and its first paragraph says when to load it. applies_to holds 1 to 1024 selectors, each at most 256 bytes: all, area:<name>, type:<name> or act:<write|decide|propose|relay|review|publish|redact>. An instruction with all is required. The other selectors are hints for the agent, and rdy never filters by them. An area that the pack lacks warns with W_INSTRUCTION_SELECTOR and matches nothing. locked is false by default, and it counts only in a set's own project. A decided_by link to a decision is required and gives the reason: put links: {decided_by: [<decision id>]} on the create op. An instruction has no key: refer to it by its id.";
+pub const INSTRUCTION_DOC: &str = "An instruction holds one rule for agents. Keep the rule, its why and how to apply it in one body. Put it under a doc or a section. A doc that holds instructions is a ruleset: its title names the ruleset, and its first paragraph says when to load it. applies_to holds 1 to 1024 selectors, each at most 256 bytes: all, area:<name>, type:<name>, act:<write|decide|propose|relay|review|publish|redact>, path:<glob> or command:<words>. An instruction with all is required. The other selectors are hints for the agent; the rules hook uses path: and command: to warn before a covered edit or command. An area that the pack lacks warns with W_INSTRUCTION_SELECTOR and matches nothing. locked is false by default, and it counts only in a set's own project. A decided_by link to a decision is required and gives the reason: put links: {decided_by: [<decision id>]} on the create op. An instruction has no key: refer to it by its id.";
 
 /// ain1 (D-8X04F): how a doc becomes a required ruleset, in `rdy_schema`.
 pub const REQUIRED_DOC_RULE: &str = "Set required: true on a ruleset's doc to make every instruction under it required. Write it with rdy_write: update the doc's fields.";
@@ -142,3 +142,32 @@ pub const POLICY_DOC: &str = "Start the authority policy. {op: \"init\", doc, vi
 
 /// The description of `rdy_land` (D-ZWP7Q "The agent's landing act", O14, n-14CW0).
 pub const LAND_DOC: &str = "Land a ready version that the authority policy accepts, as an agent session of role writer or reviewer. {proposal} names the version: P-x@n as rdy_propose reports it. Call it when rdy_propose reports policy.verdict accepts. It runs the approval's checks in their order, then reads the verdict stored at propose and never computes one. A version the policy does not accept, or a session actor that matches none of the accepting rule's actors, is E_POLICY_HUMAN: show the card to the person and relay their answer with rdy_answer. A person's session gets E_BAD_INPUT (a person approves) and a reader session E_PERMISSION. A policy, a page under coverage.gate no_lower or a draft that changed after the assessment refuses with E_PROPOSAL_MOVED and a fresh card in corrected. The landing records assurance policy, the policy version and the assessment, and it is never signed. Reply: the landing report rdy approve gives. A version that carries an imported decision status always needs a person. Its card shows Imported after Policy and before the live check verdicts.";
+
+#[cfg(test)]
+mod tests {
+    use super::INSTRUCTION_DOC;
+
+    #[test]
+    fn r67013_instruction_doc_lists_every_selector() {
+        // the same forms, in the same order, as the fix of an invalid selector
+        let forms = rdy_schema::instruction::SELECTOR_FIX
+            .strip_prefix("use ")
+            .expect("the fix names the forms to use")
+            .replace(", or ", " or ");
+        assert!(forms.ends_with("path:<glob> or command:<words>"), "{forms}");
+        assert!(
+            INSTRUCTION_DOC.contains(&format!("each at most 256 bytes: {forms}. ")),
+            "{INSTRUCTION_DOC}"
+        );
+        assert!(
+            INSTRUCTION_DOC.contains(
+                "The other selectors are hints for the agent; the rules hook uses path: and command: to warn before a covered edit or command."
+            ),
+            "{INSTRUCTION_DOC}"
+        );
+        assert!(
+            !INSTRUCTION_DOC.contains("never filters"),
+            "{INSTRUCTION_DOC}"
+        );
+    }
+}
