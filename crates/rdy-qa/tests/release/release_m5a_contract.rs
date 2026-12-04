@@ -655,9 +655,9 @@ const KEPT_TREES: [(&str, usize, &str); 12] = [
 /// four MCP goldens whose bytes span maps moved (the compact
 /// report's `ref_update` and `log_bytes`, and the inbox cursor), canon states' (0.59.0)
 /// state fixtures and wire fixture, the redacted disclosure review, whose removal
-/// manifest binds frame places that span maps moved, and neighbor plans' (0.61.0) first-use
-/// fixtures of `neighbor_plan`.
-const LATER_OWNED: [&str; 27] = [
+/// manifest binds frame places that span maps moved, neighbor plans' (0.61.0) first-use
+/// fixtures of `neighbor_plan`, and the view write's wire fixture (0.67.0).
+const LATER_OWNED: [&str; 28] = [
     "v4-f1-dedup-spans",
     "dedup-spans-1",
     "v4-f1-reduction",
@@ -667,6 +667,7 @@ const LATER_OWNED: [&str; 27] = [
     "sync4-reduction",
     "sync5-canon-state",
     "sync-client-wire-v6",
+    "sync-client-wire-v4",
     "rdy_compact--dry-run.json",
     "rdy_compact--unsupported.json",
     "rdy_inbox--page.json",

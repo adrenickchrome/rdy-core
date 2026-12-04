@@ -1,8 +1,9 @@
 //! scc8 (D-H0BZN, D-N8PR2, D-4XHPH): the sync wire's steps against rdyhub's frozen wire
 //! fixtures. Fixture v1 covers discovery, state (the publish-upload form, no views), known (push
 //! form) and put; fixture v2 adds state with named views, known's pull form, get, write and the
-//! outcome lookup; fixture v3a adds the held write reply and the held outcomes; fixture v5 adds
-//! the dump step (D-7CDEQ) and the restore's writes. Every test drives the real HTTPS wire against loopback TLS fixtures with
+//! outcome lookup; fixture v3a adds the held write reply and the held outcomes; fixture v4 adds
+//! the view write's cases; fixture v5 adds the dump step (D-7CDEQ) and the restore's writes.
+//! Every test drives the real HTTPS wire against loopback TLS fixtures with
 //! generated CAs; the exchange-level pins run the sync service over the fake hub of
 //! `support/sync_env.rs`. Each fixture is a byte copy of the hub's file; its SHA-256 is pinned.
 mod common;
@@ -50,6 +51,9 @@ const FIXTURE_V2_SHA256: &str = "80e7eefb69a9b2510d2af1b896a2ed5152fb1d457e6918a
 /// rdyhub's fixture v3a (972e7867): the held write reply and the held outcomes.
 const FIXTURE_V3A: &[u8] = include_bytes!("../../rdy-qa/fixtures/sync/sync-client-wire-v3a.json");
 const FIXTURE_V3A_SHA256: &str = "19ba4be503601c1c2545689999ed050a5045e6cbdad00af357e9bcfaed66bbe4";
+/// rdyhub's fixture v4 (7976dd4c): the view write's cases.
+const FIXTURE_V4: &[u8] = include_bytes!("../../rdy-qa/fixtures/sync/sync-client-wire-v4.json");
+const FIXTURE_V4_SHA256: &str = "5423c2e4d6de788bf4514b3f517165b2ad075d77a1b1439d178cc07fc7babf01";
 const FIXTURE_V5: &[u8] = include_bytes!("../../rdy-qa/fixtures/sync/sync-client-wire-v5.json");
 const FIXTURE_V5_SHA256: &str = "cddf08298930e2cb3479ff3d51834ba5b85462145fbad7aa76e844854ce361ac";
 const PUSH: &str = "0123456789abcdefghjkmnpqrs";
@@ -2436,6 +2440,287 @@ fn scc8_wire_fixture_v3a_held_write_and_outcome() {
         let want = (state == "open").then_some(held);
         assert_eq!((c.applied, c.held), (Some(tip), want), "{state}");
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fixture v4: the view write's cases
+// ---------------------------------------------------------------------------------------------
+
+/// The repo id the test gives in place of the fixture's `<repo-id>`.
+const REPO_ID: &str = "0123456789abcdef0123456789abcdef";
+
+/// The client's view write of the fixture's body `b`: every member as given, its render inputs
+/// among them and no gate.
+fn view_write_of(b: &Value) -> SyncWrite {
+    assert_eq!(b["kind"], "view", "{b}");
+    assert_eq!(b["tags"], json!([]), "{b}");
+    SyncWrite {
+        expected: (!b["expected"].is_null()).then(|| key_of(&b["expected"])),
+        gate: None,
+        kind: WriteKind::View,
+        push: b["push"].as_str().unwrap().into(),
+        render_inputs: Some(serde_json::from_value(b["render_inputs"].clone()).unwrap()),
+        tags: vec![],
+        view: b["view"].as_str().map(str::to_string),
+    }
+}
+
+/// Fixture v4 (rdyhub 7976dd4c; D-H0BZN): the view write's cases, every step in the hub's order.
+/// Each request is the fixture's by method, path, query, headers and body (a binary body by its
+/// length; the canon push's gate values and the client's stream formats aside), and each reply
+/// decodes: the canon push's put and write; the view puts; a new view, a second push, a close and
+/// an undo of the close, each taken with the view's head; the hub's refusals of a view write that
+/// is behind and of another root under the same name, with its words and request id; the two view
+/// outcomes; the state of a view the hub repo holds and of one it does not; and the view history's
+/// pull page and get. The client never sends a view write with gate settings: it refuses one
+/// before any request, and the hub's refusal of it maps as given.
+#[test]
+fn r67017_wire_fixture_v4_view_writes() {
+    assert_eq!(sha256(FIXTURE_V4), FIXTURE_V4_SHA256);
+    let f: Value = serde_json::from_slice(FIXTURE_V4).unwrap();
+    assert_eq!(f["fixture"], "sync-client-wire");
+    assert_eq!(f["version"], 4);
+    assert_eq!(f["media_type"], SYNC_MEDIA_TYPE);
+    let not_served: Vec<&str> = f["not_served"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["step"].as_str().unwrap())
+        .collect();
+    assert_eq!(not_served, ["dump", "write"]);
+    let st: Vec<Value> = f["steps"].as_array().unwrap().clone();
+    let named: Vec<&str> = st.iter().map(|s| s["step"].as_str().unwrap()).collect();
+    assert_eq!(
+        named,
+        [
+            "put", "write", "put", "write", "write", "write", "write", "write", "write", "write",
+            "outcome", "outcome", "state", "known", "get"
+        ]
+    );
+
+    let mut s = Server::start();
+    let hub = Hub::new(&s, &[], &[]);
+    let cx = hub.cx();
+
+    // 0, 2: the batches of the canon push and of the first view push
+    for i in [0, 2] {
+        let put = &st[i];
+        let p = put["request"]["path"].as_str().unwrap();
+        let push = p.rsplit_once("push=").unwrap().1;
+        let len = put["request"]["body"]["bytes"].as_u64().unwrap();
+        let batch = vec![0u8; len as usize];
+        let (r, req) = served(&mut s, reply_of(put), || {
+            hub.wire.put(&cx, push, &mut &batch[..], len)
+        });
+        matches_request(&req, put);
+        assert_eq!(req.body.len() as u64, len, "step {i}");
+        let rep = &put["reply"]["body"];
+        assert_eq!(
+            r.unwrap(),
+            ObjectPut {
+                records: rep["records"].as_u64().unwrap(),
+                bytes: rep["bytes"].as_u64().unwrap()
+            },
+            "step {i}"
+        );
+    }
+
+    // 1: the canon push, taken; 3 to 6: the view's writes, taken: new, second push, close, undo
+    for i in [1, 3, 4, 5, 6] {
+        let w = &st[i];
+        let b = &w["request"]["body"];
+        let write = if i == 1 {
+            write_of(b)
+        } else {
+            view_write_of(b)
+        };
+        let (r, req) = served(&mut s, reply_of(w), || hub.wire.write(&cx, &write));
+        matches_request(&req, w);
+        let sent: Value = serde_json::from_slice(&req.body).unwrap();
+        if i == 1 {
+            assert_eq!(without(&sent, "gate"), without(b, "gate"));
+            assert_eq!(object_keys(&sent["gate"]), object_keys(&b["gate"]));
+        } else {
+            assert_eq!(sent, *b, "step {i}");
+        }
+        let rep = &w["reply"]["body"];
+        let got = r.unwrap();
+        assert_eq!(
+            (got.outcome, got.tip, got.request, got.min_rdy_raised),
+            (
+                WriteOutcome::Taken,
+                Some(key_of(&rep["tip"])),
+                None,
+                rep["min_rdy_raised"].as_bool().unwrap()
+            ),
+            "step {i}"
+        );
+        let kind = if i == 1 {
+            kinds::LANDING
+        } else {
+            kinds::VIEW_OP
+        };
+        assert_eq!(got.tip.map(|t| t.kind), Some(kind), "step {i}");
+    }
+
+    // 7, 8: a view write behind the hub's head, and another root under the view's name: the
+    // hub's words and request id
+    for (i, code) in [(7, "E_HUB_BEHIND"), (8, "E_HUB_VIEW_EXISTS")] {
+        let w = &st[i];
+        let b = &w["request"]["body"];
+        let (r, req) = served(&mut s, reply_of(w), || {
+            hub.wire.write(&cx, &view_write_of(b))
+        });
+        matches_request(&req, w);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&req.body).unwrap(),
+            *b,
+            "step {i}"
+        );
+        let e = refused(r);
+        assert_eq!(e.code, code, "step {i}");
+        matches_refusal(&e, w);
+    }
+
+    // 9: a view write with gate settings never leaves; the hub's refusal of one maps as given
+    let w = &st[9];
+    let b = &w["request"]["body"];
+    assert!(b["gate"].is_object(), "{b}");
+    let mut gated = view_write_of(b);
+    gated.gate = a_write().gate;
+    match unsent(&[&s], || hub.wire.write(&cx, &gated)) {
+        Err(WriteFailure::NotSent(e)) => assert_eq!(e.code, E_BAD_INPUT),
+        other => panic!("{other:?}"),
+    }
+    gated.gate = None;
+    let e = refused(served(&mut s, reply_of(w), || hub.wire.write(&cx, &gated)).0);
+    assert_eq!(e.code, "E_HUB_VALIDATION");
+    matches_refusal(&e, w);
+
+    // 10, 11: the outcomes of the new view's push, taken, and of the push that was behind
+    let new_view = key_of(&st[3]["reply"]["body"]["tip"]);
+    for (i, want) in [
+        (10, LookupOutcome::Taken { tip: new_view }),
+        (
+            11,
+            LookupOutcome::Refused {
+                code: "E_HUB_BEHIND".into(),
+            },
+        ),
+    ] {
+        let o = &st[i];
+        let push = o["request"]["body"]["push"].as_str().unwrap();
+        let (r, req) = served(&mut s, reply_of(o), || hub.wire.outcome(&cx, push));
+        matches_request(&req, o);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&req.body).unwrap(),
+            o["request"]["body"]
+        );
+        let got = r.unwrap();
+        assert_eq!(got.outcome, want, "step {i}");
+        assert_eq!(
+            (got.kind.as_deref(), got.view.as_deref(), got.request_state),
+            (Some("view"), Some("draft"), None),
+            "step {i}"
+        );
+    }
+
+    // 12: state with a view the hub repo holds, at the undo's head, and one it does not
+    let step: Value = serde_json::from_str(&st[12].to_string().replace("<repo-id>", REPO_ID))
+        .expect("the state step");
+    let want = &step["request"]["body"];
+    let views = ["draft".to_string(), "other".to_string()];
+    let request = SyncStateRequest::new(&cx.claim).with_views(&views);
+    let (r, req) = served(&mut s, reply_of(&step), || hub.wire.state(&cx, &request));
+    matches_request(&req, &step);
+    let sent: Value = serde_json::from_slice(&req.body).unwrap();
+    assert_eq!(object_keys(&sent), object_keys(want));
+    for m in ["actor", "run", "site", "views"] {
+        assert_eq!(sent[m], want[m], "{m}");
+    }
+    // the client's formats are a subset of the fixture client's
+    for m in ["stream_read", "stream_write"] {
+        assert_eq!(sent[m], json!([HISTORY_FORMAT]));
+        assert!(want[m].as_array().unwrap().contains(&json!(HISTORY_FORMAT)));
+    }
+    let state = r.unwrap();
+    let rep = &step["reply"]["body"];
+    assert_eq!(
+        state.canon,
+        Some(key_of(&st[1]["reply"]["body"]["tip"]).hash)
+    );
+    assert_eq!(
+        state.repo_id.map(|r| r.to_string()).as_deref(),
+        Some(REPO_ID)
+    );
+    assert_eq!(state.min_rdy.as_deref(), rep["min_rdy"].as_str());
+    check_minimum(&state, "acme/docs").unwrap();
+    let head = key_of(&st[6]["reply"]["body"]["tip"]).hash;
+    assert_eq!(
+        state
+            .views
+            .iter()
+            .map(|v| (v.name.as_str(), v.head, v.root))
+            .collect::<Vec<_>>(),
+        [
+            (
+                "draft",
+                Some(head),
+                Some(key_of(&rep["views"][0]["root"]).hash)
+            ),
+            ("other", None, None)
+        ]
+    );
+    assert_eq!(state.hub_views().keys().collect::<Vec<_>>(), ["draft"]);
+    assert_eq!(
+        (state.view_head("draft"), state.view_head("other")),
+        (Some(head), None)
+    );
+
+    // 13: the first page of the view's history at its head, with no base, in the hub's order
+    let k = &st[13];
+    let b = &k["request"]["body"];
+    assert!(b["after"].is_null() && b["base"].is_null(), "{b}");
+    let pull = KnownPull {
+        after: None,
+        base: None,
+        purpose: StreamPurpose::ViewHistory,
+        root: key_of(&b["root"]),
+    };
+    assert_eq!(pull.root.hash, head);
+    let (r, req) = served(&mut s, reply_of(k), || hub.wire.known_pull(&cx, &pull));
+    matches_request(&req, k);
+    assert_eq!(serde_json::from_slice::<Value>(&req.body).unwrap(), *b);
+    let order: Vec<ObjectKey> = k["reply"]["body"]["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(key_of)
+        .collect();
+    let page = r.unwrap();
+    assert_eq!((page.keys, page.next), (order.clone(), None));
+
+    // 14: the get of that page's keys; the reply streams to the sink
+    let g = &st[14];
+    let b = &g["request"]["body"];
+    let get = GetRequest {
+        keys: b["keys"].as_array().unwrap().iter().map(key_of).collect(),
+        purpose: StreamPurpose::ViewHistory,
+        root: key_of(&b["root"]),
+    };
+    assert_eq!(get.keys, order);
+    assert_eq!(g["reply"]["content_type"], "application/octet-stream");
+    let len = g["reply"]["body"]["bytes"].as_u64().unwrap();
+    let batch = vec![7u8; len as usize];
+    let mut sink = Vec::new();
+    let (r, req) = served(&mut s, binary(&batch), || {
+        hub.wire.get(&cx, &get, &mut sink, len)
+    });
+    matches_request(&req, g);
+    assert_eq!(serde_json::from_slice::<Value>(&req.body).unwrap(), *b);
+    assert_eq!(r.unwrap(), len);
+    assert_eq!(sink, batch);
+    assert_eq!(s.finish(), 0);
 }
 
 // ---------------------------------------------------------------------------------------------
