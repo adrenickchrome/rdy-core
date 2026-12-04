@@ -1610,6 +1610,13 @@ fn render_threads() -> usize {
         .clamp(1, 8)
 }
 
+/// How many threads write a site's files, where `render` threads render pages: on macOS at most
+/// 2, elsewhere as many.
+fn writer_threads(macos: bool, render: usize) -> usize {
+    // every permalink page goes into one directory, where more writers wait on each other
+    if macos { render.min(2) } else { render }
+}
+
 /// What the shared setup lends of a prepared source's history to the build that follows: the
 /// change summaries (pages of the site) and the build's warnings.
 struct Extras<'p> {
@@ -2077,12 +2084,17 @@ fn stage_site(
     // at a permalink's path (a doc named like an id in a folder named `go`) is replaced by the
     // permalink, as it always was
     let mut redirect: Option<RedirectTemplate> = None;
+    // a publication admits each page before it is made, so it fills them one at a time; any
+    // other build keeps each page's path, label and href here and fills them together
+    let mut unfilled: Vec<(String, String, String)> = vec![];
     for id in m.ids() {
         // a publication profile is off the site: no permalink leads to it
         if m.get(id).is_some_and(site::is_profile) {
             continue;
         }
-        let Some(url) = site.url_of(id) else { continue };
+        let Some(url) = site.url_shared(id) else {
+            continue;
+        };
         let t = match &mut redirect {
             Some(t) => t,
             None => {
@@ -2095,9 +2107,9 @@ fn stage_site(
         if let Some(b) = budget {
             b.reserve(&files, &page_url, t.filled_len(&label, &href))?;
         }
-        let (html, notice) = t.fill_at(&label, &href);
         #[cfg(debug_assertions)]
         if summary.redirects.is_multiple_of(997) {
+            let (html, notice) = t.fill_at(&label, &href);
             let ctx = build_page(sh, page::Kind::Redirect(id, &url));
             let full = RedirectTemplate::render(env, &ctx, slots)?;
             debug_assert_eq!(
@@ -2106,17 +2118,33 @@ fn stage_site(
                 "the prebuilt permalink page differs from the template"
             );
         }
-        label_at.remove(&page_url);
-        notices.remove(&page_url);
-        let html = html.into_bytes();
-        let notice = notice.map(|n| n..n + NOTICE_SLOT.len());
-        if let Some(n) = notice_offset(&html, notice.as_ref())? {
-            notices.insert(page_url.clone(), n);
-        }
-        if let (Some(old), Some(b)) = (files.insert(page_url, html), budget) {
-            b.release(old.len());
-        }
         summary.redirects += 1;
+        if budget.is_none() {
+            unfilled.push((page_url, label, href));
+            continue;
+        }
+        let filled = t.fill_at(&label, &href);
+        place_permalink(
+            &mut files,
+            &mut label_at,
+            &mut notices,
+            budget,
+            page_url,
+            filled,
+        )?;
+    }
+    if let Some(t) = &redirect {
+        let filled = par_map(&unfilled, |(_, label, href)| Ok(t.fill_at(label, href)))?;
+        for ((page_url, _, _), filled) in unfilled.into_iter().zip(filled) {
+            place_permalink(
+                &mut files,
+                &mut label_at,
+                &mut notices,
+                budget,
+                page_url,
+                filled,
+            )?;
+        }
     }
 
     let label = sh.label();
@@ -2169,6 +2197,29 @@ fn stage_site(
         header,
         used,
     })
+}
+
+/// Puts a filled permalink page, with where its notice slot starts, among a build's files at
+/// `path`, in place of a page there.
+fn place_permalink(
+    files: &mut BTreeMap<String, Vec<u8>>,
+    label_at: &mut BTreeMap<String, Vec<Slot>>,
+    notices: &mut BTreeMap<String, u64>,
+    budget: Option<&Budget>,
+    path: String,
+    (html, notice): (String, Option<usize>),
+) -> Result<(), RdyError> {
+    label_at.remove(&path);
+    notices.remove(&path);
+    let html = html.into_bytes();
+    let notice = notice.map(|n| n..n + NOTICE_SLOT.len());
+    if let Some(n) = notice_offset(&html, notice.as_ref())? {
+        notices.insert(path.clone(), n);
+    }
+    if let (Some(old), Some(b)) = (files.insert(path, html), budget) {
+        b.release(old.len());
+    }
+    Ok(())
 }
 
 /// One rendered page: its path, its bytes, its label and header ranges, and its notice slot's
@@ -2306,7 +2357,15 @@ fn par_map<T: Sync, R: Send>(
     items: &[T],
     f: impl Fn(&T) -> Result<R, RdyError> + Sync,
 ) -> Result<Vec<R>, RdyError> {
-    let threads = render_threads();
+    par_map_on(render_threads(), items, f)
+}
+
+/// [`par_map`] on at most `threads` threads.
+fn par_map_on<T: Sync, R: Send>(
+    threads: usize,
+    items: &[T],
+    f: impl Fn(&T) -> Result<R, RdyError> + Sync,
+) -> Result<Vec<R>, RdyError> {
     let chunk = items.len().div_ceil(threads).max(1);
     let f = &f;
     std::thread::scope(|s| {
@@ -2334,10 +2393,11 @@ fn make_dirs(out: &Path, files: &[(&str, &[u8])]) -> Result<(), RdyError> {
     Ok(())
 }
 
-/// Writes every (site-relative path, bytes) under `out`, on a few threads; their directories
-/// exist.
+/// Writes every (site-relative path, bytes) under `out`, on a few threads ([`writer_threads`]);
+/// their directories exist.
 fn write_all(out: &Path, files: &[(&str, &[u8])]) -> Result<(), RdyError> {
-    par_map(files, |(path, bytes)| {
+    let threads = writer_threads(cfg!(target_os = "macos"), render_threads());
+    par_map_on(threads, files, |(path, bytes)| {
         std::fs::write(out.join(path), bytes).map_err(io)
     })
     .map(drop)
@@ -2346,6 +2406,14 @@ fn write_all(out: &Path, files: &[(&str, &[u8])]) -> Result<(), RdyError> {
 #[cfg(test)]
 mod swap_tests {
     use super::*;
+
+    #[test]
+    fn r66016_macos_writer_cap() {
+        for (render, capped) in [(1, 1), (2, 2), (3, 2), (8, 2)] {
+            assert_eq!(writer_threads(true, render), capped, "macOS, {render}");
+            assert_eq!(writer_threads(false, render), render, "elsewhere, {render}");
+        }
+    }
 
     #[test]
     fn par_map_keeps_the_order_and_reports_a_failure() {

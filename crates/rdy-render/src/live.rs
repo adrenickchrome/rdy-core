@@ -49,24 +49,29 @@ pub struct LiveBuild {
 
 /// The first 16 lowercase hex digits of the hash of `bytes`.
 pub fn rev(bytes: &[u8]) -> String {
-    Hash::of(bytes).to_string()[..16].to_string()
+    short(Hash::of(bytes))
+}
+
+/// A revision: the first 16 hex digits of `hash`.
+fn short(hash: Hash) -> String {
+    hash.to_string()[..16].to_string()
 }
 
 /// The revision of a page: the bytes between the slot ranges (the label's and the header's), each
 /// piece after its length, so a change of the label or the header alone does not change it.
 pub(crate) fn page_rev(bytes: &[u8], label_at: &[Slot]) -> String {
-    let mut cut: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut hash = blake3::Hasher::new();
+    let mut piece = |piece: &[u8]| {
+        hash.update(&(piece.len() as u64).to_le_bytes());
+        hash.update(piece);
+    };
     let mut from = 0;
     for (_, r) in label_at {
-        let piece = &bytes[from..r.start];
-        cut.extend_from_slice(&(piece.len() as u64).to_le_bytes());
-        cut.extend_from_slice(piece);
+        piece(&bytes[from..r.start]);
         from = r.end;
     }
-    let piece = &bytes[from..];
-    cut.extend_from_slice(&(piece.len() as u64).to_le_bytes());
-    cut.extend_from_slice(piece);
-    rev(&cut)
+    piece(&bytes[from..]);
+    short(Hash(*hash.finalize().as_bytes()))
 }
 
 /// Whether `bytes` is a permalink page (`redirect.html`), which names its kind in the opening tag.
@@ -365,6 +370,56 @@ pub(crate) fn fill(
         }
     }
     bytes
+}
+
+#[cfg(test)]
+mod page_rev_tests {
+    use super::*;
+
+    /// `page_rev` as the base worked it out: the pieces copied into one buffer, then hashed.
+    fn base(bytes: &[u8], label_at: &[Slot]) -> String {
+        let mut cut = Vec::new();
+        let mut from = 0;
+        for (_, r) in label_at {
+            let piece = &bytes[from..r.start];
+            cut.extend_from_slice(&(piece.len() as u64).to_le_bytes());
+            cut.extend_from_slice(piece);
+            from = r.end;
+        }
+        let piece = &bytes[from..];
+        cut.extend_from_slice(&(piece.len() as u64).to_le_bytes());
+        cut.extend_from_slice(piece);
+        rev(&cut)
+    }
+
+    #[test]
+    fn r66016_page_rev_equals_the_base() {
+        // long enough for several hash chunks, so the pieces cross chunk boundaries
+        let long: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        let n = long.len();
+        let cases: &[&[std::ops::Range<usize>]] = &[
+            &[],
+            &[0..0],
+            &[0..7],
+            &[n - 7..n],
+            &[n..n],
+            &[0..n],
+            &[100..200, 200..300],
+            &[1_000..1_010, 70_000..70_100, 150_000..150_001],
+        ];
+        for ranges in cases {
+            let slots: Vec<Slot> = ranges
+                .iter()
+                .map(|r| (SlotKind::Label, r.clone()))
+                .collect();
+            assert_eq!(page_rev(&long, &slots), base(&long, &slots), "{ranges:?}");
+        }
+        assert_eq!(page_rev(b"", &[]), base(b"", &[]));
+        // the value itself, so the oracle cannot drift with the function
+        let page = b"<p>v1</p><header></header>";
+        let slots = [(SlotKind::Label, 3..5), (SlotKind::Header, 17..17)];
+        assert_eq!(page_rev(page, &slots), "455661bb307c2309");
+    }
 }
 
 #[cfg(test)]

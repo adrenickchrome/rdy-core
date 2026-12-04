@@ -11,7 +11,7 @@ use rdy_schema::Pack;
 use regex::Regex;
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 /// Where a block lives: a page of the site and, for a block inside a page, its anchor.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -235,7 +235,7 @@ pub struct Site<'a> {
     summaries: RefCell<HashMap<(BlockId, usize, bool), String>>,
     /// Every block's place worked out so far (see `url_of`): a block is linked from its doc page,
     /// its permalink, the search and the collected pages, and each walk reads several maps.
-    urls: RefCell<HashMap<BlockId, Option<Url>>>,
+    urls: RefCell<HashMap<BlockId, Option<Arc<Url>>>>,
     /// Every block's doc worked out so far (see `doc_of`).
     /// The doc's id, not the block: a reference held in a cell would make `Site` invariant.
     docs: RefCell<HashMap<BlockId, Option<BlockId>>>,
@@ -766,10 +766,15 @@ impl<'a> Site<'a> {
     /// doc's page at its anchor, a decision where the first block it governs lives, a term at its
     /// place in its doc, an open question on the questions page.
     pub fn url_of(&self, id: &BlockId) -> Option<Url> {
+        self.url_shared(id).map(|u| Url::clone(&u))
+    }
+
+    /// [`Site::url_of`] as the cache holds it: nothing of the url is copied.
+    pub(crate) fn url_shared(&self, id: &BlockId) -> Option<Arc<Url>> {
         if let Some(u) = self.urls.borrow().get(id) {
             return u.clone();
         }
-        let url = self.url_of_bounded(id, &mut BTreeSet::new());
+        let url = self.url_of_bounded(id, &mut BTreeSet::new()).map(Arc::new);
         self.urls.borrow_mut().insert(id.clone(), url.clone());
         url
     }

@@ -2351,6 +2351,7 @@ dependencies = [
 name = "rdy-render"
 version = "0.65.0"
 dependencies = [
+ "blake3",
  "minijinja",
  "miniz_oxide",
  "pdf-writer",

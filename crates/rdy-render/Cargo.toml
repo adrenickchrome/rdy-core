@@ -20,6 +20,7 @@ pdf-writer.workspace = true
 subsetter.workspace = true
 miniz_oxide.workspace = true
 sha2.workspace = true
+blake3.workspace = true
 
 [features]
 # Tests of the nightly tier only (`cargo qa --tier nightly`): `mod nightly` in a test file. The

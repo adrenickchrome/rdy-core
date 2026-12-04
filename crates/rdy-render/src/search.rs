@@ -9,7 +9,7 @@ use rdy_model::redaction::CONTENT_REMOVED;
 use rdy_model::{Block, BlockId, RefMode, tree};
 use serde::Serialize;
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The most characters of an entry's own text the index keeps.
 const TEXT_MAX: usize = 400;
@@ -89,6 +89,9 @@ pub struct Index {
     entries: Vec<(usize, Entry<'static>)>,
     /// A page's position in a depth-first walk of the tree, filled by the first page.
     rank: Option<BTreeMap<String, (usize, BlockId)>>,
+    /// The blocks with prose somewhere below them ([`prose_above`]), filled by the first doc
+    /// that says nothing directly.
+    prose_above: Option<BTreeSet<BlockId>>,
     site: String,
     /// The bytes of the file with the entries kept so far.
     len: u64,
@@ -110,6 +113,7 @@ impl Index {
         Index {
             entries: vec![],
             rank: None,
+            prose_above: None,
             site: site.to_string(),
             len,
             cap,
@@ -239,10 +243,34 @@ fn section_text(sec: &Block, m: &Materialized, site: &Site) -> String {
     clip(&out, TEXT_MAX)
 }
 
+// The blocks `first_prose` read on this thread; test builds only.
+#[cfg(test)]
+thread_local! {
+    static PROSE_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Every block above a prose block: a doc that is not among them has no prose to look for. One
+/// pass over the blocks, each parent walked up once.
+fn prose_above(m: &Materialized) -> BTreeSet<BlockId> {
+    let mut out = BTreeSet::new();
+    for b in m.iter().filter(|b| b.block_type == "prose") {
+        let mut at = b.parent.as_ref();
+        while let Some(id) = at {
+            if !out.insert(id.clone()) {
+                break;
+            }
+            at = m.get(id).and_then(|p| p.parent.as_ref());
+        }
+    }
+    out
+}
+
 /// The text of the first prose block under `doc`, in reading order.
 fn first_prose(doc: &BlockId, m: &Materialized, site: &Site) -> String {
     let mut stack: Vec<&Block> = m.children(Some(doc)).into_iter().rev().collect();
     while let Some(b) = stack.pop() {
+        #[cfg(test)]
+        PROSE_READS.set(PROSE_READS.get() + 1);
         if b.block_type == "prose" {
             return clip(&plain(&b.body, RefMode::Strict, Form::Body, site), TEXT_MAX);
         }
@@ -303,7 +331,11 @@ pub fn collect(index: &mut Index, page: &PageContext, m: &Materialized, site: &S
         .get(&id)
         .map(|d| section_text(d, m, site))
         .filter(|t| !t.is_empty())
-        .unwrap_or_else(|| first_prose(&id, m, site));
+        .or_else(|| {
+            let above = index.prose_above.get_or_insert_with(|| prose_above(m));
+            above.contains(&id).then(|| first_prose(&id, m, site))
+        })
+        .unwrap_or_default();
     index.add(rank, entry_on(page, "doc", None, doc.title.clone(), direct));
     for item in &page.items {
         let Some(b) = BlockId::parse(&item.id).ok().and_then(|id| m.get(&id)) else {
@@ -441,5 +473,81 @@ mod tests {
             clip(&format!("{} {}", "x".repeat(399), "yy"), 400),
             "x".repeat(399)
         );
+    }
+
+    /// The search entry text of the doc titled `title` in the site's `search-index.json`.
+    fn doc_text(index: &serde_json::Value, title: &str) -> String {
+        index["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .find(|e| e["kind"] == "doc" && e["title"] == title)
+            .and_then(|e| e["text"].as_str())
+            .expect("the doc's entry")
+            .to_string()
+    }
+
+    /// The site of a view holding the docs of `ops`: its search index, and the blocks
+    /// `first_prose` read while it was built.
+    fn searched(ops: serde_json::Value) -> (serde_json::Value, u64) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut r = rdy_engine::Rdy::init(dir.path(), "rdy-standard").expect("init");
+        let s = rdy_engine::Session::human("human:qa".into(), rdy_model::Role::Writer)
+            .expect("a session");
+        r.write(
+            &s,
+            rdy_engine::WriteRequest {
+                view: "work".into(),
+                ops: serde_json::from_value(ops).expect("ops"),
+                justification: None,
+                message: String::new(),
+            },
+        )
+        .expect("write");
+        let out = tempfile::tempdir().expect("tempdir");
+        let site = out.path().join("site");
+        let before = PROSE_READS.get();
+        crate::render_site(&r.read(), &rdy_engine::Scope::View("work".into()), &site)
+            .expect("render");
+        let reads = PROSE_READS.get() - before;
+        let index = std::fs::read(site.join("search-index.json")).expect("the index");
+        (serde_json::from_slice(&index).expect("json"), reads)
+    }
+
+    /// A doc with nothing to say directly and no prose below it: looking for its first prose
+    /// reads no block. A doc that has prose below a section still gets it.
+    #[test]
+    fn r66016_first_prose_without_prose_reads_no_block() {
+        let doc = |id: &str, title: &str| {
+            serde_json::json!({"op": "create", "type": "doc", "id": id,
+                "fields": {"name": title.to_lowercase(), "title": title, "doc_type": "page"}})
+        };
+        let section = |id: &str, parent: &str| {
+            serde_json::json!({"op": "create", "type": "section", "id": id, "parent": parent,
+                "fields": {"title": "Part"}})
+        };
+        let bare = serde_json::json!([
+            doc("$d", "Bare"),
+            section("$s", "$d"),
+            section("$t", "$s"),
+            section("$u", "$d"),
+        ]);
+        let (index, reads) = searched(bare);
+        assert_eq!(doc_text(&index, "Bare"), "");
+        assert_eq!(reads, 0, "a doc without prose was walked");
+
+        let mixed = serde_json::json!([
+            doc("$d", "Bare"),
+            section("$s", "$d"),
+            doc("$e", "Told"),
+            section("$t", "$e"),
+            section("$u", "$t"),
+            {"op": "create", "type": "prose", "parent": "$u", "body": "Deep words."},
+        ]);
+        let (index, reads) = searched(mixed);
+        assert_eq!(doc_text(&index, "Bare"), "");
+        assert_eq!(doc_text(&index, "Told"), "Deep words.");
+        // only the doc with prose is walked: its two sections and the prose
+        assert_eq!(reads, 3);
     }
 }
