@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Barrier, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The deadline of every wait for an event: a hang guard, never a measure (a loaded
 /// machine took a wait past 10 s).
@@ -1876,13 +1876,29 @@ fn closed(port: u16) {
 }
 
 /// Waits until the registry of `sh` is closed (its slots released), which the stop does right
-/// before it joins the listeners.
+/// before it joins the listeners. [`T`] only stops a hang: how long a number of looks takes
+/// depends on the machine, so no count of them bounds the wait.
 fn stopping_now(sh: &Arc<Shared>) {
-    let mut tries = 0u64;
+    let until = Instant::now() + T;
     while !sh.profile_sites.keys().is_empty() {
-        tries += 1;
-        assert!(tries < 100_000_000, "the registry never closed");
+        assert!(Instant::now() < until, "the registry never closed");
         std::thread::yield_now();
+    }
+}
+
+/// Asks the daemon of `dir` to stop, and returns once a daemon answered. The client gives a hello
+/// a limit of its own ([`rdy_daemon::HELLO_TIMEOUT`]), which a loaded machine can pass: the stop
+/// then reports that no daemon answered, with nothing sent, so it is asked again. [`T`] only
+/// stops a hang.
+fn stop_answered(dir: &Path) {
+    let (rt, run, hello) = (Hosted::rt(), RunDir::of_project(dir), hello(dir));
+    let until = Instant::now() + T;
+    while rt
+        .block_on(request_stop(&run, &hello, T))
+        .unwrap()
+        .is_none()
+    {
+        assert!(Instant::now() < until, "no daemon answered the stop");
     }
 }
 
@@ -2083,12 +2099,16 @@ fn spv7_stop_and_foreground_failure_release_every_listener() {
         let (key, title, port) = seen.lock().unwrap().clone().expect("the callback ran");
         assert_eq!((key.as_str(), title.as_str()), ("guide", "Guide book"));
         closed(port);
-        let source = rec
-            .binds()
-            .into_iter()
-            .find(|a| a.port() != port)
-            .expect("the source site bound");
-        closed(source.port());
+        let binds = rec.binds();
+        assert!(
+            binds.iter().any(|a| a.port() != port),
+            "the source site bound: {binds:?}"
+        );
+        // every address tried, not only the first other than the profile's: a port that another
+        // process holds is a try too, and the source site's own port then comes after it
+        for a in binds {
+            closed(a.port());
+        }
         assert!(
             rec.logs().contains(
                 &"could not open the store: E_TEST: the callback failed (fix: fix the callback)"
@@ -2158,14 +2178,7 @@ fn spv7_stop_and_foreground_failure_release_every_listener() {
             platform::tcp_listen_ports().contains(&port),
             "the daemon listens"
         );
-        let rt = Hosted::rt();
-        rt.block_on(request_stop(
-            &RunDir::of_project(dir.path()),
-            &hello(dir.path()),
-            T,
-        ))
-        .unwrap()
-        .expect("a daemon answered");
+        stop_answered(dir.path());
         assert_eq!(serving.join().unwrap().unwrap(), ExitReason::Stopped);
         closed(port);
         assert!(rx.try_recv().is_err(), "one callback");
