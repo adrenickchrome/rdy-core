@@ -4,6 +4,7 @@
 //! index caught up from the log rather than rebuilt.
 use rdy_model::Hash;
 use rdy_store::format::{REF_STORE_FEATURES, baseline_features};
+use rdy_store::pio::Ended;
 use rdy_store::segment::{CrashPoint, Location};
 use rdy_store::transition::{Cause, Side, TensionMove, Transitions, Why};
 use rdy_store::{OpenReport, Store};
@@ -111,7 +112,8 @@ fn crash_child() {
     std::process::exit(3); // the crash point was never reached
 }
 
-/// Runs `crash_child` on `dir`; returns the log's end after each acknowledged write.
+/// Runs `crash_child` on `dir` until it crashes at `point` (see [`judge`]); returns the log's end
+/// after each acknowledged write.
 fn crash(dir: &Path, point: CrashPoint, acked: usize, env: &[(&str, &str)]) -> Vec<Location> {
     let out = Command::new(std::env::current_exe().unwrap())
         .args([
@@ -128,19 +130,39 @@ fn crash(dir: &Path, point: CrashPoint, acked: usize, env: &[(&str, &str)]) -> V
         .envs(env.iter().copied())
         .output()
         .unwrap();
-    // the platform's own end of an abort: SIGABRT on Unix, the fail-fast status on Windows
-    assert_eq!(
-        rdy_store::pio::ended(&out.status),
-        rdy_store::pio::Ended::Aborted,
-        "the child must abort at {point:?}: {:?}\n{}",
-        out.status,
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout)
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    // libtest prints "test crash_child ... " before the first ACK on the same line
+    let ack_lines: Vec<&str> = stdout
         .lines()
+        .filter_map(|l| l.find("ACK ").map(|at| &l[at..]))
+        .collect();
+    let evidence = format!(
+        "crash child at {point:?}: status {:?}, exit code {:?}\n\
+         stdout, {} ACK lines:\n{stdout}\nstderr:\n{stderr}",
+        out.status,
+        out.status.code(),
+        ack_lines.len(),
+    );
+    // libtest shows this only when the test fails, so each later assert on the reopened store
+    // comes with what the child left
+    eprintln!("{evidence}");
+    match judge(rdy_store::pio::ended(&out.status), &stderr, point) {
+        Verdict::Aborted => {}
+        // written past libtest's capture, so a run that passes shows it too
+        Verdict::EndedOutside => writeln!(
+            std::io::stderr(),
+            "crash child at {point:?}: ended from outside after it marked the point: {:?}, exit code {:?}",
+            out.status,
+            out.status.code()
+        )
+        .unwrap(),
+        Verdict::Failed => panic!("the child must crash at {point:?}\n{evidence}"),
+    }
+    ack_lines
+        .iter()
         .filter_map(|l| {
-            // libtest prints "test crash_child ... " before the first ACK on the same line
-            let mut w = l[l.find("ACK ")?..].strip_prefix("ACK ")?.split(' ');
+            let mut w = l.strip_prefix("ACK ")?.split(' ');
             w.next()?;
             Some(Location {
                 segment: w.next()?.parse().ok()?,
@@ -148,6 +170,55 @@ fn crash(dir: &Path, point: CrashPoint, acked: usize, env: &[(&str, &str)]) -> V
             })
         })
         .collect()
+}
+
+/// What the end of a crash child says about the point it was armed with.
+#[derive(Debug, PartialEq, Eq)]
+enum Verdict {
+    /// It reached the point and the platform's own abort ended it.
+    Aborted,
+    /// It reached the point and then ended another way: something outside it ended it there.
+    EndedOutside,
+    /// It did not crash at the point.
+    Failed,
+}
+
+/// Judges a child that `ended` so and left `stderr`. Only the line `crash_point` writes before it
+/// aborts shows that the child reached `point`.
+fn judge(ended: Ended, stderr: &str, point: CrashPoint) -> Verdict {
+    let marker = format!("CRASHPOINT {}", point.name());
+    let marked = stderr.lines().any(|l| l == marker);
+    match ended {
+        Ended::Aborted if marked => Verdict::Aborted,
+        Ended::Other if marked => Verdict::EndedOutside,
+        _ => Verdict::Failed,
+    }
+}
+
+/// The marker line says the child reached the armed point. With it, the platform's own abort and an
+/// end that something outside the child gave it are both a crash at that point. Without it, or
+/// with another point's line, the child ended before the point.
+#[test]
+fn r66030_only_a_child_that_marked_the_armed_point_crashed_at_it() {
+    let point = CrashPoint::BeforeSync;
+    let marked = "CRASHPOINT before_sync\n";
+    assert_eq!(judge(Ended::Aborted, marked, point), Verdict::Aborted);
+    assert_eq!(judge(Ended::Other, marked, point), Verdict::EndedOutside);
+    assert_eq!(judge(Ended::Killed, marked, point), Verdict::Failed);
+    for stderr in [
+        "",
+        "thread panicked\n",
+        "CRASHPOINT after_sync\n",
+        "CRASHPOINT before_sync_and_more\n",
+    ] {
+        for ended in [Ended::Aborted, Ended::Other, Ended::Killed] {
+            assert_eq!(
+                judge(ended, stderr, point),
+                Verdict::Failed,
+                "{ended:?} {stderr:?}"
+            );
+        }
+    }
 }
 
 fn copy_store(from: &Path, to: &Path) {

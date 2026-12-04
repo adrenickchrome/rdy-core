@@ -2068,10 +2068,16 @@ impl SegmentLog {
         self.crash = p;
     }
 
-    /// Test hook: aborts the process (no destructors) if `p` is the armed crash point.
+    /// Test hook: aborts the process (no destructors) if `p` is the armed crash point. First it
+    /// writes the line `CRASHPOINT <name>` to stderr, so the parent of a test child knows that the
+    /// child reached the point, however the process then ended.
     #[doc(hidden)]
     pub fn crash_point(&self, p: CrashPoint) {
         if self.crash == Some(p) {
+            let mut err = io::stderr().lock();
+            // one write, and no panic: a stderr that cannot be written must not move the crash
+            let _ = err.write_all(format!("CRASHPOINT {}\n", p.name()).as_bytes());
+            let _ = err.flush();
             std::process::abort();
         }
     }
