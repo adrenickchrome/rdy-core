@@ -473,16 +473,6 @@ impl Allowances {
             .unwrap_or(0.0)
     }
 
-    /// The binary keys a release-tier run builds and runs: with the platform tier `tier`, its list
-    /// ([`Allowances::platform_tier`]); with none, every binary of the whole-workspace build, which
-    /// the `macos` list names.
-    pub fn tier_binaries(&self, tier: Option<&str>) -> Result<BTreeSet<String>, String> {
-        match tier {
-            Some(name) => self.platform_tier(name),
-            None => self.platform_tier("macos"),
-        }
-    }
-
     /// The binary keys of the platform tier `name` (the `<name>` list of `platforms`), or why
     /// there is none.
     pub fn platform_tier(&self, name: &str) -> Result<BTreeSet<String>, String> {
@@ -3322,6 +3312,14 @@ not json
         rdy-store/test/landing rdy-store/test/map_cache_alloc rdy-store/test/redaction \
         rdy-store/test/redaction_dump rdy-store/test/sync";
 
+    /// Each platform's gate job and the platform tier it runs (gate.yml): Windows runs its list,
+    /// Linux and macOS run no tier.
+    const PLATFORM_TIERS: [(&str, Option<&str>); 3] = [
+        ("linux", None),
+        ("macos", None),
+        ("windows", Some("windows")),
+    ];
+
     #[test]
     fn r67031_every_platform_runs_the_same_binaries() {
         let ours = our_allowances();
@@ -3330,14 +3328,152 @@ not json
         };
         let (whole, windows) = (base(BASE_WHOLE_BUILD), base(BASE_WINDOWS_TIER));
         assert_eq!((whole.len(), windows.len()), (201, 55));
-        // the platform tier of each gate job (gate.yml): Windows runs its list, Linux and macOS
-        // run no tier
-        for (os, tier, want) in [
-            ("linux", None, &whole),
-            ("macos", None, &whole),
-            ("windows", Some("windows"), &windows),
-        ] {
-            assert_eq!(&ours.tier_binaries(tier).expect(os), want, "{os}");
+        let meta = our_metadata();
+        for ((os, tier), want) in PLATFORM_TIERS.into_iter().zip([&whole, &whole, &windows]) {
+            assert_eq!(&gate_binaries(&meta, &ours, tier), want, "{os}");
+        }
+    }
+
+    /// The workspace's packages and their targets, as `cargo metadata` lists them.
+    fn our_metadata() -> serde_json::Value {
+        let mut metadata = cargo(&[
+            "metadata",
+            "--no-deps",
+            "--offline",
+            "--format-version",
+            "1",
+        ]);
+        metadata.current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
+        let out = metadata.output().expect("cargo metadata");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+
+    /// The test executables that the gate's build makes of the targets of `meta`, by binary key.
+    /// `args` is that build ([`discover_command`]): the whole workspace, or a platform tier's
+    /// packages with its target filters. With no filter Cargo builds every target whose `test`
+    /// flag is set. A target that needs a feature is not built: the build turns on none for a
+    /// target (r6706).
+    fn built_test_targets(meta: &serde_json::Value, args: &[String]) -> BTreeSet<String> {
+        let values = |flag: &str| -> BTreeSet<&str> {
+            args.windows(2)
+                .filter(|w| w[0] == flag)
+                .map(|w| w[1].as_str())
+                .collect()
+        };
+        let has = |flag: &str| args.iter().any(|a| a == flag);
+        let (packages, tests) = (values("-p"), values("--test"));
+        let filtered = has("--lib") || has("--bins") || !tests.is_empty();
+        let mut built = BTreeSet::new();
+        for p in meta["packages"].as_array().unwrap() {
+            let package = p["name"].as_str().unwrap();
+            if !has("--workspace") && !packages.contains(package) {
+                continue;
+            }
+            for t in p["targets"].as_array().unwrap() {
+                let (kind, name) = (t["kind"][0].as_str().unwrap(), t["name"].as_str().unwrap());
+                let selected = if filtered {
+                    (kind == "lib" && has("--lib"))
+                        || (kind == "bin" && has("--bins"))
+                        || (kind == "test" && tests.contains(name))
+                } else {
+                    t["test"] == true
+                };
+                let gated = t["required-features"]
+                    .as_array()
+                    .is_some_and(|f| !f.is_empty());
+                if selected && !gated {
+                    built.insert(format!("{package}/{kind}/{name}"));
+                }
+            }
+        }
+        built
+    }
+
+    /// The binaries that the gate of the platform tier `tier` runs, as its own discovery selects
+    /// them from the targets of `meta`: of the test executables its build makes, every other
+    /// crate's in the tier, rdy-qa's unit tests, and the rdy-qa areas of its plan
+    /// ([`report::plan`]) in the tier. The allowances only name a platform tier's selection.
+    fn gate_binaries(
+        meta: &serde_json::Value,
+        ours: &Allowances,
+        tier: Option<&str>,
+    ) -> BTreeSet<String> {
+        let keys = tier.map(|name| ours.platform_tier(name).expect(name));
+        let built = built_test_targets(meta, &args_of(&discover_command(keys.as_ref())));
+        let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+        let planned = report::plan(None, &report::test_areas(&tests), true).expect("a plan");
+        let (areas, _) = Allowances::split_tier_areas(&planned.files, keys.as_ref());
+        built
+            .into_iter()
+            .filter(|key| {
+                let in_tier = keys.as_ref().is_none_or(|k| k.contains(key));
+                match key.strip_prefix("rdy-qa/") {
+                    None => in_tier,
+                    Some(target) => match target.strip_prefix("test/") {
+                        Some(area) => areas.iter().any(|a| a == area),
+                        // of its other binaries, only the unit tests run
+                        None => in_tier && target.starts_with("lib/"),
+                    },
+                }
+            })
+            .collect()
+    }
+
+    /// The targets of `package` in `meta`.
+    fn targets_of<'a>(
+        meta: &'a mut serde_json::Value,
+        package: &str,
+    ) -> &'a mut Vec<serde_json::Value> {
+        meta["packages"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|p| p["name"] == package)
+            .and_then(|p| p["targets"].as_array_mut())
+            .expect(package)
+    }
+
+    #[test]
+    fn r67032_coverage_reads_discovered_targets() {
+        let ours = our_allowances();
+        let meta = our_metadata();
+        for (os, tier) in PLATFORM_TIERS {
+            let now = gate_binaries(&meta, &ours, tier);
+            // a target that is gone is gone from the coverage, though every list still names it:
+            // a crate's test, and an rdy-qa area's
+            for (package, name) in [("rdy-store", "map_cache_alloc"), ("rdy-qa", "cli")] {
+                let key = format!("{package}/test/{name}");
+                assert!(ours.platforms[os].contains_key(&key), "{os} lists {key}");
+                let mut less = meta.clone();
+                targets_of(&mut less, package)
+                    .retain(|t| !(t["kind"][0] == "test" && t["name"] == name));
+                let found = gate_binaries(&less, &ours, tier);
+                let lost: Vec<&String> = now.difference(&found).collect();
+                assert_eq!(lost, [&key], "{os}");
+                assert!(found.is_subset(&now), "{os}");
+            }
+            // a new target is in the coverage of the whole-workspace build with no list naming it;
+            // a platform tier selects only what its list names; and the build makes no target
+            // that needs a feature
+            let mut more = meta.clone();
+            targets_of(&mut more, "rdy-store").extend([
+                serde_json::json!({"kind": ["test"], "name": "added", "test": true}),
+                serde_json::json!(
+                    {"kind": ["test"], "name": "gated", "test": true, "required-features": ["x"]}
+                ),
+            ]);
+            let found = gate_binaries(&more, &ours, tier);
+            let gained: Vec<&str> = found.difference(&now).map(String::as_str).collect();
+            let want: &[&str] = match tier {
+                None => &["rdy-store/test/added"],
+                Some(_) => &[],
+            };
+            assert_eq!(gained, want, "{os}");
         }
     }
 

@@ -2321,6 +2321,8 @@ version = "0.66.0"
 dependencies = [
  "clap",
  "ed25519-dalek",
+ "enum_dispatch",
+ "num-traits",
  "postcard",
  "proptest",
  "rcgen",
@@ -2329,6 +2331,7 @@ dependencies = [
  "rdy-graph",
  "rdy-mcp",
  "rdy-model",
+ "rdy-qa",
  "rdy-render",
  "rdy-schema",
  "rdy-store",
@@ -2339,11 +2342,13 @@ dependencies = [
  "serde_yaml_ng",
  "sha2 0.10.9",
  "spdx",
+ "spin",
  "ssh-key",
  "tempfile",
  "tokio",
  "toml",
  "windows-sys 0.61.2",
+ "zerocopy",
  "zstd",
 ]
 

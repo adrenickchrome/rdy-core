@@ -33,6 +33,12 @@ zstd.workspace = true
 # the loopback hub fixture of the sync tests and the sync perf rows (`sync_hub`)
 rustls.workspace = true
 rcgen.workspace = true
+# The pins of the `gate-graph` feature (below): nothing here uses them. Each is built the way a
+# dev-dependency of the workspace makes the gate's build resolve it.
+num-traits = { version = "0.2", optional = true } # `default`, from criterion
+zerocopy = { version = "0.8", default-features = false, features = ["derive"], optional = true } # from criterion (half)
+spin = { version = "0.9", optional = true } # `default`, from fjall (flume)
+enum_dispatch = { version = "0.3", optional = true } # a proc macro of fjall: `once_cell` for the build host
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_Security_Authorization", "Win32_NetworkManagement_IpHelper", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Memory"] }
@@ -42,6 +48,8 @@ rdy-graph.workspace = true
 # The count of the sites a render builds (`probe`).
 rdy-render = { workspace = true, features = ["probe"] }
 ssh-key.workspace = true
+# every test build of rdy-qa, the gate's among them, has the features the `cargo qa` alias names
+rdy-qa = { path = ".", features = ["gate-graph"] }
 
 # The holdout scenarios, outside `tests/`: neither the gate nor a workspace test run builds them
 # (the feature below); the nightly run's shadow jobs do.
@@ -59,3 +67,18 @@ workspace = true
 nightly-tests = []
 # The holdout scenarios' test target (`holdout/`).
 holdout-tests = []
+# What the gate's build (`cargo test --workspace --profile gate --no-run`) turns on, through the
+# workspace's dev-dependencies, in the packages that the `cargo qa` alias builds. The alias names
+# this feature, so it builds each of those packages as the gate's build does, and the gate's build
+# compiles none of them again. rdy-qa's dev-dependency on itself turns it on in every test build
+# of rdy-qa; no other build has it (qa-perf, the release tools). A dev-dependency that widens a
+# feature of such a package needs its pin here. To check, build both into an empty target
+# directory with `--message-format=json`: no unit may be `"fresh": false` in both.
+gate-graph = [
+    "rdy-engine/test-support",
+    "rdy-render/probe",
+    "dep:num-traits",
+    "dep:zerocopy",
+    "dep:spin",
+    "dep:enum_dispatch",
+]
