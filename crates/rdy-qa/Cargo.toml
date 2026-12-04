@@ -43,6 +43,13 @@ rdy-graph.workspace = true
 rdy-render = { workspace = true, features = ["probe"] }
 ssh-key.workspace = true
 
+# The holdout scenarios, outside `tests/`: neither the gate nor a workspace test run builds them
+# (the feature below); the nightly run's shadow jobs do.
+[[test]]
+name = "holdout"
+path = "holdout/main.rs"
+required-features = ["holdout-tests"]
+
 [lints]
 workspace = true
 
@@ -50,3 +57,5 @@ workspace = true
 # Tests of the nightly tier only (`cargo qa --tier nightly`): `mod nightly` in a test file. The
 # release tier builds without them.
 nightly-tests = []
+# The holdout scenarios' test target (`holdout/`).
+holdout-tests = []

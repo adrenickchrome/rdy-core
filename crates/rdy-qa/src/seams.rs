@@ -1,8 +1,9 @@
 //! Unix-only and Windows-only code lives only in the seam modules (FW-XP1 D-1RXEA).
 //!
 //! The gate's "unix seams" step and `ps11_the_real_tree_has_no_unix_code_outside_the_seams`
-//! scan every `.rs` file under `crates/*/src`, `crates/*/tests` and `crates/*/benches`, and
-//! every `crates/*/build.rs`, for the tokens in [`TOKENS`] (Unix) and [`WINDOWS_TOKENS`]
+//! scan every `.rs` file under `crates/*/src`, `crates/*/tests`, `crates/*/benches` and
+//! `crates/*/holdout` (a test folder in rdy-qa alone), and every `crates/*/build.rs`, for the
+//! tokens in [`TOKENS`] (Unix) and [`WINDOWS_TOKENS`]
 //! (Windows). A file that holds a Windows token must be on an exact list: [`WINDOWS_SEAM_FILES`],
 //! [`WINDOWS_TEST_FILES`] or, for the tests of one product file, [`WINDOWS_UNIT_TEST_USES`]. No
 //! directory is a seam by its name. Task 32 added the Windows half.
@@ -255,7 +256,7 @@ fn all_problems(
     windows: &WindowsRules<'_>,
 ) -> Vec<String> {
     // (path, line, message); a file's own problems have line FILE and sort after its lines.
-    let (files, mut found) = rust_files(root);
+    let (files, mut found) = files_under(root, &["src", "tests", "benches", "holdout"]);
     // The paths the scan could not read; a file at or under one of them is not "gone".
     let unscanned: Vec<String> = found.iter().map(|(p, _, _)| p.clone()).collect();
     for seam in seams {
@@ -491,9 +492,13 @@ fn token_lines_of(lines: &[&str], tokens: &'static [&'static str]) -> Vec<(usize
     out
 }
 
-/// Whether `path` (`crates/<crate>/...`) is under the crate's `tests/` or `benches/`.
+/// The folder of rdy-qa's holdout scenarios: a test target outside `tests/`.
+const HOLDOUT_DIR: &str = "crates/rdy-qa/holdout/";
+
+/// Whether `path` (`crates/<crate>/...`) is under the crate's `tests/` or `benches/`, or is a
+/// holdout scenario of rdy-qa ([`HOLDOUT_DIR`]).
 fn is_test_or_bench(path: &str) -> bool {
-    matches!(path.split('/').nth(2), Some("tests" | "benches"))
+    matches!(path.split('/').nth(2), Some("tests" | "benches")) || path.starts_with(HOLDOUT_DIR)
 }
 
 /// The files of a scan and the paths it could not scan.
@@ -614,6 +619,13 @@ impl Scan<'_> {
 /// or `build.rs` (nothing there, not even a link) is no problem, but every other failure is, so
 /// the scan never passes without reading every file it names.
 pub(crate) fn rust_files(root: &Path) -> (Vec<(String, String)>, Vec<Problem>) {
+    files_under(root, &["src", "tests", "benches"])
+}
+
+/// [`rust_files`] under the folders `dirs` of each crate. The seam scan also reads `holdout/`;
+/// the other readers do not, as the gate never builds the holdout scenarios, so none of them is
+/// one of its OS exclusions.
+fn files_under(root: &Path, dirs: &[&str]) -> (Vec<(String, String)>, Vec<Problem>) {
     let mut scan = Scan {
         root,
         files: Vec::new(),
@@ -627,7 +639,7 @@ pub(crate) fn rust_files(root: &Path) -> (Vec<(String, String)>, Vec<Problem>) {
         if scan.optional_metadata(&build).is_some_and(|m| m.is_file()) {
             scan.read(&build);
         }
-        for dir in ["src", "tests", "benches"] {
+        for dir in dirs {
             let dir = krate.join(dir);
             if scan.optional_metadata(&dir).is_some_and(|m| m.is_dir()) {
                 scan.walk(&dir, &mut Vec::new());
@@ -1416,6 +1428,50 @@ mod tests {
                 assert!(ok, "{path}: a Unix token with no disposition");
             }
         }
+    }
+
+    #[test]
+    fn r6706_holdout_folder_counts_as_tests() {
+        let holdout = "crates/rdy-qa/holdout/windows_runtime.rs";
+        assert!(is_test_or_bench(holdout));
+        // product code stays product code, the seed helper included
+        assert!(!is_test_or_bench("crates/rdy-qa/src/holdout.rs"));
+        assert!(!is_test_or_bench("crates/rdy-store/src/pio.rs"));
+        // only rdy-qa has holdout scenarios
+        assert!(!is_test_or_bench("crates/rdy-store/holdout/a.rs"));
+    }
+
+    #[test]
+    fn r6706_the_scan_reads_the_holdout_folder() {
+        let holdout = "crates/rdy-qa/holdout/windows_runtime.rs";
+        let gated = "crates/rdy-qa/holdout/lock_drain.rs";
+        let d = tree(&[
+            (holdout, "use std::os::windows::io::AsRawHandle;\n"),
+            (
+                gated,
+                "#![cfg(unix)]\n// Unix only: it stops a daemon by signal.\n\
+                 use std::os::unix::net::UnixStream;\n",
+            ),
+        ]);
+        // listed, the Windows file is a test file; gated, so is the Unix one
+        let listed = WindowsRules {
+            tests: &[(holdout, "a named pipe")],
+            ..WindowsRules::NONE
+        };
+        assert_eq!(
+            all_problems(d.path(), &[], &[], &listed),
+            Vec::<String>::new()
+        );
+        // not listed, the scan names it
+        assert_eq!(
+            problems_with(d.path(), &[], &[]),
+            vec![format!(
+                "{holdout}:1: std::os::windows is Windows-only; move it into a seam \
+                 (rdy_store::pio, rdy_store::fileid, rdy_daemon::sys, rdy_qa::platform), or list \
+                 the test file in WINDOWS_TEST_FILES in crates/rdy-qa/src/seams.rs with its \
+                 reason (FW-XP1)"
+            )]
+        );
     }
 
     /// A box with `core.autocrlf=true` turned README.md, LICENSE-MIT and deny.toml into CRLF, and

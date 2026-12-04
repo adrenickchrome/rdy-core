@@ -3360,4 +3360,95 @@ not json
             ours.stage_problems()
         );
     }
+
+    #[test]
+    fn r6706_the_gate_never_builds_the_holdout_target() {
+        const TARGET: &str = "holdout";
+        const FEATURE: &str = "holdout-tests";
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut metadata = cargo(&[
+            "metadata",
+            "--no-deps",
+            "--offline",
+            "--format-version",
+            "1",
+        ]);
+        metadata.current_dir(&root);
+        let out = metadata.output().expect("cargo metadata");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let meta: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let packages = meta["packages"].as_array().unwrap();
+        // the target is there, outside tests/, and Cargo builds it only with its feature
+        let qa = packages.iter().find(|p| p["name"] == "rdy-qa").unwrap();
+        let target = qa["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == TARGET)
+            .expect("rdy-qa has the holdout target");
+        assert_eq!(target["kind"], serde_json::json!(["test"]));
+        assert_eq!(target["required-features"], serde_json::json!([FEATURE]));
+        let source = Path::new(target["src_path"].as_str().unwrap());
+        assert!(
+            source.ends_with("rdy-qa/holdout/main.rs"),
+            "{}",
+            source.display()
+        );
+        // no feature and no dependency of the workspace turns the feature on
+        assert_eq!(qa["features"][FEATURE], serde_json::json!([]));
+        for p in packages {
+            for (name, enables) in p["features"].as_object().unwrap() {
+                assert!(
+                    !enables.to_string().contains(FEATURE),
+                    "{}: the feature {name} enables {FEATURE}",
+                    p["name"]
+                );
+            }
+            for d in p["dependencies"].as_array().unwrap() {
+                assert!(
+                    !d["features"].to_string().contains(FEATURE),
+                    "{}: its dependency {} enables {FEATURE}",
+                    p["name"],
+                    d["name"]
+                );
+            }
+        }
+        // every selection the gate builds, in each tier of each platform
+        let ours = our_allowances();
+        let mut selections = vec![
+            args_of(&discover_command(None)),
+            args_of(&clippy_command()),
+            probe_selection(None),
+            feature_args_for(true)
+                .into_iter()
+                .map(String::from)
+                .collect(),
+        ];
+        for os in ours.platforms.keys() {
+            let keys = ours.platform_tier(os).expect(os);
+            assert!(
+                !keys.iter().any(|k| k.ends_with("/holdout")),
+                "{os} lists the holdout target"
+            );
+            selections.push(tier_build_args(&keys));
+            selections.push(args_of(&discover_command(Some(&keys))));
+            selections.push(probe_selection(Some(&keys)));
+        }
+        for args in &selections {
+            assert!(
+                !args
+                    .iter()
+                    .any(|a| a.contains(TARGET) || a == "--all-features"),
+                "{args:?}"
+            );
+        }
+        // and the area discovery does not find it
+        let areas = report::test_areas(&root.join("crates/rdy-qa/tests"));
+        assert!(!areas.is_empty());
+        assert!(!areas.iter().any(|a| a.contains(TARGET)), "{areas:?}");
+    }
 }

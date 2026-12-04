@@ -1,8 +1,9 @@
 # The nightly run, 03:17 UTC on main: what no release reads. The whole suite (`--tier nightly`) on our
 # three machines with no --tmp-root, so every test meets the real disk once a day; the whole suite on
 # GitHub's hosted macOS and Windows Server images (the old platforms run); the deep gate with perf and
-# the memory soak on the bench; and coverage. Each job may fail alone. The last job opens one issue that
-# lists the failed jobs and their failing tests. Nothing here is a required check, and no release step
+# the memory soak on the bench; the holdout scenarios on our Linux and Windows machines, as shadow
+# monitors; and coverage. Each job may fail alone. The last job opens one issue that lists the failed jobs
+# and their failing tests, shadow monitors aside. Nothing here is a required check, and no release step
 # reads it. A red night is a task for the orchestrator that day, not a wait.
 name: nightly
 on:
@@ -311,6 +312,134 @@ jobs:
           path: target/qa/report.*
           if-no-files-found: warn
           retention-days: 14
+  holdout-shadow-linux:
+    # The holdout scenarios (crates/rdy-qa/holdout/): invariants checked from a seed, at night only. A
+    # shadow monitor: a red job fails neither the run nor the night's issue; the report lists its failed
+    # scenarios on the run page. The log's `holdout seed <n>` replays it (RDY_HOLDOUT_SEED=<n>).
+    name: Holdout scenarios, shadow (linux)
+    runs-on: [self-hosted, rdy-core-gate, linux]
+    continue-on-error: true
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Not root
+        run: test "$(id -u)" -ne 0
+      - name: Scratch home and own target
+        # The build and the scenarios get an empty home; Cargo and rustup keep the runner account's own
+        # homes. The target is the holdout's own, so its feature never rebuilds another warm target.
+        run: |
+          set -eu
+          cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+          {
+            echo "CARGO_HOME=$cargo_home"
+            echo "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}"
+            echo "CARGO_TARGET_DIR=$(dirname "$GITHUB_WORKSPACE")/holdout-target"
+            echo "HOME=$RUNNER_TEMP/home"
+          } >> "$GITHUB_ENV"
+          echo "$cargo_home/bin" >> "$GITHUB_PATH"
+          mkdir -p "$RUNNER_TEMP/home"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: rustup toolchain install 1.99.0 --profile minimal --component clippy,rustfmt
+      - name: Locked dependencies
+        run: cargo fetch --locked
+      - name: Holdout scenarios
+        # The output is the job's report. It is written outside the workspace, so no earlier night's file
+        # can be uploaded.
+        env:
+          CARGO_NET_OFFLINE: "true"
+        run: |
+          set -o pipefail
+          cargo test -p rdy-qa --features holdout-tests --test holdout -- --test-threads 1 2>&1 |
+            tee "$RUNNER_TEMP/holdout.log"
+      - name: Upload the test output
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qa-report-nightly-holdout-linux
+          path: ${{ runner.temp }}/holdout.log
+          if-no-files-found: warn
+          retention-days: 14
+  holdout-shadow-windows:
+    # The holdout scenarios on Windows, as holdout-shadow-linux. The environment is own-windows'.
+    name: Holdout scenarios, shadow (windows)
+    runs-on: [self-hosted, rdy-gate, windows]
+    continue-on-error: true
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Not an administrator
+        shell: powershell -NoProfile -ExecutionPolicy Bypass -Command ". '{0}'"
+        run: |
+          $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+          if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+              Write-Output 'The nightly run must not run as an administrator'
+              exit 1
+          }
+      - name: Scratch home and own target
+        # An empty HOME, and the toolchain and app-data roots of C:\wx-defender, as own-windows. The
+        # target is the holdout's own.
+        shell: powershell -NoProfile -ExecutionPolicy Bypass -Command ". '{0}'"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = 'C:\wx-defender'
+          $cargoHome = Join-Path $root 'tc\cargo'
+          $rustupHome = Join-Path $root 'tc\rustup'
+          Add-Content -Path $env:GITHUB_ENV -Value "APPDATA=$(Join-Path $root 'run-appdata')"
+          Add-Content -Path $env:GITHUB_ENV -Value "LOCALAPPDATA=$(Join-Path $root 'run-localappdata')"
+          $home_ = Join-Path $env:RUNNER_TEMP 'home'
+          New-Item -ItemType Directory -Force -Path $home_ | Out-Null
+          Add-Content -Path $env:GITHUB_ENV -Value "CARGO_HOME=$cargoHome"
+          Add-Content -Path $env:GITHUB_ENV -Value "RUSTUP_HOME=$rustupHome"
+          Add-Content -Path $env:GITHUB_ENV -Value "CARGO_TARGET_DIR=$(Join-Path (Split-Path -Parent $env:GITHUB_WORKSPACE) 'holdout-target')"
+          Add-Content -Path $env:GITHUB_ENV -Value "HOME=$home_"
+          Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $cargoHome 'bin')
+          # GITHUB_PATH puts the last line first: python3 comes before cargo, as in gate.yml.
+          Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $root 'pyvenv\Scripts')
+      - name: No line-ending conversion
+        shell: powershell -NoProfile -ExecutionPolicy Bypass -Command ". '{0}'"
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        shell: powershell -NoProfile -ExecutionPolicy Bypass -Command ". '{0}'"
+        run: rustup toolchain install 1.99.0 --profile minimal --component clippy,rustfmt
+      - name: Locked dependencies
+        shell: powershell -NoProfile -ExecutionPolicy Bypass -Command ". '{0}'"
+        run: cargo fetch --locked
+      - name: Holdout scenarios
+        # Each line goes to the log as it comes, so a run that is cut off still leaves its output.
+        # Continue: Windows PowerShell makes an error record of each stderr line of a native command.
+        shell: powershell -NoProfile -ExecutionPolicy Bypass -Command ". '{0}'"
+        env:
+          CARGO_NET_OFFLINE: "true"
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $utf8 = New-Object System.Text.UTF8Encoding($false)
+          $log = New-Object System.IO.StreamWriter((Join-Path $env:RUNNER_TEMP 'holdout.log'), $false, $utf8)
+          $log.AutoFlush = $true
+          cargo test -p rdy-qa --features holdout-tests --test holdout -- --test-threads 1 2>&1 |
+              ForEach-Object { $log.WriteLine("$_"); "$_" }
+          $status = $LASTEXITCODE
+          $log.Close()
+          exit $status
+      - name: Upload the test output
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qa-report-nightly-holdout-windows
+          path: ${{ runner.temp }}/holdout.log
+          if-no-files-found: warn
+          retention-days: 14
   coverage:
     # Line and branch coverage of the workspace test suite (cargo-llvm-cov). Reported only. The summary goes
     # to the run page; the HTML report is an artifact.
@@ -377,10 +506,11 @@ jobs:
             coverage-summary.json
           retention-days: 7
   report:
-    # One issue for the night: the failed jobs and the failing rows of their qa reports. The workflow's own
-    # token, and this job only holds issues: write.
+    # One issue for the night: the failed jobs and the failing rows of their qa reports. The holdout shadow
+    # jobs are never in it: their failed scenarios go to the run page. The workflow's own token, and this
+    # job only holds issues: write.
     name: Nightly report
-    needs: [own, own-windows, hosted-macos, hosted-windows, bench, coverage]
+    needs: [own, own-windows, hosted-macos, hosted-windows, bench, holdout-shadow-linux, holdout-shadow-windows, coverage]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -403,13 +533,46 @@ jobs:
           python3 - <<'PY'
           import json, os, pathlib, re, subprocess
           results = json.loads(os.environ['RESULTS'])
-          failed = sorted(name for name, value in results.items() if value['result'] in ('failure', 'cancelled'))
+          root = pathlib.Path(os.environ['RUNNER_TEMP']) / 'reports'
+          # The holdout jobs are shadow monitors: they never open or name the issue. The run page lists
+          # their failed scenarios, read from their test output: `continue-on-error` can hide a result.
+          shadow = sorted(name for name in results if name.startswith('holdout-shadow-'))
+          if shadow:
+              listed = ['## Holdout (shadow)', '']
+              for name in shadow:
+                  log = root / name.replace('holdout-shadow-', 'qa-report-nightly-holdout-') / 'holdout.log'
+                  if not log.is_file():
+                      listed.append('- ' + name + ': no output was uploaded')
+                      continue
+                  text = log.read_text(encoding='utf-8-sig', errors='replace')
+                  seed = re.search(r'holdout seed (\d+)', text)
+                  # libtest's closing list of the failed tests
+                  scenarios = sorted({word for block in re.findall(r'^failures:\n((?:    \S+\n)+)', text, re.M)
+                                      for word in block.split()})
+                  started = re.findall(r'^test (\S+) \.\.\. ', text, re.M)
+                  if scenarios:
+                      state = str(len(scenarios)) + ' failed'
+                  elif re.search(r'^test result: ok\.', text, re.M):
+                      state = 'no failed scenario'
+                  elif started:
+                      # an abort, a crash or the time limit: no result line names the scenario
+                      state = 'the run did not finish; last started: ' + started[-1]
+                  else:
+                      state = 'no scenario ran, see the job log'
+                  listed.append('- ' + name + (' (seed ' + seed.group(1) + ')' if seed else '') + ': ' + state)
+                  listed += ['  - ' + scenario for scenario in scenarios]
+              page = '\n'.join(listed) + '\n'
+              print(page)
+              if os.environ.get('GITHUB_STEP_SUMMARY'):
+                  with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
+                      summary.write(page)
+          failed = sorted(name for name, value in results.items()
+                          if value['result'] in ('failure', 'cancelled') and name not in shadow)
           if not failed:
-              print('Every nightly job passed.')
+              print('No nightly job outside the shadow monitors failed.')
               raise SystemExit(0)
           lines = ['The nightly run on ' + os.environ['SHA'] + ' failed: ' + ', '.join(failed) + '.',
                    'Run: ' + os.environ['RUN_URL'], '']
-          root = pathlib.Path(os.environ['RUNNER_TEMP']) / 'reports'
           for report in sorted(root.glob('*/report.md')) if root.is_dir() else []:
               text = report.read_text(errors='replace')
               rows = [line for line in text.splitlines()

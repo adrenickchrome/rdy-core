@@ -1855,6 +1855,8 @@ NIGHTLY_JOBS = {
     'hosted-macos': (180, 'macos-26'),
     'hosted-windows': (300, 'windows-2025'),
     'bench': (240, ['self-hosted', 'rdy-bench']),
+    'holdout-shadow-linux': (120, ['self-hosted', 'rdy-core-gate', 'linux']),
+    'holdout-shadow-windows': (120, ['self-hosted', 'rdy-gate', 'windows']),
     'coverage': (180, 'ubuntu-24.04'),
     'report': (5, 'ubuntu-24.04'),
 }
@@ -1934,6 +1936,119 @@ class NightlyPolicy(unittest.TestCase):
         self.assertEqual(issue['env']['RESULTS'], '${{ toJSON(needs) }}')
         self.assertIn("'gh', 'issue', 'create'", issue['run'])
         self.assertEqual(self.text.count('gh issue create') + self.text.count("'gh', 'issue', 'create'"), 1)
+
+    HOLDOUT_COMMAND = 'cargo test -p rdy-qa --features holdout-tests --test holdout -- --test-threads 1'
+
+    def test_holdout_jobs_are_shadow_and_read_only(self):
+        jobs = self.doc['jobs']
+        self.assertEqual(sorted(name for name, job in jobs.items() if 'continue-on-error' in job),
+                         ['holdout-shadow-linux', 'holdout-shadow-windows'])
+        for os_name in ('linux', 'windows'):
+            job = jobs['holdout-shadow-' + os_name]
+            self.assertIs(job['continue-on-error'], True)
+            self.assertEqual(job['permissions'], {'contents': 'read'})
+            self.assertNotIn('perf', job['name'].lower())
+            # a scratch home and a target of its own, never the gate's or the nightly suite's
+            text = json.dumps(job)
+            for word in ('HOME=', 'RUNNER_TEMP', 'CARGO_TARGET_DIR=', 'holdout-target'):
+                self.assertIn(word, text, os_name)
+            for word in ('nightly-target', 'gate-target'):
+                self.assertNotIn(word, text, os_name)
+            step = step_named({'jobs': {'h': job}}, 'Holdout scenarios')
+            self.assertIn(self.HOLDOUT_COMMAND, step['run'])
+            self.assertNotIn('continue-on-error', step)
+            uploads = [s for s in job['steps'] if str(s.get('uses', '')).startswith('actions/upload-artifact@')]
+            self.assertEqual(len(uploads), 1, os_name)
+            self.assertEqual(uploads[0]['if'], 'always()')
+            self.assertEqual(uploads[0]['with']['name'], 'qa-report-nightly-holdout-' + os_name)
+            self.assertEqual(uploads[0]['with']['path'], '${{ runner.temp }}/holdout.log')
+        self.assertIn('powershell', jobs['holdout-shadow-windows']['steps'][-2]['shell'])
+
+    def test_the_holdout_step_keeps_the_output_and_the_failure(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        (root / 'bin').mkdir()
+        (root / 'bin/cargo').write_text('#!/bin/sh\necho "ran $*"\necho to-stderr >&2\nexit 101\n')
+        (root / 'bin/cargo').chmod(0o755)
+        step = step_named({'jobs': {'h': self.doc['jobs']['holdout-shadow-linux']}}, 'Holdout scenarios')
+        env = dict(os.environ, RUNNER_TEMP=str(root), PATH=f'{root / "bin"}{os.pathsep}{os.environ["PATH"]}')
+        done = subprocess.run(['bash', '-e', '-c', step['run']], cwd=root, env=env, capture_output=True, text=True)
+        self.assertEqual(done.returncode, 101, done.stderr)
+        log = (root / 'holdout.log').read_text()
+        self.assertIn('ran test -p rdy-qa --features holdout-tests --test holdout -- --test-threads 1', log)
+        self.assertIn('to-stderr', log)
+        self.assertIn('to-stderr', done.stdout)
+
+    def _report_run(self, results, logs):
+        """The report job's script over `results`, with each shadow job's uploaded output in `logs`:
+        (the arguments of `gh`, or None, and the run summary)."""
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        for os_name, text in logs.items():
+            folder = root / 'reports' / ('qa-report-nightly-holdout-' + os_name)
+            folder.mkdir(parents=True)
+            (folder / 'holdout.log').write_bytes(text.encode())
+        bin_ = root / 'bin'
+        bin_.mkdir()
+        (bin_ / 'gh').write_text('#!/bin/sh\nprintf \'%s\\n\' "$@" > "$GH_ARGS"\n')
+        (bin_ / 'gh').chmod(0o755)
+        script = self.doc['jobs']['report']['steps'][1]['run'].split("<<'PY'\n", 1)[1].rsplit('PY', 1)[0]
+        env = dict(os.environ, RUNNER_TEMP=str(root), SHA='a' * 40, RUN_URL='https://example.invalid/run',
+                   GITHUB_REPOSITORY='o/r', GH_ARGS=str(root / 'args'), GITHUB_STEP_SUMMARY=str(root / 'summary'),
+                   RESULTS=json.dumps({name: {'result': result} for name, result in results.items()}),
+                   PATH=f'{bin_}{os.pathsep}{os.environ["PATH"]}')
+        subprocess.run([sys.executable, '-c', script], env=env, check=True, capture_output=True)
+        args = (root / 'args').read_text() if (root / 'args').exists() else None
+        summary = (root / 'summary').read_text() if (root / 'summary').exists() else ''
+        return args, summary
+
+    @staticmethod
+    def _holdout_log(seed, failed):
+        """libtest's output with one test thread; the seed lines are direct writes inside a test's line."""
+        lines = ['running 3 tests', f'test hold_smoke_seed_replays ... holdout seed {seed}', 'ok']
+        lines += [f'test {name} ... FAILED' for name in failed]
+        if failed:
+            lines += ['', 'failures:', '', f'---- {failed[0]} stdout ----', 'it broke', '', '', 'failures:']
+            lines += ['    ' + name for name in failed]
+        verdict = 'FAILED' if failed else 'ok'
+        lines += ['', f'test result: {verdict}. 1 passed; {len(failed)} failed; 0 ignored; 0 measured', '']
+        return '\n'.join(lines)
+
+    def test_shadow_jobs_never_open_the_nightly_issue(self):
+        logs = {'linux': self._holdout_log(41, ['hold_crash_one', 'crash::hold_crash_two']),
+                'windows': self._holdout_log(42, ['hold_win_three']).replace('\n', '\r\n')}
+        # red shadow jobs alone open no issue, and the run summary names their failed scenarios
+        args, summary = self._report_run(
+            {'own': 'success', 'holdout-shadow-linux': 'failure', 'holdout-shadow-windows': 'cancelled'}, logs)
+        self.assertIsNone(args)
+        self.assertEqual(summary, '## Holdout (shadow)\n\n'
+                         '- holdout-shadow-linux (seed 41): 2 failed\n'
+                         '  - crash::hold_crash_two\n  - hold_crash_one\n'
+                         '- holdout-shadow-windows (seed 42): 1 failed\n'
+                         '  - hold_win_three\n')
+        # beside a red job of the suite, the issue names that job and no shadow monitor
+        args, summary = self._report_run(
+            {'bench': 'failure', 'holdout-shadow-linux': 'failure', 'holdout-shadow-windows': 'failure'}, logs)
+        self.assertIn('nightly failed aaaaaaaaaaaa: bench\n', args)
+        self.assertNotIn('holdout', args.lower())
+        self.assertNotIn('hold_', args)
+        self.assertIn('hold_win_three', summary)
+        # GitHub may report a `continue-on-error` job as passed: the output is what the list reads.
+        # A run with no result line did not finish, and a job with no output says so.
+        args, summary = self._report_run(
+            {'holdout-shadow-linux': 'success', 'holdout-shadow-windows': 'success'},
+            {'linux': 'running 3 tests\ntest hold_lock_four ... holdout seed 7\n'})
+        self.assertIsNone(args)
+        self.assertIn('- holdout-shadow-linux (seed 7): the run did not finish; last started: hold_lock_four\n',
+                      summary)
+        self.assertIn('- holdout-shadow-windows: no output was uploaded\n', summary)
+        args, summary = self._report_run(
+            {'holdout-shadow-linux': 'success'}, {'linux': self._holdout_log(9, [])})
+        self.assertIn('- holdout-shadow-linux (seed 9): no failed scenario\n', summary)
+        # a night with no shadow job writes no heading
+        self.assertEqual(self._report_run({'own': 'success'}, {}), (None, ''))
 
     def test_coverage_moved_whole_from_ci(self):
         job = self.doc['jobs']['coverage']

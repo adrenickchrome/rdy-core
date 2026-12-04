@@ -14,6 +14,7 @@ pub mod gate_steps;
 pub mod git_repo;
 pub mod golden;
 pub mod guide_bundle;
+pub mod holdout;
 pub mod http;
 pub mod inbox;
 pub mod instructions;
