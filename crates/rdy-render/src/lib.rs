@@ -230,13 +230,13 @@ impl std::io::Write for PageSink<'_> {
                             return Err(std::io::Error::other("over the publication's limits"));
                         }
                     }
-                    Some(Admit::Bound(bound)) => {
-                        if len.checked_add(n).is_none_or(|end| end > bound) {
-                            o.past_bound = true;
-                            return Err(std::io::Error::other("past the render's bound"));
-                        }
+                    Some(Admit::Bound(bound))
+                        if len.checked_add(n).is_none_or(|end| end > bound) =>
+                    {
+                        o.past_bound = true;
+                        return Err(std::io::Error::other("past the render's bound"));
                     }
-                    None => {}
+                    Some(Admit::Bound(_)) | None => {}
                 }
                 o.bytes.extend_from_slice(b);
                 Ok(b.len())
