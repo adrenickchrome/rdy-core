@@ -2,7 +2,7 @@
 //! write neither, nor a link to one; an entry of either type put in a file by hand is refused
 //! with the supporting diagnostic; a normal commit, deletions included, keeps both. The
 //! Markdown print of the view shows neither, nor the store-only link to one.
-use rdy_engine::E_WC_INVALID;
+use rdy_engine::{E_WC_INVALID, Rdy};
 use rdy_qa::daemon::{Served, short_tempdir};
 use rdy_qa::wc::*;
 use serde_json::{Value, json};
@@ -68,10 +68,27 @@ fn md_files(dir: &std::path::Path) -> Vec<(String, String)> {
     out
 }
 
+/// The project's name as its pages show it, read in-process after stopping the daemon.
+fn project_name(s: &Served) -> String {
+    s.stop();
+    let r = Rdy::open(s.dir.path()).expect("open");
+    let name = r.read().project_name();
+    r.close().expect("close");
+    name
+}
+
+/// The first of `words` that the page `text` shows outside the project's name `project`. The
+/// name comes from the project directory's random name, which can hold any short word.
+fn first_shown<'a>(text: &str, project: &str, words: &[&'a str]) -> Option<&'a str> {
+    let text = text.replace(project, " ");
+    words.iter().copied().find(|w| text.contains(w))
+}
+
 /// The view's Markdown print (`rdy export --format md`) shows the claim the source and the
 /// finding sit beside, and neither block, nor the claim's store-only link to the source: no id,
 /// no statement, title, kind, locator, version or quote of either.
 fn markdown_clean(s: &Served, p: &Planted, claim_body: &str) {
+    let project = project_name(s);
     let scratch = short_tempdir();
     let out = scratch.path().join("md");
     ok(
@@ -91,8 +108,13 @@ fn markdown_clean(s: &Served, p: &Planted, claim_body: &str) {
         files.iter().any(|(_, t)| t.contains(claim_body)),
         "the print shows the claim: {files:?}"
     );
+    // the name set aside below is the one the print shows
+    assert!(
+        files.iter().any(|(_, t)| t.contains(&project)),
+        "the print shows {project:?}: {files:?}"
+    );
     for (rel, text) in &files {
-        for word in [
+        let words = [
             p.finding.as_str(),
             p.source.as_str(),
             "Release 2",
@@ -104,8 +126,9 @@ fn markdown_clean(s: &Served, p: &Planted, claim_body: &str) {
             "Depends on",
             "finding",
             "Finding",
-        ] {
-            assert!(!text.contains(word), "{rel} shows {word:?}:\n{text}");
+        ];
+        if let Some(word) = first_shown(text, &project, &words) {
+            panic!("{rel} shows {word:?}:\n{text}");
         }
     }
 }
@@ -208,4 +231,14 @@ fn rf5_working_copy_never_carries_or_deletes_supporting() {
     files_clean(&s, &p);
     kept(&s, &p, &seed);
     markdown_clean(&s, &p, "Claims still hold.");
+}
+
+#[test]
+fn r66027_a_project_name_holding_a_forbidden_word_is_not_shown_by_the_page() {
+    let (name, words) = ("Rdydv2YexT", ["finding", "v2"]);
+    let page = format!("# {name}\n\nClaims hold.\n\n{name}, canon.\n");
+    assert_eq!(first_shown(&page, name, &words), None);
+    // the same word anywhere else on the page still counts
+    let leak = format!("{page}See v2.\n");
+    assert_eq!(first_shown(&leak, name, &words), Some("v2"));
 }
