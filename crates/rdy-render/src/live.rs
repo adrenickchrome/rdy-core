@@ -397,20 +397,21 @@ mod page_rev_tests {
         // long enough for several hash chunks, so the pieces cross chunk boundaries
         let long: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
         let n = long.len();
-        let cases: &[&[std::ops::Range<usize>]] = &[
+        // each case's slot ranges, as (start, end)
+        let cases: &[&[(usize, usize)]] = &[
             &[],
-            &[0..0],
-            &[0..7],
-            &[n - 7..n],
-            &[n..n],
-            &[0..n],
-            &[100..200, 200..300],
-            &[1_000..1_010, 70_000..70_100, 150_000..150_001],
+            &[(0, 0)],
+            &[(0, 7)],
+            &[(n - 7, n)],
+            &[(n, n)],
+            &[(0, n)],
+            &[(100, 200), (200, 300)],
+            &[(1_000, 1_010), (70_000, 70_100), (150_000, 150_001)],
         ];
         for ranges in cases {
             let slots: Vec<Slot> = ranges
                 .iter()
-                .map(|r| (SlotKind::Label, r.clone()))
+                .map(|&(start, end)| (SlotKind::Label, start..end))
                 .collect();
             assert_eq!(page_rev(&long, &slots), base(&long, &slots), "{ranges:?}");
         }
