@@ -116,9 +116,14 @@
       "case": "a hub repo that does not exist",
       "reply": {
         "body": {
+          "args": {
+            "org": "acme",
+            "repo": "ghost"
+          },
           "code": "E_HUB_NOT_FOUND",
           "fix": "check the name; you may lack access",
           "issues": [],
+          "key": "app-no-hub-repo-2",
           "message": "no hub repo acme/ghost",
           "request_id": "<request-id>"
         },
@@ -143,14 +148,34 @@
           "artifact_bytes": 201326592,
           "artifact_files": 32000,
           "audience": null,
-          "batch_bytes": 41943040,
+          "batch_bytes": 1073741824,
           "batch_records": 1000000,
           "canon": null,
+          "core_features": [
+            "assessment",
+            "check_request",
+            "content_hash_v2",
+            "dedup_spans",
+            "dispute",
+            "figure_dark",
+            "foreign_copy",
+            "hub_canon",
+            "neighbor_plan",
+            "object_encoding",
+            "partial_history",
+            "plan_delta",
+            "plan_tension",
+            "ported_change",
+            "snapshot_delta",
+            "sync_state",
+            "view_replay"
+          ],
           "features": [],
-          "min_rdy": "0.52.0",
+          "min_rdy": "0.59.0",
           "profile": null,
-          "quarantine_seconds": 3600,
-          "rdy": "0.54.0",
+          "published_tags": [],
+          "quarantine_seconds": 86400,
+          "rdy": "0.65.0",
           "repo_id": "397fd4b98bae3dfed53504ef0e4f9d91",
           "stream_read": [
             2,
@@ -160,7 +185,8 @@
             2,
             4
           ],
-          "views": []
+          "views": [],
+          "zstd": true
         },
         "content_type": "application/json",
         "status": 200
@@ -168,7 +194,7 @@
       "request": {
         "body": {
           "actor": "agent:ana/claude",
-          "rdy": "0.54.0",
+          "rdy": "0.65.0",
           "run": "run-ana",
           "site": null,
           "stream_read": [
@@ -195,9 +221,14 @@
       "case": "an rdy older than the install takes",
       "reply": {
         "body": {
+          "args": {
+            "client": "0.1.0",
+            "version": "0.65.0"
+          },
           "code": "E_HUB_RDY_TOO_OLD",
-          "fix": "install rdy 0.54.0 from rdy's official download",
+          "fix": "install rdy 0.65.0 from rdy's official download",
           "issues": [],
+          "key": "publish-rdy-is-older-than-this-install",
           "message": "rdy 0.1.0 is older than this install takes",
           "request_id": "<request-id>"
         },
@@ -234,9 +265,13 @@
       "case": "257 views, one more than a state step names",
       "reply": {
         "body": {
+          "args": {
+            "state_views": "256"
+          },
           "code": "E_HUB_VALIDATION",
           "fix": "name fewer views, and each view once",
           "issues": [],
+          "key": "publish-a-state-step-names-at-most",
           "message": "a state step names at most 256 views, each once",
           "request_id": "<request-id>"
         },
@@ -246,7 +281,7 @@
       "request": {
         "body": {
           "actor": "agent:ana/claude",
-          "rdy": "0.54.0",
+          "rdy": "0.65.0",
           "run": "run-ana",
           "site": null,
           "stream_read": [
@@ -590,10 +625,12 @@
       "case": "a seed whose batch names a landing that neither the store nor the push holds: rdy core's check refuses it before the move",
       "reply": {
         "body": {
+          "args": {},
           "code": "E_BAD_INPUT",
-          "fix": "read the current state again and retry against it",
+          "fix": "check the fields and values of the request, then send it again",
           "issues": [],
-          "message": "object 3:ff772bfe181db27006a441224005017866a80fdae73a4fac77c70b9e3e52e46d names 4:278632dc52b499f6d94b5bf3e95129bdc0aad4d37f7fdec525e8659f611a98be, which is not stored",
+          "key": "core-bad-input",
+          "message": "rdy core could not read this request",
           "request_id": "<request-id>"
         },
         "content_type": "application/json",
@@ -1860,7 +1897,7 @@
               "tensions": {},
               "version": "0.1.0"
             },
-            "rdy": "0.54.0",
+            "rdy": "0.65.0",
             "theme": "rdy-standard",
             "title": "Publish"
           },
@@ -1947,7 +1984,7 @@
       "case": "taken: a seed of hub canon, whose gate settings name no pack digest",
       "reply": {
         "body": {
-          "min_rdy_raised": true,
+          "min_rdy_raised": false,
           "outcome": "taken",
           "request": null,
           "tip": {
@@ -3219,7 +3256,7 @@
               "tensions": {},
               "version": "0.1.0"
             },
-            "rdy": "0.54.0",
+            "rdy": "0.65.0",
             "theme": "rdy-standard",
             "title": "Publish"
           },
@@ -3285,7 +3322,7 @@
           "pack": null,
           "pack_reason": "mismatch",
           "propose": null,
-          "rdy": "0.54.0",
+          "rdy": "0.65.0",
           "render_source": {
             "hash": "1e10876e20cd6f1e3d57c20bbd2e73ab0ecff4c58c2f7654ff27ca7f2a2a6618",
             "kind": 4
@@ -3315,17 +3352,37 @@
           "artifact_bytes": 201326592,
           "artifact_files": 32000,
           "audience": null,
-          "batch_bytes": 41943040,
+          "batch_bytes": 1073741824,
           "batch_records": 1000000,
           "canon": {
             "hash": "1e10876e20cd6f1e3d57c20bbd2e73ab0ecff4c58c2f7654ff27ca7f2a2a6618",
             "kind": 4
           },
+          "core_features": [
+            "assessment",
+            "check_request",
+            "content_hash_v2",
+            "dedup_spans",
+            "dispute",
+            "figure_dark",
+            "foreign_copy",
+            "hub_canon",
+            "neighbor_plan",
+            "object_encoding",
+            "partial_history",
+            "plan_delta",
+            "plan_tension",
+            "ported_change",
+            "snapshot_delta",
+            "sync_state",
+            "view_replay"
+          ],
           "features": [],
-          "min_rdy": "0.53.0",
+          "min_rdy": "0.59.0",
           "profile": null,
-          "quarantine_seconds": 3600,
-          "rdy": "0.54.0",
+          "published_tags": [],
+          "quarantine_seconds": 86400,
+          "rdy": "0.65.0",
           "repo_id": "397fd4b98bae3dfed53504ef0e4f9d91",
           "stream_read": [
             2,
@@ -3346,7 +3403,8 @@
               "name": "drafts",
               "root": null
             }
-          ]
+          ],
+          "zstd": true
         },
         "content_type": "application/json",
         "status": 200
@@ -3354,7 +3412,7 @@
       "request": {
         "body": {
           "actor": "agent:ana/claude",
-          "rdy": "0.54.0",
+          "rdy": "0.65.0",
           "run": "run-ana",
           "site": null,
           "stream_read": [
@@ -3457,9 +3515,16 @@
       "case": "pull form: a root that the hub repo does not hold",
       "reply": {
         "body": {
+          "args": {
+            "hash": "7ecc4d423aa97030e26175b0f5a3bab79e79c218e7ca2f7720314693afc44817",
+            "kind": "4",
+            "org": "acme",
+            "repo": "docs"
+          },
           "code": "E_HUB_NOT_FOUND",
           "fix": "run rdy pull again; it reads the hub's state first",
           "issues": [],
+          "key": "publish-hub-repo-holds-no-record",
           "message": "hub repo acme/docs holds no record 4:7ecc4d423aa97030e26175b0f5a3bab79e79c218e7ca2f7720314693afc44817",
           "request_id": "<request-id>"
         },
@@ -3562,9 +3627,16 @@
       "case": "a key that the hub repo does not hold",
       "reply": {
         "body": {
+          "args": {
+            "hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "kind": "1",
+            "org": "acme",
+            "repo": "docs"
+          },
           "code": "E_HUB_NOT_FOUND",
           "fix": "run rdy pull again; it reads the hub's state first",
           "issues": [],
+          "key": "publish-hub-repo-holds-no-record",
           "message": "hub repo acme/docs holds no record 1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
           "request_id": "<request-id>"
         },
@@ -4875,7 +4947,7 @@
               "tensions": {},
               "version": "0.1.0"
             },
-            "rdy": "0.54.0",
+            "rdy": "0.65.0",
             "theme": "rdy-standard",
             "title": "Publish"
           },
@@ -6153,7 +6225,7 @@
           },
           "pack_reason": null,
           "propose": null,
-          "rdy": "0.54.0",
+          "rdy": "0.65.0",
           "render_source": {
             "hash": "278632dc52b499f6d94b5bf3e95129bdc0aad4d37f7fdec525e8659f611a98be",
             "kind": 4
@@ -6180,9 +6252,11 @@
       "case": "E_HUB_BEHIND: the write expects the seed, and hub canon moved to the extend",
       "reply": {
         "body": {
+          "args": {},
           "code": "E_HUB_BEHIND",
           "fix": "Pull, then push again.",
           "issues": [],
+          "key": "publish-behind",
           "message": "Hub canon's tip, or the view's head, moved since the client read it.",
           "request_id": "<request-id>"
         },
@@ -7453,7 +7527,7 @@
               "tensions": {},
               "version": "0.1.0"
             },
-            "rdy": "0.54.0",
+            "rdy": "0.65.0",
             "theme": "rdy-standard",
             "title": "Publish"
           },
@@ -7505,9 +7579,13 @@
       "case": "E_HUB_VALIDATION: render inputs 33 deep, past their bounds",
       "reply": {
         "body": {
+          "args": {
+            "bounds": "8,388,608 bytes, depth 32 and 200,000 values"
+          },
           "code": "E_HUB_VALIDATION",
           "fix": "make the pack, the title or the description smaller, then push again",
           "issues": [],
+          "key": "publish-the-render-inputs-pass-their-bounds",
           "message": "the render inputs pass their bounds: 8,388,608 bytes, depth 32 and 200,000 values",
           "request_id": "<request-id>"
         },
@@ -7612,9 +7690,14 @@
       "case": "E_HUB_VALIDATION: a landings write with no render inputs",
       "reply": {
         "body": {
+          "args": {
+            "field": "render_inputs",
+            "kind": "landings"
+          },
           "code": "E_HUB_VALIDATION",
           "fix": "push again with rdy push from the project",
           "issues": [],
+          "key": "publish-a-write-must-send",
           "message": "a landings write must send render_inputs",
           "request_id": "<request-id>"
         },
@@ -7655,9 +7738,14 @@
       "case": "E_HUB_VALIDATION: a landings write with no gate settings",
       "reply": {
         "body": {
+          "args": {
+            "field": "gate",
+            "kind": "landings"
+          },
           "code": "E_HUB_VALIDATION",
           "fix": "push again with rdy push from the project",
           "issues": [],
+          "key": "publish-a-write-must-send",
           "message": "a landings write must send gate",
           "request_id": "<request-id>"
         },
@@ -8922,7 +9010,7 @@
               "tensions": {},
               "version": "0.1.0"
             },
-            "rdy": "0.54.0",
+            "rdy": "0.65.0",
             "theme": "rdy-standard",
             "title": "Publish"
           },
@@ -8974,9 +9062,13 @@
       "case": "E_HUB_NOT_FOUND: a push id that another account opened",
       "reply": {
         "body": {
+          "args": {
+            "push": "0123456789abcdefghjkmnpq08"
+          },
           "code": "E_HUB_NOT_FOUND",
           "fix": "check the push id, and sign in with the account that opened push 0123456789abcdefghjkmnpq08",
           "issues": [],
+          "key": "publish-no-push-of-yours-in-this",
           "message": "no push 0123456789abcdefghjkmnpq08 of yours in this hub repo",
           "request_id": "<request-id>"
         },
@@ -9002,9 +9094,13 @@
       "case": "E_HUB_BUSY: the write intent of the push is open",
       "reply": {
         "body": {
+          "args": {
+            "push": "0123456789abcdefghjkmnpq09"
+          },
           "code": "E_HUB_BUSY",
           "fix": "try again in a moment",
           "issues": [],
+          "key": "publish-the-write-of-push-has-not",
           "message": "the write of push 0123456789abcdefghjkmnpq09 has not ended yet",
           "request_id": "<request-id>",
           "retry_after": 1
@@ -10336,7 +10432,7 @@
               "tensions": {},
               "version": "0.1.0"
             },
-            "rdy": "0.54.0",
+            "rdy": "0.65.0",
             "theme": "rdy-standard",
             "title": "Publish"
           },
@@ -10396,7 +10492,7 @@
       "case": "taken: a seed that carries new tags, into a hub repo with no store yet",
       "reply": {
         "body": {
-          "min_rdy_raised": true,
+          "min_rdy_raised": false,
           "outcome": "taken",
           "request": null,
           "tip": {
@@ -11668,7 +11764,7 @@
               "tensions": {},
               "version": "0.1.0"
             },
-            "rdy": "0.54.0",
+            "rdy": "0.65.0",
             "theme": "rdy-standard",
             "title": "Publish"
           },
@@ -12974,7 +13070,7 @@
               "tensions": {},
               "version": "0.1.0"
             },
-            "rdy": "0.54.0",
+            "rdy": "0.65.0",
             "theme": "rdy-standard",
             "title": "Publish"
           },
@@ -13005,9 +13101,14 @@
       "case": "E_HUB_TAG_TAKEN: the push's tag v1.0.0 names another landing than the hub repo's v1.0.0",
       "reply": {
         "body": {
+          "args": {
+            "landing": "946bf107e296e19e86147f54c4faf1f58d2b13f2b3bb3da28038ec862e9f7a6e",
+            "tag": "v1.0.0"
+          },
           "code": "E_HUB_TAG_TAKEN",
           "fix": "Tag your landing with another name, then upload or push that tag.",
           "issues": [],
+          "key": "server-tag-already-names-landing-in-this",
           "message": "Tag v1.0.0 already names landing 946bf107e296e19e86147f54c4faf1f58d2b13f2b3bb3da28038ec862e9f7a6e in this hub repo.",
           "request_id": "<request-id>"
         },
@@ -14278,7 +14379,7 @@
               "tensions": {},
               "version": "0.1.0"
             },
-            "rdy": "0.54.0",
+            "rdy": "0.65.0",
             "theme": "rdy-standard",
             "title": "Publish"
           },
@@ -14300,9 +14401,11 @@
       "case": "E_HUB_SHARE_OFF: a write on an install with Share off",
       "reply": {
         "body": {
+          "args": {},
           "code": "E_HUB_SHARE_OFF",
           "fix": "wait until this install offers Share",
           "issues": [],
+          "key": "publish-share-off",
           "message": "this install does not offer Share yet",
           "request_id": "<request-id>"
         },
@@ -15570,7 +15673,7 @@
               "tensions": {},
               "version": "0.1.0"
             },
-            "rdy": "0.54.0",
+            "rdy": "0.65.0",
             "theme": "rdy-standard",
             "title": "Publish"
           },

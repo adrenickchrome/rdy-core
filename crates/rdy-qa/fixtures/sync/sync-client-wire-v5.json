@@ -54,17 +54,37 @@
           "artifact_bytes": 201326592,
           "artifact_files": 32000,
           "audience": null,
-          "batch_bytes": 41943040,
+          "batch_bytes": 1073741824,
           "batch_records": 1000000,
           "canon": {
             "hash": "278632dc52b499f6d94b5bf3e95129bdc0aad4d37f7fdec525e8659f611a98be",
             "kind": 4
           },
+          "core_features": [
+            "assessment",
+            "check_request",
+            "content_hash_v2",
+            "dedup_spans",
+            "dispute",
+            "figure_dark",
+            "foreign_copy",
+            "hub_canon",
+            "neighbor_plan",
+            "object_encoding",
+            "partial_history",
+            "plan_delta",
+            "plan_tension",
+            "ported_change",
+            "snapshot_delta",
+            "sync_state",
+            "view_replay"
+          ],
           "features": [],
-          "min_rdy": "0.53.0",
+          "min_rdy": "0.59.0",
           "profile": null,
-          "quarantine_seconds": 3600,
-          "rdy": "0.54.0",
+          "published_tags": [],
+          "quarantine_seconds": 86400,
+          "rdy": "0.65.0",
           "repo_id": "397fd4b98bae3dfed53504ef0e4f9d91",
           "stream_read": [
             2,
@@ -74,7 +94,8 @@
             2,
             4
           ],
-          "views": []
+          "views": [],
+          "zstd": true
         },
         "content_type": "application/json",
         "status": 200
@@ -82,7 +103,7 @@
       "request": {
         "body": {
           "actor": "agent:ana/claude",
-          "rdy": "0.54.0",
+          "rdy": "0.65.0",
           "run": "run-ana",
           "site": null,
           "stream_read": [
@@ -130,8 +151,8 @@
       "case": "succeeded: the dump's size, its digest, the end of its job and the time the hub deletes the file",
       "reply": {
         "body": {
-          "bytes": 7375,
-          "digest": "b455b4b1cd7dc94a2f68a7158d6949a29aaf12d5306d7679b32fdb54772b0916",
+          "bytes": 7585,
+          "digest": "02c38f00ed7c4808644fb6034391bcfd9022de6c42e56553696fc0ae79ce97c0",
           "dump": "<dump>",
           "end": "<end>",
           "expires_at": "<expires-at>",
@@ -154,8 +175,8 @@
       "case": "the dump file of the caller's dump that succeeded, as a binary body",
       "reply": {
         "body": {
-          "bytes": 7375,
-          "sha256": "2182ddc63c284787f60be375db66b9feb10c81a60ef39bdc794058aea2b9c4a0"
+          "bytes": 7585,
+          "sha256": "bb40bc1839fab1ef001fa90dbf3a182bc9e0cdc1ddbda29feaf8943f582d9e59"
         },
         "content_type": "application/octet-stream",
         "status": 200
@@ -179,9 +200,15 @@
       "case": "E_HUB_NOT_FOUND: the dump of another caller, who reads the hub repo; the same text as for a dump that does not exist",
       "reply": {
         "body": {
+          "args": {
+            "dump": "<dump>",
+            "org": "acme",
+            "repo": "docs"
+          },
           "code": "E_HUB_NOT_FOUND",
           "fix": "start a dump with dumps.create, then wait for it to succeed",
           "issues": [],
+          "key": "app-no-dump-of-yours-in",
           "message": "no dump <dump> of yours in acme/docs",
           "request_id": "<request-id>"
         },
@@ -233,7 +260,7 @@
       "case": "taken: a restore into an empty hub repo seeds hub canon at the dump's tip; no render inputs and no gate settings",
       "reply": {
         "body": {
-          "min_rdy_raised": true,
+          "min_rdy_raised": false,
           "outcome": "taken",
           "request": null,
           "tip": {
@@ -351,11 +378,11 @@
       "case": "taken: a restore of a project with a view into an empty hub repo; it seeds hub canon and writes no view",
       "reply": {
         "body": {
-          "min_rdy_raised": true,
+          "min_rdy_raised": false,
           "outcome": "taken",
           "request": null,
           "tip": {
-            "hash": "c08112d3acbb1e6adcd841c43d5a326f9e07c86253d6ce60e7dbda55cad998b8",
+            "hash": "1bad824cd8bf6df9f44e5469ae19ce41889c1d14211a93c15658dab3f97a83fe",
             "kind": 4
           }
         },
@@ -391,7 +418,7 @@
           "outcome": "taken",
           "request": null,
           "tip": {
-            "hash": "cc89048720c2d7ebd2509310ff08a42202eab74d23a42bda9350ce3b578dba48",
+            "hash": "b9b119598bdb49c7480b6fec487523973f4ec7b221c4f5e14dfc71d7fd947f0d",
             "kind": 13
           }
         },
@@ -427,7 +454,7 @@
           "outcome": "taken",
           "request": null,
           "tip": {
-            "hash": "fcc5a0e9f250b31fc29022b58918154ff776beedf792863085fd456bae85d637",
+            "hash": "17a040f59fbffce30a531a629c56f96f910c3dd8b540a6b486cf76e119841376",
             "kind": 13
           }
         },
@@ -437,7 +464,7 @@
       "request": {
         "body": {
           "expected": {
-            "hash": "cc89048720c2d7ebd2509310ff08a42202eab74d23a42bda9350ce3b578dba48",
+            "hash": "b9b119598bdb49c7480b6fec487523973f4ec7b221c4f5e14dfc71d7fd947f0d",
             "kind": 13
           },
           "gate": null,
@@ -462,9 +489,11 @@
       "case": "E_HUB_OTHER_PROJECT: one batch of a restore of another project's dump into a hub repo of this project",
       "reply": {
         "body": {
+          "args": {},
           "code": "E_HUB_OTHER_PROJECT",
           "fix": "publish from the project that this hub repo holds",
           "issues": [],
+          "key": "publish-the-batch-comes-from-another-project-than-the-one",
           "message": "the batch comes from another project than the one this hub repo holds",
           "request_id": "<request-id>"
         },
@@ -491,9 +520,11 @@
       "case": "E_HUB_READ_ONLY: a restore while the install is in read-only mode, with retry_after",
       "reply": {
         "body": {
+          "args": {},
           "code": "E_HUB_READ_ONLY",
           "fix": "try again later; reads still work",
           "issues": [],
+          "key": "server-the-install-is-in-read-only",
           "message": "the install is in read-only mode and takes no writes",
           "request_id": "<request-id>",
           "retry_after": 60

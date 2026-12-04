@@ -67,9 +67,14 @@
       "case": "a hub repo that does not exist",
       "reply": {
         "body": {
+          "args": {
+            "org": "acme",
+            "repo": "ghost"
+          },
           "code": "E_HUB_NOT_FOUND",
           "fix": "check the name; you may lack access",
           "issues": [],
+          "key": "app-no-hub-repo-2",
           "message": "no hub repo acme/ghost",
           "request_id": "<request-id>"
         },
@@ -97,18 +102,39 @@
           "batch_bytes": 1073741824,
           "batch_records": 1000000,
           "canon": null,
+          "core_features": [
+            "assessment",
+            "check_request",
+            "content_hash_v2",
+            "dedup_spans",
+            "dispute",
+            "figure_dark",
+            "foreign_copy",
+            "hub_canon",
+            "neighbor_plan",
+            "object_encoding",
+            "partial_history",
+            "plan_delta",
+            "plan_tension",
+            "ported_change",
+            "snapshot_delta",
+            "sync_state",
+            "view_replay"
+          ],
           "features": [],
           "min_rdy": null,
           "profile": null,
-          "quarantine_seconds": 3600,
-          "rdy": "0.54.0",
+          "published_tags": [],
+          "quarantine_seconds": 86400,
+          "rdy": "0.65.0",
           "repo_id": null,
           "stream_read": [
             2
           ],
           "stream_write": [
             2
-          ]
+          ],
+          "zstd": true
         },
         "content_type": "application/json",
         "status": 200
@@ -116,7 +142,7 @@
       "request": {
         "body": {
           "actor": "agent:ana/claude",
-          "rdy": "0.54.0",
+          "rdy": "0.65.0",
           "run": "run-ana",
           "site": null,
           "stream_read": [
@@ -141,9 +167,14 @@
       "case": "an rdy older than the install takes",
       "reply": {
         "body": {
+          "args": {
+            "client": "0.1.0",
+            "version": "0.65.0"
+          },
           "code": "E_HUB_RDY_TOO_OLD",
-          "fix": "install rdy 0.54.0 from rdy's official download",
+          "fix": "install rdy 0.65.0 from rdy's official download",
           "issues": [],
+          "key": "publish-rdy-is-older-than-this-install",
           "message": "rdy 0.1.0 is older than this install takes",
           "request_id": "<request-id>"
         },
@@ -225,9 +256,11 @@
       "case": "push form: a push id of the wrong form",
       "reply": {
         "body": {
+          "args": {},
           "code": "E_HUB_BAD_INPUT",
           "fix": "use 26 lower-case Crockford base32 characters",
           "issues": [],
+          "key": "server-the-push-id-is-not-valid",
           "message": "the push id is not valid",
           "request_id": "<request-id>"
         },
@@ -254,7 +287,7 @@
       "case": "one batch of a push",
       "reply": {
         "body": {
-          "bytes": 3485,
+          "bytes": 3555,
           "records": 10
         },
         "content_type": "application/json",
@@ -262,8 +295,8 @@
       },
       "request": {
         "body": {
-          "bytes": 3485,
-          "sha256": "1a44fce5d9476751f3e6eebab418f89f42d8486ccf8b217e0fe7f2b5475caa38"
+          "bytes": 3555,
+          "sha256": "ba760321e2299009b702a90a8a202d85dde9154fe9d9dfa851788c0072cb6223"
         },
         "headers": {
           "authorization": "Bearer <token>",

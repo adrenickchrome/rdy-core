@@ -391,8 +391,8 @@ fn scc8_successor_starts_from_the_shipped_predecessor() {
 }
 
 /// scc8: the successor adds only the sync wire fixture's digest and the exchange's error values
-/// ([`SCC8_CHANGES`]); no whole section moves. The digest is the length and blake3 of the
-/// copied fixture, whose sha256 is rdyhub's.
+/// ([`SCC8_CHANGES`]); no whole section moves. The wire files' sha256 are rdyhub's, and the
+/// fixture keeps the digests of the copies it shipped with ([`SHIPPED_WIRE_DIGESTS`]).
 #[test]
 fn scc8_contract_adds_only_sync_wire_and_errors() {
     let want: Vec<String> = SCC8_CHANGES.iter().map(|(c, _)| c.to_string()).collect();
@@ -408,31 +408,14 @@ fn scc8_contract_adds_only_sync_wire_and_errors() {
         let path = change.split_once(' ').unwrap().1;
         assert!(path.matches('/').count() >= 3, "{change}");
     }
-    let wire = std::fs::read(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/sync/sync-client-wire-v1.json"),
-    )
-    .unwrap();
-    assert_eq!(
-        sha(&wire),
-        "60771d5b857135696a355fab2ec388b4aa59a6755549cd041b0b57023a372c95"
-    );
+    for (name, want) in [
+        ("sync-client-wire-v1.json", WIRE_V1_SHA),
+        ("sync-client-wire-v2.json", WIRE_V2_SHA),
+    ] {
+        assert_eq!(sha(&sync_fixture(name)), want, "{name}");
+    }
     let now = read(CURRENT);
-    assert_eq!(
-        now["sync"]["fixture_digests"]["sync-client-wire-v1.json"],
-        format!("{} {}", wire.len(), rdy_model::Hash::of(&wire))
-    );
-    let wire2 = std::fs::read(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/sync/sync-client-wire-v2.json"),
-    )
-    .unwrap();
-    assert_eq!(
-        sha(&wire2),
-        "15a6c243840c2fa58428a2b6d821d87c57466a14de70a423eb7af1477e30c3d8"
-    );
-    assert_eq!(
-        now["sync"]["fixture_digests"]["sync-client-wire-v2.json"],
-        format!("{} {}", wire2.len(), rdy_model::Hash::of(&wire2))
-    );
+    assert_shipped_wire_digests(&now);
     assert_eq!(
         now["errors_warnings"]["codes"]["E_DIVERGED"],
         "\"E_DIVERGED\""
@@ -659,12 +642,40 @@ fn scc10_contract_delta_is_exactly_the_owned_leaves() {
     }
 }
 
-/// The sha256 of each wire fixture, in one place: rdyhub recaptures a wire fixture when its core
-/// pin moves, and then only these digests and the `rdy` strings change.
-const WIRE_V1_SHA: &str = "60771d5b857135696a355fab2ec388b4aa59a6755549cd041b0b57023a372c95";
-const WIRE_V2_SHA: &str = "15a6c243840c2fa58428a2b6d821d87c57466a14de70a423eb7af1477e30c3d8";
-const WIRE_V3A_SHA: &str = "4fce80edaadbab7df7dc82c2346d82ab413af223c2df74100f89d5bbb9ebe565";
-const WIRE_V5_SHA: &str = "304f53c1f29be0d5228c62763d1a208cc1b2a3f82f6435c6af3edf44a6c75df7";
+/// The sha256 of each wire fixture, in one place: a recapture of a wire fixture moves its digest
+/// here.
+const WIRE_V1_SHA: &str = "0b16f74caf251045dbb01d6c453cb1d8c88e7454fba38793a009d58ccc74a23f";
+const WIRE_V2_SHA: &str = "80e7eefb69a9b2510d2af1b896a2ed5152fb1d457e6918a56411ddeb7f5d4906";
+const WIRE_V3A_SHA: &str = "19ba4be503601c1c2545689999ed050a5045e6cbdad00af357e9bcfaed66bbe4";
+const WIRE_V5_SHA: &str = "cddf08298930e2cb3479ff3d51834ba5b85462145fbad7aa76e844854ce361ac";
+
+/// The wire digests (length and blake3) that [`CURRENT`] shipped with. The wire files have been
+/// recaptured since; the frozen fixture does not move with them.
+const SHIPPED_WIRE_DIGESTS: [(&str, &str); 4] = [
+    (
+        "sync-client-wire-v1.json",
+        "7794 1611c42ea92491f7fb5280f9c5043758bc66e9dc9297b4c99001d6fdf213bc77",
+    ),
+    (
+        "sync-client-wire-v2.json",
+        "492422 b4f05b31ed8d4ea0628e4c2b35c621be448d68483ae0eab09d7c191456877a85",
+    ),
+    (
+        "sync-client-wire-v3a.json",
+        "45913 daa8ff3fbb04526f1374eb089de5d9b0f6fbf40873828f6426e614fa954c9ea5",
+    ),
+    (
+        "sync-client-wire-v5.json",
+        "17925 ea42701656fe0c0c09d067d4b3b0659b4f8390ff1014203c7739036b9b153b26",
+    ),
+];
+
+#[track_caller]
+fn assert_shipped_wire_digests(fixture: &Value) {
+    for (name, want) in SHIPPED_WIRE_DIGESTS {
+        assert_eq!(fixture["sync"]["fixture_digests"][name], want, "{name}");
+    }
+}
 
 /// The contract fixtures before this plan, each with the sha256 of the bytes its release shipped.
 const EARLIER: &[(&str, &str)] = &[
@@ -749,7 +760,9 @@ fn sync_fixture(name: &str) -> Vec<u8> {
 /// scc10: every earlier contract fixture, `sync-client-v1.json` included, and the wire fixtures
 /// and the released stream expect files keep their bytes; the contracts folder holds these, this
 /// plan's fixture (frozen at the bytes its successor copied), its later successors (frozen too)
-/// and the current fixture alone, and this plan's wire digests name the wire files as they stand.
+/// and the current fixture alone, and the wire files are the pinned copies. This plan's wire
+/// digests stay those of the copies it shipped with; ok14 compares the files as they stand with
+/// the current fixture.
 #[test]
 fn scc10_predecessor_fixtures_keep_their_bytes() {
     for (name, want) in EARLIER {
@@ -785,31 +798,7 @@ fn scc10_predecessor_fixtures_keep_their_bytes() {
         names, want,
         "the folder holds the earlier fixtures, {CURRENT}, its frozen successors and {SELECTED}"
     );
-    let now = read(CURRENT);
-    for (name, bytes) in [
-        (
-            "sync-client-wire-v1.json",
-            sync_fixture("sync-client-wire-v1.json"),
-        ),
-        (
-            "sync-client-wire-v2.json",
-            sync_fixture("sync-client-wire-v2.json"),
-        ),
-        (
-            "sync-client-wire-v3a.json",
-            sync_fixture("sync-client-wire-v3a.json"),
-        ),
-        (
-            "sync-client-wire-v5.json",
-            sync_fixture("sync-client-wire-v5.json"),
-        ),
-    ] {
-        assert_eq!(
-            now["sync"]["fixture_digests"][name],
-            format!("{} {}", bytes.len(), rdy_model::Hash::of(&bytes)),
-            "{name}"
-        );
-    }
+    assert_shipped_wire_digests(&read(CURRENT));
     // the predecessor's own digests are unchanged members of the successor
     let (was, now) = (flattened(PREDECESSOR), flattened(CURRENT));
     for (leaf, value) in was.iter().filter(|(l, _)| l.contains("fixture_digests")) {

@@ -44,14 +44,14 @@ use std::sync::{Arc, OnceLock};
 
 const ACCESS: &str = "rdyh_a_0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcd2F6gYf";
 const FIXTURE: &[u8] = include_bytes!("../../rdy-qa/fixtures/sync/sync-client-wire-v1.json");
-const FIXTURE_SHA256: &str = "60771d5b857135696a355fab2ec388b4aa59a6755549cd041b0b57023a372c95";
+const FIXTURE_SHA256: &str = "0b16f74caf251045dbb01d6c453cb1d8c88e7454fba38793a009d58ccc74a23f";
 const FIXTURE_V2: &[u8] = include_bytes!("../../rdy-qa/fixtures/sync/sync-client-wire-v2.json");
-const FIXTURE_V2_SHA256: &str = "15a6c243840c2fa58428a2b6d821d87c57466a14de70a423eb7af1477e30c3d8";
+const FIXTURE_V2_SHA256: &str = "80e7eefb69a9b2510d2af1b896a2ed5152fb1d457e6918a56411ddeb7f5d4906";
 /// rdyhub's fixture v3a (972e7867): the held write reply and the held outcomes.
 const FIXTURE_V3A: &[u8] = include_bytes!("../../rdy-qa/fixtures/sync/sync-client-wire-v3a.json");
-const FIXTURE_V3A_SHA256: &str = "4fce80edaadbab7df7dc82c2346d82ab413af223c2df74100f89d5bbb9ebe565";
+const FIXTURE_V3A_SHA256: &str = "19ba4be503601c1c2545689999ed050a5045e6cbdad00af357e9bcfaed66bbe4";
 const FIXTURE_V5: &[u8] = include_bytes!("../../rdy-qa/fixtures/sync/sync-client-wire-v5.json");
-const FIXTURE_V5_SHA256: &str = "304f53c1f29be0d5228c62763d1a208cc1b2a3f82f6435c6af3edf44a6c75df7";
+const FIXTURE_V5_SHA256: &str = "cddf08298930e2cb3479ff3d51834ba5b85462145fbad7aa76e844854ce361ac";
 const PUSH: &str = "0123456789abcdefghjkmnpqrs";
 const REPO_PATH: &str = "/acme/docs";
 
@@ -427,7 +427,7 @@ fn fixture_v2_steps() {
     let state = r.unwrap();
     assert_eq!(
         (state.canon, state.min_rdy.as_deref()),
-        (None, Some("0.52.0"))
+        (None, Some("0.59.0"))
     );
     assert!(state.repo_id.is_some());
     assert!(state.views.is_empty());
@@ -905,7 +905,7 @@ fn scc8_wire_fixture_matches_state_known_get_put_write() {
         (st.canon, st.repo_id, st.min_rdy.clone()),
         (None, None, None)
     );
-    assert_eq!(st.quarantine_seconds, 3600);
+    assert_eq!(st.quarantine_seconds, 86400);
     assert_eq!(
         (st.batch_bytes, st.batch_records),
         (1_073_741_824, 1_000_000)
@@ -971,7 +971,7 @@ fn scc8_wire_fixture_matches_state_known_get_put_write() {
         r.unwrap(),
         ObjectPut {
             records: 10,
-            bytes: 3485
+            bytes: 3555
         }
     );
     assert_eq!(s.finish(), 0);
@@ -2561,7 +2561,7 @@ fn scc8_wire_fixture_v5_dump_and_restore() {
         state.repo_id.map(|r| r.to_string()).as_deref(),
         rep["repo_id"].as_str()
     );
-    assert_eq!(state.min_rdy.as_deref(), Some("0.53.0"));
+    assert_eq!(state.min_rdy.as_deref(), Some("0.59.0"));
     check_minimum(&state, "acme/docs").unwrap();
 
     // 3: the dump step; the id is sent as given, the body streams to the sink
