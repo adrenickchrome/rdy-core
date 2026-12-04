@@ -7,6 +7,12 @@
 use rdy_qa::holdout::{self, Rng};
 use std::process::Command;
 
+mod binding_and_races;
+mod corruption_bounds;
+mod crash_durability;
+mod lock_drain;
+mod windows_runtime;
+
 /// Draws of every kind, from one generator.
 fn draws(rng: &mut Rng) -> String {
     let drawn: Vec<(u64, usize, char)> = (0..32)
