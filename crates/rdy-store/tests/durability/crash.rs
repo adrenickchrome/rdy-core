@@ -144,21 +144,23 @@ fn crash(dir: &Path, point: CrashPoint, acked: usize, env: &[(&str, &str)]) -> V
         out.status.code(),
         ack_lines.len(),
     );
+    match judge(rdy_store::pio::ended(&out.status), &stderr, point) {
+        Verdict::Aborted => {}
+        Verdict::EndedOutside => {
+            let line = format!(
+                "crash child at {point:?}: ended from outside after it marked the point: \
+                 {:?}, exit code {:?}\n",
+                out.status,
+                out.status.code()
+            );
+            // written past libtest's capture, so a run that passes shows it too
+            std::io::stderr().write_all(line.as_bytes()).unwrap();
+        }
+        Verdict::Failed => panic!("the child must crash at {point:?}\n{evidence}"),
+    }
     // libtest shows this only when the test fails, so each later assert on the reopened store
     // comes with what the child left
     eprintln!("{evidence}");
-    match judge(rdy_store::pio::ended(&out.status), &stderr, point) {
-        Verdict::Aborted => {}
-        // written past libtest's capture, so a run that passes shows it too
-        Verdict::EndedOutside => writeln!(
-            std::io::stderr(),
-            "crash child at {point:?}: ended from outside after it marked the point: {:?}, exit code {:?}",
-            out.status,
-            out.status.code()
-        )
-        .unwrap(),
-        Verdict::Failed => panic!("the child must crash at {point:?}\n{evidence}"),
-    }
     ack_lines
         .iter()
         .filter_map(|l| {
