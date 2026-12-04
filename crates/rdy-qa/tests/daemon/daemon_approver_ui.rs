@@ -11,6 +11,7 @@ use rdy_daemon::site::http::{CSP, UI_CSP};
 use rdy_engine::answer::answered_in_view;
 use rdy_engine::check::api::{ReviewRequest, run_review};
 use rdy_engine::engine::{Engine, RenderRequest, with_writer_result};
+use rdy_engine::instruction_coverage::{ALL_HELD, InstructionEnv};
 use rdy_engine::pending::{CARD_MAX_TOKENS, Item, ItemKind, Pending, PendingQuery};
 use rdy_engine::redaction::RedactInput;
 use rdy_engine::semantic::api::run_review_submit;
@@ -26,6 +27,7 @@ use rdy_qa::edit_loop::{brief_of, spec_doc, write_cited};
 use rdy_qa::fixtures::{approver, land, parse_test_ops, seed_doc, write, writer};
 use rdy_qa::golden::tiny;
 use rdy_qa::http::{self, UiForm};
+use rdy_qa::instructions::IsolatedHome;
 use rdy_qa::intake::{PERSON, TEST_SUMMARY, answer_open_items, batch_project};
 use rdy_qa::packs::QA_PACK_YAML;
 use rdy_qa::swarm::project::imported_tree;
@@ -1559,9 +1561,23 @@ fn ui9_ui_http_goldens_have_exact_headers_and_lengths() {
     check("ui_card_head", &head_of(&card));
     let (_, form) = s.form(&old.r#ref);
     let sec = section.clone();
-    let newer = s.on(move |r| proposal_in(r, &sec, "golden"));
+    // The moved page shows the newer card, whose `Instruction coverage` fact comes from the
+    // person layer its propose reads. The daemon places that layer from the process
+    // environment, so a meta project in the account's home would change the text and the
+    // length: this propose reads an empty home instead.
+    let home = short_tempdir();
+    let person = Arc::new(IsolatedHome(home.path().to_path_buf()));
+    let newer = s.on(move |r| {
+        r.set_instruction_env(InstructionEnv {
+            sessions: None,
+            person: Some(person),
+        });
+        proposal_in(r, &sec, "golden")
+    });
     let moved = s.answer(&form, "approve");
     assert_refused(&moved, 409, "E_PROPOSAL_MOVED", "moved");
+    let page = body(&moved);
+    assert!(page.contains(ALL_HELD), "the newer card's coverage: {page}");
     check("ui_moved", &head_of(&moved));
     drop(newer);
     let (dir2, p, _, _) = policed_world();
