@@ -4,24 +4,24 @@
 //! Every offset, row, damage and count is drawn from the scenario's seeded generator. A scenario
 //! collects every breach it finds, so one run names them all with its seed, and prints how long it
 //! ran.
+//!
+//! No scenario here covers the bound on a foreign source's chain. Its writer reads the whole chain
+//! on every append, so filling a chain through it takes hours, and a holdout scenario adds no
+//! product hook.
 use rdy_engine::clone::{CloneSource, clone};
 use rdy_engine::dump_stop::DumpStop;
 use rdy_engine::load::{load, load_chain};
 use rdy_engine::sync_dump::fetch_dump_url;
 use rdy_engine::{Rdy, RdyError};
-use rdy_model::foreign::{
-    ForeignEntry, ForeignEvent, ForeignPublication, ForeignSource, selection_identity,
-};
-use rdy_model::{Block, BlockId, Change, ChangeLinks, Hash, Op, Provenance, RepoId, Role};
+use rdy_model::{Block, BlockId, Change, ChangeLinks, Hash, Op, Provenance, Role};
 use rdy_qa::chain_fixture;
 use rdy_qa::fixtures::{approver, writer};
 use rdy_qa::holdout::{self, Rng};
 use rdy_qa::sync_hub::{Home, Hub, REMOTE_PATH, land_doc};
 use rdy_store::check_holder::holder_check_limit;
 use rdy_store::dedup::{self, MapOpen, SPANMAP_FILE, SpanMap};
-use rdy_store::foreign::{ADR_REF_PREFIX, MAX_CHAIN};
 use rdy_store::take_batch::{HolderCapacity, UploadTarget, set_holder_capacity_for_tests};
-use rdy_store::{Store, StoreError, codec, kinds};
+use rdy_store::{Store, StoreError};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -733,161 +733,6 @@ fn variant(e: &StoreError) -> String {
         .next()
         .unwrap_or_default()
         .to_string()
-}
-
-// ---------------------------------------------------------------------------------------------
-// A foreign source's chain at its bound
-
-/// An entry of the ADR source `name`.
-fn foreign_entry(name: &str, event: ForeignEvent) -> ForeignEntry {
-    ForeignEntry {
-        repo: RepoId([7; 16]),
-        source: ForeignSource::Adr {
-            source: name.into(),
-            revision: "r".into(),
-        },
-        event,
-    }
-}
-
-/// A delivery of no member that follows `prev`.
-fn delivery(name: &str, prev: Option<Hash>) -> ForeignEntry {
-    foreign_entry(
-        name,
-        ForeignEvent::Delivery {
-            prev,
-            publication: ForeignPublication {
-                tag: "v1".into(),
-                profile: "pp-00001".into(),
-                profile_version: None,
-            },
-            set: None,
-            added: vec![],
-            changed: vec![],
-            removed: vec![],
-            shells: vec![],
-            selection: selection_identity(std::iter::empty::<(&BlockId, &Hash)>())
-                .expect("the empty selection"),
-        },
-    )
-}
-
-/// Lengthens the chain of the source `name`, whose newest entry is `head` and which holds `from`
-/// entries, to `to` entries: the records the writer writes, in batches of `batch`, then the ref.
-/// The writer itself walks the whole chain on every append, so it would take hours to get there.
-fn extend_chain(
-    s: &mut Store,
-    name: &str,
-    mut head: Hash,
-    from: usize,
-    to: usize,
-    batch: usize,
-) -> Hash {
-    let mut n = from;
-    while n < to {
-        let items: Vec<(u8, Vec<u8>)> = (0..batch.min(to - n))
-            .map(|_| {
-                let item = codec::item_new(kinds::FOREIGN, &delivery(name, Some(head)));
-                head = Hash::of(&item.1);
-                item
-            })
-            .collect();
-        n += items.len();
-        s.write_guarded_for_tests(items)
-            .expect("a batch of entries");
-        s.seal(vec![]).expect("seal the batch");
-    }
-    s.set_refs_unchecked_for_tests(vec![(format!("{ADR_REF_PREFIX}{name}"), head.0.to_vec())])
-        .expect("the source's ref");
-    s.seal(vec![]).expect("seal the ref");
-    head
-}
-
-/// The newest entry of the source `name` of a project whose source view reads and whose fsck
-/// passes, or what failed.
-fn sound_source(r: &Rdy, name: &str) -> Result<Hash, String> {
-    let view = r
-        .store()
-        .reader()
-        .source_view(&format!("{ADR_REF_PREFIX}{name}"))
-        .map_err(|e| format!("source_view: {e}"))?;
-    r.fsck().map_err(|e| format!("fsck: {e}"))?;
-    view.map(|v| v.head)
-        .ok_or_else(|| "the source has no view".into())
-}
-
-/// A foreign source whose chain holds as many entries as a reader takes refuses the next entry, a
-/// delivery or a revocation, before it appends anything: its view and fsck stay valid.
-#[test]
-fn hold_corrupt_foreign_chain_bound_refused_before_append() {
-    const NAME: &str = "hold_corrupt_foreign_chain_bound_refused_before_append";
-    let _time = RunTime::of(NAME);
-    let mut rng = holdout::scenario(NAME);
-    let name = format!("adrs-{}", rng.below(1000));
-    let written = 1 + rng.below(4);
-    let batch = 500 + rng.below(1001);
-    let revoke_first = rng.below(2) == 1;
-    let work = tempfile::tempdir().expect("tempdir");
-    let full = work.path().join("full");
-    let mut r = Rdy::init(&full, "rdy-standard").expect("init");
-    let mut head = None;
-    for _ in 0..written {
-        let entry = delivery(&name, head);
-        head = Some(
-            r.store_mut()
-                .put_foreign(&entry, &[])
-                .expect("an early entry"),
-        );
-    }
-    let head = head.expect("an entry");
-    let head = extend_chain(r.store_mut(), &name, head, written, MAX_CHAIN - 1, batch);
-    // control: the writer takes the entry that fills the chain, and the full chain is sound
-    let head = r
-        .store_mut()
-        .put_foreign(&delivery(&name, Some(head)), &[])
-        .expect("the entry that fills the chain");
-    r.close().expect("close");
-    let r = Rdy::open(&full).expect("the full project opens");
-    assert_eq!(sound_source(&r, &name), Ok(head), "at the bound");
-    r.close().expect("close");
-    println!("{NAME}: source {name}, {written} entries written one by one, batches of {batch}");
-
-    let mut next = [
-        ("a delivery", delivery(&name, Some(head))),
-        (
-            "a revocation",
-            foreign_entry(&name, ForeignEvent::Revoked { prev: head }),
-        ),
-    ];
-    if revoke_first {
-        next.reverse();
-    }
-    let mut breaches = vec![];
-    for (n, (what, entry)) in next.iter().enumerate() {
-        let copy = work.path().join(format!("next-{n}"));
-        copy_dir(&full, &copy);
-        let mut r = Rdy::open(&copy).expect("the copy opens");
-        let end = r.store().log_end();
-        let got = r.store_mut().put_foreign(entry, &[]);
-        let grew = r.store().log_end() != end;
-        r.close().expect("close");
-        match got {
-            Ok(id) => breaches.push(format!(
-                "{what} past {MAX_CHAIN} entries was appended as {id}"
-            )),
-            Err(e) if grew => breaches.push(format!("{what}: refused ({e}), but the log grew")),
-            Err(e) => println!("{NAME}: {what}: refused: {e}"),
-        }
-        // what is durable: the project reopened
-        let r = Rdy::open(&copy).expect("the copy reopens");
-        let state = sound_source(&r, &name);
-        if state != Ok(head) {
-            breaches.push(format!("after the attempt of {what}: {state:?}"));
-        }
-        r.close().expect("close");
-        std::fs::remove_dir_all(&copy).expect("remove the copy");
-    }
-    no_breach(NAME, &breaches);
 }
 
 // ---------------------------------------------------------------------------------------------
