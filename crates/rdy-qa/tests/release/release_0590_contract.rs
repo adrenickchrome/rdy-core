@@ -1,7 +1,7 @@
 //! r5901 (D-TXFHR, D-E30RA, D-KQ4CA, D-8QV9G): the contract fixture of release 0.59.0.
 //!
 //! `rdy-0590-v1.json` was the current fixture until its successor `rdy-0610-v1.json`, itself
-//! succeeded by `rdy-0650-v1.json`. It started as a
+//! succeeded by `rdy-0660-v1.json`. It started as a
 //! byte copy of the frozen `hub-ports-v1.json`, and every selector named it. The first capture, taken with the integrated
 //! agent text, wrote no leaf: the fixture holds shapes, codes and probes, and the changed tool
 //! descriptions and refusal fixes sit outside them. Later tasks of the release add their own
@@ -45,11 +45,15 @@ const SUCCESSOR_SHA: &str = "0d8e7c8b0d314269964cb313bed88d80a82f37e20e5f46219e2
 const CURRENT: &str = "rdy-0630-v1.json";
 
 /// The successor of [`CURRENT`] that 0.64.0 shipped with: every selector named it until its own
-/// successor [`LATEST`], and it is frozen since.
+/// successor [`AFTER_NEXT`], and it is frozen since.
 const NEXT: &str = "rdy-0640-v1.json";
 
+/// The successor of [`NEXT`] that 0.65.0 shipped with: every selector named it until its own
+/// successor [`LATEST`], and it is frozen since.
+const AFTER_NEXT: &str = "rdy-0650-v1.json";
+
 /// The latest successor, which every selector names now.
-const LATEST: &str = "rdy-0650-v1.json";
+const LATEST: &str = "rdy-0660-v1.json";
 
 /// The source file of each current-fixture selector, from the workspace root.
 const SELECTORS: [&str; 3] = [
@@ -329,7 +333,7 @@ fn r5901_m5a_is_the_successor_predecessor() {
             text.contains(&format!("fixtures/contracts/{LATEST}\"")),
             "{file} selects {LATEST}"
         );
-        for former in [SELECTED, SUCCESSOR, CURRENT, NEXT] {
+        for former in [SELECTED, SUCCESSOR, CURRENT, NEXT, AFTER_NEXT] {
             assert!(
                 !text.contains(&format!("contracts/{former}\"")),
                 "{file} no longer selects {former}"
@@ -391,7 +395,7 @@ fn r5901_successor_keeps_every_frozen_fixture() {
             text.contains(&format!("fixtures/contracts/{LATEST}\"")),
             "{file} selects {LATEST}"
         );
-        for former in [SELECTED, SUCCESSOR, CURRENT, NEXT] {
+        for former in [SELECTED, SUCCESSOR, CURRENT, NEXT, AFTER_NEXT] {
             assert!(
                 !text.contains(&format!("contracts/{former}\"")),
                 "{file} no longer selects {former}"
@@ -415,12 +419,13 @@ fn r5901_successor_keeps_every_frozen_fixture() {
     let mut want: Vec<&str> = FROZEN
         .iter()
         .map(|(n, _)| *n)
-        .chain([SELECTED, SUCCESSOR, CURRENT, NEXT, LATEST])
+        .chain([SELECTED, SUCCESSOR, CURRENT, NEXT, AFTER_NEXT, LATEST])
         .collect();
     want.sort();
     assert_eq!(
         names, want,
-        "the folder holds every frozen fixture, {SELECTED}, {SUCCESSOR}, {CURRENT}, {NEXT} and {LATEST}"
+        "the folder holds every frozen fixture, {SELECTED}, {SUCCESSOR}, {CURRENT}, {NEXT}, \
+         {AFTER_NEXT} and {LATEST}"
     );
 }
 

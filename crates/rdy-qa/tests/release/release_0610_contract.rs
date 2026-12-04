@@ -1,7 +1,7 @@
 //! r6116 (D-TXFHR, D-E30RA): the contract fixture of release 0.61.0.
 //!
 //! `rdy-0610-v1.json` was the current fixture until its successor `rdy-0630-v1.json` (itself
-//! succeeded by `rdy-0640-v1.json` and `rdy-0650-v1.json`), and
+//! succeeded by `rdy-0640-v1.json`, `rdy-0650-v1.json` and `rdy-0660-v1.json`), and
 //! release 0.61.0 shipped with it; it is frozen since. It started as a byte copy of
 //! `rdy-0590-v1.json`, the fixture release 0.60.0 shipped with, which is frozen from here on. The tests here keep every earlier fixture as it was, pin the leaf delta
 //! from the predecessor to the tasks of this release, and pin that nothing vanishes: no
@@ -29,11 +29,15 @@ const SELECTED_SHA: &str = "0d8e7c8b0d314269964cb313bed88d80a82f37e20e5f46219e26
 const SUCCESSOR: &str = "rdy-0630-v1.json";
 
 /// The successor of [`SUCCESSOR`] that 0.64.0 shipped with: every selector named it until its own
-/// successor [`LATEST`].
+/// successor [`AFTER_NEXT`].
 const NEXT: &str = "rdy-0640-v1.json";
 
+/// The successor of [`NEXT`] that 0.65.0 shipped with: every selector named it until its own
+/// successor [`LATEST`].
+const AFTER_NEXT: &str = "rdy-0650-v1.json";
+
 /// The latest successor, which every selector names now.
-const LATEST: &str = "rdy-0650-v1.json";
+const LATEST: &str = "rdy-0660-v1.json";
 
 /// The source file of each current-fixture selector, from the workspace root.
 const SELECTORS: [&str; 3] = [
@@ -289,7 +293,7 @@ fn r6116_successor_keeps_every_frozen_fixture() {
             text.contains(&format!("fixtures/contracts/{LATEST}\"")),
             "{file} selects {LATEST}"
         );
-        for former in [SELECTED, SUCCESSOR, NEXT] {
+        for former in [SELECTED, SUCCESSOR, NEXT, AFTER_NEXT] {
             assert!(
                 !text.contains(&format!("contracts/{former}\"")),
                 "{file} no longer selects {former}"
@@ -324,12 +328,13 @@ fn r6116_successor_keeps_every_frozen_fixture() {
     let mut want: Vec<&str> = FROZEN
         .iter()
         .map(|(n, _)| *n)
-        .chain([SELECTED, SUCCESSOR, NEXT, LATEST])
+        .chain([SELECTED, SUCCESSOR, NEXT, AFTER_NEXT, LATEST])
         .collect();
     want.sort();
     assert_eq!(
         names, want,
-        "the folder holds every frozen fixture, {SELECTED}, {SUCCESSOR}, {NEXT} and {LATEST}"
+        "the folder holds every frozen fixture, {SELECTED}, {SUCCESSOR}, {NEXT}, {AFTER_NEXT} \
+         and {LATEST}"
     );
 }
 
