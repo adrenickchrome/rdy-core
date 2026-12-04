@@ -8,7 +8,9 @@ use rdy_qa::daemon::{Hosted, Served};
 use rdy_qa::daemon::{child_daemon_entry, client as client_opts, spawn_child_daemon};
 use rdy_qa::mcp::McpClient;
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// The re-exec child of `dfu1_a_store_held_by_a_predecessor_that_is_exiting_is_waited_for`.
@@ -134,9 +136,33 @@ fn dfu1_a_store_held_by_no_daemon_is_refused_without_spawning_and_with_the_speci
     );
 }
 
-/// Holds `<project>/.rdy/store/lock` for `hold`, as a draining daemon (or a `--no-daemon` rdy)
-/// would, until the returned thread is joined.
-fn hold_store_lock(project: &std::path::Path, hold: Duration) -> std::thread::JoinHandle<()> {
+/// The hang guard of a dfu1 test's waits: far past what either test takes alone.
+const HANG_GUARD: Duration = Duration::from_secs(60);
+
+/// The thread that holds a store lock for a test (`hold_store_lock`).
+struct Holder {
+    client_returned: Arc<AtomicBool>,
+    thread: std::thread::JoinHandle<bool>,
+}
+
+impl Holder {
+    /// Call once the client under test has returned. Waits until the lock is free and answers
+    /// whether the holder saw its signal.
+    fn release(self) -> bool {
+        self.client_returned.store(true, Ordering::SeqCst);
+        self.thread.join().unwrap()
+    }
+}
+
+/// Holds `<project>/.rdy/store/lock`, as a draining daemon (or a `--no-daemon` rdy) would. The
+/// lock is held on return. It goes `linger` after `signal` first answers true, so the hold counts
+/// from the progress of the processes under test: a slow start cannot spend it. Without the
+/// signal it goes when the client has returned (`Holder::release`), or at `HANG_GUARD`.
+fn hold_store_lock(
+    project: &std::path::Path,
+    signal: impl Fn() -> bool + Send + 'static,
+    linger: Duration,
+) -> Holder {
     let lock = project.join(".rdy/store/lock");
     std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
     let f = std::fs::OpenOptions::new()
@@ -146,17 +172,39 @@ fn hold_store_lock(project: &std::path::Path, hold: Duration) -> std::thread::Jo
         .open(&lock)
         .unwrap();
     f.lock().unwrap();
-    std::thread::spawn(move || {
-        std::thread::sleep(hold);
-        drop(f);
-    })
+    let client_returned = Arc::new(AtomicBool::new(false));
+    let returned = Arc::clone(&client_returned);
+    let thread = std::thread::spawn(move || {
+        let guard = Instant::now() + HANG_GUARD;
+        let seen = loop {
+            // read before the signal: what the client caused before it returned is still seen
+            let over = returned.load(Ordering::SeqCst) || Instant::now() >= guard;
+            if signal() {
+                break true;
+            }
+            if over {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        if seen {
+            std::thread::sleep(linger);
+        }
+        // not left to the close: a lock that only the close drops may outlive it for a while
+        f.unlock().unwrap();
+        seen
+    });
+    Holder {
+        client_returned,
+        thread,
+    }
 }
 
 #[test]
 fn dfu1_a_store_held_while_a_daemon_pid_is_live_is_not_refused() {
     let s = Served::new();
-    // the lock is released by someone else after longer than HELD_GRACE; the pid file names a
-    // live process (this one), so the held lock may be a daemon's: spawn, let its open retry
+    // the pid file names a live process (this one), so the held lock may be a daemon's: spawn,
+    // let its open retry
     let run = s.run_dir();
     run.ensure().unwrap();
     rdy_store::fsutil::write_private_durable(
@@ -165,14 +213,26 @@ fn dfu1_a_store_held_while_a_daemon_pid_is_live_is_not_refused() {
     )
     .unwrap();
     // the bare lock, as a draining daemon holds it: an open store's close seals and syncs, which
-    // under load took past the new daemon's open retries, so the release came too late
-    let releaser = hold_store_lock(s.dir.path(), HELD_GRACE * 3);
+    // under load took past the new daemon's open retries, so the release came too late.
+    // It is released once the spawned daemon says it is opening the store: a client that refuses
+    // the held lock spawns none, and the open retries start no earlier than that line
+    let log = run.log_file();
+    let holder = hold_store_lock(
+        s.dir.path(),
+        move || {
+            std::fs::read(&log)
+                .is_ok_and(|b| String::from_utf8_lossy(&b).contains("rdy serve: opening store"))
+        },
+        Duration::ZERO,
+    );
     let (ok, v) = s.json(&["--json", "status"]);
-    releaser.join().unwrap();
+    let seen = holder.release();
     assert!(
         ok,
-        "a live daemon pid means the holder may be draining: {v}"
+        "a live daemon pid means the holder may be draining: {v}\nspawned daemon seen opening the store: {seen}; daemon.log: {:#?}",
+        log_tail_since(&run, 0, 20)
     );
+    assert!(seen, "a daemon was spawned while the store was held");
 }
 
 #[test]
@@ -195,24 +255,33 @@ fn dfu1_a_store_held_by_a_predecessor_that_is_exiting_is_waited_for() {
         let mut stream = old.into_stream();
         stream.shutdown().await.unwrap();
         let mut buf = [0u8; 64];
-        tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::time::timeout(HANG_GUARD, async {
             while stream.read(&mut buf).await.is_ok_and(|n| n > 0) {}
         })
         .await
         .expect("the old daemon closes the connection");
         // the old daemon is replaced (it answers `exiting` and drops its socket) but its store
-        // lock is still held for longer than HELD_GRACE
-        let holder = hold_store_lock(dir.path(), HELD_GRACE * 3);
-        let mut new = connect_or_start(
+        // lock is still held for longer than HELD_GRACE after that: it removes its pid file just
+        // before it answers, and the hold counts from there
+        let pid_file = run.pid_file();
+        assert!(pid_file.exists(), "the old daemon has its pid file");
+        let holder = hold_store_lock(dir.path(), move || !pid_file.exists(), HELD_GRACE * 3);
+        let connected = connect_or_start(
             &run,
             client_opts(&run, "0.2.0", dir.path(), spawn_new.clone()),
         )
-        .await
-        .unwrap_or_else(|e| panic!("a draining predecessor is not a --no-daemon holder: {e}"));
+        .await;
+        let seen = holder.release();
+        let mut new = connected.unwrap_or_else(|e| {
+            panic!(
+                "a draining predecessor is not a --no-daemon holder: {e}\nold daemon's pid file seen gone: {seen}; daemon.log: {:#?}",
+                log_tail_since(&run, 0, 20)
+            )
+        });
+        assert!(seen, "the old daemon left while the store was held");
         assert_eq!(new.version(), "0.2.0");
-        assert_eq!(count_new.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(count_new.load(Ordering::SeqCst), 1);
         new.ctl("stop", json!({})).await.unwrap();
-        holder.join().unwrap();
     });
 }
 
