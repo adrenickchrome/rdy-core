@@ -348,6 +348,12 @@ jobs:
         run: rustup toolchain install 1.99.0 --profile minimal --component clippy,rustfmt
       - name: Locked dependencies
         run: cargo fetch --locked
+      - name: Debug CLI
+        # A scenario starts the `rdy` of the scenarios' own target and debug profile, and the test
+        # command never builds it.
+        env:
+          CARGO_NET_OFFLINE: "true"
+        run: cargo build --locked -p rdy-cli
       - name: Holdout scenarios
         # The output is the job's report. It is written outside the workspace, so no earlier night's file
         # can be uploaded.
@@ -416,6 +422,12 @@ jobs:
       - name: Locked dependencies
         shell: powershell -NoProfile -ExecutionPolicy Bypass -Command ". '{0}'"
         run: cargo fetch --locked
+      - name: Debug CLI
+        # As in holdout-shadow-linux.
+        shell: powershell -NoProfile -ExecutionPolicy Bypass -Command ". '{0}'"
+        env:
+          CARGO_NET_OFFLINE: "true"
+        run: cargo build --locked -p rdy-cli
       - name: Holdout scenarios
         # Each line goes to the log as it comes, so a run that is cut off still leaves its output.
         # Continue: Windows PowerShell makes an error record of each stderr line of a native command.

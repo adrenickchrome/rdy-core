@@ -1964,6 +1964,25 @@ class NightlyPolicy(unittest.TestCase):
             self.assertEqual(uploads[0]['with']['path'], '${{ runner.temp }}/holdout.log')
         self.assertIn('powershell', jobs['holdout-shadow-windows']['steps'][-2]['shell'])
 
+    def test_holdout_jobs_build_the_cli_the_scenarios_start(self):
+        # A scenario starts the `rdy` beside the test binary's profile folder, and `cargo test -p
+        # rdy-qa` never builds it: each job builds it first, in the same target and debug profile.
+        for os_name in ('linux', 'windows'):
+            steps = self.doc['jobs']['holdout-shadow-' + os_name]['steps']
+            names = [s.get('name') for s in steps]
+            self.assertIn('Debug CLI', names, os_name)
+            at = names.index('Debug CLI')
+            build, run = steps[at], steps[names.index('Holdout scenarios')]
+            self.assertEqual(names[at - 1:at + 2], ['Locked dependencies', 'Debug CLI', 'Holdout scenarios'], os_name)
+            self.assertEqual(build['run'], 'cargo build --locked -p rdy-cli', os_name)
+            # no condition, no pass on failure, and no variable that would move the target or profile
+            self.assertEqual(sorted(build), sorted({'name', 'env', 'run'} | ({'shell'} & set(run))), os_name)
+            self.assertEqual(build['env'], {'CARGO_NET_OFFLINE': 'true'}, os_name)
+            self.assertEqual(run['env'], build['env'], os_name)
+            self.assertEqual(build.get('shell'), run.get('shell'), os_name)
+            for word in ('--release', '--profile', '--target-dir', 'RDY_BIN'):
+                self.assertNotIn(word, build['run'] + run['run'], os_name)
+
     def test_the_holdout_step_keeps_the_output_and_the_failure(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
