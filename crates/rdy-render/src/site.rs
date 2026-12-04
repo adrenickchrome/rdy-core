@@ -9,9 +9,38 @@ use rdy_engine::{Materialized, RdyError};
 use rdy_model::{Block, BlockId, RefMode, decision, tree};
 use rdy_schema::Pack;
 use regex::Regex;
-use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::{Arc, LazyLock};
+use std::hash::Hash as StdHash;
+use std::sync::{Arc, LazyLock, OnceLock, RwLock};
+
+/// A cache the render workers share: what one worked out, the others read. A value is worked
+/// out outside the lock, so two workers may work out the same one; it is the same value.
+pub(crate) struct SharedCache<K, V>(RwLock<HashMap<K, V>>);
+
+impl<K, V> Default for SharedCache<K, V> {
+    fn default() -> Self {
+        SharedCache(RwLock::new(HashMap::new()))
+    }
+}
+
+impl<K: Eq + StdHash, V: Clone> SharedCache<K, V> {
+    /// The value kept at `key`, if one is.
+    fn get(&self, key: &K) -> Option<V> {
+        self.0
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .cloned()
+    }
+
+    /// Keeps `value` at `key`.
+    fn insert(&self, key: K, value: V) {
+        self.0
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, value);
+    }
+}
 
 /// Where a block lives: a page of the site and, for a block inside a page, its anchor.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -184,7 +213,7 @@ pub struct Site<'a> {
     /// The page of every folder and doc that has one, worked out once ([`Site::page_path`]).
     pages: BTreeMap<BlockId, String>,
     /// What the navigation of every page starts from, made by the first page that asks.
-    pub(crate) nav_top: OnceCell<crate::nav::Top>,
+    pub(crate) nav_top: OnceLock<crate::nav::Top>,
     /// Every block inside a doc that has a page, by the anchor it has on that page.
     pub anchors: BTreeMap<BlockId, String>,
     /// Every doc in reading order: depth-first, siblings by their order.
@@ -230,15 +259,15 @@ pub struct Site<'a> {
     nav_hidden: BTreeSet<BlockId>,
     /// Every label worked out so far, by block and reference depth: a label is read many times
     /// per render (links, hovers, crumbs, the navigation, the search, the twins).
-    labels: RefCell<HashMap<(BlockId, usize), String>>,
+    labels: SharedCache<(BlockId, usize), String>,
     /// Every summary's words worked out so far (see `summary_words`).
-    summaries: RefCell<HashMap<(BlockId, usize, bool), String>>,
+    summaries: SharedCache<(BlockId, usize, bool), String>,
     /// Every block's place worked out so far (see `url_of`): a block is linked from its doc page,
     /// its permalink, the search and the collected pages, and each walk reads several maps.
-    urls: RefCell<HashMap<BlockId, Option<Arc<Url>>>>,
+    urls: SharedCache<BlockId, Option<Arc<Url>>>,
     /// Every block's doc worked out so far (see `doc_of`).
     /// The doc's id, not the block: a reference held in a cell would make `Site` invariant.
-    docs: RefCell<HashMap<BlockId, Option<BlockId>>>,
+    docs: SharedCache<BlockId, Option<BlockId>>,
     /// A named profile's words for a reference that leads nowhere ([`inline::UNAVAILABLE`]): every
     /// label, summary, description and search text reads it in place of its source wording.
     /// None for a source output.
@@ -249,7 +278,7 @@ pub struct Site<'a> {
     dropped_decisions: BTreeSet<BlockId>,
     /// Test hook: how many times `doc_of` was asked.
     #[cfg(test)]
-    doc_calls: std::cell::Cell<usize>,
+    doc_calls: std::sync::atomic::AtomicUsize,
 }
 
 impl<'a> Site<'a> {
@@ -332,7 +361,7 @@ impl<'a> Site<'a> {
             m,
             shape,
             pages,
-            nav_top: OnceCell::new(),
+            nav_top: OnceLock::new(),
             anchors: BTreeMap::new(),
             order,
             governs: BTreeMap::new(),
@@ -351,10 +380,10 @@ impl<'a> Site<'a> {
             pager_order: vec![],
             order_pos: BTreeMap::new(),
             nav_hidden,
-            labels: RefCell::default(),
-            summaries: RefCell::default(),
-            urls: RefCell::default(),
-            docs: RefCell::default(),
+            labels: SharedCache::default(),
+            summaries: SharedCache::default(),
+            urls: SharedCache::default(),
+            docs: SharedCache::default(),
             unavailable,
             dropped_decisions,
             #[cfg(test)]
@@ -751,14 +780,13 @@ impl<'a> Site<'a> {
     /// block's walked once per render.
     pub fn doc_of(&self, id: &BlockId) -> Option<&'a Block> {
         #[cfg(test)]
-        self.doc_calls.set(self.doc_calls.get() + 1);
-        if let Some(d) = self.docs.borrow().get(id) {
+        self.doc_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(d) = self.docs.get(id) {
             return d.as_ref().and_then(|d| self.m.get(d));
         }
         let doc = self.m.doc_of(id);
-        self.docs
-            .borrow_mut()
-            .insert(id.clone(), doc.map(|d| d.id.clone()));
+        self.docs.insert(id.clone(), doc.map(|d| d.id.clone()));
         doc
     }
 
@@ -771,11 +799,11 @@ impl<'a> Site<'a> {
 
     /// [`Site::url_of`] as the cache holds it: nothing of the url is copied.
     pub(crate) fn url_shared(&self, id: &BlockId) -> Option<Arc<Url>> {
-        if let Some(u) = self.urls.borrow().get(id) {
-            return u.clone();
+        if let Some(u) = self.urls.get(id) {
+            return u;
         }
         let url = self.url_of_bounded(id, &mut BTreeSet::new()).map(Arc::new);
-        self.urls.borrow_mut().insert(id.clone(), url.clone());
+        self.urls.insert(id.clone(), url.clone());
         url
     }
 
@@ -849,11 +877,11 @@ impl<'a> Site<'a> {
 
     fn label_at(&self, b: &Block, depth: usize) -> String {
         let key = (b.id.clone(), depth);
-        if let Some(l) = self.labels.borrow().get(&key) {
-            return l.clone();
+        if let Some(l) = self.labels.get(&key) {
+            return l;
         }
         let label = self.label_uncached(b, depth);
-        self.labels.borrow_mut().insert(key, label.clone());
+        self.labels.insert(key, label.clone());
         label
     }
 
@@ -933,11 +961,11 @@ impl<'a> Site<'a> {
     /// (then every id-shaped word is `…`); otherwise it reads as the unresolved marker's words.
     pub(crate) fn summary_words(&self, b: &Block, depth: usize, keep_token: bool) -> String {
         let key = (b.id.clone(), depth, keep_token);
-        if let Some(w) = self.summaries.borrow().get(&key) {
-            return w.clone();
+        if let Some(w) = self.summaries.get(&key) {
+            return w;
         }
         let words = self.summary_words_uncached(b, depth, keep_token);
-        self.summaries.borrow_mut().insert(key, words.clone());
+        self.summaries.insert(key, words.clone());
         words
     }
 
@@ -1195,13 +1223,13 @@ mod tests {
         claims.reverse();
         assert!(claims.len() >= 100, "guard: a wide entry");
         let mut site = Site::new(&m, st.pack(), "Project");
-        let before = site.doc_calls.get();
+        let before = site.doc_calls.load(std::sync::atomic::Ordering::Relaxed);
         site.set_disagreements(vec![Disagreement {
             sentence: "These pages define the same thing twice.",
             blocks: claims.clone(),
             lead: None,
         }]);
-        let calls = site.doc_calls.get() - before;
+        let calls = site.doc_calls.load(std::sync::atomic::Ordering::Relaxed) - before;
         // one for the place, one inside the link check, one for the entry's first block
         assert!(
             calls <= 2 * claims.len() + 1,

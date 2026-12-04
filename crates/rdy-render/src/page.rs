@@ -17,6 +17,7 @@ use rdy_schema::Pack;
 use serde::Serialize;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, Mutex};
 
 /// What a render reads, whichever page it builds.
 pub struct Shared<'a> {
@@ -53,20 +54,22 @@ pub struct Shared<'a> {
     /// one (see [`Shared::header_html`]).
     pub headers: RefCell<BTreeMap<String, String>>,
     /// The blobs some page links to, by the site-relative path of their file, with the media
-    /// type of the first block that named that file, filled as pages are built.
+    /// type of the first block that named that file, filled as pages are built (a render
+    /// worker's copy fills its own, merged in page order: [`Shared::absorb`]).
     pub used_blobs: RefCell<BTreeMap<String, (Hash, String)>>,
     /// Whether the pages draw their Mermaid diagrams: a site's do; the print shows each diagram as
     /// its source and makes no file, inline copy or warning of it. The print's pages also have
     /// no toolbar, so they build no Copy payload.
     pub draw_diagrams: bool,
     /// The diagrams the build's pages drew, and the warnings of those it could not draw, filled
-    /// as the pages are built (one thread builds them, before their templates are rendered).
+    /// as the pages are built, before their templates are rendered (a render worker's copy
+    /// shares the drawings and fills its own pages' part, merged in page order).
     pub diagrams: RefCell<DiagramAssets>,
     /// The governing route query's entity scans, shared by every trail read from `g`: an entity
-    /// that many blocks describe is scanned once per render. It belongs to `g` alone.
+    /// that many blocks describe is scanned once per render worker. It belongs to `g` alone.
     pub governing: RefCell<GoverningCache>,
-    /// What the trails derive once: each decision's status for the build, and the events of
-    /// each decision for the page being built. It belongs to `g` and `site` alone.
+    /// What the trails derive once per render worker: each decision's status for the build, and
+    /// the events of each decision for the page being built. It belongs to `g` and `site` alone.
     pub trails: RefCell<trail::Memo>,
     /// A static site, or a live one whose pages carry the label and header slots.
     pub mode: Mode<'a>,
@@ -409,6 +412,7 @@ pub struct PageContext {
 }
 
 /// Which page to build.
+#[derive(Clone, Copy)]
 pub enum Kind<'a> {
     Home,
     Folder(&'a BlockId),
@@ -442,20 +446,45 @@ pub(crate) fn cache_key(normalized: &str) -> Vec<u8> {
 /// the hash of its standalone bytes, and the build's diagram warnings in the order the pages and
 /// their blocks were built. It belongs to one build; nothing outlives it but what it puts in the
 /// store's diagram cache (D-XM8MP), which it reads before it draws.
+///
+/// The drawings are shared under a lock by every render worker's copy ([`DiagramAssets::worker`]):
+/// a source is drawn once per build, whichever worker asks first. What the pages show and warn
+/// of is each copy's own, taken page by page ([`DiagramAssets::take_page`]) and merged in page
+/// order ([`DiagramAssets::absorb`]).
 #[derive(Default)]
 pub struct DiagramAssets {
+    /// The drawings, shared by the build's workers.
+    drawings: Arc<Mutex<Drawings>>,
+    /// The drawings some page shows: the files the build writes.
+    used: BTreeSet<Hash>,
+    /// The blocks that warned: a block warns once per build.
+    warned: BTreeSet<BlockId>,
+    /// The blocks of `warnings`, in their order.
+    warned_in_order: Vec<BlockId>,
+    /// The warnings, one per block that does not draw, in page and block order.
+    pub warnings: Vec<String>,
+}
+
+/// What a page showed and warned of in a worker's copy of the diagrams: merged in page order.
+#[derive(Default)]
+pub struct PageDiagrams {
+    used: BTreeSet<Hash>,
+    warnings: Vec<(BlockId, String)>,
+}
+
+/// The drawings of one build, which every worker shares.
+#[derive(Default)]
+struct Drawings {
     /// The store's diagram cache; none for a build with no store.
     cache: Option<DiagramCache>,
     /// Each resolved source drawn so far: the hash of its standalone file, or why it draws none.
     drawn: HashMap<String, Result<Hash, diagram::Diagram>>,
     /// The standalone SVG of each drawing, by the hash of its bytes.
-    standalone: BTreeMap<Hash, String>,
-    /// The drawings some page shows: the files the build writes.
-    used: BTreeSet<Hash>,
-    /// The blocks that warned: a block warns once per build.
-    warned: BTreeSet<BlockId>,
-    /// The warnings, one per block that does not draw, in page and block order.
-    pub warnings: Vec<String>,
+    standalone: BTreeMap<Hash, Arc<String>>,
+    /// Test builds: the SVG a source draws in place of the pinned crate's drawing, as the thread
+    /// that made the build gave it.
+    #[cfg(test)]
+    given: HashMap<String, String>,
 }
 
 /// What a diagram block is, before a page shows it: drawn, with its file's hash and the inline
@@ -470,10 +499,52 @@ enum DiagramShape {
 impl DiagramAssets {
     /// The assets of a build that reads and fills `cache`, the store's diagram cache.
     pub(crate) fn with_cache(cache: Option<DiagramCache>) -> DiagramAssets {
-        DiagramAssets {
+        let drawings = Drawings {
             cache,
+            #[cfg(test)]
+            given: tests::DRAWN.with_borrow(|d| d.clone()),
+            ..Default::default()
+        };
+        DiagramAssets {
+            drawings: Arc::new(Mutex::new(drawings)),
             ..Default::default()
         }
+    }
+
+    /// A render worker's copy: the same drawings, and nothing shown or warned of yet.
+    pub(crate) fn worker(&self) -> DiagramAssets {
+        DiagramAssets {
+            drawings: Arc::clone(&self.drawings),
+            ..Default::default()
+        }
+    }
+
+    /// What the pages built since the last call showed and warned of, taken from this copy.
+    pub(crate) fn take_page(&mut self) -> PageDiagrams {
+        self.warned.clear();
+        PageDiagrams {
+            used: std::mem::take(&mut self.used),
+            warnings: std::mem::take(&mut self.warned_in_order)
+                .into_iter()
+                .zip(std::mem::take(&mut self.warnings))
+                .collect(),
+        }
+    }
+
+    /// Adds what a page showed and warned of, after the pages before it: a block that warned
+    /// on an earlier page does not warn again.
+    pub(crate) fn absorb(&mut self, page: PageDiagrams) {
+        self.used.extend(page.used);
+        for (id, words) in page.warnings {
+            if self.warned.insert(id.clone()) {
+                self.warned_in_order.push(id);
+                self.warnings.push(words);
+            }
+        }
+    }
+
+    fn drawings(&self) -> std::sync::MutexGuard<'_, Drawings> {
+        self.drawings.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The site-relative path of the file of the drawing whose standalone bytes hash to `h`.
@@ -483,29 +554,82 @@ impl DiagramAssets {
 
     /// The file of drawing `h` when some page built so far shows it: its standalone bytes.
     pub(crate) fn file(&self, h: &Hash) -> Option<Vec<u8>> {
-        self.used
-            .contains(h)
-            .then(|| self.standalone.get(h))
-            .flatten()
+        if !self.used.contains(h) {
+            return None;
+        }
+        self.drawings()
+            .standalone
+            .get(h)
             .map(|svg| svg.as_bytes().to_vec())
     }
 
     /// The files of the drawings some page shows, by path, with their bytes.
     pub fn files(&self) -> Vec<(String, Vec<u8>)> {
+        let d = self.drawings();
         self.used
             .iter()
             .filter_map(|h| {
-                let svg = self.standalone.get(h)?;
+                let svg = d.standalone.get(h)?;
                 Some((Self::path(h), svg.as_bytes().to_vec()))
             })
             .collect()
     }
 
     /// What `source` (a Mermaid diagram's resolved plain source) draws: the hash of its
-    /// standalone file, else why it draws none. Each source is drawn once per build, and only
-    /// after its pre-draw refusals: a refused source is never a cache key. An admitted source
-    /// reads the store's diagram cache first; a hit skips drawing, and a miss draws and puts its
-    /// result (D-XM8MP). A row is what a miss computes, so the cache never changes the result.
+    /// standalone file, else why it draws none. Each source is drawn once per build, under the
+    /// drawings' lock, and only after its pre-draw refusals: a refused source is never a cache
+    /// key. An admitted source reads the store's diagram cache first; a hit skips drawing, and a
+    /// miss draws and puts its result (D-XM8MP). A row is what a miss computes, so the cache
+    /// never changes the result.
+    fn draw(&self, source: &str) -> Result<Hash, diagram::Diagram> {
+        self.drawings().draw(source)
+    }
+
+    /// The standalone file of drawing `h`.
+    fn standalone(&self, h: &Hash) -> Option<Arc<String>> {
+        self.drawings().standalone.get(h).cloned()
+    }
+
+    /// The inline copy of drawing `h` for its `place` on a page (its places counted from zero).
+    fn inline(&self, h: &Hash, place: usize) -> Result<String, &'static str> {
+        #[cfg(test)]
+        tests::INLINES.set(tests::INLINES.get() + 1);
+        let file = self.standalone(h).ok_or(diagram_svg::BAD_IDS)?;
+        diagram_svg::inline(&file, &h.to_string(), place)
+    }
+
+    /// Whether drawing `h` has an inline copy for its `place` on a page, as [`Self::inline`]
+    /// reads it, without building the copy (the print's question).
+    fn admits(&self, h: &Hash, place: usize) -> Result<(), &'static str> {
+        let file = self.standalone(h).ok_or(diagram_svg::BAD_IDS)?;
+        diagram_svg::inline_admits(&file, &h.to_string(), place)
+    }
+
+    /// Records the warning of block `id` of the doc titled `doc`, which draws `why`: once per
+    /// block per build.
+    fn warn(&mut self, doc: &str, id: &BlockId, why: &diagram::Diagram) {
+        if !self.warned.insert(id.clone()) {
+            return;
+        }
+        let words = match why {
+            diagram::Diagram::Invalid { reason } => {
+                format!("the Mermaid diagram does not parse: {reason}")
+            }
+            diagram::Diagram::Unsupported { header } => {
+                format!("rdy does not draw {header} diagrams, so it shows the source")
+            }
+            diagram::Diagram::Failed { reason } => {
+                format!("rdy could not draw the diagram: {reason}, so it shows the source")
+            }
+            diagram::Diagram::Svg(_) => return,
+        };
+        self.warned_in_order.push(id.clone());
+        self.warnings.push(format!("{doc} ({id}): {words}"));
+    }
+}
+
+impl Drawings {
+    /// [`DiagramAssets::draw`], under the lock.
     fn draw(&mut self, source: &str) -> Result<Hash, diagram::Diagram> {
         if let Some(d) = self.drawn.get(source) {
             return d.clone();
@@ -513,7 +637,7 @@ impl DiagramAssets {
         // tests can give a source a drawing of their own (one near the SVG bound); it neither
         // reads nor writes the cache
         #[cfg(test)]
-        let given = tests::DRAWN.with_borrow(|d| d.get(source).cloned());
+        let given = self.given.get(source).cloned();
         #[cfg(not(test))]
         let given: Option<String> = None;
         let drawn = match given {
@@ -566,7 +690,7 @@ impl DiagramAssets {
     /// Keeps a standalone file and gives its hash.
     fn keep_file(&mut self, file: String) -> Hash {
         let h = Hash::of(file.as_bytes());
-        self.standalone.entry(h).or_insert(file);
+        self.standalone.entry(h).or_insert_with(|| Arc::new(file));
         h
     }
 
@@ -583,49 +707,16 @@ impl DiagramAssets {
     /// `Unsupported`, and a drawn SVG is its standalone file here.
     fn row_of(&self, drawn: &Result<Hash, diagram::Diagram>) -> Option<CachedDrawing> {
         match drawn {
-            Ok(h) => self.standalone.get(h).cloned().map(CachedDrawing::File),
+            Ok(h) => self
+                .standalone
+                .get(h)
+                .map(|f| CachedDrawing::File(String::clone(f))),
             Err(diagram::Diagram::Failed { reason }) => Some(CachedDrawing::Failed(reason.clone())),
             Err(diagram::Diagram::Invalid { reason }) => {
                 Some(CachedDrawing::Invalid(reason.clone()))
             }
             Err(_) => None,
         }
-    }
-
-    /// The inline copy of drawing `h` for its `place` on a page (its places counted from zero).
-    fn inline(&self, h: &Hash, place: usize) -> Result<String, &'static str> {
-        #[cfg(test)]
-        tests::INLINES.set(tests::INLINES.get() + 1);
-        let file = self.standalone.get(h).ok_or(diagram_svg::BAD_IDS)?;
-        diagram_svg::inline(file, &h.to_string(), place)
-    }
-
-    /// Whether drawing `h` has an inline copy for its `place` on a page, as [`Self::inline`]
-    /// reads it, without building the copy (the print's question).
-    fn admits(&self, h: &Hash, place: usize) -> Result<(), &'static str> {
-        let file = self.standalone.get(h).ok_or(diagram_svg::BAD_IDS)?;
-        diagram_svg::inline_admits(file, &h.to_string(), place)
-    }
-
-    /// Records the warning of block `id` of the doc titled `doc`, which draws `why`: once per
-    /// block per build.
-    fn warn(&mut self, doc: &str, id: &BlockId, why: &diagram::Diagram) {
-        if !self.warned.insert(id.clone()) {
-            return;
-        }
-        let words = match why {
-            diagram::Diagram::Invalid { reason } => {
-                format!("the Mermaid diagram does not parse: {reason}")
-            }
-            diagram::Diagram::Unsupported { header } => {
-                format!("rdy does not draw {header} diagrams, so it shows the source")
-            }
-            diagram::Diagram::Failed { reason } => {
-                format!("rdy could not draw the diagram: {reason}, so it shows the source")
-            }
-            diagram::Diagram::Svg(_) => return,
-        };
-        self.warnings.push(format!("{doc} ({id}): {words}"));
     }
 }
 
@@ -646,6 +737,73 @@ fn kind_word(block_type: &str) -> &'static str {
     }
 }
 
+impl<'a> Shared<'a> {
+    /// A render worker's copy: the same build, with caches of its own, and the diagrams'
+    /// drawings shared. What its pages use and warn of is taken from the copy page by page and
+    /// merged in page order, so a page reads the same whichever worker builds it.
+    pub(crate) fn worker(&self) -> Shared<'a> {
+        Shared {
+            site: self.site,
+            m: self.m,
+            g: self.g,
+            position: self.position,
+            pack: self.pack,
+            site_name: self.site_name,
+            description: self.description,
+            versions: self.versions,
+            landed_ms: self.landed_ms,
+            blob_lens: self.blob_lens,
+            removed_blobs: self.removed_blobs,
+            review: self.review,
+            listed: self.listed,
+            reviewed: self.reviewed.clone(),
+            header: self.header.clone(),
+            headers: Default::default(),
+            used_blobs: Default::default(),
+            draw_diagrams: self.draw_diagrams,
+            diagrams: RefCell::new(self.diagrams.borrow().worker()),
+            governing: Default::default(),
+            trails: Default::default(),
+            mode: self.mode,
+            inline_diffs: self.inline_diffs,
+            changes_page: self.changes_page,
+            since_page: self.since_page,
+            profile: self.profile,
+            local: self.local,
+            unavailable: self.unavailable,
+            menu_url: self.menu_url,
+            old_site: self.old_site,
+            status: self.status,
+        }
+    }
+
+    /// What the pages built on this copy since the last call used: their figure files and
+    /// what their diagrams showed and warned of.
+    pub(crate) fn take_page(&self) -> PageUses {
+        PageUses {
+            blobs: self.used_blobs.take(),
+            diagrams: self.diagrams.borrow_mut().take_page(),
+        }
+    }
+
+    /// Adds what a page used ([`Shared::take_page`]) after the pages before it: a figure file
+    /// keeps the media type of the first page that used it.
+    pub(crate) fn absorb(&self, uses: PageUses) {
+        let mut used = self.used_blobs.borrow_mut();
+        for (path, blob) in uses.blobs {
+            used.entry(path).or_insert(blob);
+        }
+        self.diagrams.borrow_mut().absorb(uses.diagrams);
+    }
+}
+
+/// What a page used, taken from a worker's copy of [`Shared`]: merged in page order.
+pub(crate) struct PageUses {
+    /// Its figure files, as [`Shared::used_blobs`] keeps them.
+    blobs: BTreeMap<String, (Hash, String)>,
+    diagrams: PageDiagrams,
+}
+
 impl Shared<'_> {
     /// The shape of diagram `b`, whose resolved plain source is `source`: its drawing, else why a
     /// Mermaid source draws none. `places` counts each drawing's places on the page so far, so
@@ -660,7 +818,7 @@ impl Shared<'_> {
         if b.field_str("lang") != Some("mermaid") {
             return DiagramShape::Undrawn(None);
         }
-        let mut d = self.diagrams.borrow_mut();
+        let d = self.diagrams.borrow();
         let failed = match d.draw(source) {
             Ok(h) => {
                 let mut places = places.borrow_mut();
@@ -1396,6 +1554,15 @@ pub fn redirect_target(sh: &Shared, id: &BlockId, url: &Url) -> (String, String,
 pub fn finish(sh: &Shared, ctx: &PageContext, index: &mut search::Index) {
     if ctx.kind != "redirect" {
         search::collect(index, ctx, sh.m, sh.site);
+    }
+}
+
+/// A finished page's search entries, as [`finish`] collects them, for the build to add to its
+/// index in page order ([`search::Index::append`]). A permalink page has none.
+pub(crate) fn finish_part(sh: &Shared, ctx: &PageContext, ranks: &search::Ranks) -> search::Part {
+    match ctx.kind {
+        "redirect" => search::Part::default(),
+        _ => search::collect_part(ranks, ctx, sh.m, sh.site),
     }
 }
 
@@ -2136,8 +2303,12 @@ mod tests {
             before,
             "the print built no Copy and no inline drawing"
         );
-        // the site builds both: one payload per doc or folder page, one inline per place
-        crate::build_site(&st, &Scope::Canon, crate::Mode::Static).expect("site");
+        // the site builds both: one payload per doc or folder page, one inline per place (on
+        // one thread, which counts them)
+        crate::with_render_threads(1, || {
+            crate::build_site(&st, &Scope::Canon, crate::Mode::Static)
+        })
+        .expect("site");
         let (copies, inlines) = counts();
         assert_eq!((copies - before.0, inlines - before.1), (2, 2));
     }

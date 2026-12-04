@@ -89,7 +89,7 @@ use serde::Serialize;
 use site::Site;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 #[derive(Clone, Debug, Serialize)]
 pub struct RenderSummary {
@@ -172,6 +172,9 @@ struct PageOut {
     second_notice: bool,
     /// A write the build's limits refused: the render fails with it.
     refused: Option<RdyError>,
+    /// A write would have taken a bounded render ([`Admit::Bound`]) past its bound: the render
+    /// stopped there.
+    past_bound: bool,
 }
 
 /// A page [`render_page_out`] rendered: its bytes, its label and header ranges, and its notice
@@ -200,21 +203,40 @@ fn page_renders() -> u64 {
     PAGE_RENDERS.get()
 }
 
+/// How a page's writes are admitted while it renders.
+#[derive(Clone, Copy)]
+enum Admit<'b> {
+    /// Each write is admitted by a publication build's limits first.
+    Budget(&'b Budget),
+    /// The page may hold at most this many bytes: a render worker's room, which the build
+    /// admits in page order once the page is rendered.
+    Bound(u64),
+}
+
 /// The sink [`render_page`] hands minijinja: it appends to this thread's [`PageOut`], each
-/// write admitted first by a publication build's limits when there are some.
-struct PageSink<'b>(Option<&'b Budget>);
+/// write admitted first when there are limits.
+struct PageSink<'b>(Option<Admit<'b>>);
 
 impl std::io::Write for PageSink<'_> {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
         PAGE_OUT.with_borrow_mut(|o| match o {
             Some(o) => {
-                if let Some(budget) = self.0 {
-                    let len = u64::try_from(o.bytes.len()).unwrap_or(u64::MAX);
-                    let n = u64::try_from(b.len()).unwrap_or(u64::MAX);
-                    if let Err(e) = budget.admit(len, n) {
-                        o.refused = Some(e);
-                        return Err(std::io::Error::other("over the publication's limits"));
+                let len = u64::try_from(o.bytes.len()).unwrap_or(u64::MAX);
+                let n = u64::try_from(b.len()).unwrap_or(u64::MAX);
+                match self.0 {
+                    Some(Admit::Budget(budget)) => {
+                        if let Err(e) = budget.admit(len, n) {
+                            o.refused = Some(e);
+                            return Err(std::io::Error::other("over the publication's limits"));
+                        }
                     }
+                    Some(Admit::Bound(bound)) => {
+                        if len.checked_add(n).is_none_or(|end| end > bound) {
+                            o.past_bound = true;
+                            return Err(std::io::Error::other("past the render's bound"));
+                        }
+                    }
+                    None => {}
                 }
                 o.bytes.extend_from_slice(b);
                 Ok(b.len())
@@ -256,24 +278,65 @@ fn render_page_within<S: Serialize>(
     ctx: S,
     budget: Option<&Budget>,
 ) -> Result<Rendered, RdyError> {
+    render_page_admitted(env, name, ctx, budget.map(Admit::Budget)).0
+}
+
+/// [`render_page_within`] with its writes admitted by `admit`, and how many bytes the page
+/// wrote. A bounded render that would write past its bound stops there, and says so.
+fn render_page_admitted<S: Serialize>(
+    env: &minijinja::Environment<'static>,
+    name: &str,
+    ctx: S,
+    admit: Option<Admit>,
+) -> (Result<Rendered, RdyError>, Written) {
     #[cfg(test)]
     PAGE_RENDERS.set(PAGE_RENDERS.get().wrapping_add(1));
-    let t = env.get_template(name).map_err(tpl)?;
+    let t = match env.get_template(name) {
+        Ok(t) => t,
+        Err(e) => return (Err(tpl(e)), Written::default()),
+    };
     PAGE_OUT.set(Some(PageOut::default()));
-    let rendered = t.render_captured_to(ctx, PageSink(budget)).map(drop);
+    let rendered = t.render_captured_to(ctx, PageSink(admit)).map(drop);
     let out = PAGE_OUT.take().unwrap_or_default();
+    let written = Written {
+        bytes: u64::try_from(out.bytes.len()).unwrap_or(u64::MAX),
+        past_bound: out.past_bound,
+    };
     if let Some(e) = out.refused {
-        return Err(e);
+        return (Err(e), written);
+    }
+    if out.past_bound {
+        return (Err(past_bound()), written);
     }
     if out.second_notice {
-        return Err(bad_notice_slot());
+        return (Err(bad_notice_slot()), written);
     }
-    rendered.map_err(tpl)?;
-    Ok(Rendered {
+    if let Err(e) = rendered {
+        return (Err(tpl(e)), written);
+    }
+    let r = Rendered {
         bytes: out.bytes,
         slots: out.label_at,
         notice: out.notice,
-    })
+    };
+    (Ok(r), written)
+}
+
+/// How much of a page a render wrote: its bytes, and whether it stopped at its bound.
+#[derive(Clone, Copy, Debug, Default)]
+struct Written {
+    bytes: u64,
+    past_bound: bool,
+}
+
+/// What a bounded render that stopped at its bound gives: never a build's error, because the
+/// build renders that page again with its limits ([`merge_page`]).
+fn past_bound() -> RdyError {
+    RdyError::new(
+        E_IO,
+        "template error: a page went past its render bound",
+        "this is a bug in rdy-render",
+    )
 }
 
 /// The context of a publication page: `ctx`, with the notice slot a template writes right after
@@ -1150,8 +1213,6 @@ struct Budget {
     max_total: u64,
     /// The bytes admitted to the artifact's files so far.
     bytes: AtomicU64,
-    /// A limit was reached: the build makes no further page context.
-    stopped: AtomicBool,
     /// The page contexts made.
     built: AtomicUsize,
     /// The page contexts made and not yet rendered, and the most there were at once.
@@ -1171,7 +1232,6 @@ impl Budget {
             max_file,
             max_total,
             bytes: AtomicU64::new(0),
-            stopped: AtomicBool::new(false),
             built: AtomicUsize::new(0),
             pending: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
@@ -1208,7 +1268,6 @@ impl Budget {
 
     /// `E_LIMIT`: the artifact would exceed `limit`, in the manifest's words. The build stops.
     fn over(&self, limit: String) -> RdyError {
-        self.stopped.store(true, Ordering::SeqCst);
         RdyError::new(
             E_LIMIT,
             format!("publication manifest exceeds {limit}"),
@@ -1325,8 +1384,14 @@ impl Budget {
         }
     }
 
-    fn stopped(&self) -> bool {
-        self.stopped.load(Ordering::SeqCst)
+    /// The most bytes the next page may write and be admitted whole: the per-file limit, or
+    /// what the aggregate limit leaves when that is less. Within it, admitting the page's bytes
+    /// at once admits exactly what admitting each of its writes in turn would.
+    fn page_room(&self) -> u64 {
+        self.max_file.min(
+            self.max_total
+                .saturating_sub(self.bytes.load(Ordering::SeqCst)),
+        )
     }
 
     /// A page context was made.
@@ -1506,105 +1571,210 @@ fn keep_for_llms(ctx: &mut page::PageContext) {
     ctx.review_bar = None;
 }
 
-/// A page made by `build` for each of `kinds` and rendered by `render`, in order: the contexts
-/// (as [`keep_for_llms`] keeps them) and the pages. `build` makes the contexts one by one on
-/// this thread while a few threads render them; it waits while a made context waits for a
-/// thread, so few contexts with their navigation are held at once. After a
-/// failure (a limit of `budget` included) no further context is made, and the error of the
-/// context that could not be made, else of the first failed page, is returned.
-fn build_and_render<'k>(
-    kinds: Vec<page::Kind<'k>>,
-    mut build: impl FnMut(page::Kind<'k>) -> Result<page::PageContext, RdyError>,
-    render: impl Fn(&page::PageContext) -> Result<Page, RdyError> + Sync,
-    budget: Option<&Budget>,
-) -> Result<(Vec<page::PageContext>, Vec<Page>), RdyError> {
-    use std::sync::mpsc;
-    type Done = (usize, page::PageContext, Result<Page, RdyError>);
-    let n = kinds.len();
+/// The pages of `kinds`, each made by `job` on a render worker and given to `merge` on this
+/// thread in page order, `0..n`. Each worker builds with its own state, made by `worker` (a
+/// build's copy of its [`page::Shared`], [`page::Shared::worker`]). A worker takes the next page
+/// only while fewer than `render_threads() + 2` pages are taken and not yet merged, so few
+/// pages with their navigation are held at once. At one thread the one worker is this thread.
+/// The first error of `merge` stops the build: no worker takes another page, and that error
+/// is returned.
+fn ordered_pages<K: Copy + Sync, W: Send, T: Send>(
+    kinds: Vec<K>,
+    worker: impl Fn() -> W,
+    job: impl Fn(&W, K) -> T + Sync,
+    mut merge: impl FnMut(T) -> Result<(), RdyError>,
+) -> Result<(), RdyError> {
     let threads = render_threads();
-    let failed = AtomicBool::new(false);
-    // one context waits in the queue: with one being rendered on each thread and one being
-    // made, at most `threads + 2` are held unrendered
-    let (jobs, queue) = mpsc::sync_channel::<(usize, page::PageContext)>(1);
-    // the workers own the queue: should they all stop, a send fails and nothing waits
-    let queue = std::sync::Arc::new(std::sync::Mutex::new(queue));
-    let (done, results) = mpsc::channel::<Done>();
-    let mut unmade: Option<RdyError> = None;
+    if threads == 1 || kinds.len() <= 1 {
+        let w = worker();
+        for kind in kinds {
+            merge(job(&w, kind))?;
+        }
+        return Ok(());
+    }
+    let n = kinds.len();
+    let window = threads + 2;
+    let next = AtomicUsize::new(0);
+    let gate = Gate::default();
+    let workers: Vec<W> = (0..threads.min(n)).map(|_| worker()).collect();
+    let (done, results) = std::sync::mpsc::channel::<(usize, T)>();
     std::thread::scope(|s| {
-        for _ in 0..threads {
-            let (queue, done, render, failed) = (queue.clone(), done.clone(), &render, &failed);
+        for w in workers {
+            let (done, next, gate, kinds, job) = (done.clone(), &next, &gate, &kinds, &job);
             s.spawn(move || {
+                // a worker that panics stops the others, so none waits for its page
+                let _stop = StopOnPanic(gate);
                 loop {
-                    let job = queue.lock().map(|q| q.recv());
-                    let Ok(Ok((i, mut ctx))) = job else { break };
-                    let page = render(&ctx);
-                    if page.is_err() {
-                        failed.store(true, Ordering::SeqCst);
+                    let i = next.fetch_add(1, Ordering::SeqCst);
+                    if i >= n || !gate.wait_for(i, window) {
+                        break;
                     }
-                    if let Some(b) = budget {
-                        b.rendered();
-                    }
-                    keep_for_llms(&mut ctx);
-                    if done.send((i, ctx, page)).is_err() {
+                    if done.send((i, job(&w, kinds[i]))).is_err() {
                         break;
                     }
                 }
             });
         }
-        drop((done, queue));
-        for (i, kind) in kinds.into_iter().enumerate() {
-            if failed.load(Ordering::SeqCst) || budget.is_some_and(Budget::stopped) {
-                break;
-            }
-            let ctx = match build(kind) {
-                Ok(ctx) => ctx,
-                Err(e) => {
-                    unmade = Some(e);
-                    break;
-                }
-            };
-            if let Some(b) = budget {
-                b.made();
-            }
-            if jobs.send((i, ctx)).is_err() {
-                break;
+        drop(done);
+        // the workers wait no longer once this ends, also when a merge panics
+        let _stop = StopOnDrop(&gate);
+        let mut held: BTreeMap<usize, T> = BTreeMap::new();
+        let mut merged = 0;
+        for (i, t) in results {
+            held.insert(i, t);
+            while let Some(t) = held.remove(&merged) {
+                merge(t)?;
+                merged += 1;
+                gate.merged(merged);
             }
         }
-        drop(jobs);
-    });
-    let mut out: Vec<Option<(page::PageContext, Result<Page, RdyError>)>> =
-        (0..n).map(|_| None).collect();
-    for (i, ctx, page) in results {
-        out[i] = Some((ctx, page));
-    }
-    if let Some(e) = unmade {
-        return Err(e);
-    }
-    if let Some(e) = out
-        .iter()
-        .find_map(|o| o.as_ref().and_then(|(_, p)| p.as_ref().err()))
-    {
-        return Err(e.clone());
-    }
-    let mut contexts = Vec::with_capacity(n);
-    let mut pages = Vec::with_capacity(n);
-    for o in out {
-        // every context was made and rendered: no page failed, so none was skipped
-        let (ctx, page) = o.ok_or_else(|| {
-            RdyError::new(
+        // every page was merged: a worker that panicked fails the build with its panic
+        if merged < n {
+            return Err(RdyError::new(
                 E_IO,
                 "template error: a page was not rendered",
                 "this is a bug in rdy-render",
-            )
-        })?;
-        contexts.push(ctx);
-        pages.push(page?);
-    }
-    Ok((contexts, pages))
+            ));
+        }
+        Ok(())
+    })
 }
 
-/// How many threads render pages.
+/// How far [`ordered_pages`] has merged, and whether it stopped: a worker waits on it before it
+/// takes a page past the window.
+#[derive(Default)]
+struct Gate {
+    /// The pages merged so far, and whether the build stopped.
+    state: std::sync::Mutex<(usize, bool)>,
+    changed: std::sync::Condvar,
+}
+
+impl Gate {
+    fn state(&self) -> std::sync::MutexGuard<'_, (usize, bool)> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Waits until page `i` is within `window` pages of the first page not merged: true then,
+    /// false once the build stopped.
+    fn wait_for(&self, i: usize, window: usize) -> bool {
+        let mut st = self.state();
+        loop {
+            if st.1 {
+                return false;
+            }
+            if i < st.0 + window {
+                return true;
+            }
+            st = self.changed.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// `merged` pages are merged.
+    fn merged(&self, merged: usize) {
+        self.state().0 = merged;
+        self.changed.notify_all();
+    }
+
+    /// The build stopped: no worker takes another page.
+    fn stop(&self) {
+        self.state().1 = true;
+        self.changed.notify_all();
+    }
+}
+
+/// Stops a [`Gate`] when it drops.
+struct StopOnDrop<'g>(&'g Gate);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
+}
+
+/// Stops a [`Gate`] when it drops while its thread panics.
+struct StopOnPanic<'g>(&'g Gate);
+
+impl Drop for StopOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.stop();
+        }
+    }
+}
+
+/// What a render worker made of one page of a whole build, for the merge to take in page order.
+struct PageDone<'k> {
+    kind: page::Kind<'k>,
+    /// The context, as [`keep_for_llms`] keeps it.
+    ctx: page::PageContext,
+    /// The page as the worker rendered it, within the room the build's budget had then.
+    page: Result<Page, RdyError>,
+    written: Written,
+    /// Its search entries.
+    part: search::Part,
+    /// Its figure files and diagrams.
+    uses: page::PageUses,
+    /// Its part of `llms-full.txt`.
+    full: llms::FullPart,
+}
+
+/// `job`, typed as a whole build's page job: the pages it makes borrow what their kinds borrow.
+fn page_job<'k, F>(job: F) -> F
+where
+    F: Fn(&page::Shared<'_>, page::Kind<'k>) -> PageDone<'k> + Sync,
+{
+    job
+}
+
+/// A page a worker rendered, admitted by `budget` in page order: its bytes at once when they fit
+/// the room the build has now ([`Budget::page_room`]), which admits what each write in turn
+/// would. A page that does not fit, or stopped at its worker's bound, is built and rendered
+/// again here with each write admitted, so the build stops at the write a limit refuses, as a
+/// build on one thread does.
+fn merge_page(
+    sh: &page::Shared<'_>,
+    env: &minijinja::Environment<'static>,
+    slots: Slots,
+    budget: Option<&Budget>,
+    kind: page::Kind,
+    page: Result<Page, RdyError>,
+    written: Written,
+) -> Result<Page, RdyError> {
+    let Some(b) = budget else { return page };
+    if written.past_bound || written.bytes > b.page_room() {
+        let ctx = build_page(sh, kind);
+        return render_ctx(env, slots, Some(b), &ctx);
+    }
+    b.admit(0, written.bytes)?;
+    page
+}
+
+thread_local! {
+    /// The thread count [`with_render_threads`] set for this thread's builds, if any.
+    static RENDER_THREADS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Test support only: `f`, with every build it starts on this thread building and rendering its
+/// pages on `threads` threads (at least one) in place of [`render_threads`]'s count. A site's
+/// bytes never depend on the count; tests prove that with it.
+#[doc(hidden)]
+pub fn with_render_threads<T>(threads: usize, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<usize>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            RENDER_THREADS.set(self.0);
+        }
+    }
+    let _restore = Restore(RENDER_THREADS.replace(Some(threads.max(1))));
+    f()
+}
+
+/// How many threads render pages: the machine's parallelism, from 1 to 8, unless a test set
+/// the count for this thread ([`with_render_threads`]).
 fn render_threads() -> usize {
+    if let Some(n) = RENDER_THREADS.get() {
+        return n;
+    }
     std::thread::available_parallelism()
         .map_or(1, |n| n.get())
         .clamp(1, 8)
@@ -1858,14 +2028,26 @@ fn render_ctx(
     budget: Option<&Budget>,
     ctx: &page::PageContext,
 ) -> Result<Page, RdyError> {
-    let r = match slots {
-        Slots::Source => render_page_within(env, template_of(ctx.kind), ctx, budget)?,
-        Slots::Notices => {
-            render_page_within(env, template_of(ctx.kind), with_notice_slot(ctx), budget)?
-        }
+    render_ctx_admitted(env, slots, budget.map(Admit::Budget), ctx).0
+}
+
+/// [`render_ctx`] with its writes admitted by `admit`, and how much of the page it wrote.
+fn render_ctx_admitted(
+    env: &minijinja::Environment<'static>,
+    slots: Slots,
+    admit: Option<Admit>,
+    ctx: &page::PageContext,
+) -> (Result<Page, RdyError>, Written) {
+    let name = template_of(ctx.kind);
+    let (r, written) = match slots {
+        Slots::Source => render_page_admitted(env, name, ctx, admit),
+        Slots::Notices => render_page_admitted(env, name, with_notice_slot(ctx), admit),
     };
-    let notice = notice_offset(&r.bytes, r.notice.as_ref())?;
-    Ok((ctx.page_url.clone(), r.bytes, r.slots, notice))
+    let page = r.and_then(|r| {
+        let notice = notice_offset(&r.bytes, r.notice.as_ref())?;
+        Ok((ctx.page_url.clone(), r.bytes, r.slots, notice))
+    });
+    (page, written)
 }
 
 /// What the pages of a build leave for its last step: every file but the figures' copies, and
@@ -2021,22 +2203,55 @@ fn stage_site(
     // a page with its notice slot's offset, recorded as it was written (a publication's pages),
     // each write admitted by the budget
     let page_of = |ctx: &page::PageContext| render_ctx(env, slots, budget, ctx);
-    // the pages are made one by one and rendered on a few threads
-    let (contexts, pages) = build_and_render(
+    // the pages are built and rendered on the render workers, each with its search entries,
+    // figure files, diagrams and part of `llms-full.txt`, and merged here in page order: the
+    // index and the budget take each page after the pages before it, so a limit stops the
+    // build at the same page whichever number of threads builds it
+    let ranks = search::Ranks::default();
+    let job = page_job(|wsh, kind| {
+        let mut ctx = build_page(wsh, kind);
+        if let Some(b) = budget {
+            b.made();
+        }
+        let part = page::finish_part(wsh, &ctx, &ranks);
+        let uses = wsh.take_page();
+        let bound = budget.map(|b| Admit::Bound(b.page_room()));
+        let (page, written) = render_ctx_admitted(env, slots, bound, &ctx);
+        if let Some(b) = budget {
+            b.rendered();
+        }
+        let full = llms::full_part(&ctx);
+        keep_for_llms(&mut ctx);
+        PageDone {
+            kind,
+            ctx,
+            page,
+            written,
+            part,
+            uses,
+            full,
+        }
+    });
+    let (mut contexts, mut pages, mut full) = (vec![], vec![], vec![]);
+    ordered_pages(
         kinds,
-        |kind| {
-            let ctx = build_page(sh, kind);
-            page::finish(sh, &ctx, &mut index);
+        || sh.worker(),
+        job,
+        |done: PageDone| {
+            index.append(done.part);
             if let Some(b) = budget {
                 b.index_holds(index.held());
                 if index.over() {
                     return Err(b.over(index_limit.clone()));
                 }
             }
-            Ok(ctx)
+            sh.absorb(done.uses);
+            let page = merge_page(sh, env, slots, budget, done.kind, done.page, done.written)?;
+            contexts.push(done.ctx);
+            pages.push(page);
+            full.push(done.full);
+            Ok(())
         },
-        page_of,
-        budget,
     )?;
     let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut label_at: BTreeMap<String, Vec<Slot>> = BTreeMap::new();
@@ -2050,7 +2265,6 @@ fn stage_site(
     if let Some(c) = since_summary {
         extra.push(build_page(sh, page::Kind::ChangesSince(c)));
     }
-    let mut pages = pages;
     for ctx in &extra {
         if let Some(b) = budget {
             b.made();
@@ -2171,7 +2385,7 @@ fn stage_site(
         label_at.insert("llms.txt".into(), vec![(SlotKind::Label, at)]);
     }
     let (llms, at) = aux_file(budget, &files, "llms-full.txt", |room| {
-        llms::full_bytes(&contexts, site_name, description, &label, room)
+        llms::full_bytes_of(&full, site_name, description, &label, room)
     })?;
     put_file(&mut files, budget, "llms-full.txt".into(), llms)?;
     if !at.is_empty() {
@@ -2413,6 +2627,70 @@ mod swap_tests {
             assert_eq!(writer_threads(true, render), capped, "macOS, {render}");
             assert_eq!(writer_threads(false, render), render, "elsewhere, {render}");
         }
+    }
+
+    /// The render workers' merge takes every page once, in page order, at every thread count.
+    #[test]
+    fn r66015_every_page_merges_once_in_page_order() {
+        let pages: Vec<usize> = (0..500).collect();
+        for threads in [1, 2, 3, 8] {
+            let mut merged = vec![];
+            with_render_threads(threads, || {
+                ordered_pages(
+                    pages.clone(),
+                    || threads,
+                    |_, i| i * 2,
+                    |t| {
+                        merged.push(t);
+                        Ok(())
+                    },
+                )
+            })
+            .unwrap();
+            let want: Vec<usize> = pages.iter().map(|i| i * 2).collect();
+            assert_eq!(merged, want, "at {threads} threads");
+        }
+    }
+
+    /// The first error of the merge is the build's: no page after it is merged.
+    #[test]
+    fn r66015_a_merge_error_stops_the_pages() {
+        let pages: Vec<usize> = (0..500).collect();
+        for threads in [1, 8] {
+            let mut merged = vec![];
+            let e = with_render_threads(threads, || {
+                ordered_pages(
+                    pages.clone(),
+                    || (),
+                    |_, i| i,
+                    |i| match i {
+                        250 => Err(RdyError::new(E_LIMIT, "stop", "")),
+                        _ => {
+                            merged.push(i);
+                            Ok(())
+                        }
+                    },
+                )
+            })
+            .unwrap_err();
+            assert_eq!((e.code, e.message.as_str()), (E_LIMIT, "stop"));
+            assert_eq!(merged, (0..250).collect::<Vec<_>>(), "at {threads} threads");
+        }
+    }
+
+    /// A worker that ends with no page left stops no other worker, which may be waiting to
+    /// take its last page: only a worker's panic stops the others.
+    #[test]
+    fn r66015_a_worker_that_ends_stops_no_other() {
+        let gate = Gate::default();
+        drop(StopOnPanic(&gate));
+        assert!(gate.wait_for(0, 1), "a worker's end stopped the others");
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _stop = StopOnPanic(&gate);
+            panic!("a worker panics");
+        }));
+        assert!(panicked.is_err());
+        assert!(!gate.wait_for(0, 1), "a worker's panic stops the others");
     }
 
     #[test]
@@ -3172,6 +3450,64 @@ mod limit_tests {
         over(&e, format!("{} files", files - 1));
         assert_eq!(b.built(), n);
         assert!(b.admitted() < total(&free));
+    }
+
+    /// A publication cap crossed at a middle page stops at the same page, with the same error,
+    /// at 1, 2 and 8 threads: admission runs in page order on the merge, so the bytes admitted
+    /// when the build stops are the pages before that page and the writes of it that fit.
+    #[test]
+    fn r66015_a_budget_stop_is_the_same_page() {
+        let (_d, r) = project();
+        let free = build(&r, None).unwrap();
+        let (n, bytes) = pages(&free);
+        assert!(n > 120, "guard: {n} pages");
+        let page_sizes = || {
+            free.site
+                .files
+                .iter()
+                .filter(|(p, _)| p.ends_with(".html") && !p.starts_with("go/"))
+                .map(|(_, f)| f.len() as u64)
+        };
+        let largest = page_sizes().max().unwrap();
+        let smallest = page_sizes().min().unwrap();
+        assert!(largest > smallest, "guard: the pages differ in size");
+        let caps: Vec<(Budget, String)> = [bytes / 3, bytes / 2, 2 * bytes / 3]
+            .into_iter()
+            .map(|limit| {
+                (
+                    Budget::new(MAX_FILES, MAX_FILE_BYTES, limit),
+                    format!("{limit} artifact bytes"),
+                )
+            })
+            .chain(std::iter::once((
+                Budget::new(MAX_FILES, largest - 1, MAX_ARTIFACT_BYTES),
+                format!("{} file bytes", largest - 1),
+            )))
+            .collect();
+        for (cap, limit) in caps {
+            let stop = |threads: usize| {
+                let b = Budget::new(cap.max_files, cap.max_file, cap.max_total);
+                let e = with_render_threads(threads, || build(&r, Some(&b)))
+                    .err()
+                    .expect("refused");
+                over(&e, limit.clone());
+                b.admitted()
+            };
+            let at_one = stop(1);
+            // the stop is a middle page: some pages fit, and the bytes admitted are short of
+            // the cap by less than the page that crossed it
+            assert!(at_one > 0, "{limit}: no page fit");
+            if cap.max_total < MAX_ARTIFACT_BYTES {
+                assert!(at_one <= cap.max_total, "{limit}: {at_one} admitted");
+                assert!(
+                    cap.max_total - at_one < largest,
+                    "{limit}: {at_one} admitted, the stop is not the page that crossed"
+                );
+            }
+            for threads in [2, 8] {
+                assert_eq!(stop(threads), at_one, "{limit}: at {threads} threads");
+            }
+        }
     }
 
     /// A project of one doc with a title of `title` bytes and `sections` sections: every search

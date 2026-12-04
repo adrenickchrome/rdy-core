@@ -219,7 +219,11 @@ mod count_tests {
         );
         let m = read.materialized(&scope).unwrap();
         let before = page_builds();
-        let full = build_publication(&source, &m, "v1.0.0", false, IMPLICIT_ORG, &inputs).unwrap();
+        // on one thread, which counts the bodies the full site builds
+        let full = crate::with_render_threads(1, || {
+            build_publication(&source, &m, "v1.0.0", false, IMPLICIT_ORG, &inputs)
+        })
+        .unwrap();
         let pages = page_builds() - before;
         assert!(pages > 4, "the full site builds every page: {pages}");
         assert!(full.files.len() as u64 > pages);

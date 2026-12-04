@@ -10,6 +10,7 @@ use rdy_model::{Block, BlockId, RefMode, tree};
 use serde::Serialize;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 /// The most characters of an entry's own text the index keeps.
 const TEXT_MAX: usize = 400;
@@ -87,11 +88,8 @@ fn json_len<T: Serialize>(v: &T) -> u64 {
 pub struct Index {
     /// Entries with the tree position of their page; pages are built in no particular order.
     entries: Vec<(usize, Entry<'static>)>,
-    /// A page's position in a depth-first walk of the tree, filled by the first page.
-    rank: Option<BTreeMap<String, (usize, BlockId)>>,
-    /// The blocks with prose somewhere below them ([`prose_above`]), filled by the first doc
-    /// that says nothing directly.
-    prose_above: Option<BTreeSet<BlockId>>,
+    /// What [`collect`] reads of the tree for every page.
+    ranks: Ranks,
     site: String,
     /// The bytes of the file with the entries kept so far.
     len: u64,
@@ -112,8 +110,7 @@ impl Index {
         });
         Index {
             entries: vec![],
-            rank: None,
-            prose_above: None,
+            ranks: Ranks::default(),
             site: site.to_string(),
             len,
             cap,
@@ -138,20 +135,60 @@ impl Index {
     }
 
     /// Keeps `entry` at `rank` when the file has room for it.
+    #[cfg(test)]
     fn add(&mut self, rank: usize, entry: Entry) {
+        let n = json_len(&entry);
+        self.add_sized(rank, entry.into_owned(), n);
+    }
+
+    /// Keeps `entry`, whose JSON takes `n` bytes, at `rank` when the file has room for it.
+    fn add_sized(&mut self, rank: usize, entry: Entry<'static>, n: u64) {
         if self.over {
             return;
         }
         // one more entry is parted from the one before it by a comma
-        let n = json_len(&entry) + u64::from(!self.entries.is_empty());
+        let n = n + u64::from(!self.entries.is_empty());
         match self.len.checked_add(n).filter(|end| *end <= self.cap) {
             Some(end) => {
                 self.len = end;
                 self.held += entry.held();
-                self.entries.push((rank, entry.into_owned()));
+                self.entries.push((rank, entry));
             }
             None => self.over = true,
         }
+    }
+
+    /// Adds a page's entries ([`collect_part`]), after the pages added before it, as
+    /// [`collect`] would have added them.
+    pub fn append(&mut self, part: Part) {
+        for (rank, entry, n) in part.entries {
+            self.add_sized(rank, entry, n);
+        }
+    }
+}
+
+/// What every page's entries read of the tree, worked out by the first page that needs it and
+/// shared by the build's render workers.
+#[derive(Default)]
+pub struct Ranks {
+    /// A page's position in a depth-first walk of the tree.
+    rank: OnceLock<BTreeMap<String, (usize, BlockId)>>,
+    /// The blocks with prose somewhere below them ([`prose_above`]), worked out for the first
+    /// doc that says nothing directly.
+    prose_above: OnceLock<BTreeSet<BlockId>>,
+}
+
+/// One page's search entries, each with the tree position of its page and the bytes of its
+/// JSON: kept by an [`Index`] in page order ([`Index::append`]).
+#[derive(Default)]
+pub struct Part {
+    entries: Vec<(usize, Entry<'static>, u64)>,
+}
+
+impl Part {
+    fn add(&mut self, rank: usize, entry: Entry) {
+        let n = json_len(&entry);
+        self.entries.push((rank, entry.into_owned(), n));
     }
 }
 
@@ -299,20 +336,30 @@ fn entry_on<'a>(
 
 /// Adds the page's entries to the index.
 pub fn collect(index: &mut Index, page: &PageContext, m: &Materialized, site: &Site) {
-    if index.over || (page.kind != "doc" && page.kind != "folder") {
+    if index.over {
         return;
     }
-    let Some((rank, id)) = index
+    let part = collect_part(&index.ranks, page, m, site);
+    index.append(part);
+}
+
+/// The page's entries, for an index to add in page order ([`Index::append`]).
+pub fn collect_part(ranks: &Ranks, page: &PageContext, m: &Materialized, site: &Site) -> Part {
+    let mut index = Part::default();
+    if page.kind != "doc" && page.kind != "folder" {
+        return index;
+    }
+    let Some((rank, id)) = ranks
         .rank
-        .get_or_insert_with(|| tree_rank(m, site))
+        .get_or_init(|| tree_rank(m, site))
         .get(&page.page_url)
         .cloned()
     else {
-        return;
+        return index;
     };
     // a doc left out of navigation is left out of search too
     if !site.in_nav(&id) {
-        return;
+        return index;
     }
     if let Some(folder) = &page.body.folder {
         let text = clip(
@@ -323,16 +370,18 @@ pub fn collect(index: &mut Index, page: &PageContext, m: &Materialized, site: &S
             rank,
             entry_on(page, "folder", None, folder.title.clone(), text),
         );
-        return;
+        return index;
     }
-    let Some(doc) = &page.body.doc else { return };
+    let Some(doc) = &page.body.doc else {
+        return index;
+    };
     // what the doc says directly (outside any section), else the first prose under it
     let direct = m
         .get(&id)
         .map(|d| section_text(d, m, site))
         .filter(|t| !t.is_empty())
         .or_else(|| {
-            let above = index.prose_above.get_or_insert_with(|| prose_above(m));
+            let above = ranks.prose_above.get_or_init(|| prose_above(m));
             above.contains(&id).then(|| first_prose(&id, m, site))
         })
         .unwrap_or_default();
@@ -385,6 +434,7 @@ pub fn collect(index: &mut Index, page: &PageContext, m: &Materialized, site: &S
             _ => {}
         }
     }
+    index
 }
 
 /// The bytes of `search-index.json`, the entries in tree order: exactly [`Index::len`] bytes,
@@ -507,8 +557,11 @@ mod tests {
         let out = tempfile::tempdir().expect("tempdir");
         let site = out.path().join("site");
         let before = PROSE_READS.get();
-        crate::render_site(&r.read(), &rdy_engine::Scope::View("work".into()), &site)
-            .expect("render");
+        // on one thread, which counts the reads
+        crate::with_render_threads(1, || {
+            crate::render_site(&r.read(), &rdy_engine::Scope::View("work".into()), &site)
+        })
+        .expect("render");
         let reads = PROSE_READS.get() - before;
         let index = std::fs::read(site.join("search-index.json")).expect("the index");
         (serde_json::from_slice(&index).expect("json"), reads)

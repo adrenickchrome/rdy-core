@@ -570,10 +570,47 @@ fn reader_text(html: &str) -> String {
     out.text()
 }
 
-/// The text of `llms-full.txt`, at most `cap` bytes: every folder's and doc's own words,
-/// `pages` in tree order. The text ends in one newline, after its last words.
-fn full_text(
-    pages: &[PageContext],
+/// One page's part of `llms-full.txt`: the pieces [`full_text`] writes for it, in order. A
+/// render worker makes it with the page, and the build writes the parts in page order.
+#[derive(Default)]
+pub(crate) struct FullPart(Vec<String>);
+
+/// The part of `llms-full.txt` of page `p`: a folder's or doc's title and its own words; none
+/// for any other page.
+pub(crate) fn full_part(p: &PageContext) -> FullPart {
+    let mut out = FullPart::default();
+    if !matches!(p.kind, "doc" | "folder") {
+        return out;
+    }
+    out.0
+        .push(format!("# {}\n\n", md_text(&one_line(&p.title))));
+    let mut parts: Vec<Cow<str>> = vec![];
+    if let Some(f) = &p.body.folder {
+        parts.extend(
+            f.description_html
+                .as_deref()
+                .map(|d| Cow::Owned(format!("<p>{d}</p>"))),
+        );
+    }
+    if let Some(d) = &p.body.doc {
+        parts.extend(d.lede.as_deref().map(|l| Cow::Owned(format!("<p>{l}</p>"))));
+    }
+    parts.extend(p.items.iter().map(|i| Cow::Borrowed(i.html.as_str())));
+    for part in parts {
+        let text = reader_text(&part);
+        if !text.is_empty() {
+            out.0.push(text);
+            out.0.push("\n\n".to_string());
+        }
+    }
+    out
+}
+
+/// The text of `llms-full.txt`, at most `cap` bytes: every folder's and doc's own words, the
+/// pages' `parts` ([`full_part`]) in tree order. The text ends in one newline, after its last
+/// words.
+fn full_text<'p>(
+    parts: impl IntoIterator<Item = &'p FullPart>,
     site_name: &str,
     description: Option<&str>,
     version: &version::Label,
@@ -586,27 +623,8 @@ fn full_text(
         tail: String::new(),
     };
     t.push_str(&head)?;
-    for p in pages.iter().filter(|p| matches!(p.kind, "doc" | "folder")) {
-        t.push_str(&format!("# {}\n\n", md_text(&one_line(&p.title))))?;
-        let mut parts: Vec<Cow<str>> = vec![];
-        if let Some(f) = &p.body.folder {
-            parts.extend(
-                f.description_html
-                    .as_deref()
-                    .map(|d| Cow::Owned(format!("<p>{d}</p>"))),
-            );
-        }
-        if let Some(d) = &p.body.doc {
-            parts.extend(d.lede.as_deref().map(|l| Cow::Owned(format!("<p>{l}</p>"))));
-        }
-        parts.extend(p.items.iter().map(|i| Cow::Borrowed(i.html.as_str())));
-        for part in parts {
-            let text = reader_text(&part);
-            if !text.is_empty() {
-                t.push_str(&text)?;
-                t.push_str("\n\n")?;
-            }
-        }
+    for piece in parts.into_iter().flat_map(|p| &p.0) {
+        t.push_str(piece)?;
     }
     let mut t = t.t;
     t.cap = cap;
@@ -637,7 +655,19 @@ pub(crate) fn full_bytes(
     version: &version::Label,
     cap: usize,
 ) -> Result<(Vec<u8>, Range<usize>), Over> {
-    let (t, at) = full_text(pages, site_name, description, version, cap)?;
+    let parts: Vec<FullPart> = pages.iter().map(full_part).collect();
+    full_bytes_of(&parts, site_name, description, version, cap)
+}
+
+/// [`full_bytes`] from the pages' parts ([`full_part`]), in page order.
+pub(crate) fn full_bytes_of(
+    parts: &[FullPart],
+    site_name: &str,
+    description: Option<&str>,
+    version: &version::Label,
+    cap: usize,
+) -> Result<(Vec<u8>, Range<usize>), Over> {
+    let (t, at) = full_text(parts, site_name, description, version, cap)?;
     Ok((t.into_bytes(), at))
 }
 

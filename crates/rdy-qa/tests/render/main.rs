@@ -66,6 +66,7 @@ mod render_site;
 mod render_site_profiles;
 mod render_techdocs;
 mod render_theme;
+mod render_threads;
 mod render_toolbar;
 mod render_trail;
 mod render_types;
