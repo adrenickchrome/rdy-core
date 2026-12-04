@@ -3,13 +3,15 @@
 //! checks the actual session. Requests go through the real HTTPS transport to a loopback TLS
 //! hub, inside the tool's blocking run. Each server gets a private user config home. The time a
 //! pending sign-in may next be checked is moved by rewriting the saved schedule, never by
-//! waiting; a held request is held by a channel.
+//! waiting: the hub's interval runs on the wall clock, so a test that reads a pending sign-in
+//! again first puts the next check out of reach. A held request is held by a channel.
 #[path = "../../../rdy-engine/tests/support/hub_tls.rs"]
 mod hub_tls;
 
 use hub_tls::{Recorded, Reply, Server};
 use rdy_engine::hub_config::{
-    Credential, CredentialFile, ReadyCredential, encode_credentials, parse_credentials,
+    Credential, CredentialFile, PendingSignIn, ReadyCredential, encode_credentials,
+    parse_credentials,
 };
 use rdy_engine::hub_types::{Origin, Secret};
 use rdy_model::Hash;
@@ -79,16 +81,39 @@ fn write_creds(dir: &Path, file: &CredentialFile) {
     set_mode(&creds_of(dir), 0o600).unwrap();
 }
 
-/// Makes the pending sign-in of `install` due for its next check now.
-fn make_due(dir: &Path, install: &str) {
+/// Rewrites the saved schedule of the pending sign-in of `install`.
+fn reschedule(dir: &Path, install: &str, change: impl FnOnce(&mut PendingSignIn)) {
     let mut file = read_creds(dir);
     let o = Origin::parse(install).unwrap();
     let Some(Credential::Pending(mut p)) = file.get(&o).cloned() else {
         panic!("no pending sign-in for {install}");
     };
-    p.next_poll_at_ms = 0;
+    change(&mut p);
     file.set(o, Some(Credential::Pending(p)));
     write_creds(dir, &file);
+}
+
+/// Makes the pending sign-in of `install` due for its next check now.
+fn make_due(dir: &Path, install: &str) {
+    reschedule(dir, install, |p| p.next_poll_at_ms = 0);
+}
+
+/// A next check time that never comes.
+const NEVER_MS: i64 = i64::MAX;
+
+/// Keeps the next check of the pending sign-in of `install` from coming due, however long the
+/// test takes to read it again.
+fn hold_check(dir: &Path, install: &str) {
+    reschedule(dir, install, |p| p.next_poll_at_ms = NEVER_MS);
+}
+
+/// Moves the saved schedule of the pending sign-in of `install` back by `by_ms`: what a
+/// machine that took that long before its next call would find.
+fn age(dir: &Path, install: &str, by_ms: i64) {
+    reschedule(dir, install, |p| {
+        p.next_poll_at_ms = (p.next_poll_at_ms - by_ms).max(0);
+        p.expires_at_ms = (p.expires_at_ms - by_ms).max(0);
+    });
 }
 
 /// A stdio MCP server on a new project, whose user config home is `home` (private).
@@ -301,10 +326,10 @@ fn hsa8_chat_signin_returns_a_code_and_code_free_link() {
     let end = pending["expires_at_ms"].as_i64().unwrap();
     assert!(next < end, "{pending}");
     // before the next check is due: the same reply, no request, no wait
-    assert_eq!(
-        ok(auth(&mut c, json!({"op": "state", "install": o}))),
-        pending
-    );
+    hold_check(home.path(), &o);
+    let mut held = pending.clone();
+    held["next_poll_at_ms"] = json!(NEVER_MS);
+    assert_eq!(ok(auth(&mut c, json!({"op": "state", "install": o}))), held);
     assert_eq!(hub.requests().len(), 2);
 
     // due, and the person has not entered the code yet: one poll, still pending
@@ -444,6 +469,8 @@ fn hsa8_auth_claims_belong_to_each_session() {
     let mut confirm = cancel(Some("yes, sign in"));
     confirm["answer"] = json!("confirm");
     assert_eq!(ok(auth(&mut c, confirm))["state"], "pending");
+    // the next server takes as long as it takes to start: its `state` must not be a check
+    hold_check(home.path(), &o);
     assert_eq!(refused(auth(&mut c, cancel(None))), no_words);
     let mut no_words_confirm = cancel(None);
     no_words_confirm["answer"] = json!("confirm");
@@ -459,6 +486,30 @@ fn hsa8_auth_claims_belong_to_each_session() {
     );
     assert_eq!(refused(auth(&mut c, cancel(None))), no_words);
     assert_eq!(hub.requests().len(), 2, "one start was sent");
+    assert_eq!(hub.finish(), 0);
+}
+
+#[test]
+fn r66025_a_held_sign_in_is_not_checked_however_late_the_next_session_is() {
+    let home = tempfile::tempdir().unwrap();
+    let mut hub = Server::start();
+    let o = hub.origin().to_string();
+    configure(home.path(), &[(&o, hub.ca_pem())]);
+    let (_p, mut c) = chat(home.path());
+    session(&mut c, "agent:one", Some("r1"));
+    let hash = Hash::of(card(&o, MACHINE).as_bytes()).to_string();
+    queue_start(&mut hub);
+    let start = json!({"op": "start", "install": o, "machine_name": MACHINE,
+        "card_hash": hash, "answer": "confirm", "evidence": "yes"});
+    assert_eq!(ok(auth(&mut c, start))["state"], "pending");
+    hold_check(home.path(), &o);
+    // a minute passes: far past the hub's interval, well inside the code's life
+    age(home.path(), &o, 60_000);
+    assert_eq!(
+        ok(auth(&mut c, json!({"op": "state", "install": o})))["state"],
+        "pending"
+    );
+    assert_eq!(hub.requests().len(), 2, "only the start was sent");
     assert_eq!(hub.finish(), 0);
 }
 

@@ -1,17 +1,20 @@
 //! r6203: fixed tool sets (D-PJE1F, D-6XAC2). A set changes discovery only: `tools/list` shows
 //! the set, the router keeps every tool, and nothing a session does moves the list. The choice is
 //! made once at start, from `rdy mcp --tools`, the user or local `mcp.tools`, or `full`.
+use rdy_engine::RdyError;
 use rdy_engine::engine::{Engine, Local};
+use rdy_engine::instructions::{Caller, Contribution, LoadRequest, PersonHost};
 use rdy_engine::kungfu;
 use rdy_engine::mcp_tools::ToolSet;
 use rdy_mcp::http::HttpMcp;
 use rdy_mcp::notify::NotifyHub;
 use rdy_qa::fixtures::project;
-use rdy_qa::mcp::McpClient;
+use rdy_qa::mcp::{DEADLINE, McpClient};
 use serde_json::{Value, json};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
+use tokio::sync::oneshot;
 
 const NOTE: &str = "Some tools in these rulesets are unlisted, not forbidden. Calls still work. Use rdy_schema {tool} for parameters. Change mcp.tools to list them.";
 
@@ -183,19 +186,57 @@ fn r6203_listing_stays_fixed() {
     );
 }
 
-/// An in-process HTTP server over `engine`.
+/// Says that an engine has closed its store: it is the engine's person host, which a [`Local`]
+/// drops after its store. Nothing here reads a person layer.
+struct Closed(Option<oneshot::Sender<()>>);
+
+impl PersonHost for Closed {
+    fn fetch(&self, _: &Path, _: &LoadRequest, _: &Caller) -> Result<Contribution, RdyError> {
+        unreachable!("tools/list reads no person layer")
+    }
+}
+
+impl Drop for Closed {
+    fn drop(&mut self) {
+        if let Some(closed) = self.0.take() {
+            let _ = closed.send(());
+        }
+    }
+}
+
+/// An in-process HTTP server over an engine of its own.
 struct Http {
     mcp: HttpMcp,
+    engine: Weak<dyn Engine>,
+    closed: oneshot::Receiver<()>,
     next: AtomicU64,
 }
 
 impl Http {
     fn over(dir: &Path) -> Http {
-        let engine: Arc<dyn Engine> = Arc::new(Local::open(dir).unwrap());
+        let (tx, closed) = oneshot::channel();
+        let local = Local::open(dir).unwrap();
+        let engine: Arc<dyn Engine> = Arc::new(local.with_person_host(Arc::new(Closed(Some(tx)))));
         Http {
+            engine: Arc::downgrade(&engine),
             mcp: HttpMcp::new(engine, NotifyHub::new()),
+            closed,
             next: AtomicU64::new(0),
         }
+    }
+
+    fn mcp_engine(&self) -> Arc<dyn Engine> {
+        self.engine.upgrade().expect("the server holds its engine")
+    }
+
+    /// Ends the server and waits until its store is closed. A request's task can outlive its
+    /// reply and holds the engine until it ends, so dropping the server alone frees nothing.
+    async fn close(self) {
+        drop(self.mcp);
+        tokio::time::timeout(DEADLINE, self.closed)
+            .await
+            .expect("the engine closes")
+            .expect("the closing engine says so");
     }
 
     async fn names(&self) -> Vec<String> {
@@ -232,14 +273,27 @@ async fn r6203_http_uses_the_startup_key() {
     // a later edit moves nothing in the running server
     local(dir.path(), "mcp:\n  tools: read\n");
     assert_eq!(first.names().await, expected("core"));
-    drop(first);
+    first.close().await;
     // a restart reads the key again
-    let engine: Arc<dyn Engine> = Arc::new(Local::open(dir.path()).unwrap());
-    let second = Http {
-        mcp: HttpMcp::new(engine, NotifyHub::new()),
-        next: AtomicU64::new(0),
-    };
+    let second = Http::over(dir.path());
     assert_eq!(second.names().await, expected("read"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r66025_a_closed_server_has_let_go_of_the_store() {
+    let (dir, _home) = world();
+    let server = Http::over(dir.path());
+    // a request's task may outlive its reply and still hold the engine: hold it here for it
+    let late = server.mcp_engine();
+    let mut closing = std::pin::pin!(server.close());
+    tokio::select! {
+        biased;
+        () = &mut closing => panic!("closed while the engine was still held"),
+        () = std::future::ready(()) => {}
+    }
+    drop(late);
+    closing.await;
+    Local::open(dir.path()).expect("the store is free");
 }
 
 #[test]
