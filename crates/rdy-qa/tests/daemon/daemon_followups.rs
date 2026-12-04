@@ -185,9 +185,11 @@ fn hold_store_lock(
             if over {
                 break false;
             }
+            // test-hygiene: allow wait the poll interval of a wait on the signal, under HANG_GUARD
             std::thread::sleep(Duration::from_millis(5));
         };
         if seen {
+            // test-hygiene: allow wait the length of the hold under test, not a wait for work
             std::thread::sleep(linger);
         }
         // not left to the close: a lock that only the close drops may outlive it for a while
