@@ -403,6 +403,61 @@ fn poisoned_error() -> StoreError {
     ))
 }
 
+/// One frame of the log read by its location ([`StoreReader::frame_at`]), as
+/// [`StoreReader::for_each_record_from`] hands it out: `Dropped` when the index's active mask
+/// holds it, else `Present`. The kind is the frame's raw kind (`crate::codec`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameAt {
+    Present { kind: u8, hash: Hash },
+    Dropped { kind: u8, hash: Hash },
+}
+
+impl FrameAt {
+    /// The frame's raw kind.
+    pub fn kind(&self) -> u8 {
+        match self {
+            FrameAt::Present { kind, .. } | FrameAt::Dropped { kind, .. } => *kind,
+        }
+    }
+
+    /// The frame's hash.
+    pub fn hash(&self) -> Hash {
+        match self {
+            FrameAt::Present { hash, .. } | FrameAt::Dropped { hash, .. } => *hash,
+        }
+    }
+
+    /// Whether an applied removal dropped the frame's payload.
+    pub fn dropped(&self) -> bool {
+        matches!(self, FrameAt::Dropped { .. })
+    }
+}
+
+thread_local! {
+    /// The log frames this thread's readers read, while a test counts them.
+    static FRAME_READS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// For tests (r6702): runs `f` and returns what it returns with the log frames the readers on
+/// this thread read while it ran: each frame read by its location (`frame_at`, an object read)
+/// and each frame a walk of the log visits (`for_each_frame_from`, `for_each_record_from`).
+#[doc(hidden)]
+pub fn count_frame_reads_for_tests<R>(f: impl FnOnce() -> R) -> (R, u64) {
+    let was = FRAME_READS.replace(Some(0));
+    let out = f();
+    let counted = FRAME_READS.replace(was).unwrap_or(0);
+    (out, counted)
+}
+
+/// Notes one frame read while a test counts them.
+pub(crate) fn count_frame_read() {
+    FRAME_READS.with(|c| {
+        if let Some(n) = c.get() {
+            c.set(Some(n + 1));
+        }
+    });
+}
+
 /// The holes of the active spans `spans` (from the index), for a hole-aware walk.
 pub(crate) fn holes_of(
     spans: &BTreeMap<Location, crate::index::ActiveSpan>,
@@ -4771,11 +4826,17 @@ impl StoreReader {
         self.refuse_pending()?;
         let spans = self.index().redaction_spans_in(from, upto)?;
         if spans.is_empty() {
-            return self.segments().for_each_from(from, upto, f);
+            return self
+                .segments()
+                .for_each_from(from, upto, |loc, kind, hash, payload, next| {
+                    count_frame_read();
+                    f(loc, kind, hash, payload, next)
+                });
         }
         let holes = holes_of(&spans);
         self.segments()
             .for_each_view_from(from, upto, &holes, |loc, v, next| {
+                count_frame_read();
                 if let Some(s) = spans.get(&loc) {
                     return Err(StoreError::Redacted { request: s.request });
                 }
@@ -4866,6 +4927,7 @@ impl StoreReader {
     fn read_object(&self, h: &Hash, loc: Location) -> Result<(u8, Vec<u8>), StoreError> {
         self.refuse_pending()?;
         self.shared.frames_read.fetch_add(1, Ordering::Relaxed);
+        count_frame_read();
         let (kind, found, payload) = self.segments().read_hashed(loc)?;
         if found != *h {
             return Err(StoreError::Decode(format!(
@@ -5119,6 +5181,38 @@ impl StoreReader {
     /// The place in the log of the object of `kind` with hash `h`, from the index alone.
     pub fn kind_location(&self, kind: u8, h: &Hash) -> Result<Option<Location>, StoreError> {
         self.index().typed(kind, h)
+    }
+
+    /// The place in the log of the first frame written with hash `h`, of whatever kind, from
+    /// the index alone.
+    pub fn object_location(&self, h: &Hash) -> Result<Option<Location>, StoreError> {
+        self.index().object(h)
+    }
+
+    /// The frame at `loc`, a frame start the index gave, read by its header alone (no payload
+    /// is read): `Dropped` when the index's active mask holds it, as
+    /// [`StoreReader::for_each_record_from`] reads the log's own authorization (a preview plays
+    /// no part), else `Present`. A masked frame whose header no longer names its span is
+    /// `RedactionCorrupt` at `loc`; no frame there is `Decode`.
+    pub fn frame_at(&self, loc: Location) -> Result<FrameAt, StoreError> {
+        self.refuse_pending()?;
+        count_frame_read();
+        let Some((len, kind, hash)) = self.segments().header(loc)? else {
+            return Err(StoreError::Decode(format!(
+                "the index places a frame at {loc:?}, which the log does not hold; run rdy reindex"
+            )));
+        };
+        // a hole is known by its logical kind; it keeps its header's raw kind
+        match self.index().redaction_span_at(&loc)? {
+            None => Ok(FrameAt::Present { kind, hash }),
+            Some(s)
+                if (len, crate::codec::logical_kind(kind), hash)
+                    == (s.span.len, s.span.kind, s.span.hash) =>
+            {
+                Ok(FrameAt::Dropped { kind, hash })
+            }
+            Some(_) => Err(StoreError::corrupt_at(loc)),
+        }
     }
 
     /// Log frames read so far by `visit_carried`.

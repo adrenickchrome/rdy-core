@@ -628,11 +628,84 @@ pub fn not_reachable(hash: Hash) -> RdyError {
 /// (`E_BAD_INPUT` otherwise). A ref update, a marker or a transition is no object. A frame an
 /// applied removal dropped counts as present and redacted; a frame in a batch whose marker the
 /// log has not reached by the captured end counts as nothing. At most [`MAX_KEYS`] keys.
+///
+/// The index answers (D-H0BZN): each key's place, and at most one frame read by its location.
+/// A captured end is a sealed batch's end (a state is published after its seal, and a move
+/// overlay waits for no open batch), so a frame before it is in a sealed batch. A removal
+/// drops every intact frame of an object it selects, and no write brings a removed hash back,
+/// so one frame of a key tells whether it is redacted. A key the index cannot settle (its
+/// first frame of that hash is before the end but of another kind) is answered by the scan.
 pub fn presence(read: &ReadState, keys: &[ObjectKey]) -> Result<Vec<ObjectPresence>, RdyError> {
+    let mut seen = asked(keys)?;
+    read.ensure_current_epoch()?;
+    let mut unsettled = BTreeMap::new();
+    for (key, row) in seen.iter_mut() {
+        match placed(read, key)? {
+            Some(settled) => *row = settled,
+            None => {
+                unsettled.insert(*key, (false, false));
+            }
+        }
+    }
+    if !unsettled.is_empty() {
+        scan_presence(read, &mut unsettled)?;
+        seen.extend(unsettled);
+    }
+    read.ensure_current_epoch()?;
+    Ok(presence_rows(seen))
+}
+
+/// `key`'s presence and removal in the log of `read` before its captured end, from the index
+/// and at most one frame read; None when the index does not settle it.
+fn placed(read: &ReadState, key: &ObjectKey) -> Result<Option<(bool, bool)>, RdyError> {
+    let reader = read.reader();
+    let end = read.seq();
+    // the typed row holds the key's latest frame (every frame of a key overwrites it)
+    let Some(latest) = reader.kind_location(key.kind, &key.hash)? else {
+        return Ok(Some((false, false)));
+    };
+    if latest < end {
+        // no frame to read when no removal is active: nothing is dropped
+        let redacted = reader.any_removal() && reader.frame_at(latest)?.dropped();
+        return Ok(Some((true, redacted)));
+    }
+    // the latest frame is at or past the end: an earlier frame of the key may be before it.
+    // The untyped row holds the first frame of the hash, of whatever kind
+    let Some(first) = reader.object_location(&key.hash)? else {
+        return Ok(None);
+    };
+    if first >= end {
+        return Ok(Some((false, false)));
+    }
+    let frame = reader.frame_at(first)?;
+    if rdy_store::codec::logical_kind(frame.kind()) == key.kind && frame.hash() == key.hash {
+        return Ok(Some((true, frame.dropped())));
+    }
+    // a hash two kinds share: the first frame is the other kind's
+    Ok(None)
+}
+
+/// [`presence`] as it was before the index answered it (kept one release as the tests'
+/// oracle): one walk of the log from its origin to the captured end.
+#[doc(hidden)]
+pub fn presence_by_scan_for_tests(
+    read: &ReadState,
+    keys: &[ObjectKey],
+) -> Result<Vec<ObjectPresence>, RdyError> {
+    let mut seen = asked(keys)?;
+    read.ensure_current_epoch()?;
+    scan_presence(read, &mut seen)?;
+    read.ensure_current_epoch()?;
+    Ok(presence_rows(seen))
+}
+
+/// The keys of a presence query, each not yet seen, once checked: at most [`MAX_KEYS`] keys,
+/// each of a portable kind.
+fn asked(keys: &[ObjectKey]) -> Result<BTreeMap<ObjectKey, (bool, bool)>, RdyError> {
     if keys.len() > MAX_KEYS {
         return Err(key_limit());
     }
-    let mut seen: BTreeMap<ObjectKey, (bool, bool)> =
+    let seen: BTreeMap<ObjectKey, (bool, bool)> =
         keys.iter().map(|k| (*k, (false, false))).collect();
     if let Some(k) = seen.keys().find(|k| !is_sync_kind(k.kind)) {
         return Err(RdyError::new(
@@ -641,7 +714,26 @@ pub fn presence(read: &ReadState, keys: &[ObjectKey]) -> Result<Vec<ObjectPresen
             "request stored object kinds only",
         ));
     }
-    read.ensure_current_epoch()?;
+    Ok(seen)
+}
+
+/// The rows of a presence query, in key order.
+fn presence_rows(seen: BTreeMap<ObjectKey, (bool, bool)>) -> Vec<ObjectPresence> {
+    seen.into_iter()
+        .map(|(key, (present, redacted))| ObjectPresence {
+            key,
+            present,
+            redacted,
+        })
+        .collect()
+}
+
+/// Marks each key of `seen` that the sealed log of `read` holds, by one walk of the log from
+/// its origin to the captured end: present, and redacted when a removal dropped a frame of it.
+fn scan_presence(
+    read: &ReadState,
+    seen: &mut BTreeMap<ObjectKey, (bool, bool)>,
+) -> Result<(), RdyError> {
     let origin = Location {
         segment: 0,
         offset: 0,
@@ -685,15 +777,7 @@ pub fn presence(read: &ReadState, keys: &[ObjectKey]) -> Result<Vec<ObjectPresen
             }
             Ok::<(), StoreError>(())
         })?;
-    read.ensure_current_epoch()?;
-    Ok(seen
-        .into_iter()
-        .map(|(key, (present, redacted))| ObjectPresence {
-            key,
-            present,
-            redacted,
-        })
-        .collect())
+    Ok(())
 }
 
 #[cfg(test)]

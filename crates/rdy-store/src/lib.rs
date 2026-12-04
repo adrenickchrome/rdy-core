@@ -95,13 +95,14 @@ pub use merge::{
 pub use segment::SegmentReader;
 pub use store::OpenPolicy;
 pub use store::{
-    BlobState, CATCH_UP_CHUNK, CHECKPOINT_FRAMES, CHECKPOINT_IDLE, FrameCheck, INDEX_OPEN_SENTINEL,
-    LeftoverHookGuard, MAX_BLOB_BYTES, NoticeCapture, OpenReport, Rollback, SealFailure, Store,
-    StoreLock, StoreReader, capture_notices_for_tests, check_chunk_len, drop_unclean_for_tests,
-    lock_error, notice, on_leftover_checked_for_tests, unclean_closes_for_tests,
+    BlobState, CATCH_UP_CHUNK, CHECKPOINT_FRAMES, CHECKPOINT_IDLE, FrameAt, FrameCheck,
+    INDEX_OPEN_SENTINEL, LeftoverHookGuard, MAX_BLOB_BYTES, NoticeCapture, OpenReport, Rollback,
+    SealFailure, Store, StoreLock, StoreReader, capture_notices_for_tests, check_chunk_len,
+    drop_unclean_for_tests, lock_error, notice, on_leftover_checked_for_tests,
+    unclean_closes_for_tests,
 };
 #[doc(hidden)]
-pub use store::{replay_counts_for_tests, replay_limits_for_tests};
+pub use store::{count_frame_reads_for_tests, replay_counts_for_tests, replay_limits_for_tests};
 mod state;
 pub use state::{
     AdoptProposeRequest, ConflictKind, MergeConflict, OrderOnlyEdits, PinAdoption, PreparedTag,

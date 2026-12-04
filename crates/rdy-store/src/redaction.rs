@@ -532,6 +532,7 @@ impl StoreReader {
         // read, hashed or handed out
         self.segments()
             .for_each_view_from(from, upto, &holes, |loc, v, next| {
+                crate::store::count_frame_read();
                 match (spans.get(&loc), v.payload) {
                     (None, Some(payload)) => callback(
                         loc,

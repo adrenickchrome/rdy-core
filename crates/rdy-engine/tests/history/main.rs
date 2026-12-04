@@ -30,6 +30,7 @@ mod port_api;
 mod port_bundle;
 mod port_hub;
 mod port_prepare;
+mod presence_index;
 mod reconstructed;
 mod replay;
 mod replay_api;
