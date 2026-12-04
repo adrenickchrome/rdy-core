@@ -640,10 +640,11 @@ const KEPT_TREES: [(&str, usize, &str); 12] = [
         95,
         "d5c0dae9e8f99b1eb0d7ffb4a5bf84ab0410699a4fcaff6fbb171406c1694021",
     ),
+    // the sync tree's digest moved once: the wire fixtures were recaptured from the hub
     (
         "fixtures/sync",
         20,
-        "0458f9fae8ba129573af1468590b22d463a13295835d7a097c60dfb72cf2b07d",
+        "369b766965be4c39f7845ebfac5ba3e7c9ea73d2db95934cdebde1e9f4036560",
     ),
 ];
 
