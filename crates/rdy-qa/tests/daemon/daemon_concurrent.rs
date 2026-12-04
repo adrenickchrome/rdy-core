@@ -1,12 +1,13 @@
 //! conc1 (spec 15.3 area daemon): real concurrent clients over the socket; read-your-writes across
 //! processes; reads never wait for a write; per-connection order holds under the pool; the lock
 //! between direct mode and the daemon is clean.
-use rdy_daemon::{Attempt, Hello, PROTO_VERSION, Proto, RunDir, connect};
+use rdy_daemon::{Attempt, Client, Hello, PROTO_VERSION, Proto, RunDir, connect};
 use rdy_engine::{E_INTERNAL, E_LOCKED};
 use rdy_qa::daemon::{Served, human_command};
 use rdy_qa::fixtures::{deep, output_within};
 use rdy_qa::mcp::McpClient;
 use serde_json::json;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// Each call's budget. These tests check what lands and in what order, not latency (that is
@@ -93,6 +94,43 @@ fn conc1_eight_mcp_proxies_and_a_cli_hammer_one_daemon() {
     assert!(ok, "{f}");
 }
 
+/// The hang guard of each wait beside the long write: its setup calls, the write itself and
+/// each read made while it runs. Far above the write alone (under 1 s), because a heavily
+/// loaded machine stalls the write's syncs for longer than [`rdy_qa::mcp::DEADLINE`].
+const LONG_WRITE_GUARD: Duration = Duration::from_secs(600);
+
+/// The long writes allowed to place two reads inside one: a bound on the loop, not a rate. The
+/// stretch from a write's first append to its publish is long beside two reads, so the first
+/// write places them unless this process is starved right after the signal; reads that wait for
+/// the write miss that stretch every time.
+const WINDOW_ATTEMPTS: usize = 10;
+
+/// The bytes in the log segments of the project at `dir`.
+fn log_len(dir: &Path) -> u64 {
+    std::fs::read_dir(dir.join(".rdy/store/segments"))
+        .expect("the log's segments")
+        .map(|e| {
+            // asked of the file, not of the directory entry, which may be stale while it grows
+            std::fs::metadata(e.expect("a segment").path())
+                .expect("a segment's metadata")
+                .len()
+        })
+        .sum()
+}
+
+/// One `status` read on `c`: how many changes the view `view` holds in the state it read.
+async fn view_changes(c: &mut Client, view: &str) -> u64 {
+    let v = tokio::time::timeout(LONG_WRITE_GUARD, c.ctl("status", json!({})))
+        .await
+        .unwrap_or_else(|_| panic!("a status read gave no answer within {LONG_WRITE_GUARD:?}"))
+        .expect("status");
+    v["views"]
+        .as_array()
+        .and_then(|all| all.iter().find(|x| x["name"] == view))
+        .and_then(|x| x["changes"].as_u64())
+        .unwrap_or_else(|| panic!("the view {view} in {v}"))
+}
+
 #[test]
 fn conc1_reads_on_another_connection_answer_during_a_long_write() {
     let s = Served::new();
@@ -100,19 +138,15 @@ fn conc1_reads_on_another_connection_answer_during_a_long_write() {
     a.call_within(
         "rdy_session",
         json!({"actor": "agent:big", "role": "writer"}),
-        CALL_BUDGET,
+        LONG_WRITE_GUARD,
     );
-    let w = a.call_within("rdy_write", json!({"ops": [{"op": "create", "type": "doc", "id": "$d", "fields": {"name": "big", "title": "B", "doc_type": "constraints"}}, {"op": "create", "type": "section", "id": "$s", "parent": "$d", "fields": {"title": "S"}}]}), CALL_BUDGET).ok();
+    let w = a.call_within("rdy_write", json!({"ops": [{"op": "create", "type": "doc", "id": "$d", "fields": {"name": "big", "title": "B", "doc_type": "constraints"}}, {"op": "create", "type": "section", "id": "$s", "parent": "$d", "fields": {"title": "S"}}]}), LONG_WRITE_GUARD).ok();
     let section = w["created"]["$s"]
         .as_str()
         .expect("the section id")
         .to_string();
-    let ops: Vec<_> = (0..rdy_mcp::tools::MAX_OPS_PER_WRITE).map(|i| json!({"op": "create", "type": "claim", "parent": section, "body": format!("Claim {i}.")})).collect();
-    let id = a.next_id();
-    a.send_raw_within(&json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "rdy_write", "arguments": {"ops": ops}}}).to_string(), Duration::from_secs(30));
-    // while the big write runs on the writer, twenty reads on another connection answer
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let worst = rt.block_on(async {
+    let mut c = rt.block_on(async {
         let hello = Hello {
             mcp_tools: None,
             rdy: PROTO_VERSION,
@@ -120,7 +154,7 @@ fn conc1_reads_on_another_connection_answer_during_a_long_write() {
             build: rdy_daemon::BUILD.to_string(),
             proto: Proto::Ctl,
             cwd: s.dir.path().into(),
-            project: rdy_daemon::RunDir::of_project(std::path::Path::new(&s.dir.path()))
+            project: rdy_daemon::RunDir::of_project(s.dir.path())
                 .project_id()
                 .expect("the project's .rdy"),
         };
@@ -130,19 +164,66 @@ fn conc1_reads_on_another_connection_answer_during_a_long_write() {
         c.ctl("session", json!({"actor": null, "run": null}))
             .await
             .unwrap();
-        let mut worst = Duration::ZERO;
-        for _ in 0..20 {
-            let t = Instant::now();
-            c.ctl("status", json!({})).await.unwrap();
-            worst = worst.max(t.elapsed());
-        }
-        worst
+        c
     });
-    let v = a.recv(id, Duration::from_secs(60));
-    assert!(v["result"].is_object(), "{v}");
-    // how fast those reads are is a perf-tier question (`daemon_read_during_big_write`): a
-    // wall-clock bound here fails on a loaded machine, not on a defect
-    eprintln!("conc1: the worst of twenty status reads during the big write took {worst:?}");
+    const VIEW: &str = "work-agent-big";
+    let mut worst = Duration::ZERO;
+    for attempt in 0..WINDOW_ATTEMPTS {
+        let before = rt.block_on(view_changes(&mut c, VIEW));
+        let logged = log_len(s.dir.path());
+        let ops: Vec<_> = (0..rdy_mcp::tools::MAX_OPS_PER_WRITE).map(|i| json!({"op": "create", "type": "claim", "parent": section, "body": format!("Claim {attempt}.{i}.")})).collect();
+        let id = a.next_id();
+        a.send_raw_within(&json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "rdy_write", "arguments": {"ops": ops}}}).to_string(), LONG_WRITE_GUARD);
+        // the signal that the writer is inside the write: its first append to the log, which
+        // comes before the write publishes its state and replies
+        let end = Instant::now() + LONG_WRITE_GUARD;
+        while log_len(s.dir.path()) == logged {
+            // the reply follows the append, so a reply with the log unchanged is a write that
+            // appended nothing
+            if a.drain(Duration::from_millis(1)) > 0 && log_len(s.dir.path()) == logged {
+                panic!(
+                    "the big write replied and appended nothing: {}",
+                    a.recv(id, Duration::ZERO)
+                );
+            }
+            assert!(
+                Instant::now() < end,
+                "the big write appended nothing within {LONG_WRITE_GUARD:?}"
+            );
+        }
+        // reads on another connection, made while the big write runs on the writer
+        let read = rt.block_on(async {
+            let mut read = vec![];
+            for _ in 0..20 {
+                let t = Instant::now();
+                read.push(view_changes(&mut c, VIEW).await);
+                worst = worst.max(t.elapsed());
+            }
+            read
+        });
+        let v = a.recv(id, LONG_WRITE_GUARD);
+        assert!(
+            v["result"].is_object() && v["result"]["isError"] != true,
+            "the big write: {v}"
+        );
+        // the second read began after the first one answered: when it still reads the state
+        // before the write, the first one answered while the write was in flight. (One read
+        // alone proves nothing: a read that waited for the write may hold an older state.)
+        if read[1] == before {
+            // how fast those reads are is a perf-tier question (`daemon_read_during_big_write`):
+            // a wall-clock bound here fails on a loaded machine, not on a defect
+            eprintln!(
+                "conc1: the worst status read beside the big write took {worst:?} (write {})",
+                attempt + 1
+            );
+            return;
+        }
+    }
+    panic!(
+        "no status read on another connection answered while a big write was in flight: in each \
+         of {WINDOW_ATTEMPTS} writes the second read after the write's first append already read \
+         the written state"
+    );
 }
 
 #[test]
