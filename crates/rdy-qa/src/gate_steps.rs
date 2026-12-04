@@ -463,6 +463,26 @@ impl Allowances {
             .collect()
     }
 
+    /// The allowance of the binary `key` on `os`, in seconds; zero when `os` has no list or the
+    /// list has no `key`.
+    pub fn allowance(&self, os: &str, key: &str) -> f64 {
+        self.platforms
+            .get(os)
+            .and_then(|l| l.get(key))
+            .copied()
+            .unwrap_or(0.0)
+    }
+
+    /// The binary keys a release-tier run builds and runs: with the platform tier `tier`, its list
+    /// ([`Allowances::platform_tier`]); with none, every binary of the whole-workspace build, which
+    /// the `macos` list names.
+    pub fn tier_binaries(&self, tier: Option<&str>) -> Result<BTreeSet<String>, String> {
+        match tier {
+            Some(name) => self.platform_tier(name),
+            None => self.platform_tier("macos"),
+        }
+    }
+
     /// The binary keys of the platform tier `name` (the `<name>` list of `platforms`), or why
     /// there is none.
     pub fn platform_tier(&self, name: &str) -> Result<BTreeSet<String>, String> {
@@ -1849,6 +1869,197 @@ pub fn fmt_step(mut run: impl FnMut(&str, Command, Duration) -> (bool, String)) 
     }
 }
 
+/// The id of the locked fetch, the first prerequisite step.
+pub const FETCH_STEP: &str = "cargo fetch --locked";
+
+/// The gate row of clippy.
+pub const CLIPPY_GATE: &str = "cargo clippy -D warnings";
+
+/// The gate's steps after the prerequisites, and what each needs: the stage plan. The lint steps
+/// (the Python CI tests, fmt and clippy) need no build, so they run beside it ([`Lints`]), and no
+/// step that runs tests needs them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagePlan {
+    pub python: GateStep,
+    pub fmt: GateStep,
+    pub clippy: GateStep,
+    pub env: GateStep,
+    pub workspace: GateStep,
+    pub discovery: GateStep,
+    pub lib: GateStep,
+    pub perf: GateStep,
+}
+
+impl Default for StagePlan {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StagePlan {
+    pub fn new() -> Self {
+        let clippy = GateStep::new(CLIPPY_GATE, &[FETCH_STEP], Duration::ZERO);
+        let env = GateStep::new("test environment", &[BUILD_STEP], Duration::ZERO);
+        Self {
+            python: GateStep::new(PYTHON_CI_GATE, &[], Duration::ZERO),
+            fmt: GateStep::new(FMT_GATE, &[], Duration::ZERO),
+            workspace: GateStep::new(
+                "cargo test --workspace --exclude rdy-qa",
+                &[BUILD_STEP, &env.id],
+                Duration::ZERO,
+            ),
+            discovery: GateStep::new("rdy-qa test binaries", &[BUILD_STEP], Duration::ZERO),
+            lib: GateStep::new("rdy-qa unit tests", &[BUILD_STEP, &env.id], Duration::ZERO),
+            perf: GateStep::new("perf", &[BUILD_STEP], Duration::ZERO),
+            clippy,
+            env,
+        }
+    }
+
+    /// The step of the rdy-qa area binary `binary`.
+    pub fn area(&self, binary: &str) -> GateStep {
+        GateStep::new(
+            format!("rdy-qa {binary}"),
+            &[&self.discovery.id, &self.env.id],
+            Duration::ZERO,
+        )
+    }
+
+    /// The steps that run test binaries: the workspace's, the discovery of rdy-qa's, the rdy-qa
+    /// unit tests, perf and one per area of `areas`.
+    pub fn test_steps(&self, areas: &[&str]) -> Vec<GateStep> {
+        let mut steps = vec![
+            self.env.clone(),
+            self.workspace.clone(),
+            self.discovery.clone(),
+            self.lib.clone(),
+            self.perf.clone(),
+        ];
+        steps.extend(areas.iter().map(|a| self.area(a)));
+        steps
+    }
+
+    /// The lint steps: the Python CI tests, fmt and clippy.
+    pub fn lint_steps(&self) -> [&GateStep; 3] {
+        [&self.python, &self.fmt, &self.clippy]
+    }
+}
+
+/// The command of clippy: every target of the workspace, warnings denied.
+pub fn clippy_command() -> Command {
+    cargo(&[
+        "clippy",
+        "--workspace",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings",
+    ])
+}
+
+/// A step's runner: label, command and deadline in, success and output back.
+pub trait StepRunner: Fn(&str, Command, Duration) -> (bool, String) + Send + 'static {}
+impl<F: Fn(&str, Command, Duration) -> (bool, String) + Send + 'static> StepRunner for F {}
+
+/// The gate's lint steps, each in its own thread: the Python CI tests and fmt beside the build
+/// ([`Lints::beside_build`]), clippy beside the test pool ([`Lints::start_clippy`]). The gate
+/// waits for them ([`Lints::finish`]) before its fresh check and its report. Their rows are the
+/// rows of the steps run alone ([`python_ci_step`], [`fmt_step`]).
+#[derive(Default)]
+pub struct Lints {
+    python: Option<std::thread::JoinHandle<Result<Gate, String>>>,
+    fmt: Option<std::thread::JoinHandle<Gate>>,
+    clippy: Option<std::thread::JoinHandle<(bool, String)>>,
+    clippy_skipped: Option<Gate>,
+}
+
+impl Lints {
+    /// Starts the Python CI tests of `os` (through `python`) and fmt (through `fmt`), each in its
+    /// own thread.
+    pub fn beside_build(os: &str, python: impl StepRunner, fmt: impl StepRunner) -> Lints {
+        let os = os.to_string();
+        Lints {
+            python: Some(std::thread::spawn(move || python_ci_step(&os, python))),
+            fmt: Some(std::thread::spawn(move || fmt_step(fmt))),
+            ..Lints::default()
+        }
+    }
+
+    /// Starts clippy (through `run`) in its own thread, or keeps its skipped row when `stages`
+    /// blocks it.
+    pub fn start_clippy(&mut self, plan: &StagePlan, stages: &mut Stages, run: impl StepRunner) {
+        match stages.blocked(&plan.clippy) {
+            Some(root) => self.clippy_skipped = Some(stages.skip(&plan.clippy, root)),
+            None => {
+                let deadline = plan.clippy.deadline;
+                self.clippy = Some(std::thread::spawn(move || {
+                    run("clippy", clippy_command(), deadline)
+                }));
+            }
+        }
+    }
+
+    /// Waits for every lint step that started, records clippy's result in `stages`, and returns
+    /// the rows (the Python CI tests, fmt, then clippy) and the report lines of the steps that did
+    /// not run. A lint thread that panicked is a failed row that names the panic.
+    pub fn finish(self, plan: &StagePlan, stages: &mut Stages) -> (Vec<Gate>, Vec<String>) {
+        let panicked = |id: &str, p: Box<dyn std::any::Any + Send>| {
+            Gate::ran(id, false, format!("the step panicked: {}", panic_text(&*p)))
+        };
+        let mut rows = vec![];
+        let mut notes = vec![];
+        if let Some(h) = self.python {
+            match h.join() {
+                Ok(Ok(g)) => rows.push(g),
+                Ok(Err(line)) => {
+                    eprintln!("{line}");
+                    notes.push(line);
+                }
+                Err(p) => rows.push(panicked(&plan.python.id, p)),
+            }
+        }
+        if let Some(h) = self.fmt {
+            rows.push(h.join().unwrap_or_else(|p| panicked(&plan.fmt.id, p)));
+        }
+        rows.extend(self.clippy_skipped);
+        if let Some(h) = self.clippy {
+            let (ok, out) = h
+                .join()
+                .unwrap_or_else(|p| (false, format!("the step panicked: {}", panic_text(&*p))));
+            stages.record(&plan.clippy, ok);
+            if !ok {
+                eprintln!("{out}");
+            }
+            rows.push(Gate::ran(&plan.clippy.id, ok, fail_tail(ok, &out)));
+        }
+        (rows, notes)
+    }
+}
+
+/// Whether the test binary of `key` (`<package>/<kind>/<name>`) runs on the real disk.
+fn key_on_real_disk(key: &str) -> bool {
+    let mut parts = key.splitn(3, '/');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(package), Some(_), Some(name)) => on_real_disk(package, name),
+        _ => false,
+    }
+}
+
+/// The start order of the test pool on `os`, as indexes into `keys` (binary keys): the largest
+/// allowance first ([`Allowances::allowance`]), so the last one to start is a short one; among
+/// equal allowances (none, on a platform with no list), the real-disk binaries, which are slow,
+/// then the order of `keys`.
+pub fn pool_order(keys: &[String], os: &str, allowances: &Allowances) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..keys.len()).collect();
+    order.sort_by_key(|&i| !key_on_real_disk(&keys[i]));
+    order.sort_by(|&a, &b| {
+        allowances
+            .allowance(os, &keys[b])
+            .total_cmp(&allowances.allowance(os, &keys[a]))
+    });
+    order
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2854,5 +3065,299 @@ not json
         assert!(!is_aside_name("qa-gate.running-.exe"));
         assert!(!is_aside_name("qa-gate.running-4x.exe"));
         assert!(!is_aside_name("qa-perf.running-42.exe"));
+    }
+
+    /// The real allowances file.
+    fn our_allowances() -> Allowances {
+        Allowances::parse(include_str!("../gate-allowances.json")).expect("gate-allowances.json")
+    }
+
+    #[test]
+    fn r67031_lint_steps_need_no_build() {
+        let plan = StagePlan::new();
+        // the Python CI tests and fmt need nothing but the fetch, so they run beside the build
+        for step in [&plan.python, &plan.fmt] {
+            assert!(
+                step.after.iter().all(|d| d == FETCH_STEP),
+                "{} needs {:?}",
+                step.id,
+                step.after
+            );
+        }
+        // clippy needs the fetch, not the build
+        assert_eq!(plan.clippy.after, [FETCH_STEP]);
+        // no step that runs tests waits on a lint step
+        let lints: Vec<&str> = plan.lint_steps().iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(lints, [PYTHON_CI_GATE, FMT_GATE, CLIPPY_GATE]);
+        for step in plan.test_steps(&["cli", "store"]) {
+            for dep in &step.after {
+                assert!(
+                    !lints.contains(&dep.as_str()),
+                    "{} needs the lint step {dep}",
+                    step.id
+                );
+            }
+        }
+        // the build and the env probe are still what the tests need
+        assert_eq!(plan.workspace.after, [BUILD_STEP, plan.env.id.as_str()]);
+        assert_eq!(plan.lib.after, [BUILD_STEP, plan.env.id.as_str()]);
+        assert_eq!(plan.discovery.after, [BUILD_STEP]);
+        assert_eq!(
+            plan.area("cli").after,
+            [plan.discovery.id.clone(), plan.env.id.clone()]
+        );
+    }
+
+    #[test]
+    fn r67031_a_lint_failure_still_fails_the_gate() {
+        let cases = [
+            (PYTHON_CI_GATE, "FAIL: test_budget (test_gate_budget.T)"),
+            (
+                FMT_GATE,
+                "`cargo fmt --check -p rdy-store` failed:\nDiff in crates/rdy-store/src/lib.rs",
+            ),
+            // clippy keeps the tail of its output, as before
+            (
+                CLIPPY_GATE,
+                "    Checking rdy-qa\nerror: unused variable: `x`",
+            ),
+        ];
+        for (failing, detail) in cases {
+            let plan = StagePlan::new();
+            let mut stages = Stages::new(false);
+            let python = move |label: &str, _: Command, _: Duration| {
+                if label == "python ci tests" && failing == PYTHON_CI_GATE {
+                    (false, format!("..F\n{detail}\nFAILED (failures=1)\n"))
+                } else {
+                    (true, String::new())
+                }
+            };
+            let fmt = move |label: &str, _: Command, _: Duration| match label {
+                "workspace members" => (true, METADATA.to_string()),
+                "fmt rdy-store" if failing == FMT_GATE => {
+                    (false, "Diff in crates/rdy-store/src/lib.rs".to_string())
+                }
+                _ => (true, String::new()),
+            };
+            let mut lints = Lints::beside_build("linux", python, fmt);
+            let (mut gates, _) = build_steps(&mut stages, None, |_, _, _| (true, String::new()));
+            lints.start_clippy(&plan, &mut stages, move |label, cmd, _| {
+                assert_eq!(label, "clippy");
+                assert_eq!(
+                    args_of(&cmd),
+                    [
+                        "clippy",
+                        "--workspace",
+                        "--all-targets",
+                        "--",
+                        "-D",
+                        "warnings"
+                    ]
+                );
+                if failing == CLIPPY_GATE {
+                    (false, format!("{detail}\n"))
+                } else {
+                    (true, String::new())
+                }
+            });
+            // even when a lint step has ended and failed before them, the test steps run
+            let (rows, notes) = lints.finish(&plan, &mut stages);
+            assert!(notes.is_empty(), "{notes:?}");
+            let mut ran = vec![];
+            for step in plan.test_steps(&["cli"]) {
+                assert_eq!(
+                    stages.blocked(&step),
+                    None,
+                    "{failing}: {} skipped",
+                    step.id
+                );
+                stages.record(&step, true);
+                ran.push(step.id.clone());
+                gates.push(Gate::ran(&step.id, true, String::new()));
+            }
+            assert_eq!(ran.len(), 6, "{failing}");
+            gates.extend(rows);
+            assert!(
+                !report::overall(&gates, &[], true),
+                "{failing}: the gate passed"
+            );
+            let failed: Vec<(&str, &str)> = gates
+                .iter()
+                .filter(|g| !g.pass)
+                .map(|g| (g.name.as_str(), g.detail.as_str()))
+                .collect();
+            assert_eq!(failed, [(failing, detail)]);
+            // the three lint rows, each once
+            for lint in plan.lint_steps() {
+                assert_eq!(gates.iter().filter(|g| g.name == lint.id).count(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn r67031_linux_pool_orders_by_linux_times() {
+        let ours = our_allowances();
+        let keys: Vec<String> = ours.platforms["macos"].keys().cloned().collect();
+        // the binary with the largest linux allowance starts first, and the order follows the
+        // linux allowances
+        let order = pool_order(&keys, "linux", &ours);
+        let linux = &ours.platforms["linux"];
+        let largest = linux
+            .iter()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(k, _)| k.clone())
+            .expect("a linux list");
+        assert_eq!(keys[order[0]], largest);
+        let secs: Vec<f64> = order.iter().map(|&i| linux[&keys[i]]).collect();
+        assert!(secs.windows(2).all(|w| w[0] >= w[1]), "{secs:?}");
+        // with no linux list, the order is today's: the real-disk binaries, then the keys' order
+        let mut none = ours.clone();
+        none.platforms.remove("linux");
+        let order = pool_order(&keys, "linux", &none);
+        let ordered: Vec<&str> = order.iter().map(|&i| keys[i].as_str()).collect();
+        let mut today: Vec<&str> = keys
+            .iter()
+            .map(String::as_str)
+            .filter(|k| matches!(*k, "rdy-qa/test/store" | "rdy-store/test/durability"))
+            .collect();
+        today.extend(
+            keys.iter()
+                .map(String::as_str)
+                .filter(|k| !matches!(*k, "rdy-qa/test/store" | "rdy-store/test/durability")),
+        );
+        assert_eq!(ordered, today);
+        // the macOS order is the macOS allowances' order, as before
+        let order = pool_order(&keys, "macos", &ours);
+        let mac = &ours.platforms["macos"];
+        let secs: Vec<f64> = order.iter().map(|&i| mac[&keys[i]]).collect();
+        assert!(secs.windows(2).all(|w| w[0] >= w[1]), "{secs:?}");
+        assert_eq!(ours.allowance("linux", "no/such/binary"), 0.0);
+    }
+
+    /// The test binaries of the 0.66.0 release gate (its three reports): Linux and macOS ran the
+    /// same 201, the whole-workspace build; Windows ran the 55 of its tier.
+    const BASE_WHOLE_BUILD: &str = "\
+        rdy-adapter/lib/rdy_adapter rdy-adapter/test/foreign rdy-adapter/test/hub_reads \
+        rdy-adapter/test/publication rdy-adapter/test/surface rdy-adapter/test/sync \
+        rdy-adapter/test/sync_e2e rdy-check-wasm/lib/rdy_check_wasm rdy-check-wasm/test/compile \
+        rdy-check-wasm/test/config rdy-check-wasm/test/example rdy-check-wasm/test/run \
+        rdy-cli/bin/rdy rdy-cli/test/cli rdy-cli/test/cli_unix rdy-cli/test/e2e \
+        rdy-cli/test/windows_contract rdy-daemon/lib/rdy_daemon rdy-daemon/test/build_handshake \
+        rdy-daemon/test/build_id rdy-daemon/test/client rdy-daemon/test/client_unix \
+        rdy-daemon/test/common_harness rdy-daemon/test/ctl rdy-daemon/test/hello \
+        rdy-daemon/test/history_fetch rdy-daemon/test/hooks rdy-daemon/test/leases \
+        rdy-daemon/test/lifecycle rdy-daemon/test/malloc_threshold rdy-daemon/test/ops \
+        rdy-daemon/test/read_only rdy-daemon/test/redaction_entries rdy-daemon/test/redaction_wc \
+        rdy-daemon/test/rules rdy-daemon/test/session rdy-daemon/test/signing_agent \
+        rdy-daemon/test/signing_transport rdy-daemon/test/socket rdy-daemon/test/spawn \
+        rdy-daemon/test/start_handoff rdy-daemon/test/windows_identity \
+        rdy-daemon/test/windows_layout rdy-daemon/test/windows_lifecycle \
+        rdy-daemon/test/windows_pipe rdy-daemon/test/windows_signing rdy-daemon/test/windows_site \
+        rdy-daemon/test/windows_stop rdy-daemon/test/writer rdy-diagram/example/arrow_bound \
+        rdy-diagram/lib/rdy_diagram rdy-diagram/test/diagram rdy-diagram/test/layout \
+        rdy-engine/lib/rdy_engine rdy-engine/test/config rdy-engine/test/core \
+        rdy-engine/test/dedup_open rdy-engine/test/disclosure_review rdy-engine/test/history \
+        rdy-engine/test/hub rdy-engine/test/hub_publish_wire rdy-engine/test/hub_sync \
+        rdy-engine/test/hub_sync_wire rdy-engine/test/identity_grammar rdy-engine/test/materialize \
+        rdy-engine/test/perf_budget rdy-engine/test/perf_flat rdy-engine/test/perf_folders \
+        rdy-engine/test/plan rdy-engine/test/publication rdy-engine/test/redaction \
+        rdy-engine/test/refusal_recovery rdy-engine/test/render_source \
+        rdy-engine/test/scope_share_alloc rdy-engine/test/stream_take_alloc rdy-engine/test/sync \
+        rdy-engine/test/sync_dump rdy-graph/lib/rdy_graph rdy-graph/test/foreign \
+        rdy-graph/test/governing_routes rdy-graph/test/graph rdy-graph/test/publication \
+        rdy-graph/test/reaffirm rdy-graph/test/redaction rdy-graph/test/reflects rdy-mcp/lib/rdy_mcp \
+        rdy-mcp/test/advisories rdy-mcp/test/bootstrap_instructions rdy-mcp/test/decide_fields \
+        rdy-mcp/test/diagram_warnings rdy-mcp/test/hook_params rdy-mcp/test/kungfu_table \
+        rdy-mcp/test/lock_causes rdy-mcp/test/order rdy-mcp/test/params rdy-mcp/test/rule_params \
+        rdy-mcp/test/tool_listing rdy-mcp/test/tool_reads rdy-mcp/test/tools \
+        rdy-mcp/test/windows_contract rdy-model/lib/rdy_model rdy-model/test/assessment \
+        rdy-model/test/block rdy-model/test/change rdy-model/test/check_request \
+        rdy-model/test/content_order rdy-model/test/dispute rdy-model/test/entity \
+        rdy-model/test/foreign rdy-model/test/foreign_block rdy-model/test/golden \
+        rdy-model/test/hash_id rdy-model/test/key_from_path rdy-model/test/order_value \
+        rdy-model/test/plan rdy-model/test/ported_encoding rdy-model/test/redaction \
+        rdy-model/test/reflects_encoding rdy-model/test/repr rdy-model/test/signature \
+        rdy-model/test/snapshot_delta rdy-model/test/tracking rdy-model/test/tree rdy-qa/lib/rdy_qa \
+        rdy-qa/test/authority rdy-qa/test/brief rdy-qa/test/checks rdy-qa/test/cli rdy-qa/test/code \
+        rdy-qa/test/daemon rdy-qa/test/engine rdy-qa/test/engine_read rdy-qa/test/gate \
+        rdy-qa/test/invariants rdy-qa/test/io rdy-qa/test/mcp rdy-qa/test/model rdy-qa/test/proposal \
+        rdy-qa/test/publication rdy-qa/test/rebase rdy-qa/test/release rdy-qa/test/render \
+        rdy-qa/test/render_quality rdy-qa/test/schema rdy-qa/test/store rdy-qa/test/swarm \
+        rdy-qa/test/tensions rdy-qa/test/views rdy-qa/test/wc rdy-render/lib/rdy_render \
+        rdy-render/test/as_built_process rdy-render/test/copy_markdown rdy-render/test/diagram_cache \
+        rdy-render/test/inline rdy-render/test/markdown_import_links rdy-render/test/native_diagrams \
+        rdy-render/test/not_found rdy-render/test/one_page rdy-render/test/probe_gate \
+        rdy-render/test/process rdy-render/test/publish rdy-render/test/redaction \
+        rdy-render/test/render rdy-render/test/render_input_versions \
+        rdy-render/test/review_publication rdy-render/test/table_body rdy-schema/lib/rdy_schema \
+        rdy-schema/test/areas rdy-schema/test/as_built rdy-schema/test/collapsed \
+        rdy-schema/test/coverage rdy-schema/test/dark_figure rdy-schema/test/engine_fields \
+        rdy-schema/test/entity_types rdy-schema/test/filter rdy-schema/test/glob \
+        rdy-schema/test/instruction rdy-schema/test/pack_roundtrip rdy-schema/test/packs \
+        rdy-schema/test/policy rdy-schema/test/publication rdy-schema/test/redaction \
+        rdy-schema/test/reflects rdy-schema/test/repo_link rdy-schema/test/rules \
+        rdy-schema/test/supporting rdy-schema/test/tensions rdy-schema/test/tensions_across \
+        rdy-schema/test/tracking rdy-schema/test/validate rdy-store/lib/rdy_store \
+        rdy-store/test/bounded_records rdy-store/test/dump_scan rdy-store/test/durability \
+        rdy-store/test/features rdy-store/test/format rdy-store/test/landing \
+        rdy-store/test/map_cache_alloc rdy-store/test/redaction rdy-store/test/redaction_dump \
+        rdy-store/test/sync";
+    const BASE_WINDOWS_TIER: &str = "\
+        rdy-cli/bin/rdy rdy-cli/test/cli rdy-cli/test/cli_unix rdy-cli/test/e2e \
+        rdy-cli/test/windows_contract rdy-daemon/lib/rdy_daemon rdy-daemon/test/build_handshake \
+        rdy-daemon/test/build_id rdy-daemon/test/client rdy-daemon/test/client_unix \
+        rdy-daemon/test/common_harness rdy-daemon/test/ctl rdy-daemon/test/hello \
+        rdy-daemon/test/hooks rdy-daemon/test/leases rdy-daemon/test/lifecycle \
+        rdy-daemon/test/malloc_threshold rdy-daemon/test/ops rdy-daemon/test/read_only \
+        rdy-daemon/test/redaction_entries rdy-daemon/test/redaction_wc rdy-daemon/test/rules \
+        rdy-daemon/test/session rdy-daemon/test/signing_agent rdy-daemon/test/signing_transport \
+        rdy-daemon/test/socket rdy-daemon/test/spawn rdy-daemon/test/start_handoff \
+        rdy-daemon/test/windows_identity rdy-daemon/test/windows_layout \
+        rdy-daemon/test/windows_lifecycle rdy-daemon/test/windows_pipe \
+        rdy-daemon/test/windows_signing rdy-daemon/test/windows_site rdy-daemon/test/windows_stop \
+        rdy-daemon/test/writer rdy-mcp/test/windows_contract rdy-qa/test/cli rdy-qa/test/daemon \
+        rdy-qa/test/io rdy-qa/test/mcp rdy-qa/test/release rdy-qa/test/store rdy-qa/test/wc \
+        rdy-store/lib/rdy_store rdy-store/test/bounded_records rdy-store/test/dump_scan \
+        rdy-store/test/durability rdy-store/test/features rdy-store/test/format \
+        rdy-store/test/landing rdy-store/test/map_cache_alloc rdy-store/test/redaction \
+        rdy-store/test/redaction_dump rdy-store/test/sync";
+
+    #[test]
+    fn r67031_every_platform_runs_the_same_binaries() {
+        let ours = our_allowances();
+        let base = |list: &str| -> BTreeSet<String> {
+            list.split_whitespace().map(String::from).collect()
+        };
+        let (whole, windows) = (base(BASE_WHOLE_BUILD), base(BASE_WINDOWS_TIER));
+        assert_eq!((whole.len(), windows.len()), (201, 55));
+        // the platform tier of each gate job (gate.yml): Windows runs its list, Linux and macOS
+        // run no tier
+        for (os, tier, want) in [
+            ("linux", None, &whole),
+            ("macos", None, &whole),
+            ("windows", Some("windows"), &windows),
+        ] {
+            assert_eq!(&ours.tier_binaries(tier).expect(os), want, "{os}");
+        }
+    }
+
+    #[test]
+    fn r67031_linux_list_names_every_binary() {
+        let ours = our_allowances();
+        let linux: BTreeSet<&String> = ours
+            .platforms
+            .get("linux")
+            .expect("a linux list")
+            .keys()
+            .collect();
+        let macos: BTreeSet<&String> = ours.platforms["macos"].keys().collect();
+        assert_eq!(linux, macos);
+        // and Linux has stage allowances, so its stages are checked too
+        assert!(ours.stages.contains_key("linux"));
+        assert!(
+            ours.stage_problems().is_empty(),
+            "{:?}",
+            ours.stage_problems()
+        );
     }
 }

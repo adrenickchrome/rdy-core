@@ -1,12 +1,12 @@
 //! `cargo qa`: the full regression and hardening gate, with a report in `target/qa/`.
 use clap::Parser;
 use rdy_qa::gate_steps::{
-    Allowances, AreaEnv, BINARY_JOBS, BUILD_STEP, CEILING_FACTOR, ChildOutput, Clock, GateStep,
-    SERIAL_AREAS, Stages, TestBinary, TestExe, UNBOUNDED, UNBUDGETED_BINARY_DEADLINE, budget_row,
-    build_steps, cargo, deadline_line, discover_command, fail_tail, fmt_step, gate_exit,
-    heavy_jobs, is_heavy, isolate_area_person, launch_area, not_started, on_real_disk,
-    over_target_row, parse_test_binaries, probe_envs, run_areas, run_areas_capped, run_bounded,
-    run_stage, stale_units, start_guarded_listing,
+    Allowances, AreaEnv, BINARY_JOBS, BUILD_STEP, CEILING_FACTOR, ChildOutput, Clock, Lints,
+    PYTHON_CI_GATE, SERIAL_AREAS, StagePlan, Stages, TestBinary, TestExe, UNBOUNDED,
+    UNBUDGETED_BINARY_DEADLINE, budget_row, build_steps, cargo, deadline_line, discover_command,
+    gate_exit, heavy_jobs, is_heavy, isolate_area_person, launch_area, not_started, on_real_disk,
+    over_target_row, parse_test_binaries, pool_order, probe_envs, run_areas, run_areas_capped,
+    run_bounded, run_stage, stale_units, start_guarded_listing,
 };
 use rdy_qa::perf::{self, Baseline, Measure};
 use rdy_qa::report::{self, Area, Gate, Report, StageRecord, Timing};
@@ -479,17 +479,6 @@ fn allowances_path() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("gate-allowances.json")
 }
 
-/// The allowance of the binary `key` on this platform, in seconds; zero when it has none. The
-/// binaries with the largest allowance start first, so the last one to start is a short one.
-fn allowance(key: &str) -> f64 {
-    ALLOWANCES
-        .get()
-        .and_then(|a| a.platforms.get(std::env::consts::OS))
-        .and_then(|l| l.get(key))
-        .copied()
-        .unwrap_or(0.0)
-}
-
 /// Each test binary the gate started and its seconds, slowest first.
 fn binary_times() -> Vec<(String, f64)> {
     let mut t = BINARY_TIMES.lock().map(|t| t.clone()).unwrap_or_default();
@@ -801,23 +790,22 @@ fn main() {
     // Lints and the Python CI tests do not depend on the machine (apart from `cfg(windows)`
     // code, which a Windows run lints), so the release tier runs them on Linux only.
     let lint_here = args.tier != Some(Tier::Release) || std::env::consts::OS == "linux";
-    // The Python CI tests need no build, so they run first, in the default fast gate and
-    // `--only <area>` (the plan's checks), never in `--focus` or `--only perf`.
-    let python = if plan.checks && lint_here {
-        match rdy_qa::gate_steps::python_ci_step(std::env::consts::OS, |l, c, _| {
-            step(l, on_tmp_root(c), left())
-        }) {
-            Ok(g) => Some(g),
-            Err(line) => {
-                eprintln!("{line}");
-                notes.push(line);
-                None
-            }
-        }
+    let lint = plan.checks && lint_here;
+    // the stages after the prerequisites, and what each needs
+    let stage_plan = StagePlan::new();
+    // The Python CI tests and fmt need no build, so they run beside it, each in its own thread, in
+    // the default fast gate and `--only <area>` (the plan's checks), never in `--focus` or `--only
+    // perf`. Clippy runs beside the test pool. The gate waits for them before its fresh check.
+    let mut lints = if lint {
+        Lints::beside_build(
+            std::env::consts::OS,
+            |l: &str, c, _| step(l, on_tmp_root(c), left()),
+            |l: &str, c, _| step(l, c, left()),
+        )
     } else {
-        None
+        Lints::default()
     };
-    let mut gates: Vec<Gate> = python.into_iter().collect();
+    let mut gates: Vec<Gate> = vec![];
     if let Some(e) = allowance_error {
         gates.push(Gate::ran("gate allowances", false, e));
     }
@@ -836,63 +824,17 @@ fn main() {
     let mut areas: Vec<Area> = vec![];
     let mut seeds = vec![];
 
-    // the stages after the prerequisites, and what each needs
-    let fetch = "cargo fetch --locked";
-    let build = BUILD_STEP;
-    let clippy = GateStep::new("cargo clippy -D warnings", &[fetch], Duration::ZERO);
-    let env_step = GateStep::new("test environment", &[build], Duration::ZERO);
-    let workspace = GateStep::new(
-        "cargo test --workspace --exclude rdy-qa",
-        &[build, &clippy.id, &env_step.id],
-        Duration::ZERO,
-    );
-    let discovery = GateStep::new("rdy-qa test binaries", &[build, &clippy.id], Duration::ZERO);
-    let lib = GateStep::new(
-        "rdy-qa unit tests",
-        &[build, &clippy.id, &env_step.id],
-        Duration::ZERO,
-    );
-    let perf_step = GateStep::new("perf", &[build], Duration::ZERO);
-    let area_step = |binary: &str| {
-        GateStep::new(
-            format!("rdy-qa {binary}"),
-            &[&discovery.id, &env_step.id],
-            Duration::ZERO,
-        )
-    };
+    let StagePlan {
+        env: env_step,
+        workspace,
+        discovery,
+        lib,
+        perf: perf_step,
+        ..
+    } = stage_plan.clone();
+    let area_step = |binary: &str| stage_plan.area(binary);
 
-    let mut gate = |name: &str, ok: bool, detail: String| {
-        gates.push(Gate::ran(name, ok, detail));
-    };
-
-    if plan.checks && lint_here {
-        // one check per workspace member: a single command line is too long for Windows
-        let fmt = fmt_step(|l, c, _| step(l, c, left()));
-        gate(&fmt.name, fmt.pass, fmt.detail);
-
-        match stages.blocked(&clippy) {
-            Some(root) => gates.push(stages.skip(&clippy, root)),
-            None => {
-                let (ok, out) = step(
-                    "clippy",
-                    cargo(&[
-                        "clippy",
-                        "--workspace",
-                        "--all-targets",
-                        "--",
-                        "-D",
-                        "warnings",
-                    ]),
-                    left(),
-                );
-                stages.record(&clippy, ok);
-                gates.push(Gate::ran(&clippy.id, ok, fail_tail(ok, &out)));
-                if !ok {
-                    eprintln!("{out}");
-                }
-            }
-        }
-    } else if plan.checks {
+    if plan.checks && !lint_here {
         notes.push(format!(
             "fmt, clippy and the Python CI tests: not run on {} in the release tier; the Linux job runs them",
             std::env::consts::OS
@@ -925,6 +867,11 @@ fn main() {
                 stages.record(&env_step, ok);
             }
         }
+    }
+    // Clippy needs no build and no test step needs it: it runs beside the test pool. It starts
+    // after the env probe, so the two Cargo builds do not overlap.
+    if lint {
+        lints.start_clippy(&stage_plan, &mut stages, |l: &str, c, _| step(l, c, left()));
     }
     let launch = Launch {
         args: &args,
@@ -1098,12 +1045,15 @@ fn main() {
     if lib_ran {
         jobs.push(Job::Lib);
     }
-    jobs.sort_by_key(|j| match j {
-        Job::Workspace(b) => !on_real_disk(&b.package, &b.name),
-        Job::Area(a) => !on_real_disk("rdy-qa", a),
-        Job::Lib => true,
-    });
-    jobs.sort_by(|a, b| allowance(&job_key(b)).total_cmp(&allowance(&job_key(a))));
+    let jobs: Vec<Job> = {
+        let keys: Vec<String> = jobs.iter().map(job_key).collect();
+        let allowances = ALLOWANCES.get().cloned().unwrap_or_default();
+        let mut slots: Vec<Option<Job>> = jobs.into_iter().map(Some).collect();
+        pool_order(&keys, std::env::consts::OS, &allowances)
+            .into_iter()
+            .filter_map(|i| slots[i].take())
+            .collect()
+    };
     let alone = |j: &Job| matches!(j, Job::Area(a) if SERIAL_AREAS.contains(a));
     let t = Instant::now();
     let heavy_cap = heavy_jobs(tmp_root.is_some());
@@ -1273,6 +1223,20 @@ fn main() {
             notes.push(report::tail(&out.stderr, 1));
         }
         report::add_run_with_exit(&mut areas, "lib", out.ok, &out.status_text(), run);
+    }
+
+    // The lint steps end before the fresh check and the report. The Python CI tests keep their
+    // first row and report line.
+    let (lint_rows, lint_notes) = lints.finish(&stage_plan, &mut stages);
+    for row in lint_rows {
+        if row.name == PYTHON_CI_GATE {
+            gates.insert(0, row);
+        } else {
+            gates.push(row);
+        }
+    }
+    for (i, line) in lint_notes.into_iter().enumerate() {
+        notes.insert(i, line);
     }
 
     // The tests must not have changed the build: a second build of the same command is fresh.
