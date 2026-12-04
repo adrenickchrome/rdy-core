@@ -180,7 +180,7 @@ fn conc1_reads_on_another_connection_answer_during_a_long_write() {
         while log_len(s.dir.path()) == logged {
             // the reply follows the append, so a reply with the log unchanged is a write that
             // appended nothing
-            if a.drain(Duration::from_millis(1)) > 0 && log_len(s.dir.path()) == logged {
+            if a.drain(Duration::ZERO) > 0 && log_len(s.dir.path()) == logged {
                 panic!(
                     "the big write replied and appended nothing: {}",
                     a.recv(id, Duration::ZERO)
@@ -190,6 +190,7 @@ fn conc1_reads_on_another_connection_answer_during_a_long_write() {
                 Instant::now() < end,
                 "the big write appended nothing within {LONG_WRITE_GUARD:?}"
             );
+            std::thread::yield_now();
         }
         // reads on another connection, made while the big write runs on the writer
         let read = rt.block_on(async {
