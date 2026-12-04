@@ -26,4 +26,5 @@ mod start_lock;
 mod store;
 mod transition;
 mod upgrade;
+mod upgrade_map_cost;
 mod windows_durability;

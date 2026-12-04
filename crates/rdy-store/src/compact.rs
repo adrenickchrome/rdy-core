@@ -577,6 +577,21 @@ impl Store {
             ..Pass::default()
         };
         let mut alignments: BTreeMap<u32, Option<u64>> = BTreeMap::new();
+        let work = std::cell::Cell::new(PassWork::default());
+        // the staged rows by target frame and by source frame, as indices into `pass.maps` in
+        // staging order: a check reads only the rows of the frames it names, so the pass reads
+        // each staged row a bounded number of times
+        let mut staged = StagedIndex::default();
+        let base = BASE_PASS.with(|b| b.get());
+        // one whole frame read and hashed, counted for the pass's work
+        let read = |at: Location| {
+            let r = log.read_hashed(at)?;
+            let mut w = work.get();
+            w.frame_reads += 1;
+            w.read_bytes += r.2.len() as u64;
+            work.set(w);
+            Ok::<_, StoreError>(r)
+        };
         // a source frame is read only when its header's length is within the payload bound
         let files = crate::segment::LogFiles(log.readers());
         let source_fits = |at: Location| {
@@ -592,7 +607,7 @@ impl Store {
             if durable.is_target(&loc) {
                 continue;
             }
-            let (_, _, payload) = log.read_hashed(loc)?;
+            let (_, _, payload) = read(loc)?;
             let target = FrameRef {
                 place: loc,
                 raw_kind: raw,
@@ -607,13 +622,13 @@ impl Store {
                     if holes.contains_key(&at) || at >= loc || !source_fits(at) {
                         return Ok(None);
                     }
-                    let (r, h, p) = log.read_hashed(at)?;
+                    let (r, h, p) = read(at)?;
                     Ok(Some((at, r, h, p)))
                 })?,
                 kinds::PLAN => match cand::plan_of(raw, &payload).and_then(|p| p.prev) {
                     Some(prev) => match self.index().typed(kinds::PLAN, &prev)? {
                         Some(at) if !holes.contains_key(&at) && at < loc && source_fits(at) => {
-                            let (r, h, p) = log.read_hashed(at)?;
+                            let (r, h, p) = read(at)?;
                             let source = FrameRef {
                                 place: at,
                                 raw_kind: r,
@@ -628,7 +643,7 @@ impl Store {
                 },
                 kinds::SNAPSHOT => match pred {
                     Some((at, _, _)) => {
-                        let (r, h, p) = log.read_hashed(at)?;
+                        let (r, h, p) = read(at)?;
                         let source = FrameRef {
                             place: at,
                             raw_kind: r,
@@ -663,7 +678,17 @@ impl Store {
                     pass.table.unsupported_bytes += u64::from(run.target.len);
                     continue;
                 };
-                for piece in resolve(&run, &durable, &pass.maps) {
+                let near_source;
+                let covering: &[Mapping] = if base {
+                    &pass.maps
+                } else {
+                    near_source = staged.of(&pass.maps, &[run.source.place], &[]);
+                    &near_source
+                };
+                let mut w = work.get();
+                w.staged_reads += covering.len() as u64;
+                work.set(w);
+                for piece in resolve(&run, &durable, covering) {
                     let Some(m) = cand::align(&piece, a) else {
                         pass.table.trimmed_bytes += u64::from(piece.target.len);
                         continue;
@@ -673,7 +698,21 @@ impl Store {
                         target: m.target,
                         source: m.source,
                     };
-                    if !durable.admits(&pass.maps, &mapping) {
+                    let near_frames;
+                    let near: &[Mapping] = if base {
+                        &pass.maps
+                    } else {
+                        near_frames = staged.of(
+                            &pass.maps,
+                            &[mapping.target.place, mapping.source.place],
+                            &[mapping.target.place],
+                        );
+                        &near_frames
+                    };
+                    let mut w = work.get();
+                    w.staged_reads += near.len() as u64;
+                    work.set(w);
+                    if !durable.admits(near, &mapping) {
                         continue;
                     }
                     // room for this row and the pass's final Through, or the map is full
@@ -687,6 +726,7 @@ impl Store {
                     pass.maps
                         .try_reserve(1)
                         .map_err(|_| StoreError::DedupLimit)?;
+                    staged.add(pass.maps.len(), &mapping)?;
                     pass.maps.push(mapping);
                 }
                 if pass.full {
@@ -698,6 +738,9 @@ impl Store {
             pass.full = true;
         }
         LAST_TABLE.with(|t| *t.borrow_mut() = pass.table);
+        let mut w = work.get();
+        w.rows = pass.maps.len() as u64;
+        LAST_WORK.with(|t| *t.borrow_mut() = w);
         Ok(pass)
     }
 
@@ -796,6 +839,47 @@ const ORIGIN_PLACE: Location = Location {
     offset: 0,
 };
 
+/// A pass's staged rows by the frames they name: by target frame and by source frame, each as
+/// indices into the pass's rows in staging order.
+#[derive(Default)]
+struct StagedIndex {
+    targets: BTreeMap<Location, Vec<usize>>,
+    sources: BTreeMap<Location, Vec<usize>>,
+}
+
+impl StagedIndex {
+    /// Records row `at` of the pass, `m`.
+    fn add(&mut self, at: usize, m: &Mapping) -> Result<(), StoreError> {
+        for (by, place) in [
+            (&mut self.targets, m.target.place),
+            (&mut self.sources, m.source.place),
+        ] {
+            let rows = by.entry(place).or_default();
+            rows.try_reserve(1).map_err(|_| StoreError::DedupLimit)?;
+            rows.push(at);
+        }
+        Ok(())
+    }
+
+    /// The rows of `maps` whose target frame is one of `targets` or whose source frame is one of
+    /// `sources`, each once, in staging order. A check of a mapping reads no other staged row:
+    /// [`SpanMap::admits`] looks up the mapped ranges of its target and source frames and the
+    /// protected ranges of its target frame alone, and [`resolve`] the mapped ranges of its
+    /// source frame alone.
+    fn of(&self, maps: &[Mapping], targets: &[Location], sources: &[Location]) -> Vec<Mapping> {
+        let mut at: Vec<usize> = targets
+            .iter()
+            .filter_map(|p| self.targets.get(p))
+            .chain(sources.iter().filter_map(|p| self.sources.get(p)))
+            .flatten()
+            .copied()
+            .collect();
+        at.sort_unstable();
+        at.dedup();
+        at.into_iter().map(|i| maps[i]).collect()
+    }
+}
+
 /// One mapping pass's candidates, before they are durable.
 #[derive(Default)]
 struct Pass {
@@ -825,12 +909,41 @@ pub struct MapTable {
 
 thread_local! {
     static LAST_TABLE: RefCell<MapTable> = RefCell::new(MapTable::default());
+    static LAST_WORK: RefCell<PassWork> = RefCell::new(PassWork::default());
+    static BASE_PASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Test hook: the byte table of the last mapping pass on this thread.
 #[doc(hidden)]
 pub fn last_map_table() -> MapTable {
     LAST_TABLE.with(|t| *t.borrow())
+}
+
+/// The work of the last mapping pass on this thread (a test hook): the frames it read and
+/// hashed whole, their payload bytes, the staged rows its admission checks and source
+/// resolutions read, and the rows it staged.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PassWork {
+    pub frame_reads: u64,
+    pub read_bytes: u64,
+    pub staged_reads: u64,
+    pub rows: u64,
+}
+
+/// Test hook: the work of the last mapping pass on this thread.
+#[doc(hidden)]
+pub fn last_pass_work() -> PassWork {
+    LAST_WORK.with(|w| *w.borrow())
+}
+
+/// Test hook: while `on`, every mapping pass on this thread reads its staged rows as the
+/// release before this one did (the whole staged list for each admission check and each
+/// resolution), the oracle its results are compared with. No environment, CLI or MCP path
+/// reaches it.
+#[doc(hidden)]
+pub fn base_pass_for_tests(on: bool) {
+    BASE_PASS.with(|b| b.set(on));
 }
 
 /// The class names of [`MapTable`]'s rows, in order.
