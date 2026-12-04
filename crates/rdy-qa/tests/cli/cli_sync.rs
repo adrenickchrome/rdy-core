@@ -1580,3 +1580,68 @@ fn r59019_clone_serves_other_commands_while_history_arrives() {
     assert_eq!(v["warnings"], json!([]), "{v}");
     assert!(!err.contains("rdy serve:"), "{err}");
 }
+
+/// r6701: the pull probe on a small store. In one-landing mode each pull moves the client's canon
+/// by the one landing made on the hub, and fetches the records of that landing only: none that
+/// the clone held and none that an earlier pull fetched. In no-change mode a pull asks the hub
+/// and fetches nothing. Each run names its requests, with the hub's own time for each.
+#[test]
+fn r6701_probe_pulls_exactly_one_landing() {
+    /// The object kind of a landing.
+    const LANDING_KIND: u8 = 4;
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("p");
+    std::fs::create_dir(&project).unwrap();
+    let mut r = Rdy::init(&project, "rdy-standard").unwrap();
+    sync_hub::land_doc(&mut r, "a");
+    let tip = sync_hub::land_doc(&mut r, "b");
+    let dump = dir.path().join("p.rdydump");
+    r.read().dump(&dump).unwrap();
+    r.close().unwrap();
+    // the dump, loaded apart from the probe: a clone of it holds no record that it lacks
+    let apart = dir.path().join("apart");
+    rdy_engine::load::load(&dump, &apart).unwrap();
+    let apart = Rdy::open(&apart).unwrap();
+    let held = apart.read();
+
+    let runs = pull_probe_run(&dump, 2, PullProbeMode::OneLanding).unwrap();
+    assert_eq!(runs.len(), 2);
+    let mut before = tip;
+    let mut fetched = std::collections::BTreeSet::new();
+    for run in &runs {
+        assert_eq!(run.canon_before, before, "{run:?}");
+        assert_ne!(run.canon_after, before, "{run:?}");
+        // one landing: the only landing record fetched is the client's new canon
+        let landings: Vec<Hash> = run
+            .fetched
+            .iter()
+            .filter(|k| k.kind == LANDING_KIND)
+            .map(|k| k.hash)
+            .collect();
+        assert_eq!(landings, [run.canon_after], "{run:?}");
+        for k in &run.fetched {
+            assert!(
+                !held.reader().has_kind(k.kind, &k.hash).unwrap(),
+                "the client held {k:?}"
+            );
+            assert!(fetched.insert(*k), "fetched twice: {k:?}");
+        }
+        assert!(!run.total.is_zero(), "{run:?}");
+        let routes: Vec<&str> = run.requests.iter().map(|q| q.route()).collect();
+        for route in ["state", "known", "objects/get"] {
+            assert!(routes.contains(&route), "{route}: {routes:?}");
+        }
+        assert!(run.requests.iter().all(|q| q.status == 200), "{run:?}");
+        before = run.canon_after;
+    }
+
+    let runs = pull_probe_run(&dump, 2, PullProbeMode::NoChange).unwrap();
+    assert_eq!(runs.len(), 2);
+    for run in &runs {
+        assert_eq!((run.canon_before, run.canon_after), (tip, tip), "{run:?}");
+        assert!(run.fetched.is_empty(), "{run:?}");
+        let routes: Vec<&str> = run.requests.iter().map(|q| q.route()).collect();
+        assert!(routes.contains(&"state"), "{routes:?}");
+        assert!(!routes.contains(&"objects/get"), "{routes:?}");
+    }
+}

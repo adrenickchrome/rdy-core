@@ -9,6 +9,9 @@
 //! method, path, status and byte counts, and drops each body once its request is handled; it also
 //! says the hub takes zstd put bodies and decodes them under the batch limits.
 //!
+//! The one-landing pull probe ([`pull_probe_run`]) runs on a perf-mode hub too: the
+//! `pull_probe` example, the perf tier's pull rows and their test share it.
+//!
 //! The hub keeps no store of its own for a push: it takes each put batch with core's checks,
 //! holds its keys, and moves canon (or a view) to the batch's root when a write comes. A pull is
 //! served from a project the test hands it with [`Hub::serve`]: known and get read that
@@ -35,7 +38,7 @@ use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -91,7 +94,7 @@ const KNOWN_PAGE: usize = 100_000;
 pub const PERF_OVERFLOW: &str = "sync perf request log exceeds 4096 entries";
 
 /// One request of a perf-mode hub: its method, path, the status it was answered with, the bytes
-/// of its body on the wire and the bytes of its reply's body.
+/// of its body on the wire, the bytes of its reply's body and the time of its handler.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PerfEntry {
     pub method: String,
@@ -99,6 +102,24 @@ pub struct PerfEntry {
     pub status: u16,
     pub request_bytes: u64,
     pub reply_bytes: u64,
+    /// From the request read whole to its reply built: no wait on the socket.
+    pub elapsed: Duration,
+}
+
+impl PerfEntry {
+    /// The request's route as [`Hub::routes`] names it, e.g. `objects/get`.
+    pub fn route(&self) -> &str {
+        route_name(&self.path)
+    }
+}
+
+/// The name of the route of `path`: `discovery` for the remote's GET (and any other path outside
+/// the sync base), else the route under the base with no leading slash.
+fn route_name(path: &str) -> &str {
+    match path.strip_prefix(SYNC_BASE).unwrap_or("") {
+        "" => "discovery",
+        route => route.trim_start_matches('/'),
+    }
 }
 
 /// What a perf-mode hub counted. `raw_object_bytes` and `wire_object_bytes` add up the objects
@@ -131,9 +152,9 @@ pub struct PerfLog {
 impl PerfLog {
     /// Counts one request and keeps its entry. The request after [`PERF_ENTRIES`] entries is
     /// refused: the log is then over its bound for good, and [`PerfLog::stats`] says so.
-    pub fn record(&mut self, entry: PerfEntry, elapsed: Duration) -> Result<(), String> {
+    pub fn record(&mut self, entry: PerfEntry) -> Result<(), String> {
         self.stats.requests += 1;
-        self.stats.server_elapsed += elapsed;
+        self.stats.server_elapsed += entry.elapsed;
         if self.stats.entries.len() >= PERF_ENTRIES {
             self.overflowed = true;
             return Err(PERF_OVERFLOW.to_string());
@@ -216,6 +237,9 @@ pub struct Shared {
     capture: Capture,
     log: Mutex<Vec<Req>>,
     perf: Mutex<PerfLog>,
+    /// The keys the get requests of a perf-mode hub asked for, kept once
+    /// [`Hub::keep_asked_keys`] says so.
+    asked: Mutex<Option<Vec<ObjectKey>>>,
     fault: Mutex<Fault>,
     pub repo: Mutex<Repo>,
     /// The next history get waits here, once: it says it arrived, then waits for the release
@@ -276,6 +300,7 @@ impl Hub {
             capture,
             log: Mutex::new(Vec::new()),
             perf: Mutex::new(PerfLog::default()),
+            asked: Mutex::new(None),
             fault: Mutex::new(Fault::None),
             repo: Mutex::new(Repo::default()),
             history_hold: Mutex::new(None),
@@ -378,10 +403,7 @@ impl Hub {
     pub fn routes(&self) -> Vec<String> {
         self.requests()
             .iter()
-            .map(|r| match r.route() {
-                "" => "discovery".to_string(),
-                route => route.trim_start_matches('/').to_string(),
-            })
+            .map(|r| route_name(&r.path).to_string())
             .collect()
     }
 
@@ -398,10 +420,34 @@ impl Hub {
     /// What a perf-mode hub counted. It is an error for a hub of the default mode, and for one
     /// that was sent more than [`PERF_ENTRIES`] requests.
     pub fn perf(&self) -> Result<PerfStats, String> {
+        self.perf_log()?.stats()
+    }
+
+    fn perf_log(&self) -> Result<MutexGuard<'_, PerfLog>, String> {
         if self.shared.capture != Capture::Perf {
             return Err("this hub keeps request bodies, not perf counters".to_string());
         }
-        self.shared.perf.lock().unwrap().stats()
+        Ok(self.shared.perf.lock().unwrap())
+    }
+
+    /// A perf-mode hub keeps, from now on, the keys its get requests ask for; [`Hub::take_perf`]
+    /// returns them. Without this call it counts them only.
+    pub fn keep_asked_keys(&self) {
+        self.shared.asked.lock().unwrap().get_or_insert_default();
+    }
+
+    /// What a perf-mode hub counted since it started or since the last take, and the keys it
+    /// kept since then; both start again. The errors of [`Hub::perf`].
+    pub fn take_perf(&self) -> Result<(PerfStats, Vec<ObjectKey>), String> {
+        let stats = {
+            let mut log = self.perf_log()?;
+            let stats = log.stats()?;
+            *log = PerfLog::default();
+            stats
+        };
+        let mut asked = self.shared.asked.lock().unwrap();
+        let keys = asked.as_mut().map(std::mem::take).unwrap_or_default();
+        Ok((stats, keys))
     }
 
     /// The requests of one route, e.g. `/write`.
@@ -637,7 +683,16 @@ fn perf_answer(mut req: Req, shared: &Shared) -> Option<Vec<u8>> {
             base_named = !req.json()["base"].is_null();
         }
         if route == "/objects/get" {
-            keys = req.json()["keys"].as_array().map_or(0, |k| k.len() as u64);
+            let body = req.json();
+            let named = body["keys"].as_array().map_or(&[][..], Vec::as_slice);
+            keys = named.len() as u64;
+            if let Some(asked) = shared.asked.lock().unwrap().as_mut() {
+                asked.extend(
+                    named
+                        .iter()
+                        .filter_map(|k| serde_json::from_value::<ObjectKey>(k.clone()).ok()),
+                );
+            }
         }
         answer(&req, shared)
     };
@@ -654,8 +709,9 @@ fn perf_answer(mut req: Req, shared: &Shared) -> Option<Vec<u8>> {
         status,
         request_bytes: wire,
         reply_bytes,
+        elapsed,
     };
-    if log.record(entry, elapsed).is_err() {
+    if log.record(entry).is_err() {
         // the log is over its bound for good: this request is refused, never counted as success
         return Some(hub_error(
             500,
@@ -1642,3 +1698,218 @@ pub fn refusal_cases() -> Vec<(String, Value, &'static str, Option<String>)> {
 
 /// The sentinel keys and values of [`refusal_cases`]: no refusal quotes one.
 pub const SENTINELS: [&str; 5] = ["sentinel", "q7", "v3", "n5", "g1"];
+
+// ---------------------------------------------------------------------------------------------
+// The pull probe
+// ---------------------------------------------------------------------------------------------
+
+use crate::fixtures::approver;
+use rdy_engine::engine::{Engine, Local};
+use rdy_engine::hub_config::HubConfig;
+use rdy_engine::hub_http::HttpHubTransport;
+use rdy_engine::hub_publish::{PublishRenderer, RenderedUpload};
+use rdy_engine::hub_sync::{PullRequest, SyncService};
+use rdy_engine::hub_sync_wire::HttpSyncWire;
+use rdy_engine::hub_types::SystemHubClock;
+use rdy_engine::render_inputs::RenderInputs;
+use rdy_engine::{E_INTERNAL, RdyError, Scope, Session};
+
+/// What the probe does to the hub's project before each pull.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PullProbeMode {
+    /// One new landing in the hub's project: a new doc, written in a view of its own, proposed
+    /// and landed.
+    OneLanding,
+    /// Nothing: the pull finds hub canon where the client has it.
+    NoChange,
+}
+
+impl PullProbeMode {
+    /// The mode's word, as the probe's command line takes it.
+    pub fn word(self) -> &'static str {
+        match self {
+            PullProbeMode::OneLanding => "one-landing",
+            PullProbeMode::NoChange => "no-change",
+        }
+    }
+}
+
+/// One pull of the probe.
+#[derive(Clone, Debug)]
+pub struct PullProbeRun {
+    /// The pull's wall time: its transports, the project's open, the pull and the close.
+    pub total: Duration,
+    /// The pull's requests, in the order the hub answered them, each with the hub's own time.
+    pub requests: Vec<PerfEntry>,
+    /// The client's canon head before and after the pull.
+    pub canon_before: Hash,
+    pub canon_after: Hash,
+    /// The keys the pull's get requests asked the hub for.
+    pub fetched: Vec<ObjectKey>,
+}
+
+/// A pull publishes nothing, so the probe's sync service renders nothing.
+struct NoPublication;
+
+impl NoPublication {
+    fn refusal() -> RdyError {
+        RdyError::new(
+            E_INTERNAL,
+            "the pull probe renders nothing",
+            "report this as a bug",
+        )
+    }
+}
+
+impl PublishRenderer for NoPublication {
+    fn capture(&self, _: &ReadState, _: &Scope) -> Result<RenderInputs, RdyError> {
+        Err(NoPublication::refusal())
+    }
+
+    fn render(
+        &self,
+        _: &ReadState,
+        _: &Scope,
+        _: &str,
+        _: &str,
+        _: &RenderInputs,
+    ) -> Result<RenderedUpload, RdyError> {
+        Err(NoPublication::refusal())
+    }
+}
+
+/// The error of a probe step.
+fn probe_failed(what: &str, e: impl std::fmt::Display) -> String {
+    format!("pull probe: {what}: {e}")
+}
+
+/// One new landing in the hub's project: a page doc in a view of its own, so that the landing
+/// carries nothing the dump left pending.
+fn probe_landing(source: &mut Rdy, run: usize) -> Result<(), String> {
+    let name = format!("pull-probe-{run}");
+    write(
+        source,
+        &name,
+        json!([{"op": "create", "type": "doc", "fields": {"name": name, "title": name, "doc_type": "page"}}]),
+    )
+    .map_err(|e| probe_failed("the hub's write", e))?;
+    land(source, &name).map_err(|e| probe_failed("the hub's landing", e))?;
+    Ok(())
+}
+
+/// The hub serves the project `source` as it stands now; returns its canon head.
+fn serve_source(hub: &Hub, source: &Rdy) -> Result<Hash, String> {
+    let read = source.read();
+    let tip = read
+        .canon_head()
+        .ok_or_else(|| probe_failed("the dump", "it holds no landing"))?;
+    let repo_id = read
+        .repo_id()
+        .map_err(|e| probe_failed("the dump's repo id", e))?;
+    hub.serve(read);
+    hub.set_canon(Some(tip), Some(repo_id.to_string()));
+    Ok(tip)
+}
+
+/// One timed `rdy pull` of the project at `client` through the library, as a command with no
+/// daemon runs it: the transports for the hub's install, the project's open, the pull and the
+/// close. Returns that time and the client's canon head before and after the pull.
+fn probe_pull(
+    client: &Path,
+    hub: &Hub,
+    home: &Home,
+    session: &Session,
+) -> Result<(Duration, Hash, Hash), String> {
+    let failed = |e: RdyError| probe_failed("the pull", e);
+    let user_file = home.config();
+    let install = Origin::parse(hub.origin()).map_err(failed)?;
+    let started = Instant::now();
+    let fence = HubConfig::load(Some(client), Some(&user_file))
+        .and_then(|c| c.fence(&install))
+        .map_err(failed)?;
+    let api = HttpHubTransport::new(fence.clone()).map_err(failed)?;
+    let wire = HttpSyncWire::new(HttpHubTransport::new(fence).map_err(failed)?);
+    let engine = Local::open(client).map_err(failed)?;
+    let before = engine.read().canon_head();
+    SyncService::new(
+        client,
+        &user_file,
+        &api,
+        &SystemHubClock,
+        &wire,
+        &NoPublication,
+    )
+    .pull(&engine, session, PullRequest::default())
+    .map_err(failed)?;
+    let after = engine.read().canon_head();
+    engine.close().map_err(failed)?;
+    let total = started.elapsed();
+    match (before, after) {
+        (Some(before), Some(after)) => Ok((total, before, after)),
+        _ => Err(probe_failed("the pull", "the client has no canon")),
+    }
+}
+
+/// The pull probe: loads `dump`, the full dump of a project, into a scratch project that a
+/// perf-mode loopback hub serves; clones it by URL into a second one; then, `runs` times, does
+/// what `mode` says to the hub's project and times one pull of the clone ([`PullProbeRun`]). The
+/// `pull_probe` example, the perf tier's pull rows and their test share it. It only reads
+/// `dump`: everything it writes is in scratch directories that go when it returns, and every
+/// request goes to the loopback hub. A pull that does not leave the clone's canon at the hub's
+/// is an error, and so is the dump of a holder store, which holds no canon to serve.
+pub fn pull_probe_run(
+    dump: &Path,
+    runs: usize,
+    mode: PullProbeMode,
+) -> Result<Vec<PullProbeRun>, String> {
+    let scratch = tempfile::tempdir().map_err(|e| probe_failed("a scratch directory", e))?;
+    let source_dir = scratch.path().join("hub");
+    rdy_engine::load::load(dump, &source_dir).map_err(|e| probe_failed("the dump's load", e))?;
+    let mut source =
+        Rdy::open(&source_dir).map_err(|e| probe_failed("the open of the dump's project", e))?;
+    let hub = Hub::start_with(Capture::Perf);
+    let mut tip = serve_source(&hub, &source)?;
+    let home = Home::new(&hub);
+    home.signed_in(hub.origin());
+    let session = approver();
+    let client = scratch.path().join("client");
+    let url = format!("{}{REMOTE_PATH}", hub.origin());
+    let cloned = rdy_engine::clone::clone_url_with_progress(
+        &session,
+        &url,
+        &client,
+        &home.config(),
+        &mut |_| {},
+    )
+    .map_err(|e| probe_failed("the clone", e))?;
+    if cloned.history_pending() {
+        return Err(probe_failed("the clone", "its history is incomplete"));
+    }
+    // the clone's requests are not a pull's
+    hub.keep_asked_keys();
+    hub.take_perf()?;
+
+    let mut out = Vec::with_capacity(runs);
+    for run in 1..=runs {
+        if mode == PullProbeMode::OneLanding {
+            probe_landing(&mut source, run)?;
+            tip = serve_source(&hub, &source)?;
+        }
+        let (total, canon_before, canon_after) = probe_pull(&client, &hub, &home, &session)?;
+        if canon_after != tip {
+            return Err(probe_failed(
+                "the pull",
+                "the client's canon is not the hub's",
+            ));
+        }
+        let (stats, fetched) = hub.take_perf()?;
+        out.push(PullProbeRun {
+            total,
+            requests: stats.entries,
+            canon_before,
+            canon_after,
+            fetched,
+        });
+    }
+    Ok(out)
+}
