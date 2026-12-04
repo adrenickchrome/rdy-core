@@ -16,7 +16,8 @@
 //! names. `make_private_path` stays here;
 //! - the project's endpoint and run state: which endpoint a canonical project root has
 //!   (`project_endpoint`), its lifecycle (`clear_endpoint`, `bind_endpoint`, `seal_endpoint`,
-//!   `remove_endpoint`; a pipe is no file, so these do nothing to the file system on Windows), what
+//!   `remove_endpoint`; a pipe is no file, so these do nothing to the file system on Windows), the
+//!   wait until dropped ends are closed (`dropped_ends_closed`: at once on Unix), what
 //!   may be asked of a name without connecting to it (`endpoint_is_link`, `endpoint_identity`),
 //!   how a bind can fail (`BIND_REFUSED`, `name_is_held`), the
 //!   exact grammars of `daemon.sock` and `daemon.pid` (`parse_endpoint_record`, `parse_pid_record`,

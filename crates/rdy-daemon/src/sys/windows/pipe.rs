@@ -18,6 +18,7 @@ use std::io;
 use std::os::windows::io::{AsRawHandle, RawHandle};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -145,6 +146,43 @@ pub async fn endpoint_liveness(path: &Path) -> super::super::Liveness {
         }
         Err(_) => Liveness::Ambiguous,
     }
+}
+
+/// Returns once this runtime has closed the handle of every pipe end dropped before the call. A
+/// drop only cancels the end's pending connect or read: the handle, and with it the pipe's name,
+/// goes when the runtime's I/O driver takes that cancellation's completion, which no drop waits
+/// for. So this makes a later completion on a pipe of its own, named after `endpoint`, and waits
+/// for it: the driver takes completions in the order they were queued, one batch at a time, and
+/// is done with a batch before it wakes anyone. An end with a write that its peer has not taken
+/// stays open until the peer takes it or goes. Call it on the runtime that made those ends.
+pub async fn dropped_ends_closed(endpoint: &Path) -> io::Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let mut name = endpoint.as_os_str().to_os_string();
+    name.push(format!(
+        "-closing-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let name = PathBuf::from(name);
+    let own = bind(&name)?;
+    let mut connected = std::pin::pin!(own.waiting.connect());
+    // the connect must wait before its client comes: only then is its end a queued completion
+    if let Some(early) = std::future::poll_fn(|cx| {
+        Poll::Ready(match connected.as_mut().poll(cx) {
+            Poll::Ready(done) => Some(done),
+            Poll::Pending => None,
+        })
+    })
+    .await
+    {
+        early?;
+        return Err(io::Error::other(format!(
+            "the pipe {} had a client before its own",
+            name.display()
+        )));
+    }
+    let _client = ClientOptions::new().open(&name)?;
+    connected.await
 }
 
 /// The handle of a stream's pipe end.
@@ -450,6 +488,25 @@ mod tests {
         client.read_to_string(&mut reply).await.unwrap();
         assert_eq!(reply, "reply\n");
         client.shutdown().await.expect("a shutdown is no read");
+    }
+
+    /// On one thread the I/O driver runs only while the test waits, so without the wait the
+    /// dropped ends surely still hold the name at the probe. No probe comes before the wait: its
+    /// client could take the waiting instance whose close is still to come.
+    #[tokio::test(flavor = "current_thread")]
+    async fn r66029_dropped_ends_are_closed_after_the_wait() {
+        let path = name();
+        let mut listener = bind(&path).unwrap();
+        let (client, server) = pair(&mut listener).await;
+        // the waiting instance with a pending connect, as the daemon's loop leaves it
+        tokio::select! {
+            biased;
+            _ = listener.accept() => panic!("no second client"),
+            () = std::future::ready(()) => {}
+        }
+        drop((listener, client, server));
+        dropped_ends_closed(&path).await.unwrap();
+        assert_eq!(endpoint_liveness(&path).await, Liveness::Gone);
     }
 
     #[tokio::test]

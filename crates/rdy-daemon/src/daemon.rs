@@ -733,7 +733,8 @@ impl Daemon {
     /// and waits for them up to `STOP_GRACE`. After `ProjectGone` the pid file stays, with the
     /// start lock the project check took or, when it took none, with the listener, the socket and
     /// its record (D-122E5): the host ends them with `DaemonHandle::drained` once its last write
-    /// has ended.
+    /// has ended. Every connection and listener this dropped is closed once it returns, so on
+    /// Windows no instance of its own keeps the pipe's name (`sys::dropped_ends_closed`).
     pub async fn run(mut self) -> io::Result<ExitReason> {
         let (mut listener, project) = self
             .listener
@@ -877,9 +878,14 @@ impl Daemon {
                 ));
             }
         }
-        // dropping the set aborts what is left; each task's `ConnEnd` still runs. A handler
-        // inside `spawn_blocking` finishes on its own thread and its reply goes nowhere.
-        drop(tasks);
+        // abort what is left and wait until each task is gone, its connection with it; each
+        // task's `ConnEnd` still runs. A handler inside `spawn_blocking` finishes on its own
+        // thread and its reply goes nowhere.
+        tasks.shutdown().await;
+        // (5) the listener (unless kept) and the connections are dropped: wait for their close
+        if let Err(e) = sys::dropped_ends_closed(&self.files.socket(&self.config.run)).await {
+            log(&format!("could not wait for the connections to close: {e}"));
+        }
         log(&format!("exiting ({})", reason.label()));
         Ok(reason)
     }
@@ -1583,36 +1589,42 @@ impl Conn {
             Proto::Mcp => {
                 let id = session.id;
                 // the signing channel comes out of the connection here; the pump joins the
-                // service's stream and the channel to the connection
+                // service's stream and the channel to the connection. It holds the connection,
+                // so this task runs it itself: the connection is closed when this task ends
                 let crate::signing_transport::HostMcp {
                     stream,
                     agent,
-                    pump,
+                    mut pump,
                 } = crate::signing_transport::host_mcp(stream);
-                let mut pump = AbortOnDrop(tokio::spawn(pump));
                 // spawned so a panic in the handler's future surfaces as a JoinError here
                 let mut task = AbortOnDrop(tokio::spawn(
                     self.handler
                         .mcp_with_tools(session, stream, agent, mcp_tools),
                 ));
-                // on a stop the session's future and the pump are dropped (their drops abort
-                // them), which closes the stream under them
+                let served = async {
+                    let mut pumped = false;
+                    let joined = loop {
+                        tokio::select! {
+                            joined = &mut task.0 => break joined,
+                            () = &mut pump, if !pumped => pumped = true,
+                        }
+                    };
+                    if let Err(e) = joined
+                        && e.is_panic()
+                    {
+                        log(&format!("mcp session {id} panicked"));
+                    }
+                    // the service's last bytes reach the connection before it closes
+                    if !pumped {
+                        pump.as_mut().await;
+                    }
+                };
+                // on a stop the session's future is aborted (its drop) and the pump is dropped,
+                // which closes the stream under it
                 tokio::select! {
                     biased;
                     _ = stop.changed() => {}
-                    joined = &mut task.0 => {
-                        if let Err(e) = joined
-                            && e.is_panic()
-                        {
-                            log(&format!("mcp session {id} panicked"));
-                        }
-                        // the service's last bytes reach the connection before it closes
-                        tokio::select! {
-                            biased;
-                            _ = stop.changed() => {}
-                            _ = &mut pump.0 => {}
-                        }
-                    }
+                    () = served => {}
                 }
             }
         }
@@ -2328,6 +2340,12 @@ mod tests {
         };
         assert_eq!(e.extra.get("stopping"), Some(&Value::Bool(true)));
         drop(held_open);
+        // this test's own pipe ends (that one, and the refused hello's) close only once the
+        // runtime has taken their cancelled reads; the daemon waits for its own in `run`
+        tokio::time::timeout(BARRIER, sys::dropped_ends_closed(&socket))
+            .await
+            .expect("the dropped pipe ends close")
+            .unwrap();
         assert_eq!(
             run.recorded_socket(),
             None,

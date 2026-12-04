@@ -493,6 +493,12 @@ pub async fn endpoint_liveness(path: &Path) -> super::Liveness {
     }
 }
 
+/// A socket closes as it is dropped, so there is nothing to wait for (Windows: a pipe's handle
+/// closes later).
+pub async fn dropped_ends_closed(_endpoint: &Path) -> io::Result<()> {
+    Ok(())
+}
+
 /// Sends `SIGTERM` to `pid`, which `rdy serve` takes as `rdy serve --stop`. `Ok(true)` when it
 /// was sent, `Ok(false)` when the process is gone (`ESRCH`). A `pid` of 1 or less is refused:
 /// never init, and never a process group (`kill(0, ..)` and negative pids).
