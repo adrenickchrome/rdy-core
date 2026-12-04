@@ -434,7 +434,7 @@ fn spec_target(op: &str) -> Option<String> {
             "recorded: the real CLI clones the same history by URL from a loopback hub into an absent directory, no base and no held history, with fsck, five cold runs (reported; no ceiling)"
         }
         "sync_pull_one_landing" => {
-            "recorded, no spec target: one pull through the library (transports, open, pull, close) of the large tier's project from a loopback hub, after one new landing on the hub (reported; no ceiling)"
+            "recorded, no spec target: one pull through the library (transports, open, pull, close) of the frozen full dump of the sync rows from a loopback hub, after one new landing on the hub (reported; no ceiling)"
         }
         "sync_pull_no_change" => {
             "recorded, no spec target: the same pull with nothing new on the hub (reported; no ceiling)"
@@ -4056,31 +4056,26 @@ fn tier_clone(
     }));
 }
 
-/// `sync_pull_one_landing` and `sync_pull_no_change`: the project at `proj` is dumped under
-/// `parent`, and [`crate::sync_hub::pull_probe_run`] serves that dump from a loopback hub, clones
-/// it and times `rdy pull` through the library: after one new landing on the hub each run, then
-/// with nothing new. The dump, the load, the clone and the hub's landings are outside the times.
-/// Recorded, with no ceiling (D-PACK3).
-fn tier_sync_pull_one(
+/// `sync_pull_one_landing` and `sync_pull_no_change`: [`crate::sync_hub::pull_probe_run`] serves
+/// the project dump at `dump` from a loopback hub, clones it and times `rdy pull` through the
+/// library: after one new landing on the hub each run, then with nothing new. The load, the
+/// clone and the hub's landings are outside the times. [`crate::sync_perf`] measures both rows
+/// on the frozen full dump of the sync rows. Recorded, with no ceiling (D-PACK3).
+pub(crate) fn tier_sync_pull_one(
     out: &mut Vec<Measure>,
-    proj: &std::path::Path,
-    parent: &std::path::Path,
+    dump: &std::path::Path,
     runs: usize,
-) {
+) -> Result<(), String> {
     use crate::sync_hub::{PullProbeMode, pull_probe_run};
-    let dump = parent.join("pull-one.rdydump");
-    let r = Rdy::open(proj).expect("open");
-    r.read().dump(&dump).expect("dump");
-    drop(r);
-    let probe = |mode| pull_probe_run(&dump, runs, mode).unwrap_or_else(|e| panic!("{e}"));
-    let landed = probe(PullProbeMode::OneLanding);
+    let landed = pull_probe_run(dump, runs, PullProbeMode::OneLanding)?;
     out.push(measure_timed("sync_pull_one_landing", runs, |i| {
         landed[i].total
     }));
-    let unchanged = probe(PullProbeMode::NoChange);
+    let unchanged = pull_probe_run(dump, runs, PullProbeMode::NoChange)?;
     out.push(measure_timed("sync_pull_no_change", runs, |i| {
         unchanged[i].total
     }));
+    Ok(())
 }
 
 /// The profile key of the publication ops' fixtures.
@@ -9088,10 +9083,6 @@ fn run_large_tier(parent: &std::path::Path) -> Vec<Measure> {
     sweep_scratch(parent, &LARGE_KEEP);
     tier_clone(&mut out, &proj, parent, sfx, 3);
     sweep_scratch(parent, &LARGE_KEEP);
-    // pulls of this project from a loopback hub, after one landing and after none: large-tier
-    // rows of their own, so their names carry no suffix
-    tier_sync_pull_one(&mut out, &proj, parent, crate::sync_perf::RUNS);
-    sweep_scratch(parent, &LARGE_KEEP);
     tier_publication_costs(&mut out, &proj, parent, sfx, 3);
     sweep_scratch(parent, &LARGE_KEEP);
     tier_signatures(&mut out, &proj, parent, sfx, SIGNATURE_RUNS);
@@ -12021,18 +12012,20 @@ mod tests {
         assert!(body("fn run_large_tier(").contains("sweep_scratch(parent, &LARGE_KEEP);"));
     }
 
-    /// r6701: the two pull rows run from the large tier on the dump of its project, and are
-    /// recorded only: no ceiling and no baseline row, so a run never fails on them.
+    /// r6701: the two pull rows are measured on the dump they are given, and are recorded only:
+    /// no ceiling and no baseline row, so a run never fails on them.
     #[test]
-    fn r6701_pull_rows_run_in_the_large_tier_and_are_recorded_only() {
+    fn r6701_pull_rows_are_recorded_only() {
         let dir = tempfile::tempdir().expect("tempdir");
         let proj = dir.path().join("p");
         std::fs::create_dir_all(&proj).expect("mkdir");
         let mut r = Rdy::init(&proj, "rdy-standard").expect("init");
         crate::sync_hub::land_doc(&mut r, "a");
+        let dump = dir.path().join("p.rdydump");
+        r.read().dump(&dump).expect("dump");
         r.close().expect("close");
         let mut out = vec![];
-        tier_sync_pull_one(&mut out, &proj, dir.path(), 2);
+        tier_sync_pull_one(&mut out, &dump, 2).expect("both rows");
         let rows: Vec<(&str, usize)> = out.iter().map(|m| (m.op.as_str(), m.runs)).collect();
         assert_eq!(
             rows,
@@ -12046,17 +12039,13 @@ mod tests {
             assert_eq!(spec_ceiling_ms(&v.op), None, "{v:?}");
             let text = v.spec_target.as_deref().expect("a stated text");
             assert!(text.starts_with("recorded, no spec target: "), "{text}");
+            if v.op == "sync_pull_one_landing" {
+                assert!(text.contains("the frozen full dump"), "{text}");
+            }
             for class in baseline["classes"].as_object().expect("classes").values() {
                 assert!(class["ops"].get(&v.op).is_none(), "{} is baselined", v.op);
             }
         }
-        let src = include_str!("perf.rs");
-        let from = src.find("fn run_large_tier(").expect("run_large_tier");
-        let large = &src[from..from + src[from..].find("\n}\n").expect("its end")];
-        assert!(
-            large.contains("tier_sync_pull_one(&mut out, &proj, parent, crate::sync_perf::RUNS);"),
-            "the large tier measures the pull rows"
-        );
     }
 
     #[test]

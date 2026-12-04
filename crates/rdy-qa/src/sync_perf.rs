@@ -1,4 +1,4 @@
-//! The two sync perf rows, and the generator of their input.
+//! The sync perf rows, and the generator of their input.
 //!
 //! D-3PNRK asks for a 500 MB push in at most one minute, from start to end on production. The
 //! rows here run on a loopback hub ([`crate::sync_hub`] in its perf mode), so they are reported
@@ -8,6 +8,9 @@
 //!   repo (zstd put bodies, the known, put and write routes);
 //! - `sync_pull_full_history_500mb`: the real CLI clones the same canon from the hub by URL into
 //!   an absent directory: no base, no held history, every reachable object fetched, then fsck.
+//!
+//! The same measurement then records `sync_pull_one_landing` and `sync_pull_no_change` on the
+//! same input: pulls of a clone through the library ([`crate::perf::tier_sync_pull_one`]).
 //!
 //! The input is one frozen dump of a generated store ([`write_inputs`]). The generator uses base
 //! APIs only, so its files can be carried into an older build that writes the same history.
@@ -826,9 +829,10 @@ pub fn check_config() -> Result<(), String> {
     Config::from_env(&|k| std::env::var(k).ok()).map(drop)
 }
 
-/// The two sync rows, five cold repetitions each, on the frozen full dump named by
-/// `RDY_QA_SYNC_DUMP` and `RDY_QA_SYNC_DUMP_SHA256`; the supplemental report goes to
-/// `RDY_QA_SYNC_REPORT_DIR`. A missing or wrong input is an error, never a skipped row.
+/// The two sync rows, five cold repetitions each, then the two one-landing pull rows, five runs
+/// each, all on the frozen full dump named by `RDY_QA_SYNC_DUMP` and `RDY_QA_SYNC_DUMP_SHA256`;
+/// the supplemental report of the first two goes to `RDY_QA_SYNC_REPORT_DIR`. A missing or wrong
+/// input is an error, never a skipped row.
 pub fn measure() -> Result<Vec<Measure>, String> {
     measure_from(&|k| std::env::var(k).ok())
 }
@@ -836,7 +840,19 @@ pub fn measure() -> Result<Vec<Measure>, String> {
 /// [`measure`] on the environment `env`: the release limits, five runs, the wall clock.
 fn measure_from(env: &dyn Fn(&str) -> Option<String>) -> Result<Vec<Measure>, String> {
     let cfg = Config::from_env(env)?;
-    measure_rows(&cfg, &Limits::RELEASE, RUNS, &mut clock)
+    let mut rows = measure_rows(&cfg, &Limits::RELEASE, RUNS, &mut clock)?;
+    pull_one_rows(&cfg, RUNS, &mut rows)?;
+    Ok(rows)
+}
+
+/// The two one-landing pull rows ([`crate::perf::tier_sync_pull_one`]) on the frozen dump of
+/// `cfg`, which [`measure_rows`] has checked whole: file size, digest and log size. The digest
+/// is checked again here, before the probe reads the file, so it is still that file.
+fn pull_one_rows(cfg: &Config, runs: usize, rows: &mut Vec<Measure>) -> Result<(), String> {
+    if file_sha256(&cfg.dump).map_err(|_| ERR_FROZEN.to_string())? != cfg.sha256 {
+        return Err(ERR_FROZEN.to_string());
+    }
+    crate::perf::tier_sync_pull_one(rows, &cfg.dump, runs)
 }
 
 /// [`measure`] on `cfg`, with `runs` repetitions and the sampler `sample`.
@@ -1551,6 +1567,69 @@ mod tests {
             2,
             "its definition and its one use"
         );
+    }
+
+    /// r6701: the two one-landing pull rows run on the frozen full dump of the sync rows and on
+    /// no other file. The measurement appends them after its two rows, from the same config; the
+    /// digest is checked before the probe reads the file; and the file the config names is the
+    /// one the probe serves. The large tier, which has no frozen input, does not measure them.
+    #[test]
+    fn r6701_pull_rows_use_the_frozen_sync_dump() {
+        let report = tempfile::tempdir().unwrap();
+        let (cfg, _) = tiny_config(report.path());
+        let t = tiny();
+
+        let mut rows = Vec::new();
+        pull_one_rows(&cfg, 2, &mut rows).expect("both pull rows");
+        assert_eq!(
+            rows.iter()
+                .map(|m| (m.op.as_str(), m.runs))
+                .collect::<Vec<_>>(),
+            [("sync_pull_one_landing", 2), ("sync_pull_no_change", 2)]
+        );
+
+        // another file under the frozen digest is refused, and gives no row
+        let other = Config {
+            dump: t.genesis.clone(),
+            ..cfg.clone()
+        };
+        let mut rows = Vec::new();
+        assert_eq!(
+            pull_one_rows(&other, 2, &mut rows),
+            Err(ERR_FROZEN.to_string())
+        );
+        assert!(rows.is_empty(), "{rows:?}");
+        // under its own digest that file is the one the probe loads: genesis holds no landing
+        let genesis = Config {
+            sha256: t.facts.genesis_sha256.clone(),
+            ..other
+        };
+        assert_eq!(
+            pull_one_rows(&genesis, 2, &mut rows),
+            Err("pull probe: the dump: it holds no landing".to_string())
+        );
+        assert!(rows.is_empty(), "{rows:?}");
+
+        // the release measurement takes them from the config of its two rows, after those rows
+        // have checked the frozen file whole
+        let src = include_str!("sync_perf.rs");
+        let body = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
+        let from = body.find("fn measure_from(").unwrap();
+        let entry = &body[from..from + body[from..].find("\n}\n").unwrap()];
+        let two = entry
+            .find("measure_rows(&cfg, &Limits::RELEASE, RUNS, &mut clock)?")
+            .expect("the two rows");
+        let pulls = entry
+            .find("pull_one_rows(&cfg, RUNS, &mut rows)?")
+            .expect("the pull rows");
+        assert!(two < pulls);
+        assert!(body.contains("crate::perf::tier_sync_pull_one(rows, &cfg.dump, runs)"));
+        let perf = include_str!("perf.rs");
+        for tier in ["pub fn run_workload(", "fn run_large_tier("] {
+            let from = perf.find(tier).expect(tier);
+            let body = &perf[from..from + perf[from..].find("\n}\n").expect("its end")];
+            assert!(!body.contains("tier_sync_pull_one"), "{tier}");
+        }
     }
 
     /// A TLS client of one hub: one request, one reply.
