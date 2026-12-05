@@ -1,7 +1,7 @@
 //! r64010 (D-TXFHR, D-E30RA): the contract fixture of release 0.64.0.
 //!
 //! `rdy-0640-v1.json` was the current fixture until its successor `rdy-0650-v1.json` (itself
-//! succeeded by `rdy-0660-v1.json`). It started
+//! succeeded by `rdy-0660-v1.json` and `rdy-0670-v1.json`). It started
 //! as a byte copy of `rdy-0630-v1.json`, the fixture release 0.63.0 shipped with, which is
 //! frozen from here on, and every selector named it until its successor. The tests here keep every earlier fixture as it was, pin the leaf delta
 //! from the predecessor to the tasks of this release, and pin that nothing vanishes: no
@@ -29,8 +29,12 @@ const SELECTED_SHA: &str = "f1000facd7846b7a56cd56f7ab1f20ebd35677bb697388b4ee13
 /// the 0.63.0 to 0.64.0 step.
 const SUCCESSOR: &str = "rdy-0650-v1.json";
 
+/// The successor of [`SUCCESSOR`] that 0.66.0 shipped with: every selector named it until its own
+/// successor [`LATEST`].
+const NEXT: &str = "rdy-0660-v1.json";
+
 /// The latest successor, which every selector names now.
-const LATEST: &str = "rdy-0660-v1.json";
+const LATEST: &str = "rdy-0670-v1.json";
 
 /// The source file of each current-fixture selector, from the workspace root.
 const SELECTORS: [&str; 3] = [
@@ -253,7 +257,7 @@ fn r64010_successor_keeps_every_frozen_fixture() {
             text.contains(&format!("fixtures/contracts/{LATEST}\"")),
             "{file} selects {LATEST}"
         );
-        for former in [SELECTED, SUCCESSOR] {
+        for former in [SELECTED, SUCCESSOR, NEXT] {
             assert!(
                 !text.contains(&format!("contracts/{former}\"")),
                 "{file} no longer selects {former}"
@@ -283,12 +287,12 @@ fn r64010_successor_keeps_every_frozen_fixture() {
     let mut want: Vec<&str> = FROZEN
         .iter()
         .map(|(n, _)| *n)
-        .chain([SELECTED, SUCCESSOR, LATEST])
+        .chain([SELECTED, SUCCESSOR, NEXT, LATEST])
         .collect();
     want.sort();
     assert_eq!(
         names, want,
-        "the folder holds every frozen fixture, {SELECTED}, {SUCCESSOR} and {LATEST}"
+        "the folder holds every frozen fixture, {SELECTED}, {SUCCESSOR}, {NEXT} and {LATEST}"
     );
 }
 

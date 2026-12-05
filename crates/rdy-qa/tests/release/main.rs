@@ -7,6 +7,7 @@ mod release_0630_contract;
 mod release_0640_contract;
 mod release_0650_contract;
 mod release_0660_contract;
+mod release_0670_contract;
 mod release_contract;
 mod release_dark_figure_formats;
 mod release_disclosure_contract;
