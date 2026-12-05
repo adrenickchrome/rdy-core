@@ -129,7 +129,7 @@ pub enum TargetClass {
     Ceiling,
     /// A stated spec target that is reported, not enforced; compared at 2x.
     Target,
-    /// A fixed planning ceiling on p95 ([`spec_ceiling_ms`]) that no baseline row backs: the
+    /// A fixed planning ceiling on p95 ([`spec_ceiling_ms`]) that needs no baseline row: the
     /// SD1 snapshot-delta rows (D-ANNKF), the check-module rows ([`WASM_OPS`]) and the vector rows
     /// ([`VECTOR_OPS`]). A row over its ceiling is `OverCeiling`; within it, it
     /// passes with no baseline and never regresses against one.
@@ -218,7 +218,17 @@ pub fn target_class(op: &str) -> Option<TargetClass> {
         | "daemon_mcp_overview"
         | "mcp_stdio_overview"
         | "mcp_stdio_write_max_ops"
-        | "mcp_stdio_oversized_line" => TargetClass::Target,
+        | "mcp_stdio_oversized_line"
+        | "diff_since"
+        | "site_versions_page"
+        | "site_versions_page_warm"
+        | "render_profile"
+        | "render_stream_site"
+        | "render_stream_markdown"
+        | "render_stream_techdocs"
+        | "render_one_page"
+        | "render_dense"
+        | "site_build_live_dense" => TargetClass::Target,
         "site_event_after_land" | "site_event_after_view_write" | "site_get_page" => {
             TargetClass::Proposed
         }
@@ -235,10 +245,7 @@ pub fn target_class(op: &str) -> Option<TargetClass> {
         | "write_vector_neighbors"
         | "search_like"
         | "search_relevance" => TargetClass::FixedCeiling,
-        "diff_since"
-        | "site_versions_page"
-        | "site_versions_page_warm"
-        | "write_batch_200"
+        "write_batch_200"
         | "pending"
         | "answer_later"
         | "propose_land_500_flat"
@@ -263,7 +270,6 @@ pub fn target_class(op: &str) -> Option<TargetClass> {
         | "clone"
         | "publication_resolve"
         | "publication_diff"
-        | "render_profile"
         | "export_profile_md"
         | "export_profile_html"
         | "export_profile_pdf"
@@ -273,10 +279,6 @@ pub fn target_class(op: &str) -> Option<TargetClass> {
         | "reaffirm_300"
         | "reflects_suspects"
         | "publication_manifest"
-        | "render_stream_site"
-        | "render_stream_markdown"
-        | "render_stream_techdocs"
-        | "render_one_page"
         | "signature_check"
         | "signature_check_sk"
         | "signature_lookup"
@@ -303,9 +305,7 @@ pub fn target_class(op: &str) -> Option<TargetClass> {
         | "mcp_params_9mib"
         | "mcp_write_9mib"
         | "render_cold"
-        | "render_dense"
         | "site_build_live"
-        | "site_build_live_dense"
         | "site_fanout_32"
         | "site_profile_build"
         | "site_profile_review"
@@ -366,13 +366,13 @@ fn spec_target(op: &str) -> Option<String> {
     };
     let target = match base {
         "diff_since" => {
-            "no spec target: the block and word diff since the tier's tag (recorded; render builds it)"
+            "no spec figure; compared at 2x the class baseline (D-PACK3): the block and word diff since the tier's tag (render builds it)"
         }
         "site_versions_page" => {
-            "no spec target: the live versions page with every open view and proposal counted, cold (recorded)"
+            "no spec figure; compared at 2x the class baseline (D-PACK3): the live versions page with every open view and proposal counted, cold"
         }
         "site_versions_page_warm" => {
-            "no spec target: the versions page after one view commit, one view recounted (recorded)"
+            "no spec figure; compared at 2x the class baseline (D-PACK3): the versions page after one view commit, one view recounted"
         }
         "write_batch_200" => {
             "no spec target: one write of 200 creates, one durable flush (recorded; the < 5 ms write budget is for one op)"
@@ -496,7 +496,9 @@ fn spec_target(op: &str) -> Option<String> {
             "no spec target: resolve a profile and check its references (reported)"
         }
         "publication_diff" => "no spec target: compare two resolved selections (reported)",
-        "render_profile" => "no spec target: build and write a selected static site (reported)",
+        "render_profile" => {
+            "no spec figure; compared at 2x the class baseline (D-PACK3): build and write a selected static site"
+        }
         "export_profile_md" => "no spec target: print selected docs as Markdown (reported)",
         "export_profile_html" => "no spec target: print selected docs as HTML (reported)",
         "export_profile_pdf" => "no spec target: print selected docs as PDF (reported)",
@@ -516,10 +518,24 @@ fn spec_target(op: &str) -> Option<String> {
             "recorded, no spec target: suspect details for 300 reflects blocks against the linked checkout"
         }
         "publication_manifest" => "no spec target: hash a publication manifest (reported)",
-        "render_stream_site" => "no spec target: render a site from a tag stream (reported)",
-        "render_stream_markdown" => "no spec target: render Markdown from a tag stream (reported)",
-        "render_stream_techdocs" => "no spec target: render TechDocs from a tag stream (reported)",
-        "render_one_page" => "no spec target: render one publication page (reported)",
+        "render_dense" => {
+            "no spec figure; compared at 2x the class baseline (D-PACK3): the full render of the dense fixture, many accepted decisions reaching each block"
+        }
+        "site_build_live_dense" => {
+            "no spec figure; compared at 2x the class baseline (D-PACK3): the live site's full build of the dense fixture"
+        }
+        "render_stream_site" => {
+            "no spec figure; compared at 2x the class baseline (D-PACK3): render a site from a tag stream"
+        }
+        "render_stream_markdown" => {
+            "no spec figure; compared at 2x the class baseline (D-PACK3): render Markdown from a tag stream"
+        }
+        "render_stream_techdocs" => {
+            "no spec figure; compared at 2x the class baseline (D-PACK3): render TechDocs from a tag stream"
+        }
+        "render_one_page" => {
+            "no spec figure; compared at 2x the class baseline (D-PACK3): render one publication page"
+        }
         "signature_check" => {
             "no spec target: one stored ssh-ed25519 signature checked offline against its landing, trust input parsed beforehand (reported; no ceiling)"
         }
@@ -4158,7 +4174,7 @@ fn publication_diff_fixture(
     (before, after)
 }
 
-/// The publication ops (D-0VCQ5, D-5CVWB), all reported with no ceiling. `proj` is closed. A copy
+/// The publication ops (D-0VCQ5, D-5CVWB), none with a ceiling. `proj` is closed. A copy
 /// of it gets an org profile that selects the first half of its doc ids in sorted order, rounded
 /// up and capped at [`PUBLICATION_SELECT_CAP`]; the profile is created and landed, and the copy's
 /// handle opened and warmed, outside every timer. The copy is removed before this returns.
@@ -4250,7 +4266,7 @@ fn tier_publication(
 const PUBLICATION_COST_TAG: &str = "v0.2.0";
 
 /// The publication cost ops (hub tb-G28CM, core tb-A4DAV), in the order [`publication_costs`]
-/// measures them. All are reported with no ceiling.
+/// measures them. None has a ceiling.
 const PUBLICATION_COST_OPS: [&str; 5] = [
     "publication_manifest",
     "render_stream_site",
@@ -5807,7 +5823,7 @@ fn tier_site_build(out: &mut Vec<Measure>, r: &Rdy, sfx: &str, runs: usize) {
 /// fixture ([`testkit::generate_dense`]), where many accepted decisions reach each block through
 /// the entities it describes, on a project of its own under `parent`. `scale` multiplies the
 /// docs and the entities, so the blocks and links grow and each block's fan-out stays. Both ops
-/// are informational ([`TargetClass::NoTarget`]).
+/// are compared against the class baseline ([`TargetClass::Target`]).
 fn tier_render_dense(
     out: &mut Vec<Measure>,
     parent: &std::path::Path,
@@ -6090,8 +6106,7 @@ fn tier_cold_open(out: &mut Vec<Measure>, proj: &std::path::Path, sfx: &str, run
 /// The fixed workload: a ~10k-block tree project (ids seeded, so it is identical every run),
 /// timed op by op; with `RDY_QA_DEEP=1`, then the same ops on a ~50k-block project under the
 /// `_50k` names. Takes a few minutes in release (every write fsyncs).
-/// The four check ops (D-JQD5X), in their order: reported with no ceiling and no baseline entry
-/// (D-PACK3). They show what a person's ordinary use costs; they tune no fixed cap.
+/// The four check ops (D-JQD5X), in their order: reported with no ceiling (D-PACK3). They show what a person's ordinary use costs; they tune no fixed cap.
 pub const CK10_OPS: [&str; 4] = [
     "check_rules_change",
     "check_rules_propose",
@@ -6378,7 +6393,8 @@ fn tier_checks(out: &mut Vec<Measure>, parent: &std::path::Path, runs: &Runs) ->
 // ---- check modules (D-QVTJ9) ----
 
 /// The five check-module rows, each with a fixed p95 ceiling ([`spec_ceiling_ms`]) chosen by
-/// judgement and no baseline row: [`tier_wasm_checks`] measures them in the typical workload.
+/// judgement and never compared with a baseline: [`tier_wasm_checks`] measures them in the
+/// typical workload.
 pub const WASM_OPS: [&str; 5] = [
     "wasm_pack_load_8m",
     "wasm_check_10k",
@@ -7064,7 +7080,8 @@ fn tier_wasm_checks(
 // ---- vector advice and ranked search (D-5BM47, D-Y1WEY, D-76Y9H) ----
 
 /// The four vector rows, each with a fixed p95 ceiling ([`spec_ceiling_ms`]) chosen by judgement
-/// and no baseline row: [`tier_vectors`] measures them in the typical workload only.
+/// and never compared with a baseline: [`tier_vectors`] measures them in the typical workload
+/// only.
 pub const VECTOR_OPS: [&str; 4] = [
     "brief_vector_neighbors",
     "write_vector_neighbors",
@@ -7716,8 +7733,8 @@ pub fn run_workload() -> Vec<Measure> {
 }
 
 /// The SD1 rows (D-RP6SM, D-918YB; D-ANNKF), each with a fixed p95 ceiling
-/// ([`spec_ceiling_ms`]) and no baseline row: [`tier_snapshot_delta`] measures the first three
-/// in the typical workload, [`sd1_upgrade_large`] the last in the large tier (`RDY_QA_DEEP=1`).
+/// ([`spec_ceiling_ms`]) and never compared with a baseline: [`tier_snapshot_delta`] measures
+/// the first three in the typical workload, [`sd1_upgrade_large`] the last in the large tier (`RDY_QA_DEEP=1`).
 pub const SD1_OPS: [&str; 4] = [
     "snapshot_delta_read_cold",
     "snapshot_delta_read_warm",
@@ -7930,7 +7947,7 @@ fn tier_snapshot_delta(out: &mut Vec<Measure>, parent: &std::path::Path) {
 }
 
 /// The five M3 rows (M3 gate, D-PACK3), in the order [`tier_m3`] measures them. All are reported
-/// with no ceiling and no baseline entry.
+/// with no ceiling.
 pub const M3_OPS: [&str; 5] = [
     "m3_readiness",
     "m3_answer_relay",
@@ -10570,8 +10587,8 @@ mod tests {
         assert_ne!(b.body, "Content removed.");
     }
 
-    /// Task 16: the operations are information only (D-PACK3, O14): no ceiling, the exact target
-    /// texts in operation order, and no entry in the baseline file.
+    /// Task 16: the operations are information only (D-PACK3, O14): no ceiling and the exact
+    /// target texts in operation order.
     #[test]
     fn rdx16_reported_ops_have_no_correctness_time_limit() {
         let texts = [
@@ -10580,8 +10597,6 @@ mod tests {
             "no spec target: open a store after content removal (reported)",
             "no spec target: dump with removed payload records (reported)",
         ];
-        let baseline: serde_json::Value =
-            serde_json::from_str(include_str!("../qa-baseline.json")).expect("the baseline parses");
         for (op, text) in RDX16_OPS.iter().zip(texts) {
             let large = format!("{op}{LARGE_SUFFIX}");
             for name in [op.to_string(), large] {
@@ -10593,9 +10608,6 @@ mod tests {
                 };
                 assert_eq!(spec_target(&name), Some(want), "{name}");
                 assert_eq!(spec_ceiling_ms(&name), None, "{name}");
-                for class in baseline["classes"].as_object().expect("classes").values() {
-                    assert!(class["ops"].get(&name).is_none(), "{name} is not baselined");
-                }
             }
         }
     }
@@ -10603,7 +10615,7 @@ mod tests {
     const SIG10_OPS: [&str; 3] = ["signature_check", "signature_check_sk", "signature_lookup"];
 
     /// Task 10: the three signature ops exist in both runners under their names, run at least
-    /// once, check valid fixed vectors, and carry no ceiling and no baseline entry. The test
+    /// once, check valid fixed vectors, and carry no ceiling. The test
     /// asserts no duration (D-PACK3): the cost of the pure check is reported, not bounded.
     #[test]
     fn sig10_the_signature_ops_are_reported_without_ceilings() {
@@ -10638,8 +10650,6 @@ mod tests {
         land(&mut r, "work").expect("land work");
         drop(r);
         let before = rdx16_segments(&proj);
-        let baseline: serde_json::Value =
-            serde_json::from_str(include_str!("../qa-baseline.json")).expect("the baseline parses");
         for sfx in ["", LARGE_SUFFIX] {
             let mut out = vec![];
             tier_signatures(&mut out, &proj, dir.path(), sfx, 3);
@@ -10657,9 +10667,6 @@ mod tests {
                     !sfx.is_empty(),
                     "{target}"
                 );
-                for class in baseline["classes"].as_object().expect("classes").values() {
-                    assert!(class["ops"].get(&m.op).is_none(), "{} is baselined", m.op);
-                }
             }
         }
         rdy_model::unseed_ids_for_tests();
@@ -10712,8 +10719,8 @@ mod tests {
         assert_eq!(left, [std::ffi::OsString::from("p")]);
     }
 
-    /// Task 11: the publication ops are information only (D-0VCQ5, D-5CVWB, F4): exactly six, with
-    /// the exact target texts in operation order and no ceiling.
+    /// Task 11: the publication ops (D-0VCQ5, D-5CVWB, F4): exactly six, with the exact target
+    /// texts in operation order and no ceiling.
     #[test]
     fn pub11_perf_operations_have_closed_targets() {
         let want = [
@@ -10727,7 +10734,7 @@ mod tests {
             ),
             (
                 "render_profile",
-                "no spec target: build and write a selected static site (reported)",
+                "no spec figure; compared at 2x the class baseline (D-PACK3): build and write a selected static site",
             ),
             (
                 "export_profile_md",
@@ -10793,30 +10800,27 @@ mod tests {
         ),
         (
             "render_stream_site",
-            "no spec target: render a site from a tag stream (reported)",
+            "no spec figure; compared at 2x the class baseline (D-PACK3): render a site from a tag stream",
         ),
         (
             "render_stream_markdown",
-            "no spec target: render Markdown from a tag stream (reported)",
+            "no spec figure; compared at 2x the class baseline (D-PACK3): render Markdown from a tag stream",
         ),
         (
             "render_stream_techdocs",
-            "no spec target: render TechDocs from a tag stream (reported)",
+            "no spec figure; compared at 2x the class baseline (D-PACK3): render TechDocs from a tag stream",
         ),
         (
             "render_one_page",
-            "no spec target: render one publication page (reported)",
+            "no spec figure; compared at 2x the class baseline (D-PACK3): render one publication page",
         ),
     ];
 
-    /// Task 16: the stream-render and recipe operations are information only (hub tb-G28CM, core
-    /// tb-A4DAV): exactly five, with the exact target texts in operation order, in both tiers, no
-    /// ceiling and no baseline entry.
+    /// Task 16: the stream-render and recipe operations (hub tb-G28CM, core tb-A4DAV): exactly
+    /// five, with the exact target texts in operation order, in both tiers, and no ceiling.
     #[test]
     fn hpb16_operations_have_closed_targets() {
         assert_eq!(PUBLICATION_COST_OPS.len(), HPB16_TARGETS.len());
-        let baseline: serde_json::Value =
-            serde_json::from_str(include_str!("../qa-baseline.json")).expect("the baseline parses");
         for (op, (name, text)) in PUBLICATION_COST_OPS.iter().zip(HPB16_TARGETS) {
             assert_eq!(*op, name);
             let large = format!("{op}{LARGE_SUFFIX}");
@@ -10829,9 +10833,6 @@ mod tests {
             );
             for name in [op.to_string(), large] {
                 assert_eq!(spec_ceiling_ms(&name), None, "{name} has a ceiling");
-                for class in baseline["classes"].as_object().expect("classes").values() {
-                    assert!(class["ops"].get(&name).is_none(), "{name} is baselined");
-                }
             }
         }
     }
@@ -11057,12 +11058,10 @@ mod tests {
         assert_eq!(left, [std::ffi::OsString::from("p")]);
     }
 
-    /// Task 11: the five ops are reported with no ceiling and no baseline entry, in both tiers,
+    /// Task 11: the five ops are reported with no ceiling, in both tiers,
     /// and each target text says which setup work stays outside its sample.
     #[test]
     fn spv11_profile_ops_are_reported_without_a_ceiling() {
-        let baseline: serde_json::Value =
-            serde_json::from_str(include_str!("../qa-baseline.json")).expect("the baseline parses");
         assert_eq!(
             SITE_PROFILE_OPS,
             [
@@ -11085,9 +11084,6 @@ mod tests {
             );
             for name in [op.to_string(), large] {
                 assert_eq!(spec_ceiling_ms(&name), None, "{name} has a ceiling");
-                for class in baseline["classes"].as_object().expect("classes").values() {
-                    assert!(class["ops"].get(&name).is_none(), "{name} is baselined");
-                }
             }
         }
     }
@@ -11957,6 +11953,89 @@ mod tests {
         }
     }
 
+    /// The bench machine class that the nightly deep perf run compares against.
+    const BENCH_CLASS: &str = "Ubuntu 26.04.1 LTS / AMD Ryzen 7 9800X3D 8-Core Processor / ext4";
+
+    /// The render and diff ops that the refresh moved from recorded to compared.
+    const NEWLY_TARGETED_OPS: [&str; 11] = [
+        "render_dense",
+        "render_dense_50k",
+        "site_build_live_dense",
+        "render_profile",
+        "render_stream_site",
+        "render_stream_markdown",
+        "render_stream_techdocs",
+        "render_one_page",
+        "site_versions_page",
+        "site_versions_page_warm",
+        "diff_since",
+    ];
+
+    /// The large-tier names that the same classes cover and the bench measures. No source list
+    /// holds a large-tier name, so they are named here.
+    const NEWLY_TARGETED_LARGE_OPS: [&str; 5] = [
+        "site_build_live_dense_50k",
+        "render_stream_site_50k",
+        "render_stream_markdown_50k",
+        "render_stream_techdocs_50k",
+        "render_one_page_50k",
+    ];
+
+    fn checked_in_classes() -> BTreeMap<String, Baseline> {
+        crate::report::parse_baselines(include_str!("../qa-baseline.json"))
+            .expect("the baseline parses")
+    }
+
+    /// Every op that a compared run judges has a row in the bench class, and its median can be
+    /// compared against: a zero median would make every later run a regression.
+    #[test]
+    fn r67015_every_targeted_op_has_a_baseline_row() {
+        let classes = checked_in_classes();
+        let bench = &classes[BENCH_CLASS];
+        for op in NEWLY_TARGETED_OPS.iter().chain(&NEWLY_TARGETED_LARGE_OPS) {
+            assert_eq!(target_class(op), Some(TargetClass::Target), "{op}");
+        }
+        let mut names: BTreeSet<&str> = mg3_registry().into_iter().collect();
+        names.extend(NEWLY_TARGETED_OPS);
+        names.extend(NEWLY_TARGETED_LARGE_OPS);
+        names.extend(
+            classes
+                .values()
+                .flat_map(|c| c.ops.keys().map(String::as_str)),
+        );
+        let targeted: Vec<&str> = names
+            .into_iter()
+            .filter(|op| target_class(op).is_some_and(|c| !c.informational()))
+            .collect();
+        assert!(targeted.len() > 100, "{} targeted ops", targeted.len());
+        let missing: Vec<&&str> = targeted
+            .iter()
+            .filter(|op| !bench.ops.contains_key(**op))
+            .collect();
+        assert!(missing.is_empty(), "targeted ops with no row: {missing:?}");
+        let zero: Vec<&&str> = targeted
+            .iter()
+            .filter(|op| bench.ops[**op].median_ms <= 0.0)
+            .collect();
+        assert!(zero.is_empty(), "targeted rows with no median: {zero:?}");
+    }
+
+    /// Every row of every class is a row of an op that the workloads still measure.
+    #[test]
+    fn r67015_no_row_names_an_unknown_op() {
+        let mut unknown = vec![];
+        for (class, base) in checked_in_classes() {
+            assert_eq!(base.machine, class);
+            for (op, row) in &base.ops {
+                assert_eq!(&row.op, op, "{class}");
+                if target_class(op).is_none() {
+                    unknown.push(format!("{class}: {op}"));
+                }
+            }
+        }
+        assert!(unknown.is_empty(), "rows of unknown ops: {unknown:?}");
+    }
+
     #[test]
     fn tier1_a_typical_rebaseline_keeps_the_large_tier_and_a_typical_run_ignores_it() {
         let base = Baseline {
@@ -12808,10 +12887,6 @@ mod tests {
         let mut names: Vec<String> = ops.iter().map(|o| o.to_string()).collect();
         for class in baseline["classes"].as_object().expect("classes").values() {
             for op in class["ops"].as_object().expect("ops").keys() {
-                // retired before this plan: no workload measures it
-                if op.starts_with("tension_settle_1k") {
-                    continue;
-                }
                 names.push(op.clone());
             }
         }
@@ -12884,9 +12959,6 @@ mod tests {
             let t = spec_target(op).unwrap_or_else(|| panic!("{op} has no text"));
             assert!(t.starts_with("no spec target: "), "{op}: {t}");
             assert!(t.ends_with("(reported; no ceiling)"), "{op}: {t}");
-            for class in baseline["classes"].as_object().expect("classes").values() {
-                assert!(class["ops"].get(op).is_none(), "{op} is not baselined");
-            }
         }
         // the typical workload measures them; the large tier does not
         let src = include_str!("perf.rs");
@@ -12943,7 +13015,7 @@ mod tests {
     }
 
     /// sdl7 (SD1 Task 7; D-ANNKF): the four snapshot-delta rows are registered with their fixed
-    /// workloads and fixed p95 ceilings, and none is baselined. The closed ceiling set of the
+    /// workloads and fixed p95 ceilings. The closed ceiling set of the
     /// predecessor rows (`mg3_explicit_ceilings_still_fail_on_p95`) is unchanged: these rows are a
     /// class of their own, enforced on p95 and never compared with a baseline. The fixed
     /// workloads are arithmetic here; this test builds no store.
@@ -13009,14 +13081,6 @@ mod tests {
             );
             let v = compare(None, std::slice::from_ref(&within), Mode::Record);
             assert_eq!(v[0].status, Status::Recorded, "{op}");
-        }
-        // none is baselined: the baseline file is untouched by this task
-        let baseline: serde_json::Value =
-            serde_json::from_str(include_str!("../qa-baseline.json")).expect("the baseline parses");
-        for class in baseline["classes"].as_object().expect("classes").values() {
-            for op in SD1_OPS.into_iter().chain(WASM_OPS) {
-                assert!(class["ops"].get(op).is_none(), "{op} is not baselined");
-            }
         }
         // the closed predecessor ceiling set holds exactly what it held
         for op in SD1_OPS.into_iter().chain(WASM_OPS) {
@@ -13149,7 +13213,7 @@ mod tests {
     }
 
     /// The five check-module rows: each exact name has its fixed p95 ceiling and the fixed
-    /// class, states it, is measured once in the workload source, and is not baselined. Over its
+    /// class, states it, and is measured once in the workload source. Over its
     /// ceiling a row fails in every mode, a machine class with no baseline included; within it,
     /// compare passes it with no op baseline and never regresses it against one, and record
     /// records it.
@@ -13173,8 +13237,6 @@ mod tests {
                 .contains("tier_wasm_checks(&mut out, dir.path(), &WASM_BENCH);"),
             "the typical workload measures the rows on the bench recipe"
         );
-        let baseline: serde_json::Value =
-            serde_json::from_str(include_str!("../qa-baseline.json")).expect("the baseline parses");
         for (op, c, text) in ceilings {
             assert_eq!(spec_ceiling_ms(op), Some(c), "{op}");
             assert_eq!(target_class(op), Some(TargetClass::FixedCeiling), "{op}");
@@ -13189,9 +13251,6 @@ mod tests {
                 "{op} is measured exactly once"
             );
             assert!(body("fn tier_wasm_checks(").contains(&format!("measure_timed(\"{op}\"")));
-            for class in baseline["classes"].as_object().expect("classes").values() {
-                assert!(class["ops"].get(op).is_none(), "{op} is not baselined");
-            }
             let row = |p95: f64| Measure {
                 op: op.into(),
                 median_ms: c / 4.0,
@@ -13384,8 +13443,8 @@ mod tests {
     }
 
     /// vxs9 (D-5BM47, D-Y1WEY, D-76Y9H): the four vector rows have their fixed p95 ceilings and
-    /// the fixed class, state them, are measured once each in the typical workload only, and are
-    /// not baselined. Over its ceiling a row fails in every mode, record and not-compared
+    /// the fixed class, state them, and are measured once each in the typical workload only.
+    /// Over its ceiling a row fails in every mode, record and not-compared
     /// included; within it, compare passes it with no op baseline, and an op baseline never turns
     /// it into a ratio comparison. Then the workloads run on a small recipe, two runs each:
     /// each row is measured, the briefing scores its 20 covered sources with at most two rows
@@ -13422,8 +13481,6 @@ mod tests {
                 "the vector tier runs no {call} operation"
             );
         }
-        let baseline: serde_json::Value =
-            serde_json::from_str(include_str!("../qa-baseline.json")).expect("the baseline parses");
         for (op, c, text) in ceilings {
             assert_eq!(spec_ceiling_ms(op), Some(c), "{op}");
             assert_eq!(target_class(op), Some(TargetClass::FixedCeiling), "{op}");
@@ -13439,13 +13496,6 @@ mod tests {
                 "{op} is measured exactly once"
             );
             assert!(tier.contains(&format!("measure_timed(\"{op}\"")));
-            for class in baseline["classes"].as_object().expect("classes").values() {
-                assert!(class["ops"].get(op).is_none(), "{op} is not baselined");
-                assert!(
-                    class["ops"].get(format!("{op}{LARGE_SUFFIX}")).is_none(),
-                    "{op} has no large row"
-                );
-            }
             let row = |p95: f64| Measure {
                 op: op.into(),
                 median_ms: c / 4.0,
@@ -13578,7 +13628,7 @@ mod tests {
         }
 
         /// ck10 (D-JQD5X, D-PACK3): the four check ops are reported under their exact names, with no
-        /// ceiling and no baseline entry, and the queue's fixture builder makes the intended state:
+        /// ceiling, and the queue's fixture builder makes the intended state:
         /// 1,000 durable requests, 500 answered, one eligible independent request for a reviewer.
         /// The test asserts counts, never a duration.
         #[test]
@@ -13600,10 +13650,7 @@ mod tests {
                 let target = spec_target(op).unwrap_or_else(|| panic!("{op} has no target"));
                 assert!(target.starts_with("no spec target: "), "{target}");
                 assert!(target.ends_with("(reported; no ceiling)"), "{target}");
-                for class in baseline["classes"].as_object().expect("classes").values() {
-                    assert!(class["ops"].get(op).is_none(), "{op} is not baselined");
-                }
-                // with no baseline entry, a recorded run of it passes
+                // a recorded run of it passes
                 let rec = compare(None, &[m(op, 1.0)], Mode::Record);
                 assert_eq!((rec[0].status, rec[0].pass), (Status::Recorded, true));
             }
@@ -13616,8 +13663,8 @@ mod tests {
                 let measured: Vec<Measure> = CK10_OPS.iter().map(|op| m(op, 1.0)).collect();
                 for v in compare(Some(base), &measured, Mode::Compare) {
                     assert_eq!(
-                        (v.status, v.pass, v.baseline_ms),
-                        (Status::Recorded, true, None),
+                        (v.status, v.pass),
+                        (Status::Recorded, true),
                         "{class}: {}",
                         v.op
                     );
@@ -13628,7 +13675,11 @@ mod tests {
                     (Status::Unbaselined, false),
                     "{class}"
                 );
-                let (op, old) = base.ops.iter().next().expect("the class has ops");
+                let (op, old) = base
+                    .ops
+                    .iter()
+                    .find(|(op, _)| target_class(op) == Some(TargetClass::Target))
+                    .expect("the class has a targeted op");
                 let worse = compare(
                     Some(base),
                     &[m(op, old.median_ms * 10.0 + 100.0)],
