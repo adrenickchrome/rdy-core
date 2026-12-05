@@ -15,8 +15,8 @@ mod validate;
 pub use glob::{Glob, GlobError, MAX_GLOB_LEN, MAX_PATH_SEGMENTS};
 pub use pack::*;
 pub use resolve::{
-    PROPOSAL_PREFIX, PackSet, PackWarning, STANDARD_YAML, SchemaError, check_resolved_rules,
-    source_form,
+    PROPOSAL_PREFIX, PackSet, PackWarning, STANDARD_YAML, SchemaError, builtin_parses_for_tests,
+    check_resolved_rules, source_form,
 };
 pub use rules::{
     ArgValue, CompiledRule, DEFAULT_DEPTH, MAX_ARGS_BYTES, MAX_ARGS_INT, MAX_DEPTH,

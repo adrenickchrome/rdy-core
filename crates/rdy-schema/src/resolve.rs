@@ -148,12 +148,32 @@ pub struct PackSet {
     sources: BTreeMap<String, String>,
 }
 
+/// How many times the built-in pack has been parsed in this process. Test support only.
+static BUILTIN_PARSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many times this process has parsed the built-in pack ([`PackSet::with_builtin`] parses
+/// it once and copies it after). A cost bound counted, never timed.
+#[doc(hidden)]
+pub fn builtin_parses_for_tests() -> u64 {
+    BUILTIN_PARSES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The set of the built-in pack alone, parsed on first use.
+static BUILTIN: std::sync::OnceLock<PackSet> = std::sync::OnceLock::new();
+
 impl PackSet {
+    /// The set of the built-in pack alone. The pack is parsed once per process (the text is
+    /// compiled in, so every parse is the same set) and copied after.
     pub fn with_builtin() -> PackSet {
-        let mut s = PackSet::default();
-        s.add_yaml_from(STANDARD_YAML, "the built-in pack")
-            .expect("built-in pack parses");
-        s
+        BUILTIN
+            .get_or_init(|| {
+                BUILTIN_PARSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let mut s = PackSet::default();
+                s.add_yaml_from(STANDARD_YAML, "the built-in pack")
+                    .expect("built-in pack parses");
+                s
+            })
+            .clone()
     }
 
     pub fn add_yaml(&mut self, yaml: &str) -> Result<String, SchemaError> {

@@ -1,5 +1,5 @@
 //! What one write costs, counted (never timed): the store's durable syncs and the files it opens,
-//! and the graph carries.
+//! the graph carries, and the built-in pack parses of a read's config warnings.
 
 use rdy_engine::*;
 use rdy_model::*;
@@ -96,4 +96,17 @@ fn r67037_one_write_carries_the_view_graph_once() {
     r.close().unwrap();
     let reopened = Rdy::open(d.path()).unwrap();
     assert_eq!(*carried, *reopened.read().graph(&scope).unwrap());
+}
+
+/// A read's config warnings parse the built-in pack at most once per process: after the first,
+/// the pack is copied.
+#[test]
+fn r67037_config_warnings_parse_no_builtin_pack_after_the_first() {
+    let (d, _r, _section) = warm();
+    let _ = rdy_engine::config_levels::config_warnings_for_env(d.path());
+    let before = rdy_schema::builtin_parses_for_tests();
+    for _ in 0..3 {
+        let _ = rdy_engine::config_levels::config_warnings_for_env(d.path());
+    }
+    assert_eq!(rdy_schema::builtin_parses_for_tests() - before, 0);
 }
