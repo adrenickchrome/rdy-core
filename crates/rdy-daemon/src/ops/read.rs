@@ -107,6 +107,9 @@ pub(super) struct StatusArgs {
 
 pub(super) fn status(cx: &OpContext, a: StatusArgs) -> Result<Value, RdyError> {
     let st = cx.engine.read();
+    // every part below reads the index in this one transaction: each transaction of its own was
+    // another meeting with the writer's locks of the index
+    let held = st.reader().hold_index_read()?;
     let landings = st.landings()?.len();
     let canon = st.version_position(&Scope::Canon)?;
     let mut warnings = vec![];
@@ -253,6 +256,8 @@ pub(super) fn status(cx: &OpContext, a: StatusArgs) -> Result<Value, RdyError> {
             v["kungfu_counts"] = Value::Array(kc::rows_json(&rows, today));
         }
     }
+    // the byte report reads on the writer, past the parts that share the transaction
+    drop(held);
     // the byte report: one serialized census, so no write lands inside it (D-4YRQ4)
     if a.log_bytes {
         let bytes = cx.engine.read_serialized(Box::new(|r| {

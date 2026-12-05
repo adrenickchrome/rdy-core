@@ -2048,17 +2048,21 @@ struct CountedStatus {
     reply: Value,
     config_opens: u64,
     pack_resolves: u64,
+    index_reads: u64,
 }
 
 fn counted_status(e: &Local, cwd: &std::path::Path) -> CountedStatus {
     let s = human();
     let c = cx(e, &s, cwd);
+    let state = e.read();
+    let index_reads = state.reader().index_read_transactions();
     let config_opens = rdy_engine::config_levels::project_file_opens_on_this_thread();
     let pack_resolves = rdy_engine::pack_resolves_on_this_thread();
     let reply = dispatch(&c, "status", json!({})).unwrap();
     CountedStatus {
         config_opens: rdy_engine::config_levels::project_file_opens_on_this_thread() - config_opens,
         pack_resolves: rdy_engine::pack_resolves_on_this_thread() - pack_resolves,
+        index_reads: state.reader().index_read_transactions() - index_reads,
         reply,
     }
 }
@@ -2134,4 +2138,28 @@ fn r67038_status_resolves_pack_once_per_content() {
     std::fs::write(d.path().join(".rdy.yaml"), counted_config("absent")).unwrap();
     expect(1, &[], "an unknown pack");
     expect(0, &[], "an unknown pack, again");
+}
+
+/// The index read transactions of one status read: every part reads through one.
+const STATUS_INDEX_READS: u64 = 1;
+
+#[test]
+fn r67038_status_one_read_transaction() {
+    let (d, e) = counted_project();
+    // the first read of a newly published state fills its caches in the same transaction
+    for i in 0..3 {
+        assert_eq!(
+            counted_status(&e, d.path()).index_reads,
+            STATUS_INDEX_READS,
+            "read {i}"
+        );
+    }
+    doc(&e, "c");
+    for i in 0..2 {
+        assert_eq!(
+            counted_status(&e, d.path()).index_reads,
+            STATUS_INDEX_READS,
+            "after a write, read {i}"
+        );
+    }
 }

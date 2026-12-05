@@ -15,7 +15,7 @@ use redb::{
 use std::borrow::Borrow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, btree_map};
-use std::ops::{Bound, RangeBounds};
+use std::ops::{Bound, Deref, RangeBounds};
 use std::sync::Arc;
 
 /// The index rows a prepared move changes, as a reader of the moved index reads them: the
@@ -77,15 +77,42 @@ impl IndexOverlay {
     }
 }
 
+/// The read transaction of an [`IndexView`]: its own, or the one its thread holds over the
+/// index ([`super::Index::hold_read`]).
+pub(crate) enum ViewTxn {
+    Own(ReadTransaction),
+    Held(Arc<ReadTransaction>),
+}
+
+impl From<ReadTransaction> for ViewTxn {
+    fn from(txn: ReadTransaction) -> ViewTxn {
+        ViewTxn::Own(txn)
+    }
+}
+
+impl Deref for ViewTxn {
+    type Target = ReadTransaction;
+
+    fn deref(&self) -> &ReadTransaction {
+        match self {
+            ViewTxn::Own(txn) => txn,
+            ViewTxn::Held(txn) => txn,
+        }
+    }
+}
+
 /// A read transaction of the index, and the overlay its tables merge, if any.
 pub(crate) struct IndexView {
-    txn: ReadTransaction,
+    txn: ViewTxn,
     overlay: Option<Arc<IndexOverlay>>,
 }
 
 impl IndexView {
-    pub(crate) fn new(txn: ReadTransaction, overlay: Option<Arc<IndexOverlay>>) -> IndexView {
-        IndexView { txn, overlay }
+    pub(crate) fn new(txn: impl Into<ViewTxn>, overlay: Option<Arc<IndexOverlay>>) -> IndexView {
+        IndexView {
+            txn: txn.into(),
+            overlay,
+        }
     }
 }
 

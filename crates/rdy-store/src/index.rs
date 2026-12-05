@@ -11,6 +11,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+mod held;
 mod stage;
 mod view;
 
@@ -24,10 +25,11 @@ fn commit(w: redb::WriteTransaction, durable: bool) -> Result<(), StoreError> {
     Ok(())
 }
 
+pub use held::HeldRead;
 pub use stage::IndexDelta;
 use stage::{Def, TableRows, TableSource, Tbl, text_key};
 pub(crate) use view::IndexOverlay;
-use view::{IndexView, ReadTables, ViewTable};
+use view::{IndexView, ReadTables, ViewTable, ViewTxn};
 
 /// hash -> the location of the first frame written with that hash, of whatever kind (untyped reads).
 const OBJECTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("objects");
@@ -2056,14 +2058,18 @@ impl Index {
         self.core.db.begin_read().map_err(db)
     }
 
-    /// A read of the index for a query: a counted read transaction under this index's overlay,
-    /// if it has one. Every query opens its tables through it ([`ReadTables::table`]). An
-    /// overlay reads only over the index it was prepared on: once the live index moved past
-    /// it, every read under it refuses, and no row of it reaches a read of another state.
+    /// A read of the index for a query: the read transaction this thread holds over the index
+    /// ([`Index::hold_read`]), else a counted one of its own, under this index's overlay, if it
+    /// has one. Every query opens its tables through it ([`ReadTables::table`]). An overlay
+    /// reads only over the index it was prepared on: once the live index moved past it, every
+    /// read under it refuses, and no row of it reaches a read of another state.
     fn view(&self) -> Result<IndexView, StoreError> {
-        let txn = self.begin_read()?;
+        let txn = match self.held_read() {
+            Some(held) => ViewTxn::Held(held),
+            None => ViewTxn::Own(self.begin_read()?),
+        };
         if let Some(o) = &self.overlay {
-            let live = acknowledged_in(&txn)?.unwrap_or(Location {
+            let live = acknowledged_in(&*txn)?.unwrap_or(Location {
                 segment: 0,
                 offset: 0,
             });

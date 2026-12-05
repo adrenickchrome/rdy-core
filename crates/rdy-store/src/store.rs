@@ -5228,6 +5228,15 @@ impl StoreReader {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Holds one read transaction of this reader's index for the calling thread until the guard
+    /// drops: every query the thread makes through a handle of the index reads in it, so the
+    /// parts of one read see one state of the index and begin no transaction of their own. A
+    /// query after a removal applied begins its own, as without the hold. It is for a read: a
+    /// thread must not write the index under it and read the write back.
+    pub fn hold_index_read(&self) -> Result<crate::index::HeldRead, StoreError> {
+        self.index().hold_read(&self.shared.epoch)
+    }
+
     /// Read transactions this reader's index has begun so far (a test hook).
     #[doc(hidden)]
     pub fn index_read_transactions(&self) -> u64 {
