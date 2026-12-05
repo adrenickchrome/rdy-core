@@ -327,6 +327,9 @@ pub struct Rdy {
     /// `reopened` (`reconcile_transitions`) or `recheck` (`invalidate`, `reindex`). Cleared by
     /// every publish.
     recheck: Option<rdy_store::transition::Cause>,
+    /// nb9: what the write about to publish built for its receipt (`write_marked`), which the
+    /// publish seeds the view's next build with. Taken by every publish.
+    commit_seed: Option<read_state::CommitSeed>,
     /// The error of the last batch whose moves could not be computed; cleared by the next
     /// success.
     transition_error: Option<RdyError>,

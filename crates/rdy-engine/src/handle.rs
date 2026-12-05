@@ -502,6 +502,7 @@ impl Rdy {
             leases: Arc::new(crate::semantic::lease::LeaseRegistry::new()),
             detectors: &tensions::DETECTORS,
             recheck: None,
+            commit_seed: None,
             transition_error: None,
             full_publish_panics: 0,
             instruction_env: Default::default(),

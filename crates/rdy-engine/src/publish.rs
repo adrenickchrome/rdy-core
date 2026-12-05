@@ -46,6 +46,7 @@ impl Rdy {
             panic!("test hook: a full publish panics");
         }
         let recheck = self.recheck.take();
+        let seed = self.commit_seed.take();
         let prev = self.state.load_full();
         // a state that holds an error has nothing to carry over
         let delta = if prev.error.is_some() {
@@ -53,15 +54,17 @@ impl Rdy {
         } else {
             delta
         };
-        let built = self.next_state(&prev, delta).map(|mut next| {
-            // a check that cannot read what it compares carries nothing: the set is built
-            if let Some((from, ops)) = forward
-                && let Ok(Some(cell)) = self.forward_tensions(&next, from, ops)
-            {
-                next.tensions = cell;
-            }
-            next
-        });
+        let built = self
+            .next_state(&prev, delta, seed.as_ref())
+            .map(|mut next| {
+                // a check that cannot read what it compares carries nothing: the set is built
+                if let Some((from, ops)) = forward
+                    && let Ok(Some(cell)) = self.forward_tensions(&next, from, ops)
+                {
+                    next.tensions = cell;
+                }
+                next
+            });
         match built {
             Ok(mut next) => {
                 let logged = self.seal_with_moves(&prev, &next, recheck)?;
@@ -145,6 +148,7 @@ impl Rdy {
     /// and the batch's events emitted as `publish` does. Ordinary writes keep `publish`.
     pub(crate) fn publish_import(&mut self, delta: Delta) -> Result<(), RdyError> {
         let recheck = self.recheck.take();
+        self.commit_seed = None;
         let prev = self.state.load_full();
         // a state that holds an error has nothing to carry over
         let delta = if prev.error.is_some() {
@@ -153,7 +157,7 @@ impl Rdy {
             delta
         };
         let built = crate::import_prepared::fault(crate::import_prepared::ImportFault::StateBuild)
-            .and_then(|()| self.next_state(&prev, delta));
+            .and_then(|()| self.next_state(&prev, delta, None));
         let mut next = match built {
             Ok(next) => next,
             Err(e) => return Err(self.abandon_import(e)),
@@ -372,7 +376,14 @@ impl Rdy {
         self.last_emitted
     }
 
-    fn next_state(&self, prev: &ReadState, delta: Delta) -> Result<ReadState, RdyError> {
+    /// The state after `delta`; `seed`, what a write built for its receipt
+    /// ([`read_state::CommitSeed`]), seeds a commit's view when it was built on the same build.
+    fn next_state(
+        &self,
+        prev: &ReadState,
+        delta: Delta,
+        seed: Option<&read_state::CommitSeed>,
+    ) -> Result<ReadState, RdyError> {
         // a full publish (open, invalidate, reindex, a pack reload) reads everything again
         if matches!(delta, Delta::Full) {
             return self.full_state(
@@ -576,7 +587,7 @@ impl Rdy {
                         if let Some(b) = pred.filter(|b| b.conflicts.is_empty())
                             && !self.store.ever_deleted(recreates)?
                         {
-                            next.seed(b.after(&ops, self.pack()));
+                            next.seed(b.after_seeded(&ops, self.pack(), seed));
                         }
                         views.insert(view.clone(), Arc::new(next));
                     }

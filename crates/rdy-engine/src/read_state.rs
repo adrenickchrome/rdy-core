@@ -140,7 +140,19 @@ impl Built {
     /// vector weights are not carried: the next state computes its weights lazily from its own
     /// lexicon, so nothing here normalizes the corpus.
     pub(crate) fn after(&self, ops: &[Op], pack: &Pack) -> Built {
-        let m = Arc::new(self.m.with(ops));
+        self.after_seeded(ops, pack, None)
+    }
+
+    /// [`Built::after`], taking the candidate and its graph from `seed` when the seed was built
+    /// on this state (its `from` is this state's blocks, and its `graph_from` this state's built
+    /// graph) from the same `ops`, so the same ops are not applied twice. The result equals `after`'s: the seed is
+    /// `from` with the same ops applied, and its graph is `graph_from` carried across them.
+    pub(crate) fn after_seeded(&self, ops: &[Op], pack: &Pack, seed: Option<&CommitSeed>) -> Built {
+        let seed = seed.filter(|s| Arc::ptr_eq(&s.from, &self.m) && s.ops == ops);
+        let m = match seed {
+            Some(s) => Arc::clone(&s.m),
+            None => Arc::new(self.m.with(ops)),
+        };
         let next = Built::new(Arc::clone(&m), Arc::clone(&self.conflicts));
         {
             let scans = self.mentions.lock().unwrap_or_else(|e| e.into_inner());
@@ -157,7 +169,11 @@ impl Built {
         let old = || ids.iter().filter_map(|id| self.m.get(id));
         let new = || ids.iter().filter_map(|id| m.get(id));
         if let Some(g) = graph {
-            let _ = next.graph.set(Arc::new(g.with_changes(old(), new())));
+            let carried = match seed {
+                Some(s) if Arc::ptr_eq(&s.graph_from, g) => Arc::clone(&s.graph),
+                _ => Arc::new(g.with_changes(old(), new())),
+            };
+            let _ = next.graph.set(carried);
         }
         if let Some(l) = lexicon {
             let _ = next.lexicon.set(Arc::new(l.with_changes(old(), new())));
@@ -192,6 +208,19 @@ impl Built {
         );
         crate::coverage::carry(prev, &self.m, &next.m, old_g, g, lex, pack, ops)
     }
+}
+
+/// nb9: what a write's receipt of its created blocks built before the write was appended
+/// (`brief::created_record_seeded`): `m`, the blocks `from` with the write's ops applied, and
+/// `graph`, the graph `graph_from` (the graph of `from`) carried across those ops. The publish
+/// of that write seeds the view's next build with them ([`Built::after_seeded`]) instead of
+/// applying the ops to the same build again; only for the same build, graph and `ops`.
+pub(crate) struct CommitSeed {
+    pub(crate) ops: Vec<Op>,
+    pub(crate) from: Arc<Materialized>,
+    pub(crate) graph_from: Arc<Graph>,
+    pub(crate) m: Arc<Materialized>,
+    pub(crate) graph: Arc<Graph>,
 }
 
 /// What one scope reads, captured when the state was published, and its build cell.

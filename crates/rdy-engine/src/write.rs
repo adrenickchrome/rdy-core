@@ -3763,7 +3763,12 @@ impl Rdy {
         let selector_warnings = instruction_warnings(&self.pack, &m, &ops);
         // nb9 (O9): the receipt of the blocks this write creates, built on the candidate before
         // anything is appended; it is registered only once the write is published
-        let receipt = crate::brief::created_record(&self.pack, &m, || st.graph(&scope), &ops)?;
+        // and what it built, which the publish below seeds the view's next build with
+        let (receipt, seed) =
+            match crate::brief::created_record_seeded(&self.pack, &m, || st.graph(&scope), &ops)? {
+                Some((rec, n, seed)) => (Some((rec, n)), Some(seed)),
+                None => (None, None),
+            };
         let code_recorded = reflects.as_ref().filter(|r| r.code).map(|_| {
             let mut ids: Vec<String> = stamped.iter().map(ToString::to_string).collect();
             ids.sort();
@@ -3812,6 +3817,7 @@ impl Rdy {
             &conflicts,
             claim,
         )?;
+        self.commit_seed = seed;
         self.publish(Delta::Commit {
             view: req.view.clone(),
             change: id,

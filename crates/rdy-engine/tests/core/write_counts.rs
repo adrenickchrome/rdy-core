@@ -1,4 +1,5 @@
-//! What one write costs, counted (never timed): the store's durable syncs and the files it opens.
+//! What one write costs, counted (never timed): the store's durable syncs and the files it opens,
+//! and the graph carries.
 
 use rdy_engine::*;
 use rdy_model::*;
@@ -69,4 +70,30 @@ fn r67037_one_write_syncs_n_times() {
         assert_eq!(spent, ONE_WRITE, "write {i}");
         assert_eq!(spent.syncs(), 1, "write {i}");
     }
+}
+
+/// The graph carries of one write of one claim: the write's receipt carries the view's graph
+/// across its ops once, and the write's publish seeds the view's next build with that carry
+/// (no second carry of the same graph); the in-flight build carries its own.
+const ONE_WRITE_GRAPH_CARRIES: u64 = 2;
+
+#[test]
+fn r67037_one_write_carries_the_view_graph_once() {
+    let (d, mut r, section) = warm();
+    for i in 0..3 {
+        let before = rdy_graph::carries_for_tests();
+        claim(&mut r, &section, &format!("Claim {i} of the ledger."));
+        assert_eq!(
+            rdy_graph::carries_for_tests() - before,
+            ONE_WRITE_GRAPH_CARRIES,
+            "write {i}"
+        );
+    }
+    // the seeded build is the one a carry makes: it equals the graph the project builds again
+    // when it opens
+    let scope = Scope::View("work".into());
+    let carried = r.read().graph(&scope).unwrap();
+    r.close().unwrap();
+    let reopened = Rdy::open(d.path()).unwrap();
+    assert_eq!(*carried, *reopened.read().graph(&scope).unwrap());
 }

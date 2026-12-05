@@ -293,6 +293,60 @@ pub(crate) fn created_record(
     graph: impl FnOnce() -> Result<Arc<Graph>, RdyError>,
     ops: &[rdy_model::Op],
 ) -> Result<Option<(Arc<BriefRecord>, usize)>, RdyError> {
+    let Some(ids) = created_ids(ops)? else {
+        return Ok(None);
+    };
+    let candidate = m.with(ops);
+    let g = carried_graph(m, &candidate, &*graph()?, ops);
+    let n = ids.len();
+    Ok(Some((brief_record_in(&candidate, &g, pack, &ids)?, n)))
+}
+
+/// [`created_record`] for a write about to append `ops` to the build `m`, with what the record
+/// built: the candidate and its carried graph, which the write's publish seeds the view with
+/// (`read_state::CommitSeed`). No seed when nothing is created.
+pub(crate) fn created_record_seeded(
+    pack: &Pack,
+    m: &Arc<Materialized>,
+    graph: impl FnOnce() -> Result<Arc<Graph>, RdyError>,
+    ops: &[rdy_model::Op],
+) -> Result<Option<(Arc<BriefRecord>, usize, crate::read_state::CommitSeed)>, RdyError> {
+    let Some(ids) = created_ids(ops)? else {
+        return Ok(None);
+    };
+    let candidate = Arc::new(m.with(ops));
+    let graph_from = graph()?;
+    let g = Arc::new(carried_graph(m, &candidate, &graph_from, ops));
+    let n = ids.len();
+    let rec = brief_record_in(&candidate, &g, pack, &ids)?;
+    let seed = crate::read_state::CommitSeed {
+        ops: ops.to_vec(),
+        from: Arc::clone(m),
+        graph_from,
+        m: candidate,
+        graph: g,
+    };
+    Ok(Some((rec, n, seed)))
+}
+
+/// `graph` (the graph of `m`) carried across `ops` to `candidate` (`m` with `ops` applied): the
+/// blocks the ops name, before and after, as `read_state::Built::after` carries a graph.
+fn carried_graph(
+    m: &Materialized,
+    candidate: &Materialized,
+    graph: &Graph,
+    ops: &[rdy_model::Op],
+) -> Graph {
+    let named: BTreeSet<&BlockId> = ops.iter().map(rdy_model::Op::block_id).collect();
+    graph.with_changes(
+        named.iter().filter_map(|id| m.get(id)),
+        named.iter().filter_map(|id| candidate.get(id)),
+    )
+}
+
+/// The blocks `ops` create, as [`created_record`] reads them: `None` when nothing survives;
+/// `E_LIMIT` above [`MAX_CREATED_BRIEFING`] creates.
+fn created_ids(ops: &[rdy_model::Op]) -> Result<Option<BTreeSet<BlockId>>, RdyError> {
     use rdy_model::Op;
     let mut created: BTreeSet<BlockId> = BTreeSet::new();
     for op in ops {
@@ -316,14 +370,7 @@ pub(crate) fn created_record(
             "split the write into smaller changes",
         ));
     }
-    let candidate = m.with(ops);
-    let named: BTreeSet<&BlockId> = ops.iter().map(Op::block_id).collect();
-    let g = graph()?.with_changes(
-        named.iter().filter_map(|id| m.get(id)),
-        named.iter().filter_map(|id| candidate.get(id)),
-    );
-    let n = created.len();
-    Ok(Some((brief_record_in(&candidate, &g, pack, &created)?, n)))
+    Ok(Some(created))
 }
 
 /// nb9: registers the receipt `rec` covering `covers` blocks (after its write published) and

@@ -288,6 +288,19 @@ const REFLECTS: &str = "reflects";
 /// block) without following them.
 pub const IMPACT_SHOWN: [&str; 2] = [decision::REFINES, decision::SUPERSEDES];
 
+thread_local! {
+    /// How many times [`Graph::with_changes`] has carried a graph on this thread. Test support
+    /// only: read by [`carries_for_tests`].
+    static CARRIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many graphs [`Graph::with_changes`] has carried on this thread, from the start of the
+/// thread. A test reads it before and after a call: a cost bound counted, never timed.
+#[doc(hidden)]
+pub fn carries_for_tests() -> u64 {
+    CARRIES.with(std::cell::Cell::get)
+}
+
 #[cfg(test)]
 thread_local! {
     /// The edge work [`Graph::with_changes`] has done on this thread: comparisons, set lookups,
@@ -516,6 +529,7 @@ impl Graph {
         old: impl IntoIterator<Item = &'a Block>,
         new: impl IntoIterator<Item = &'a Block>,
     ) -> Graph {
+        CARRIES.with(|c| c.set(c.get() + 1));
         let mut g = self.clone();
         let mut old_ids = BTreeSet::new();
         let mut outs = BTreeSet::new();
