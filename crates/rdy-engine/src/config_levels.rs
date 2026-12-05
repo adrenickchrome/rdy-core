@@ -708,6 +708,11 @@ impl ProjectFile {
         matches!(self.0, Ok(None))
     }
 
+    /// The bytes read, if the file was read.
+    pub(crate) fn bytes(&self) -> Option<&[u8]> {
+        self.0.as_ref().ok().and_then(Option::as_deref)
+    }
+
     /// The file as [`read_file`] gives it.
     pub(crate) fn mapping(&self, shown: &str) -> Result<Option<Mapping>, RdyError> {
         match &self.0 {
@@ -864,9 +869,7 @@ pub fn pack_warnings(project: &Path) -> Vec<Issue> {
 
 /// [`pack_warnings`] over `config`, one read of the project's `.rdy.yaml`.
 fn pack_warnings_from(project: &Path, config: &ProjectFile) -> Vec<Issue> {
-    crate::pack_load::project_pack_from(project, config)
-        .map(|pack| crate::pack_load::pack_severity_warnings(&pack))
-        .unwrap_or_default()
+    crate::pack_load::project_pack_warnings(project, config).unwrap_or_default()
 }
 
 /// The warnings of the user config at `user_file` alone, for a command that runs with no

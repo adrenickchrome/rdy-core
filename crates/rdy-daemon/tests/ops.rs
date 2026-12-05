@@ -2047,15 +2047,18 @@ fn counted_project() -> (tempfile::TempDir, Local) {
 struct CountedStatus {
     reply: Value,
     config_opens: u64,
+    pack_resolves: u64,
 }
 
 fn counted_status(e: &Local, cwd: &std::path::Path) -> CountedStatus {
     let s = human();
     let c = cx(e, &s, cwd);
     let config_opens = rdy_engine::config_levels::project_file_opens_on_this_thread();
+    let pack_resolves = rdy_engine::pack_resolves_on_this_thread();
     let reply = dispatch(&c, "status", json!({})).unwrap();
     CountedStatus {
         config_opens: rdy_engine::config_levels::project_file_opens_on_this_thread() - config_opens,
+        pack_resolves: rdy_engine::pack_resolves_on_this_thread() - pack_resolves,
         reply,
     }
 }
@@ -2095,4 +2098,40 @@ fn r67038_status_reads_config_once() {
             read.reply
         );
     }
+}
+
+/// A status read resolves the pack once for the bytes of `.rdy.yaml` and of the pack files; the
+/// warning still follows the files on disk at the time of the read, never the pack the engine
+/// holds.
+#[test]
+fn r67038_status_resolves_pack_once_per_content() {
+    let (d, e) = counted_project();
+    let expect = |resolves: u64, warnings: &[String], what: &str| {
+        let read = counted_status(&e, d.path());
+        assert_eq!(read.pack_resolves, resolves, "{what}");
+        assert_eq!(pack_warnings_of(&read.reply), warnings, "{what}");
+        assert_eq!(read.reply["pack"], "lax", "{what}: the engine's pack holds");
+    };
+    let lax = [lax_warning("lax")];
+    expect(1, &lax, "the first read");
+    expect(0, &lax, "the second read");
+    expect(0, &lax, "the third read");
+    // the config changes and names another pack: the warning follows the new file
+    std::fs::write(d.path().join(".rdy/packs/other.yaml"), lax_pack("other")).unwrap();
+    std::fs::write(d.path().join(".rdy.yaml"), counted_config("other")).unwrap();
+    let other = [lax_warning("other")];
+    expect(1, &other, "after the config changed");
+    expect(0, &other, "the changed config, again");
+    // a pack file changes alone: the pack no longer lowers the kind
+    std::fs::write(
+        d.path().join(".rdy/packs/other.yaml"),
+        "name: other\nversion: \"2\"\nextends: rdy-standard\n",
+    )
+    .unwrap();
+    expect(1, &[], "after the pack file changed");
+    expect(0, &[], "the changed pack file, again");
+    // a config that names no pack there is: no warning, and the answer is kept too
+    std::fs::write(d.path().join(".rdy.yaml"), counted_config("absent")).unwrap();
+    expect(1, &[], "an unknown pack");
+    expect(0, &[], "an unknown pack, again");
 }

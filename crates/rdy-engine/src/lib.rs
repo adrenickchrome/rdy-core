@@ -255,8 +255,9 @@ pub use config::{
 pub use engine::{Engine, Local, ReadFn, WriteFn};
 pub use fsck::{FsckHistory, FsckReport};
 pub use pack_load::{
-    FileStamp, PackFingerprint, ReloadOutcome, pack_fingerprint, pack_source_reads,
-    pack_source_reads_on_this_thread, project_pack, project_pack_compiled, resolve_pack,
+    FileStamp, PackFingerprint, ReloadOutcome, pack_fingerprint, pack_resolves_on_this_thread,
+    pack_source_reads, pack_source_reads_on_this_thread, project_pack, project_pack_compiled,
+    resolve_pack,
 };
 pub use rdy_store::BlobState;
 pub use rdy_store::OpenReport;

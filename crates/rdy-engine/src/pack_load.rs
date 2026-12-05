@@ -6,9 +6,10 @@ use crate::config_levels::{self, ProjectFile};
 use crate::handle::io;
 use crate::{Delta, E_CONFIG, Rdy, RdyError, ServeConfig};
 use rdy_schema::{AreaMatcher, Issue, Pack, PackSet, Severity, TensionKind, TensionSeverity};
+use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// What the handle of an open file says, for telling whether its bytes may have changed:
 /// length, modification time, the file's full identity ([`FileId`], never cut to an inode
@@ -85,6 +86,17 @@ pub fn pack_source_reads() -> usize {
 #[doc(hidden)]
 pub fn pack_source_reads_on_this_thread() -> usize {
     THREAD_SOURCE_READS.with(std::cell::Cell::get)
+}
+
+thread_local! {
+    static THREAD_PACK_RESOLVES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Test hook: how many times the calling thread has resolved a pack from the built-ins and a
+/// project's pack files.
+#[doc(hidden)]
+pub fn pack_resolves_on_this_thread() -> u64 {
+    THREAD_PACK_RESOLVES.with(std::cell::Cell::get)
 }
 
 /// The pack-defining files read once: their fingerprint and the very bytes it hashed, so what is
@@ -192,10 +204,59 @@ pub fn project_pack(project: &Path) -> Result<Pack, RdyError> {
     resolve_pack(project, &cfg.pack)
 }
 
-/// [`project_pack`] over `.rdy.yaml` as `config`, one read of it, found it.
-pub(crate) fn project_pack_from(project: &Path, config: &ProjectFile) -> Result<Pack, RdyError> {
-    let cfg = read_config_from(project, config)?;
-    resolve_pack(project, &cfg.pack)
+/// What the pack warnings of a project were resolved from, and the warnings.
+struct ResolvedWarnings {
+    /// `.rdy.yaml`'s bytes.
+    config: Vec<u8>,
+    /// The pack the settings named.
+    name: String,
+    /// Each `.rdy/packs` file and its bytes.
+    packs: Vec<(PathBuf, Vec<u8>)>,
+    warnings: Vec<Issue>,
+}
+
+/// The projects whose last resolve [`project_pack_warnings`] keeps. A daemon serves one.
+const KEPT_PROJECTS: usize = 16;
+
+static PACK_WARNINGS: Mutex<BTreeMap<PathBuf, ResolvedWarnings>> = Mutex::new(BTreeMap::new());
+
+/// The `W_PACK_SEVERITY` warnings of the pack the project at `project` names, over `config`, one
+/// read of its `.rdy.yaml`. The settings and the pack files are read on every call, and the
+/// warnings are those of the files as read: the pack is resolved once for the bytes of
+/// `.rdy.yaml`, the name the settings give and the bytes of every pack file, and the last answer
+/// of each project is kept. A pack that does not resolve warns nothing, and that answer is kept
+/// too; an error reading the settings or a pack file is not.
+pub(crate) fn project_pack_warnings(
+    project: &Path,
+    config: &ProjectFile,
+) -> Result<Vec<Issue>, RdyError> {
+    let name = read_config_from(project, config)?.pack;
+    let packs = read_packs(project)?;
+    // the settings were read from these bytes, so there are some
+    let config = config.bytes().unwrap_or_default();
+    let kept = || PACK_WARNINGS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(r) = kept().get(project)
+        && r.config == config
+        && r.name == name
+        && r.packs == packs
+    {
+        return Ok(r.warnings.clone());
+    }
+    let warnings = load_pack_from(&packs, &name)
+        .map(|(pack, _)| pack_severity_warnings(&pack))
+        .unwrap_or_default();
+    let resolved = ResolvedWarnings {
+        config: config.to_vec(),
+        name,
+        packs,
+        warnings: warnings.clone(),
+    };
+    let mut kept = kept();
+    if kept.len() >= KEPT_PROJECTS && !kept.contains_key(project) {
+        kept.clear();
+    }
+    kept.insert(project.to_path_buf(), resolved);
+    Ok(warnings)
 }
 
 /// [`project_pack`] with its rules compiled as `Rdy::open` compiles them, every module
@@ -247,12 +308,17 @@ pub(crate) fn pack_files(dir: &Path) -> Result<Vec<PathBuf>, RdyError> {
 }
 
 pub(crate) fn load_pack(root: &Path, name: &str) -> Result<(Pack, Vec<String>), RdyError> {
+    load_pack_from(&read_packs(root)?, name)
+}
+
+/// Each `.rdy/packs` file of the project at `root` and its bytes.
+fn read_packs(root: &Path) -> Result<Vec<(PathBuf, Vec<u8>)>, RdyError> {
     let mut packs = vec![];
     for f in pack_files(&root.join(".rdy").join("packs"))? {
         let bytes = std::fs::read(&f).map_err(io)?;
         packs.push((f, bytes));
     }
-    load_pack_from(&packs, name)
+    Ok(packs)
 }
 
 /// The named pack resolved from `packs` (each `.rdy/packs` file and its bytes) plus the
@@ -261,6 +327,7 @@ pub(crate) fn load_pack_from(
     packs: &[(PathBuf, Vec<u8>)],
     name: &str,
 ) -> Result<(Pack, Vec<String>), RdyError> {
+    THREAD_PACK_RESOLVES.with(|n| n.set(n.get() + 1));
     let mut set = PackSet::with_builtin();
     for (f, bytes) in packs {
         let text = std::str::from_utf8(bytes)
