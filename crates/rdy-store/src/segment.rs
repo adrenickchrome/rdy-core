@@ -16,6 +16,9 @@ use std::sync::{Arc, RwLock};
 pub(crate) const HEADER: u64 = 4 + 1 + 32;
 /// An upper bound on the encoded `BatchCommit` payload, used to size a batch before it is written.
 pub(crate) const MARKER_MAX: u64 = 64;
+/// The most bytes [`SegmentLog::append_frames`] gathers into one write; a longer frame is
+/// written alone.
+const APPEND_RUN: usize = 1 << 20;
 
 /// Where a test child process dies (`std::process::abort`) during a write or a checkpoint.
 #[doc(hidden)]
@@ -337,9 +340,10 @@ fn count_hashed(n: usize) {
     HASHED.with(|h| h.set(h.get() + n as u64));
 }
 
-/// A test observer of segment writes: it sees each byte slice a log append is about to write,
-/// before the write, and keeps nothing of it unless it chooses to. An error it returns is the
-/// write's (a test fault): nothing of that slice is written.
+/// A test observer of segment writes: it sees each byte slice a log append is about to write
+/// (one slice may hold a run of frames), before the write, and keeps nothing of it unless it
+/// chooses to. An error it returns is the write's (a test fault): nothing of that slice is
+/// written.
 #[doc(hidden)]
 pub type WriteObserver = Box<dyn FnMut(&[u8]) -> io::Result<()>>;
 
@@ -373,6 +377,17 @@ fn observe(bytes: &[u8]) -> io::Result<()> {
         });
     }
     Ok(())
+}
+
+/// Adds the frame of `payload` under `kind` (its length, kind, hash, then the payload) to
+/// `buf`, and returns the payload's hash.
+fn push_frame(buf: &mut Vec<u8>, kind: u8, payload: &[u8]) -> Hash {
+    let hash = Hash::of(payload);
+    buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    buf.push(kind);
+    buf.extend_from_slice(&hash.0);
+    buf.extend_from_slice(payload);
+    hash
 }
 
 /// A positioned write of segment bytes, shown first to the write observer.
@@ -1852,12 +1867,8 @@ impl SegmentLog {
     /// Writes one frame at the end of the current segment, with no size check and no roll.
     fn write_frame(&mut self, kind: u8, payload: &[u8]) -> io::Result<(Location, Hash)> {
         let frame_len = HEADER + payload.len() as u64;
-        let hash = Hash::of(payload);
         let mut buf = Vec::with_capacity(frame_len as usize);
-        buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        buf.push(kind);
-        buf.extend_from_slice(&hash.0);
-        buf.extend_from_slice(payload);
+        let hash = push_frame(&mut buf, kind, payload);
         if self.fail_partial.is_some() && self.fail_skip > 0 {
             self.fail_skip -= 1;
         } else if let Some(n) = self.fail_partial.take() {
@@ -1902,11 +1913,25 @@ impl SegmentLog {
         Ok(())
     }
 
+    /// Writes the whole frames gathered in `run` at the end of the current segment, in one
+    /// write, and empties it. An empty run writes nothing.
+    fn write_run(&mut self, run: &mut Vec<u8>) -> io::Result<()> {
+        if run.is_empty() {
+            return Ok(());
+        }
+        write_observed(self.writer()?, run, self.len)?;
+        self.len += run.len() as u64;
+        run.clear();
+        Ok(())
+    }
+
     /// Appends `frames` with no batch marker and does not sync; returns where each went and its
-    /// hash. With `may_roll`, the first frames of a batch, the segment rolls first when the frames
-    /// and a marker would not fit in it (as `append_batch` does); without it (a later write of a
-    /// held batch) it never rolls, so a batch stays in one segment and the limit is soft for it.
-    /// On error the caller rolls back with `truncate_to`.
+    /// hash. The frames go out in runs of at most [`APPEND_RUN`] bytes, one write each: an
+    /// extending write is costly while other processes flush, so one write for each frame of a
+    /// large batch outlasts a waiting client. With `may_roll`, the first frames of a batch, the
+    /// segment rolls first when the frames and a marker would not fit in it (as `append_batch`
+    /// does); without it (a later write of a held batch) it never rolls, so a batch stays in one
+    /// segment and the limit is soft for it. On error the caller rolls back with `truncate_to`.
     pub fn append_frames(
         &mut self,
         frames: &[(u8, Vec<u8>)],
@@ -1931,9 +1956,26 @@ impl SegmentLog {
             self.roll()?;
         }
         let mut placed = Vec::with_capacity(frames.len());
+        let mut run = Vec::with_capacity(size.min(APPEND_RUN as u64) as usize);
         for (kind, payload) in frames {
-            placed.push(self.write_frame(*kind, payload)?);
+            let frame_len = HEADER as usize + payload.len();
+            // written alone: a frame longer than a run, and each frame while a test fault
+            // counts frames (`fail_append_at_frame`)
+            let alone = frame_len > APPEND_RUN || self.fail_partial.is_some();
+            if alone || run.len() + frame_len > APPEND_RUN {
+                self.write_run(&mut run)?;
+            }
+            if alone {
+                placed.push(self.write_frame(*kind, payload)?);
+                continue;
+            }
+            let loc = Location {
+                segment: self.current(),
+                offset: self.len + run.len() as u64,
+            };
+            placed.push((loc, push_frame(&mut run, *kind, payload)));
         }
+        self.write_run(&mut run)?;
         Ok(placed)
     }
 
@@ -2752,5 +2794,84 @@ mod tail_tests {
             .collect();
         assert_eq!(names, ["seg-000000.log"], "no quarantine file");
         assert_eq!(std::fs::read(&path).unwrap(), before, "no byte changes");
+    }
+}
+
+#[cfg(test)]
+mod append_tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    /// A segment that no batch of these tests rolls.
+    const ROOMY: u64 = 1 << 30;
+
+    /// Appends `frames` as one batch to a new log, and the same frames one at a time (one write
+    /// each, the oracle) to another: both give the same locations, hashes and segment bytes.
+    /// Returns the length of each write of the batch.
+    fn batch_writes(frames: &[(u8, Vec<u8>)]) -> Vec<usize> {
+        let single = tempfile::tempdir().unwrap();
+        let mut one = SegmentLog::open(single.path(), ROOMY).unwrap();
+        let start = one.end();
+        let want: Vec<(Location, Hash)> = frames
+            .iter()
+            .map(|(kind, payload)| one.append(*kind, payload).unwrap())
+            .collect();
+        assert_eq!(want[0].0, start);
+        one.append_marker(start, want.iter().map(|(_, h)| h))
+            .unwrap();
+
+        let batched = tempfile::tempdir().unwrap();
+        let mut log = SegmentLog::open(batched.path(), ROOMY).unwrap();
+        let writes = Rc::new(RefCell::new(vec![]));
+        let seen = writes.clone();
+        on_segment_write(Some(Box::new(move |bytes| {
+            seen.borrow_mut().push(bytes.len());
+            Ok(())
+        })));
+        let placed = log.append_batch(frames);
+        on_segment_write(None);
+
+        assert_eq!(placed.unwrap(), want);
+        assert_eq!(log.end(), one.end());
+        let bytes = |dir: &Path| std::fs::read(seg_path(dir, 0)).unwrap();
+        assert!(
+            bytes(batched.path()) == bytes(single.path()),
+            "the batch's segment bytes differ from the frames appended one at a time"
+        );
+        writes.take()
+    }
+
+    fn frames(count: usize, len: usize) -> Vec<(u8, Vec<u8>)> {
+        (0..count)
+            .map(|i| {
+                let mut payload = format!("frame {i} ").into_bytes();
+                payload.resize(len, b'.');
+                (kinds::BLOB_CHUNK, payload)
+            })
+            .collect()
+    }
+
+    /// A batch's frames reach the segment in few writes, not one each: an extending write is
+    /// costly while other processes flush, so a batch of thousands of frames took longer than a
+    /// client waits. A write holds at most [`APPEND_RUN`] bytes, unless it is one longer frame.
+    #[test]
+    fn r67035_a_batch_append_gathers_its_frames_into_few_writes() {
+        // the largest allowed write's shape: its frames in one write, then the marker
+        let writes = batch_writes(&frames(5_000, 80));
+        assert_eq!(writes.len(), 2, "{} writes", writes.len());
+
+        // more than one run, with a frame longer than a run among them
+        let mut mixed = frames(3_000, 1_000);
+        mixed.extend(frames(1, 2 * APPEND_RUN));
+        mixed.extend(frames(10, 80));
+        let writes = batch_writes(&mixed);
+        let long = HEADER as usize + 2 * APPEND_RUN;
+        assert!(
+            writes.iter().all(|n| *n <= APPEND_RUN || *n == long),
+            "{writes:?}"
+        );
+        // three runs of the 1,000-byte frames, the long frame, the last run and the marker
+        assert_eq!(writes.len(), 6, "{writes:?}");
     }
 }
