@@ -649,11 +649,56 @@ async fn mht4_slow_stream_has_a_bounded_queue() {
         break m;
     };
     assert!(last.get("result").is_some(), "{last}");
-    assert!(guard(slow.next()).await.is_none(), "the stream ends");
+    if let Some(extra) = guard(slow.next()).await {
+        panic!(
+            "the stream ends: after the closing result of request {} came a {} of method {} \
+             for subscription {}, after {updates} updates: {extra}",
+            last["id"],
+            if extra.get("id").is_some() {
+                "reply"
+            } else {
+                "notification"
+            },
+            extra["method"],
+            extra["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"],
+        );
+    }
     assert!(
         updates <= 17,
         "{updates} updates passed the bounded channel"
     );
+}
+
+/// A close can find a send waiting for a client that does not read. The listen gives back its
+/// place in the hub and its capacity then, before its client reads, and what rmcp already holds
+/// still comes ahead of the closing result.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r67034_a_close_during_a_blocked_send_releases_the_listen() {
+    let w = Fixture::new();
+    let uris = views("b", MAX_LISTEN_URIS);
+    let (mut slow, _, sid) = w.listening(claim("agent:s", "s1"), &uris).await;
+    // rmcp's channel takes 16 updates, so the send of the 17th waits on the client
+    let (sent, rest) = uris.split_at(17);
+    for uri in sent {
+        w.hub.notify(sid, uri);
+        w.until("the update is taken", |w| w.hub.queued(sid) == Some(0))
+            .await;
+    }
+    for uri in rest {
+        w.hub.notify(sid, uri);
+    }
+    w.until("the overflowing stream gives back its listen", |w| {
+        w.hub.targets().is_empty() && w.mcp.listen_streams() == 0
+    })
+    .await;
+    for uri in sent {
+        assert_eq!(updated(&mut slow).await.0, *uri);
+    }
+    let last = guard(slow.next())
+        .await
+        .expect("the stream ends with a result");
+    assert!(last.get("result").is_some(), "{last}");
+    assert!(guard(slow.next()).await.is_none(), "the stream ends");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -27,6 +27,8 @@ use rmcp::{
     service::{SubscriptionContext, SubscriptionSendError},
 };
 use serde_json::{Value, json};
+use std::future::Future;
+use std::pin::Pin;
 
 /// The resources with a fixed URI: `(uri, name)`.
 pub const RESOURCES: &[(&str, &str)] = &[
@@ -296,7 +298,8 @@ impl RdyServer {
     ///
     /// mht4: an MCP-over-HTTP listen is a session of its own in the hub, under its claim, with a
     /// bounded queue its own task drains ([`deliver`]); it ends at the client's cancel, the
-    /// queue's overflow or a failed send, and holds its reservation until then.
+    /// queue's overflow or a failed send, and holds its reservation until then. rmcp sends the
+    /// result when this returns, so a send the queue's close interrupted finishes first.
     pub(crate) async fn resources_listen(&self, context: SubscriptionContext) {
         let http = crate::http::listen_of(&context.request_context().extensions);
         let accepted = context
@@ -316,7 +319,7 @@ impl RdyServer {
                 _ => uris.push((uri, None)),
             }
         }
-        let Some(((actor, run), _reservation)) = http else {
+        let Some(((actor, run), reservation)) = http else {
             let listening =
                 self.hub
                     .listen(self.hub_sid, Sink::Listen(context.sink().clone()), uris);
@@ -327,27 +330,44 @@ impl RdyServer {
         let queue = self
             .hub
             .listen_stream(self.hub_sid, &actor, run.as_deref(), uris);
-        deliver(&queue, &context).await;
+        let interrupted = deliver(&queue, &context).await;
+        // the listen's place in the hub and its capacity come back now, however slow its client
         self.hub.disconnect(self.hub_sid);
+        drop(reservation);
+        if let Some(send) = interrupted {
+            tokio::select! {
+                biased;
+                () = context.cancelled() => {}
+                _ = send => {}
+            }
+        }
     }
 }
+
+/// One notification send of a listen that has not finished.
+type Sending<'a> = Pin<Box<dyn Future<Output = Result<(), SubscriptionSendError>> + Send + 'a>>;
 
 /// mht4: sends what `queue` holds on the listen's stream, one URI at a time, until the client
 /// cancels, the queue closes (its overflow) or a send fails. A send waits while rmcp's bounded
 /// channel is full, so a slow client holds the queue, never a spawned task.
-async fn deliver(queue: &StreamQueue, context: &SubscriptionContext) {
+///
+/// A close that finds a send unfinished returns it. rmcp may hold that notification already, so
+/// dropping the send would not take it back, and the listen's result could pass it on the stream.
+/// The caller finishes the send before the result.
+async fn deliver<'a>(queue: &StreamQueue, context: &'a SubscriptionContext) -> Option<Sending<'a>> {
     loop {
         let next = tokio::select! {
             biased;
-            () = context.cancelled() => return,
+            () = context.cancelled() => return None,
             uri = queue.next() => uri,
         };
-        let Some(uri) = next else { return };
+        let uri = next?;
+        let mut send: Sending<'a> = Box::pin(context.sink().notify_resource_updated(uri));
         let sent = tokio::select! {
             biased;
-            () = context.cancelled() => return,
-            () = queue.closed() => return,
-            sent = context.sink().notify_resource_updated(uri) => sent,
+            () = context.cancelled() => return None,
+            () = queue.closed() => return Some(send),
+            sent = &mut send => sent,
         };
         match sent {
             // the stream's own filter keeps a URI it never accepted: nothing to send
@@ -356,7 +376,7 @@ async fn deliver(queue: &StreamQueue, context: &SubscriptionContext) {
                 SubscriptionSendError::NotificationNotAccepted(_)
                 | SubscriptionSendError::UnsupportedNotification(_),
             ) => {}
-            Err(_) => return,
+            Err(_) => return None,
         }
     }
 }
