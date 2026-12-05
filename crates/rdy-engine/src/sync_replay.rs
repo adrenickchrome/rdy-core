@@ -65,6 +65,7 @@ use rdy_model::assessment::{AssessedPolicy, AssessmentV2, PolicyRef, PolicyVerdi
 use rdy_model::{Assurance, Change, ChangeLinks, Hash, LandingRecord, Proposal, StateSnapshot};
 use rdy_store::StoreReader;
 use rdy_store::hub_canon::{Replaced, ReplacedKind, replaced_ref};
+use rdy_store::phase;
 use rdy_store::sync_state::SyncCanon;
 use rdy_store::sync_stream::MAX_HISTORY_DEPTH;
 use rdy_store::{ReplayLanding, ReplayMerge};
@@ -674,7 +675,10 @@ fn remainder_view(
 /// The second batch of the pull `req` by `s`, after its fetch (see the module docs). The remote
 /// must have the canon sync state the fetch writes (`E_BAD_INPUT` otherwise). The batch writes
 /// the canon move, the replays, the `pull-<n>` view, the `replaced/` mark and the remote's
-/// `applied` tip, and publishes once. A failure before the seal abandons the batch.
+/// `applied` tip, and publishes once. A failure before the seal abandons the batch. Its steps
+/// are the phases `replay.plan`, `replay.inputs`, `replay.move`, `replay.refs` and
+/// `replay.publish` of the recorder ([`rdy_store::phase`]), which is off unless a recording is
+/// alive.
 pub fn pull(rdy: &mut Rdy, s: &Session, req: &PullRequest) -> Result<PullOutcome, RdyError> {
     if rdy.is_holder() {
         return Err(RdyError::new(
@@ -692,7 +696,7 @@ pub fn pull(rdy: &mut Rdy, s: &Session, req: &PullRequest) -> Result<PullOutcome
             "fetch the remote's canon first",
         )
     })?;
-    let plan = plan(&st, req)?;
+    let plan = phase::time("replay.plan", || plan(&st, req))?;
     let unchanged = plan.kind == PlanKind::UpToDate
         && (plan.hub_tip.is_none() || state.applied == plan.hub_tip);
     if unchanged {
@@ -709,7 +713,7 @@ pub fn pull(rdy: &mut Rdy, s: &Session, req: &PullRequest) -> Result<PullOutcome
             removed: vec![],
         });
     }
-    let inputs = CheckInputs::of_state(&st);
+    let inputs = phase::time("replay.inputs", || CheckInputs::of_state(&st));
     // the sources a remainder may replay, captured from the published state before the second
     // batch moves canon (D-99CWC); only a stop or a pull with no sync state has a remainder
     let mut eligible = match plan.kind {
@@ -719,7 +723,7 @@ pub fn pull(rdy: &mut Rdy, s: &Session, req: &PullRequest) -> Result<PullOutcome
     match second_batch(rdy, s, &st, &inputs, req, &plan, state, eligible.as_mut()) {
         Ok(outcome) => {
             drop(st);
-            rdy.publish_chain_moved()?;
+            phase::time("replay.publish", || rdy.publish_chain_moved())?;
             Ok(outcome)
         }
         Err(e) => {
@@ -762,7 +766,7 @@ fn second_batch(
     if let Some(hub) = plan.hub_tip
         && plan.kind != PlanKind::UpToDate
     {
-        rdy.store.move_project_canon(hub)?;
+        phase::time("replay.move", || rdy.store.move_project_canon(hub))?;
     }
     match &plan.kind {
         PlanKind::UpToDate | PlanKind::FastForward => {}
@@ -860,7 +864,9 @@ fn second_batch(
         applied: plan.hub_tip.or(state.applied),
         ..state
     };
-    rdy.store.write_pull_refs(&req.remote, canon, refs)?;
+    phase::time("replay.refs", || {
+        rdy.store.write_pull_refs(&req.remote, canon, refs)
+    })?;
     out.canon = tip.map(|h| h.to_string());
     Ok(out)
 }

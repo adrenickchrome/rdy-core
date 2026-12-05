@@ -1646,13 +1646,13 @@ fn r6701_probe_pulls_exactly_one_landing() {
     }
 }
 
-/// r67033: a one-landing run of the pull probe reports each named phase once: the client's, the
-/// hub's known step by pass and the hub's get by part. The phases of the known step do not
+/// r67033: a one-landing run of the pull probe reports each named phase once: the client's
+/// (the steps of its pull's apply among them), the hub's known step by pass and the hub's get by part. The phases of the known step do not
 /// overlap and leave no large part of its handler out: they sum to within 10 % of the time the
 /// hub reports for the known request.
 #[test]
 fn r67033_probe_reports_every_phase() {
-    const PHASES: [&str; 36] = [
+    const PHASES: [&str; 41] = [
         "client.other",
         "client.setup",
         "client.open",
@@ -1668,6 +1668,11 @@ fn r67033_probe_reports_every_phase() {
         "client.fetch_checked",
         "client.replay_commit",
         "client.replay_pull",
+        "client.plan",
+        "client.inputs",
+        "client.move",
+        "client.refs",
+        "client.publish",
         "client.close",
         "known.other",
         "known.request",
