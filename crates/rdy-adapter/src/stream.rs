@@ -5,8 +5,10 @@
 //! the types those calls use, so a consumer names them from this crate alone. Nothing here keeps
 //! state of its own: a check opens no store and a new process can make each call, and an export
 //! reads only the refs the snapshot captured. The one exception is a pull a caller prepares
-//! ([`Snapshot::prepare_pull`], [`Snapshot::prepare_pull_with_base`]): the caller owns that value
-//! for one operation, and dropping it releases what it kept. A host that wants independent batches from one ordered stream
+//! ([`Snapshot::prepare_pull`], [`Snapshot::prepare_pull_with_base`],
+//! [`Snapshot::prepare_pull_with_cursor`]): the caller owns that value for one operation, and
+//! dropping it releases what it kept. A pull cursor ([`Snapshot::pull_cursor`]) is opaque bytes
+//! the receiver keeps between pulls; the store keeps nothing for it. A host that wants independent batches from one ordered stream
 //! splits it with [`StreamReader`] and [`StreamWriter`]; those re-exports claim no authorization
 //! for a single batch and manage no files. The host owns its batch files, upload ids and
 //! quarantine (D-WDKWQ); a checked batch is not a complete upload.
@@ -145,6 +147,35 @@ impl Snapshot {
         PreparedPull::with_base(Arc::clone(self.shared_state()), purpose, root, base)
     }
 
+    /// [`Snapshot::prepare_pull_with_base`] with `cursor`, the opaque pull cursor that this
+    /// store gave the receiver for its last complete pull ([`Snapshot::pull_cursor`];
+    /// D-5Y276 (b), D-FAPGJ). When the store trusts the cursor, a canon pull walks from the root
+    /// down to the first landing the receiver holds and finds the later attachments of what it
+    /// holds by one scan of the log from the cursor's end, so its pages leave out what that pull
+    /// carried. The store trusts a cursor of its own repo and FORMAT manifest whose end is a
+    /// frame boundary inside its sealed log and whose frame before that end is unchanged, when
+    /// no force move off the canon chain and no history removal was applied since. Any other
+    /// cursor, or none, gives [`Snapshot::prepare_pull_with_base`]'s selection. A cursor is a
+    /// hint, never an authorization: the receiver's checks still run.
+    pub fn prepare_pull_with_cursor(
+        &self,
+        purpose: StreamPurpose,
+        root: Hash,
+        base: Option<Hash>,
+        cursor: Option<&[u8]>,
+    ) -> Result<PreparedPull, RdyError> {
+        PreparedPull::with_cursor(Arc::clone(self.shared_state()), purpose, root, base, cursor)
+    }
+
+    /// The opaque pull cursor of this snapshot's captured log end: a source gives it with a
+    /// pull, and the receiver sends it with its next pull ([`Snapshot::prepare_pull_with_cursor`])
+    /// once that pull completed. It names the store's repo, the digest of its FORMAT manifest,
+    /// the log end and the hash of the frame before that end; no store field, table or ref
+    /// keeps it.
+    pub fn pull_cursor(&self) -> Result<Vec<u8>, RdyError> {
+        stream_export::pull_cursor(self.read_state())
+    }
+
     /// Prepares one caller-owned read of the state of the canon tip `root` (a landing) of this
     /// snapshot (stream format 5, D-GGTYA): the root landing, its map read through the store's
     /// map read (no walk of the history closure), the SNAPSHOT made from that map, the blocks it
@@ -176,6 +207,20 @@ impl Snapshot {
     ) -> Result<PullReply, RdyError> {
         Ok(PullReply {
             pull: self.prepare_pull_with_base(purpose, root, base)?,
+        })
+    }
+
+    /// [`Snapshot::prepare_pull_with_cursor`] for a hub's get replies, as
+    /// [`Snapshot::prepare_pull_reply`].
+    pub fn prepare_pull_reply_with_cursor(
+        &self,
+        purpose: StreamPurpose,
+        root: Hash,
+        base: Option<Hash>,
+        cursor: Option<&[u8]>,
+    ) -> Result<PullReply, RdyError> {
+        Ok(PullReply {
+            pull: self.prepare_pull_with_cursor(purpose, root, base, cursor)?,
         })
     }
 }

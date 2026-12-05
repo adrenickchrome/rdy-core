@@ -14,6 +14,13 @@
 //! timer ([`rdy_store::phase`]) on for each pull it times, and names where the time went
 //! ([`ProbePhase`]).
 //!
+//! A perf-mode hub that keeps cursors ([`Hub::keep_cursors`]) keeps, for each client, the pull
+//! cursor of its last complete pull (D-5Y276 (b), D-FAPGJ): a known step of a pull notes the
+//! cursor of the hub's captured end as pending, and the client's next pull, whose base is that
+//! pull's root, shows the pull completed. A pull with a base is prepared once with that cursor
+//! ([`stream_export::PreparedPull::with_cursor`]), and its known pages and gets read the one
+//! selection. The wire carries no cursor: the hub keeps it as a real hub keeps a client's.
+//!
 //! The hub keeps no store of its own for a push: it takes each put batch with core's checks,
 //! holds its keys, and moves canon (or a view) to the batch's root when a write comes. A pull is
 //! served from a project the test hands it with [`Hub::serve`]: known and get read that
@@ -145,6 +152,14 @@ pub struct PerfStats {
     pub server_elapsed: Duration,
     /// The phases of the known and get requests, summed, while `rdy_store::phase` records.
     pub phases: Vec<ProbePhase>,
+    /// The records the history walks of the known requests read, in all
+    /// ([`rdy_store::closure::count_walk_reads_for_tests`]).
+    pub known_walk_reads: u64,
+    /// The records the history walks of the get requests read, in all.
+    pub get_walk_reads: u64,
+    /// The walks that took a pull cursor
+    /// ([`rdy_store::closure::count_cursor_walks_for_tests`]).
+    pub cursor_walks: u64,
 }
 
 /// The perf log: the stats, and whether a request came past the bound.
@@ -234,6 +249,22 @@ pub struct Repo {
     /// `canon_state` serve the canon tip's state (D-GGTYA), prepared once for its root.
     pub canon_state: bool,
     prepared: Option<Arc<rdy_engine::canon_state_export::PreparedCanonState>>,
+    /// Whether a perf-mode hub keeps each client's pull cursor ([`Hub::keep_cursors`]).
+    keep_cursors: bool,
+    /// Each client's pull cursors, by its authorization header and the pull's purpose.
+    cursors: BTreeMap<(String, String), ClientCursor>,
+    /// A perf-mode hub's prepared pull with a base, by purpose, root and base: its known pages
+    /// and gets read the one selection. A new served project clears it.
+    pull: Option<(String, Hash, Option<Hash>, Arc<stream_export::PreparedPull>)>,
+}
+
+/// The pull cursors a hub keeps for one client: the cursor of its last complete pull, and the
+/// root and cursor of the pull it asked for last, which completes once the client's next pull
+/// names that root as its base.
+#[derive(Default)]
+struct ClientCursor {
+    done: Option<Vec<u8>>,
+    pending: Option<(Hash, Vec<u8>)>,
 }
 
 pub struct Shared {
@@ -358,6 +389,14 @@ impl Hub {
         repo.store = Some(read);
         repo.closure = None;
         repo.prepared = None;
+        repo.pull = None;
+    }
+
+    /// A perf-mode hub keeps, from now on, each client's pull cursor and prepares each pull with
+    /// a base once with it (the module docs). A hub that does not keep cursors walks each known
+    /// step and get as before.
+    pub fn keep_cursors(&self) {
+        self.shared.repo.lock().unwrap().keep_cursors = true;
     }
 
     /// Holds the next history get (any purpose but `canon_state`) before it is answered.
@@ -686,6 +725,8 @@ fn perf_answer(mut req: Req, shared: &Shared) -> Option<Vec<u8>> {
     let wire = req.body.len() as u64;
     let mut base_named = false;
     let mut keys = 0u64;
+    // the records the request's history walks read, and its walks that took a cursor
+    let mut walks = (0u64, 0u64);
     let reply = if route == "/objects/put" {
         match decode_put(&mut req) {
             Ok(()) => answer(&req, shared),
@@ -709,7 +750,11 @@ fn perf_answer(mut req: Req, shared: &Shared) -> Option<Vec<u8>> {
             }
         }
         drop(request);
-        answer(&req, shared)
+        let ((reply, cursor_walks), reads) = rdy_store::closure::count_walk_reads_for_tests(|| {
+            rdy_store::closure::count_cursor_walks_for_tests(|| answer(&req, shared))
+        });
+        walks = (reads.values().sum(), cursor_walks);
+        reply
     };
     let decoded = req.body.len() as u64;
     drop(req);
@@ -741,6 +786,12 @@ fn perf_answer(mut req: Req, shared: &Shared) -> Option<Vec<u8>> {
     if let Some(side) = side {
         add_phases(&mut stats.phases, side, phases);
     }
+    match side {
+        Some("known") => stats.known_walk_reads += walks.0,
+        Some("get") => stats.get_walk_reads += walks.0,
+        _ => {}
+    }
+    stats.cursor_walks += walks.1;
     match route.as_str() {
         "/objects/put" => {
             stats.put_requests += 1;
@@ -858,6 +909,73 @@ fn history_of(
     keys
 }
 
+/// The client a request comes from, as a hub tells its clients apart: its authorization header.
+fn client_of(req: &Req) -> String {
+    req.headers
+        .iter()
+        .find(|(n, _)| n == "authorization")
+        .map(|(_, v)| v.clone())
+        .unwrap_or_default()
+}
+
+/// The pull of `purpose` from `root` above `base` that a known step of a cursor-keeping hub
+/// serves, prepared once with the client's cursor. On a pull's first page (`first`), a base
+/// that names the root of the client's pending pull shows that pull completed: its cursor
+/// becomes the client's. The pull's own cursor is then pending.
+fn cursor_pull(
+    repo: &mut Repo,
+    client: String,
+    read: &Arc<ReadState>,
+    purpose: StreamPurpose,
+    root: Hash,
+    base: Option<Hash>,
+    first: bool,
+) -> Result<Arc<stream_export::PreparedPull>, rdy_engine::RdyError> {
+    let name = purpose.name().to_string();
+    if !first
+        && let Some((n, r, b, pull)) = &repo.pull
+        && *n == name
+        && *r == root
+        && *b == base
+    {
+        return Ok(Arc::clone(pull));
+    }
+    let entry = repo.cursors.entry((client, name.clone())).or_default();
+    if let Some((pulled, cursor)) = entry.pending.take()
+        && Some(pulled) == base
+    {
+        entry.done = Some(cursor);
+    }
+    let pull = Arc::new(stream_export::PreparedPull::with_cursor(
+        Arc::clone(read),
+        purpose,
+        root,
+        base,
+        entry.done.as_deref(),
+    )?);
+    entry.pending = Some((root, pull.cursor()?));
+    repo.pull = Some((name, root, base, Arc::clone(&pull)));
+    Ok(pull)
+}
+
+/// A cursor-keeping hub notes the cursor of `read`'s end as pending for a pull with no base
+/// (a clone's), as [`cursor_pull`] does for a pull with one.
+fn note_pending(
+    repo: &mut Repo,
+    client: String,
+    read: &ReadState,
+    purpose: StreamPurpose,
+    root: Hash,
+) -> Result<(), rdy_engine::RdyError> {
+    let cursor = stream_export::pull_cursor(read)?;
+    let entry = repo
+        .cursors
+        .entry((client, purpose.name().to_string()))
+        .or_default();
+    entry.pending = Some((root, cursor));
+    Ok(())
+}
+
 fn parse_hash(v: &Value) -> Option<Hash> {
     v.as_str().and_then(|s| s.parse().ok())
 }
@@ -965,6 +1083,43 @@ fn answer(req: &Req, shared: &Shared) -> Option<Vec<u8>> {
                 );
             }
             let purpose = purpose_of(r["purpose"].as_str().unwrap_or("canon_history"));
+            let cursors = shared.capture == Capture::Perf && repo.keep_cursors;
+            if cursors && base.is_some() {
+                // one prepared pull with the client's cursor: its pages are the selection's
+                let after = serde_json::from_value::<ObjectKey>(r["after"].clone()).ok();
+                let first = r["after"].is_null();
+                let page = cursor_pull(
+                    &mut repo,
+                    client_of(req),
+                    &read,
+                    purpose,
+                    root.hash,
+                    base,
+                    first,
+                )
+                .and_then(|pull| {
+                    let _reply = phase::enter("reply");
+                    pull.page(after, KNOWN_PAGE)
+                });
+                return Some(match page {
+                    Ok(page) => {
+                        let keys: Vec<Value> = page
+                            .keys
+                            .iter()
+                            .map(|k| key_json(k.kind, &k.hash.to_string()))
+                            .collect();
+                        let next = page.next.map(|k| key_json(k.kind, &k.hash.to_string()));
+                        reply(200, &json!({"keys": keys, "next": next}))
+                    }
+                    Err(e) => hub_error(422, "E_BAD_INPUT", &e.message, &e.fix),
+                });
+            }
+            if cursors
+                && r["after"].is_null()
+                && let Err(e) = note_pending(&mut repo, client_of(req), &read, purpose, root.hash)
+            {
+                return Some(hub_error(422, "E_BAD_INPUT", &e.message, &e.fix));
+            }
             let all = history_of(&mut repo, shared.capture, &read, purpose, root.hash, base);
             let _reply = phase::enter("reply");
             if shared.capture == Capture::Perf {
@@ -1052,6 +1207,22 @@ fn answer(req: &Req, shared: &Shared) -> Option<Vec<u8>> {
                     .collect();
                 drop(request);
                 let mut out = Vec::new();
+                // the get of a pull a cursor-keeping hub prepared reads that pull's selection
+                let prepared = repo
+                    .pull
+                    .as_ref()
+                    .filter(|(n, r, _, _)| {
+                        repo.keep_cursors && n == purpose.name() && *r == root.hash
+                    })
+                    .map(|(_, _, _, pull)| Arc::clone(pull));
+                if let Some(pull) = prepared {
+                    return Some(match pull.write_keys(&keys, &mut out) {
+                        Ok(_) => phase::time("batch.encode", || {
+                            reply_bytes(200, "application/octet-stream", &out)
+                        }),
+                        Err(e) => hub_error(422, "E_BAD_INPUT", &e.message, &e.fix),
+                    });
+                }
                 return Some(
                     match stream_export::write_history_keys(
                         &read, purpose, root.hash, &keys, &mut out,
@@ -1801,6 +1972,12 @@ pub struct PullProbeRun {
     pub fetched: Vec<ObjectKey>,
     /// Where the time went: the client's phases, then the hub's.
     pub phases: Vec<ProbePhase>,
+    /// The records the hub's history walks read for the pull's known and get requests
+    /// ([`PerfStats::known_walk_reads`], [`PerfStats::get_walk_reads`]): a count, not a time.
+    pub known_walk_reads: u64,
+    pub get_walk_reads: u64,
+    /// The hub's walks for the pull that took the client's cursor ([`PerfStats::cursor_walks`]).
+    pub cursor_walks: u64,
 }
 
 /// One phase of a probe run, as `rdy_store::phase` recorded it. Its name is its side and the
@@ -1937,12 +2114,27 @@ pub fn pull_probe_run(
     runs: usize,
     mode: PullProbeMode,
 ) -> Result<Vec<PullProbeRun>, String> {
+    pull_probe_run_with(dump, runs, mode, false)
+}
+
+/// [`pull_probe_run`] on a hub that keeps each client's pull cursor when `cursors` says so
+/// ([`Hub::keep_cursors`]): from the clone on, each pull with a base is prepared once with the
+/// cursor of the client's last complete pull.
+pub fn pull_probe_run_with(
+    dump: &Path,
+    runs: usize,
+    mode: PullProbeMode,
+    cursors: bool,
+) -> Result<Vec<PullProbeRun>, String> {
     let scratch = tempfile::tempdir().map_err(|e| probe_failed("a scratch directory", e))?;
     let source_dir = scratch.path().join("hub");
     rdy_engine::load::load(dump, &source_dir).map_err(|e| probe_failed("the dump's load", e))?;
     let mut source =
         Rdy::open(&source_dir).map_err(|e| probe_failed("the open of the dump's project", e))?;
     let hub = Hub::start_with(Capture::Perf);
+    if cursors {
+        hub.keep_cursors();
+    }
     let mut tip = serve_source(&hub, &source)?;
     let home = Home::new(&hub);
     home.signed_in(hub.origin());
@@ -1990,7 +2182,52 @@ pub fn pull_probe_run(
             canon_after,
             fetched,
             phases,
+            known_walk_reads: stats.known_walk_reads,
+            get_walk_reads: stats.get_walk_reads,
+            cursor_walks: stats.cursor_walks,
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// r6704: the fixture hub keeps each client's pull cursor. On the second one-landing pull of
+    /// the probe, the hub's known step takes the cursor of the client's last complete pull and
+    /// its gets read that pull's one selection: their history walks read fewer records than the
+    /// hub that walks in full, and the client fetches as many records.
+    #[test]
+    fn r6704_a_hub_cursor_reads_fewer_walk_records_on_the_second_pull() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("p");
+        std::fs::create_dir(&project).unwrap();
+        let mut r = Rdy::init(&project, "rdy-standard").unwrap();
+        land_doc(&mut r, "a");
+        land_doc(&mut r, "b");
+        land_doc(&mut r, "c");
+        let dump = dir.path().join("p.rdydump");
+        r.read().dump(&dump).unwrap();
+        r.close().unwrap();
+
+        let full = pull_probe_run_with(&dump, 2, PullProbeMode::OneLanding, false).unwrap();
+        let cursor = pull_probe_run_with(&dump, 2, PullProbeMode::OneLanding, true).unwrap();
+        let (f, c) = (&full[1], &cursor[1]);
+        assert_eq!(f.cursor_walks, 0, "{f:?}");
+        assert!(c.cursor_walks >= 1, "{c:?}");
+        assert_eq!(c.fetched.len(), f.fetched.len(), "{c:?}\n{f:?}");
+        assert!(
+            c.known_walk_reads < f.known_walk_reads,
+            "known: cursor {} full {}",
+            c.known_walk_reads,
+            f.known_walk_reads
+        );
+        assert!(
+            c.get_walk_reads < f.get_walk_reads,
+            "get: cursor {} full {}",
+            c.get_walk_reads,
+            f.get_walk_reads
+        );
+    }
 }

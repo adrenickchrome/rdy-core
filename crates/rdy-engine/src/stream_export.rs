@@ -19,7 +19,7 @@ use crate::stream_error::to_rdy;
 use rdy_model::Hash;
 use rdy_store::closure::{
     ClosureRecord, HistoryClosure, PreparedClosure, StoreSource, closure_before, dependency_order,
-    prepared_history_closure_before, write_batch,
+    prepared_history_closure_before, prepared_history_closure_since, write_batch,
 };
 use rdy_store::object_refs::{ObjectKey, ObjectRef};
 use rdy_store::phase;
@@ -286,6 +286,32 @@ fn walk_history(
     prepared_history_closure_before(reader, purpose, root, known, base, end)
 }
 
+/// [`walk_history`] of a pull with the receiver's `cursor` ([`prepared_history_closure_since`]),
+/// counted.
+fn walk_history_since(
+    reader: &rdy_store::StoreReader,
+    purpose: StreamPurpose,
+    root: Hash,
+    base: Option<Hash>,
+    cursor: Option<&[u8]>,
+    end: Location,
+) -> Result<PreparedClosure, StreamError> {
+    count_walk();
+    prepared_history_closure_since(reader, purpose, root, &BTreeSet::new(), base, cursor, end)
+}
+
+/// The opaque pull cursor of `read`'s captured log end (D-5Y276 (b), D-FAPGJ): what a source
+/// gives with a pull's reply, and what the receiver sends with its next pull once this one
+/// completed ([`PreparedPull::with_cursor`]). It names the store's repo, the digest of its
+/// FORMAT manifest, the end and the hash of the frame before it. A store whose features cannot
+/// be read is refused as a walk refuses it.
+pub fn pull_cursor(read: &ReadState) -> Result<Vec<u8>, RdyError> {
+    let reader = read.reader();
+    // a store with no repo id gives a cursor that no source trusts
+    let repo = reader.repo_id()?.unwrap_or(rdy_model::RepoId([0; 16]));
+    rdy_store::closure::pull_cursor(reader, repo, read.seq()).map_err(to_rdy)
+}
+
 /// The frame header of a segment frame: a length, a kind and a hash.
 pub(crate) const FRAME_HEADER: u64 = 4 + 1 + 32;
 
@@ -349,6 +375,20 @@ impl Selection {
         root: Hash,
         base: Option<Hash>,
     ) -> Result<Selection, RdyError> {
+        Selection::build_since(read, purpose, root, base, None)
+    }
+
+    /// [`Selection::build`] with the receiver's pull `cursor`: a cursor the store trusts walks
+    /// from the root down to the first held landing and finds the later attachments of what the
+    /// receiver holds by its scan ([`prepared_history_closure_since`]); any other walks as
+    /// [`Selection::build`] does.
+    fn build_since(
+        read: &ReadState,
+        purpose: StreamPurpose,
+        root: Hash,
+        base: Option<Hash>,
+        cursor: Option<&[u8]>,
+    ) -> Result<Selection, RdyError> {
         read.ensure_current_epoch()?;
         let reader = read.reader();
         let end = read.seq();
@@ -363,7 +403,11 @@ impl Selection {
         let PreparedClosure {
             history: found,
             records: facts,
-        } = walk_history(reader, purpose, root, &BTreeSet::new(), base, end).map_err(to_rdy)?;
+        } = match cursor {
+            Some(_) => walk_history_since(reader, purpose, root, base, cursor, end),
+            None => walk_history(reader, purpose, root, &BTreeSet::new(), base, end),
+        }
+        .map_err(to_rdy)?;
         count_selection();
         let _plan = phase::enter("plan");
         let grow = |_| to_rdy(StreamError::allocation(None, 0));
@@ -694,6 +738,31 @@ impl PreparedPull {
     ) -> Result<PreparedPull, RdyError> {
         let selection = Selection::build(&read, purpose, root, base)?;
         Ok(PreparedPull { read, selection })
+    }
+
+    /// [`PreparedPull::with_base`] with `cursor`, the opaque cursor of the receiver's last
+    /// complete pull from this store ([`pull_cursor`]; D-5Y276 (b), D-FAPGJ). When the store
+    /// trusts it, a canon pull walks from the root down to the first held landing and finds the
+    /// later attachments of what the receiver holds by one scan of the log from the cursor's
+    /// end: its pages leave out what that pull carried. Any other cursor (none, malformed, or
+    /// one the store does not trust: another repo or log, an upgrade, a force move or a history
+    /// removal since) gives [`PreparedPull::with_base`]'s selection. A cursor is a hint, never
+    /// an authorization: the receiver's checks still run.
+    pub fn with_cursor(
+        read: Arc<ReadState>,
+        purpose: StreamPurpose,
+        root: Hash,
+        base: Option<Hash>,
+        cursor: Option<&[u8]>,
+    ) -> Result<PreparedPull, RdyError> {
+        let selection = Selection::build_since(&read, purpose, root, base, cursor)?;
+        Ok(PreparedPull { read, selection })
+    }
+
+    /// The cursor of this pull's captured log end ([`pull_cursor`]): the receiver sends it with
+    /// its next pull once this one completed.
+    pub fn cursor(&self) -> Result<Vec<u8>, RdyError> {
+        pull_cursor(&self.read)
     }
 
     /// A page of at most `limit` keys (1 to [`MAX_KEYS`]) after `after` (from the start when

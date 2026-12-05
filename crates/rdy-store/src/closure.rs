@@ -116,6 +116,30 @@
 //!   after a walk, when a record that is not held is an intent, a blob manifest or a chunk,
 //!   which the skipped payload could hold too.
 //!
+//! # A pull with a cursor (D-5Y276 (b), D-FAPGJ)
+//!
+//! A source gives each pull's reply the opaque cursor of its log end ([`pull_cursor`]): the hub
+//! repo's id, the digest of the store's FORMAT manifest, the end and the hash of the batch
+//! marker before it. The receiver sends it with its next pull once that pull completed, and
+//! [`prepared_history_closure_since`] trusts it only when the repo and the digest match, the
+//! end is a frame boundary inside the sealed log whose marker still has that hash, and a scan
+//! of the log from the end finds no removal apply, no carried record and no ref change that
+//! moves canon off its chain. The first use of a store feature after the end changes the
+//! digest too, so it refuses the cursor once.
+//!
+//! With a trusted cursor, a canon pull whose held landings (d) can skip walks from the root
+//! down to the first held landing only (the cursor walk): it does not go into a held landing, a
+//! change landed on one, the block versions such a change produces, or a held landing's delta,
+//! proposal version or state map. The later attachments of what the receiver holds come from
+//! the scan: each answer, signature, sealed plan, tag, dispute, resolution, check request,
+//! review and removal request first written after the end joins when its target is in the
+//! closure (a held landing of the spine counts), as the passes would take it. The passes over
+//! all records of a kind run only once the walk reaches a record from before the end that they
+//! can attach to. An attachment whose target the walk cannot place (a held record that no held
+//! landing places, such as a superseded proposal version) leaves the decision to the one walk.
+//! A record from before the end that the walk reaches and the receiver holds still leaves the
+//! batch through `known`; otherwise it travels as a key the receiver already holds.
+//!
 //! The header of a format-4 batch lists only the features that the emitted records need
 //! (`format::required_features`), so a push raises the receiver's minimum rdy only when the
 //! pushed records need it.
@@ -143,7 +167,7 @@ use crate::sync_stream::{
     MAX_STREAM_BYTES, StreamHeader, StreamPurpose, StreamRecord, StreamTotals, StreamWriter,
     TRAILER_LEN, depth_of,
 };
-use rdy_model::{Answer, AnswerAct, Hash, LandingRecord, Tag};
+use rdy_model::{Answer, AnswerAct, Hash, LandingRecord, RepoId, Tag};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
@@ -315,11 +339,315 @@ pub fn prepared_history_closure_before(
     end: Location,
 ) -> Result<PreparedClosure, StreamError> {
     let _walk = crate::phase::enter("walk");
+    walk_checked(reader, purpose, root, known, base, end)
+}
+
+/// The opaque pull cursor of a source's log at `end` (D-5Y276 (b), D-FAPGJ): the hub repo's
+/// id, the digest of the store's FORMAT manifest, `end` and the hash of the last sealed frame
+/// before it. A source gives it with a pull's reply; the receiver keeps it per remote, outside
+/// its store, and sends it with its next pull once this one completed (its batch was taken).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PullCursor {
+    /// The hub repo's id.
+    pub repo: RepoId,
+    /// The digest of the store's FORMAT manifest (its `FORMAT` text and manifest JSON): an
+    /// upgrade moves it.
+    pub format: Hash,
+    /// The source's log end at the receiver's last complete pull.
+    pub end: Location,
+    /// The hash of the last sealed frame before `end`: the batch marker that ends there.
+    /// All zero when no marker ends there, which no source trusts.
+    pub frame: Hash,
+}
+
+impl PullCursor {
+    /// The encoding's first byte.
+    const VERSION: u8 = 1;
+    /// The encoding's length: the version, the repo id, the digest, the end and the hash.
+    const LEN: usize = 1 + 16 + 32 + 4 + 8 + 32;
+
+    /// The cursor's bytes: the version, the repo id, the digest, the end's segment and offset
+    /// (little endian) and the frame hash.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(Self::LEN);
+        out.push(Self::VERSION);
+        out.extend_from_slice(&self.repo.0);
+        out.extend_from_slice(&self.format.0);
+        out.extend_from_slice(&self.end.segment.to_le_bytes());
+        out.extend_from_slice(&self.end.offset.to_le_bytes());
+        out.extend_from_slice(&self.frame.0);
+        out
+    }
+
+    /// The cursor `bytes` encode; None for any other bytes (a malformed cursor walks in full).
+    pub fn decode(bytes: &[u8]) -> Option<PullCursor> {
+        if bytes.len() != Self::LEN || bytes[0] != Self::VERSION {
+            return None;
+        }
+        let (repo, rest) = bytes[1..].split_at(16);
+        let (format, rest) = rest.split_at(32);
+        let (segment, rest) = rest.split_at(4);
+        let (offset, frame) = rest.split_at(8);
+        Some(PullCursor {
+            repo: RepoId(repo.try_into().ok()?),
+            format: Hash(format.try_into().ok()?),
+            end: Location {
+                segment: u32::from_le_bytes(segment.try_into().ok()?),
+                offset: u64::from_le_bytes(offset.try_into().ok()?),
+            },
+            frame: Hash(frame.try_into().ok()?),
+        })
+    }
+}
+
+/// The digest of a store's FORMAT manifest: its `FORMAT` text and its manifest's canonical
+/// JSON, which a store upgrade changes.
+fn format_digest(features: &crate::format::StoreFeatures) -> Hash {
+    let mut bytes = crate::format::format_file_text().into_bytes();
+    bytes.extend_from_slice(&features.to_json());
+    Hash::of(&bytes)
+}
+
+/// The cursor of a pull from `reader` that ends at `end`, for hub repo `repo` ([`PullCursor`]),
+/// encoded. `end` is the read state's captured end (a [`END_OF_LOG`] end is the reader's
+/// indexed end). A store whose features cannot be read is refused as a walk refuses it.
+pub fn pull_cursor(
+    reader: &StoreReader,
+    repo: RepoId,
+    end: Location,
+) -> Result<Vec<u8>, StreamError> {
+    let end = sealed_end(reader, end).map_err(|e| store_error(e, None))?;
+    let features = reader.store_features().map_err(|e| store_error(e, None))?;
+    let frame = marker_before(reader, end).unwrap_or(Hash([0; 32]));
+    Ok(PullCursor {
+        repo,
+        format: format_digest(&features),
+        end,
+        frame,
+    }
+    .encode())
+}
+
+/// `end`, or the reader's indexed end when that is earlier (an [`END_OF_LOG`] end).
+fn sealed_end(reader: &StoreReader, end: Location) -> Result<Location, StoreError> {
+    Ok(end.min(reader.indexed_upto()?))
+}
+
+/// The hash of the batch marker that ends exactly at `end` in the reader's live segments, read
+/// and hash-checked; None when no marker ends there (an end inside a frame, at a segment's
+/// start, or past its file).
+fn marker_before(reader: &StoreReader, end: Location) -> Option<Hash> {
+    use crate::dedup::SegmentFiles;
+    let segments: &crate::segment::SegmentReader = reader.segments();
+    let tail = end.offset.min(FRAME_HEADER + crate::segment::MARKER_MAX);
+    if tail < FRAME_HEADER {
+        return None;
+    }
+    let mut buf = vec![0u8; tail as usize];
+    segments
+        .read_at(end.segment, &mut buf, end.offset - tail)
+        .ok()?;
+    let header = FRAME_HEADER as usize;
+    for pos in 0..=buf.len() - header {
+        let rest = &buf[pos..];
+        let len = u32::from_le_bytes(rest[0..4].try_into().ok()?) as usize;
+        if rest[4] != kinds::BATCH_COMMIT || header + len != rest.len() {
+            continue;
+        }
+        let at = Location {
+            segment: end.segment,
+            offset: end.offset - rest.len() as u64,
+        };
+        // the frame read through the span map, its hash checked
+        if let Ok((kinds::BATCH_COMMIT, hash, payload)) = segments.read_hashed(at)
+            && FRAME_HEADER + payload.len() as u64 == rest.len() as u64
+        {
+            return Some(hash);
+        }
+    }
+    None
+}
+
+/// [`prepared_history_closure_before`] for a pull with `cursor`, the opaque cursor of the
+/// receiver's last complete pull from this source ([`pull_cursor`], D-5Y276 (b), D-FAPGJ).
+///
+/// With a trusted cursor and a canon pull whose held landings the one walk can skip (its (d)),
+/// the walk goes from the root down to the first held landing only, and finds every later
+/// attachment of what the receiver holds by one scan of the log from the cursor's end to `end`:
+/// a record whose first frame lies before the cursor's end and that the walk does not reach
+/// from the root is held. The batch is the full walk's whenever the receiver holds what its
+/// last complete pull carried and the link closure of `base`.
+///
+/// The source trusts the cursor only when its repo is the reader's, its FORMAT digest is the
+/// store's, its end is a frame boundary inside the sealed log (a batch marker of that hash ends
+/// there, at or before `end`), and the scan from its end finds no removal apply, no carried
+/// record and no ref change that moves canon off its chain (a `replaced/` mark, or a `canon`
+/// value whose chain does not hold the one before it). A compaction keeps it: it moves no frame
+/// and changes no hash. Any other cursor (absent, malformed or not trusted) gives the one walk's
+/// batch and reads. A cursor is never an authorization: the receiver's checks still run.
+pub fn prepared_history_closure_since(
+    reader: &StoreReader,
+    purpose: StreamPurpose,
+    root: Hash,
+    known: &BTreeSet<ObjectKey>,
+    base: Option<Hash>,
+    cursor: Option<&[u8]>,
+    end: Location,
+) -> Result<PreparedClosure, StreamError> {
+    let _walk = crate::phase::enter("walk");
+    let scan = match cursor {
+        Some(c) if purpose == StreamPurpose::CanonHistory && base.is_some() => {
+            crate::phase::time("walk.cursor", || trusted_scan(reader, c, end))
+        }
+        _ => None,
+    };
+    match scan {
+        Some(scan) => one_walk(reader, purpose, root, known, base, end, Some(scan)),
+        None => walk_checked(reader, purpose, root, known, base, end),
+    }
+}
+
+/// What the scan of a trusted cursor found: the cursor's end, and each record of an attachment
+/// kind whose first frame lies at or after it.
+#[derive(Clone, Debug)]
+struct CursorScan {
+    after: Location,
+    candidates: Vec<ObjectKey>,
+}
+
+/// The kinds a later attachment of a held record can have ([`Walk::attachments`] and the
+/// passes): the scan keeps each record of these whose first frame lies after the cursor's end.
+const ATTACHMENT_KINDS: [u8; 9] = [
+    kinds::ANSWER,
+    kinds::SIGNATURE,
+    kinds::PLAN,
+    kinds::TAG,
+    kinds::DISPUTE,
+    kinds::DISPUTE_RESOLUTION,
+    kinds::CHECK_REQUEST,
+    kinds::REVIEW,
+    kinds::REDACTION,
+];
+
+/// The scan from the end of `cursor` to `end`, when the source trusts the cursor (see
+/// [`prepared_history_closure_since`]); None when it does not. It reads frames and the index
+/// only, and no record a walk counts: a cursor it refuses costs the one walk no read. A frame
+/// that does not read (a removed payload among them) refuses the cursor too.
+fn trusted_scan(reader: &StoreReader, cursor: &[u8], end: Location) -> Option<CursorScan> {
+    let c = PullCursor::decode(cursor)?;
+    if reader.repo_id().ok()? != Some(c.repo) {
+        return None;
+    }
+    let features = reader.store_features().ok()?;
+    if format_digest(&features) != c.format {
+        return None;
+    }
+    let end = sealed_end(reader, end).ok()?;
+    if c.end > end || c.frame == Hash([0; 32]) || marker_before(reader, c.end)? != c.frame {
+        return None;
+    }
+    let read = reader.read_for_closure().ok()?;
+    let mut candidates: Vec<ObjectKey> = Vec::new();
+    let mut canon: Vec<Hash> = Vec::new();
+    let stop = || StoreError::Refused("the cursor is not trusted".into());
+    let segments: &crate::segment::SegmentReader = reader.segments();
+    let walked = segments.for_each_from(c.end, end, |loc, raw, hash, payload, _| {
+        let kind = crate::codec::logical_kind(raw);
+        match kind {
+            // a history removal, or carried records of a load
+            kinds::REDACTION_APPLY | kinds::REDACTION_CARRIED => return Err(stop()),
+            kinds::REF_UPDATE => {
+                let r: kinds::RefUpdate = crate::store::decode(payload)?;
+                if let Some(rest) = r.name.strip_prefix(crate::hub_canon::REPLACED_REF) {
+                    // a landing that left canon's chain: a force move
+                    let mark = crate::hub_canon::Replaced::decode(&r.value).map_err(|_| stop())?;
+                    if mark.kind == crate::hub_canon::ReplacedKind::Landing || rest.is_empty() {
+                        return Err(stop());
+                    }
+                } else if r.name == crate::hub_canon::CANON_REF {
+                    canon.push(crate::index::hash_from(&r.value, "canon")?);
+                }
+            }
+            k if ATTACHMENT_KINDS.contains(&k) => {
+                if read.typed(kind, &hash)? == Some(loc) {
+                    candidates.push(ObjectKey { kind, hash });
+                }
+            }
+            _ => {}
+        }
+        Ok::<(), StoreError>(())
+    });
+    if walked.is_err() {
+        return None;
+    }
+    // each canon value after the cursor holds the one before it on its chain
+    for pair in canon.windows(2) {
+        if !on_chain(reader, &read, pair[1], pair[0]) {
+            return None;
+        }
+    }
+    Some(CursorScan {
+        after: c.end,
+        candidates,
+    })
+}
+
+/// Whether the `prev` chain of landing `tip` holds landing `old` (or `tip` is `old`), read from
+/// the index's landings with no read a walk counts. A chain that does not read is not.
+fn on_chain(reader: &StoreReader, read: &IndexRead, tip: Hash, old: Hash) -> bool {
+    let mut at = Some(tip);
+    let mut steps = 0u64;
+    while let Some(h) = at {
+        if h == old {
+            return true;
+        }
+        steps += 1;
+        if steps > MAX_RECORDS {
+            return false;
+        }
+        let Ok(Some(loc)) = read.typed(kinds::LANDING, &h) else {
+            return false;
+        };
+        let Ok((raw, payload)) = reader.get_kind_raw_in(read, kinds::LANDING, &h, loc) else {
+            return false;
+        };
+        let Ok(landing) = crate::codec::decode_bounded::<LandingRecord>(raw, &payload) else {
+            return false;
+        };
+        at = landing.prev;
+    }
+    false
+}
+
+thread_local! {
+    /// The walks of this thread that took a trusted cursor, while a test counts them.
+    static CURSOR_WALKS: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// For tests (r6704): runs `f` and returns what it returns with how many history walks on this
+/// thread took the cursor walk to its end ([`prepared_history_closure_since`]).
+#[doc(hidden)]
+pub fn count_cursor_walks_for_tests<R>(f: impl FnOnce() -> R) -> (R, u64) {
+    let was = CURSOR_WALKS.replace(Some(0));
+    let out = f();
+    let counted = CURSOR_WALKS.replace(was).unwrap_or(0);
+    (out, counted)
+}
+
+/// The walk of [`prepared_history_closure_before`], with the full-walk oracle of the tests.
+fn walk_checked(
+    reader: &StoreReader,
+    purpose: StreamPurpose,
+    root: Hash,
+    known: &BTreeSet<ObjectKey>,
+    base: Option<Hash>,
+    end: Location,
+) -> Result<PreparedClosure, StreamError> {
     if !ORACLE.get() {
-        return one_walk(reader, purpose, root, known, base, end);
+        return one_walk(reader, purpose, root, known, base, end, None);
     }
     // the oracle of the tests (r6604): the full walk gives the same batch, or the same refusal
-    let one = one_walk(reader, purpose, root, known, base, end);
+    let one = one_walk(reader, purpose, root, known, base, end, None);
     let full = full_closure_for_test(reader, purpose, root, known, base, end);
     match (&one, &full) {
         (Ok(a), Ok(b)) => assert_eq!(a, b, "the one walk and the full walk differ"),
@@ -452,6 +780,7 @@ fn one_walk(
     known: &BTreeSet<ObjectKey>,
     base: Option<Hash>,
     end: Location,
+    cursor: Option<CursorScan>,
 ) -> Result<PreparedClosure, StreamError> {
     let root = history_root(purpose, root)?;
     let mut source = WalkSource::new(reader, end)?;
@@ -473,6 +802,19 @@ fn one_walk(
         held_spine(&mut source, purpose, root, base)
     })?;
     let skipping = !spine.landings.is_empty();
+    // a trusted cursor: the walk stops at the held landings (D-5Y276 (b))
+    if let Some(scan) = cursor
+        && skipping
+    {
+        let one = OneWalk::since(base, spine.clone(), scan)?;
+        let (back, out) = one_walk_from(source, purpose, root, known, one)?;
+        if let OneOutcome::Done(b) = out {
+            CURSOR_WALKS.set(CURSOR_WALKS.get().map(|n| n + 1));
+            return Ok(prepared(*b));
+        }
+        // a later attachment the scan cannot place: the one walk decides
+        source = back;
+    }
     let mut one = OneWalk::new(base, spine);
     let (source, out) = one_walk_from(source, purpose, root, known, one)?;
     let (source, out) = match out {
@@ -852,6 +1194,11 @@ fn walk_from<'a>(
         one,
     };
     for r in roots {
+        // the cursor walk does not go into a held root (a pull from the receiver's own tip)
+        if w.cursor_held(*r)? {
+            w.skip(*r)?;
+            continue;
+        }
         w.reach(*r)?;
     }
     loop {
@@ -863,8 +1210,12 @@ fn walk_from<'a>(
             }
             drop(links);
             // the one walk: the held keys, once the forward links from the root (and so from
-            // the base, when the walk reached it) are all in the graph
-            if w.one.as_ref().is_some_and(|o| o.held.is_none()) {
+            // the base, when the walk reached it) are all in the graph; the cursor walk stops
+            // at them instead
+            if w.one
+                .as_ref()
+                .is_some_and(|o| o.held.is_none() && o.cursor.is_none())
+            {
                 let base = w.one.as_ref().map(|o| o.base).expect("a one walk");
                 if !w.nodes.contains_key(&base) {
                     w.one.as_mut().expect("a one walk").unreached = true;
@@ -891,21 +1242,31 @@ fn walk_from<'a>(
                 w.nodes.get_mut(&k).expect("an expanded key").attached = true;
             }
         }
+        // the cursor walk runs the passes over all records of a kind only once it reached a
+        // record from before the cursor's end that they can attach to
+        let passes = w
+            .one
+            .as_ref()
+            .and_then(|o| o.cursor.as_ref())
+            .is_none_or(|c| c.passes);
         // the answers of the landings and tags not asked yet: one pass over the answers
         let answers = pass("walk.answers");
-        let ask: HashSet<Hash> = w
-            .nodes
-            .keys()
-            .filter(|k| matches!(k.kind, kinds::LANDING | kinds::TAG))
-            .map(|k| k.hash)
-            .filter(|h| !w.asked.contains(h))
-            .collect();
+        let ask: HashSet<Hash> = if passes {
+            w.nodes
+                .keys()
+                .filter(|k| matches!(k.kind, kinds::LANDING | kinds::TAG))
+                .map(|k| k.hash)
+                .filter(|h| !w.asked.contains(h))
+                .collect()
+        } else {
+            HashSet::new()
+        };
         drop(answers);
-        let carried = {
+        let carried = passes && {
             let _pass = pass("walk.carried");
             w.attach_carried()?
         };
-        let tagged = {
+        let tagged = passes && {
             let _pass = pass("walk.tags");
             w.attach_tags()?
         };
@@ -913,7 +1274,14 @@ fn walk_from<'a>(
             let _pass = pass("walk.removals");
             w.attach_requests()?
         };
-        if ask.is_empty() && !carried && !tagged && !requested {
+        // the cursor walk's later attachments of held records, from the scan of the log
+        // a cursor walk times its scanned attachments; another walk enters no phase for them
+        let scanned = {
+            let cursor = w.one.as_ref().is_some_and(|o| o.cursor.is_some());
+            let _pass = cursor.then(|| pass("walk.scanned"));
+            w.attach_scanned()?
+        };
+        if ask.is_empty() && !carried && !tagged && !requested && !scanned {
             break;
         }
         let _pass = pass("walk.answers");
@@ -1328,6 +1696,58 @@ struct OneWalk {
     undecided: bool,
     /// Whether the forward links from the root did not reach the base.
     unreached: bool,
+    /// The cursor walk's state, for a pull with a trusted cursor.
+    cursor: Option<CursorWalk>,
+}
+
+/// The cursor walk of a pull with a trusted cursor (D-5Y276 (b), D-FAPGJ): the one walk that
+/// stops at held records instead of walking through them. A record is held when the one walk's
+/// (d) places it in the held spine's payload: a landing of the spine, a change whose `LANDED`
+/// landing is one, a block version such a change produces, a spine landing's delta, proposal
+/// version or state map. Every other record it reaches is walked; one the receiver holds still
+/// leaves the batch through `known`, and otherwise travels as a key the receiver already has.
+struct CursorWalk {
+    /// The cursor's end: a record whose first frame lies before it was there at the receiver's
+    /// last complete pull.
+    after: Location,
+    /// The attachment records after the cursor's end that have not joined the walk.
+    candidates: Vec<ObjectKey>,
+    /// The proposal versions the spine's landings name (`proposal`, `approved_version`).
+    proposals: HashSet<Hash>,
+    /// The state maps the spine's landings name.
+    states: HashSet<Hash>,
+    /// Whether the walk reached a record before the cursor's end that an attachment can
+    /// target: its attachments before the cursor's end are no part of the scan, so the
+    /// attachment passes run as in the one walk.
+    passes: bool,
+    /// Whether a candidate could not be placed in or out of the closure: the one walk decides.
+    unknown: bool,
+    /// The records the placement of the candidates read, kept for the next round.
+    reads: HashMap<ObjectKey, Option<StreamRecord>>,
+}
+
+/// Where a later attachment's target lies: in the closure, out of it, or not known without
+/// the one walk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Placed {
+    In,
+    Out,
+    Unknown,
+}
+
+impl Placed {
+    /// In when one of `all` is, else Unknown when one is, else Out.
+    fn any(all: impl IntoIterator<Item = Placed>) -> Placed {
+        let mut out = Placed::Out;
+        for p in all {
+            match p {
+                Placed::In => return Placed::In,
+                Placed::Unknown => out = Placed::Unknown,
+                Placed::Out => {}
+            }
+        }
+        out
+    }
 }
 
 impl OneWalk {
@@ -1344,13 +1764,53 @@ impl OneWalk {
             requested: false,
             undecided: false,
             unreached: false,
+            cursor: None,
         })
+    }
+
+    /// The cursor walk with `base`, the held `spine` (not empty) and the trusted cursor's
+    /// `scan`. The proposal versions and state maps of the spine's landings come from the
+    /// landings [`held_spine`] read.
+    fn since(
+        base: ObjectKey,
+        spine: HeldSpine,
+        scan: CursorScan,
+    ) -> Result<Box<OneWalk>, StreamError> {
+        let (mut proposals, mut states) = (HashSet::new(), HashSet::new());
+        for h in &spine.landings {
+            let key = ObjectKey {
+                kind: kinds::LANDING,
+                hash: *h,
+            };
+            let Some(StreamRecord::Present { payload, .. }) = spine.cache.get(&key) else {
+                continue;
+            };
+            let raw = spine.cache[&key].raw_kind();
+            let landing = crate::codec::decode_bounded::<LandingRecord>(raw, payload)
+                .map_err(|e| StreamError::from_record(0, 0, &e).with_object(Some(key)))?;
+            proposals.insert(landing.proposal);
+            proposals.extend(landing.approved_version);
+            states.insert(landing.state);
+        }
+        let mut one = OneWalk::new(base, spine);
+        // the removal requests of held changes: from the scan, as every later attachment
+        one.requested = true;
+        one.cursor = Some(CursorWalk {
+            after: scan.after,
+            candidates: scan.candidates,
+            proposals,
+            states,
+            passes: false,
+            unknown: false,
+            reads: HashMap::new(),
+        });
+        Ok(one)
     }
 }
 
 /// What [`held_spine`] finds: the held landings of the canon chain, their snapshot deltas, and
 /// the landings it read.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct HeldSpine {
     landings: HashSet<Hash>,
     deltas: HashMap<Hash, Hash>,
@@ -1660,6 +2120,9 @@ impl<'a> Walk<'a> {
         children: Vec<ObjectKey>,
         proof: Option<ObjectKey>,
     ) -> Result<(), StreamError> {
+        if self.one.as_ref().is_some_and(|o| o.cursor.is_some()) {
+            return self.expand_cursor(k, record, children, proof);
+        }
         let o = self.one.as_ref().expect("a one walk");
         let mut owner = if k.kind == kinds::LANDING && o.spine.contains(&k.hash) {
             Some(k.hash)
@@ -1905,6 +2368,9 @@ impl<'a> Walk<'a> {
     /// manifest or a chunk the walk reached from outside it), or when a pass met what it cannot
     /// decide.
     fn finish_one(mut self) -> Result<(WalkSource<'a>, OneOutcome), StreamError> {
+        if self.one.as_ref().is_some_and(|o| o.cursor.is_some()) {
+            return self.finish_cursor();
+        }
         let o = self.one.take().expect("a one walk");
         if o.unreached {
             return Ok((self.source, OneOutcome::Unreached));
@@ -1956,6 +2422,468 @@ impl<'a> Walk<'a> {
             needs,
             std::mem::take(&mut self.nodes),
             &held,
+        )?;
+        Ok((self.source, OneOutcome::Done(Box::new(b))))
+    }
+
+    /// Whether the cursor walk stops at `k`: a key the source holds that the held spine's
+    /// payload holds ([`CursorWalk`]). False outside a cursor walk.
+    fn cursor_held(&self, k: ObjectKey) -> Result<bool, StreamError> {
+        let Some(o) = self.one.as_ref() else {
+            return Ok(false);
+        };
+        let Some(c) = o.cursor.as_ref() else {
+            return Ok(false);
+        };
+        let held = match k.kind {
+            kinds::LANDING => o.spine.contains(&k.hash),
+            kinds::CHANGE => self.skipped_change(&k.hash)?,
+            kinds::BLOCK => self.skipped_block(&k.hash)?,
+            kinds::SNAPSHOT_DELTA => o.deltas.contains_key(&k.hash),
+            kinds::PROPOSAL => c.proposals.contains(&k.hash),
+            kinds::SNAPSHOT => c.states.contains(&k.hash),
+            _ => false,
+        };
+        Ok(held && self.source.holds(k.kind, &k.hash)?)
+    }
+
+    /// Notes held key `k` as met and not read: the walk does not go into it.
+    fn skip(&mut self, k: ObjectKey) -> Result<(), StreamError> {
+        let grow = |_| StreamError::allocation(None, 0);
+        self.seen.try_reserve(1).map_err(grow)?;
+        self.seen.insert(k);
+        self.one.as_mut().expect("a one walk").skipped.insert(k);
+        Ok(())
+    }
+
+    /// The cursor walk's [`Walk::expand_one`]: record `k` keeps its links, and each link to a
+    /// held key ([`Walk::cursor_held`]) is not followed. A record before the cursor's end that
+    /// an attachment pass can attach to turns the passes on.
+    fn expand_cursor(
+        &mut self,
+        k: ObjectKey,
+        record: StreamRecord,
+        children: Vec<ObjectKey>,
+        proof: Option<ObjectKey>,
+    ) -> Result<(), StreamError> {
+        for c in children.iter().chain(&proof) {
+            if !self.seen.contains(c) && self.cursor_held(*c)? {
+                self.skip(*c)?;
+                continue;
+            }
+            self.reach(*c)?;
+        }
+        let passes = self
+            .one
+            .as_ref()
+            .and_then(|o| o.cursor.as_ref())
+            .is_some_and(|c| c.passes);
+        if !passes
+            && matches!(
+                k.kind,
+                kinds::LANDING
+                    | kinds::TAG
+                    | kinds::DISPUTE
+                    | kinds::CHANGE
+                    | kinds::PROPOSAL
+                    | kinds::CHECK_REQUEST
+            )
+        {
+            let at = self.source.at(k.kind, &k.hash)?;
+            let c = self
+                .one
+                .as_mut()
+                .and_then(|o| o.cursor.as_mut())
+                .expect("a cursor walk");
+            c.passes = at.is_some_and(|at| at < c.after);
+        }
+        let needs = match &record {
+            StreamRecord::Present { payload, .. } => {
+                crate::format::required_features(record.raw_kind(), payload)
+            }
+            StreamRecord::Dropped { .. } => Vec::new(),
+        };
+        self.nodes.insert(
+            k,
+            Node {
+                children,
+                proof,
+                len: record.frame_len(),
+                attached: false,
+                dropped: matches!(record, StreamRecord::Dropped { .. }),
+                needs,
+            },
+        );
+        self.one.as_mut().expect("a one walk").order.push(k);
+        Ok(())
+    }
+
+    /// The cursor walk's pass over the scan's candidates: each later attachment whose target is
+    /// in the closure joins the walk (its own links follow). One whose target cannot be placed
+    /// without the one walk marks the walk unknown; the next round places it again, since the
+    /// walk may have reached its target meanwhile. Returns whether one joined.
+    fn attach_scanned(&mut self) -> Result<bool, StreamError> {
+        let Some(c) = self.one.as_mut().and_then(|o| o.cursor.as_mut()) else {
+            return Ok(false);
+        };
+        let candidates = std::mem::take(&mut c.candidates);
+        let mut pending = Vec::new();
+        let mut joined = Vec::new();
+        let mut unknown = false;
+        for k in candidates {
+            if self.seen.contains(&k) {
+                continue;
+            }
+            match self.placed_attachment(k)? {
+                Placed::In => joined.push(k),
+                Placed::Out => pending.push(k),
+                Placed::Unknown => {
+                    unknown = true;
+                    pending.push(k);
+                }
+            }
+        }
+        let c = self
+            .one
+            .as_mut()
+            .and_then(|o| o.cursor.as_mut())
+            .expect("a cursor walk");
+        c.candidates = pending;
+        c.unknown = unknown;
+        let any = !joined.is_empty();
+        for k in joined {
+            self.reach(k)?;
+        }
+        Ok(any)
+    }
+
+    /// The record of `k` before the end, read once for the cursor walk's placements.
+    fn placement_read(&mut self, k: ObjectKey) -> Result<Option<StreamRecord>, StreamError> {
+        let c = self
+            .one
+            .as_ref()
+            .and_then(|o| o.cursor.as_ref())
+            .expect("a cursor walk");
+        if let Some(r) = c.reads.get(&k) {
+            return Ok(r.clone());
+        }
+        let r = record_in(self.source.reader, &self.source.read, self.source.end, k)?;
+        self.one
+            .as_mut()
+            .and_then(|o| o.cursor.as_mut())
+            .expect("a cursor walk")
+            .reads
+            .insert(k, r.clone());
+        Ok(r)
+    }
+
+    /// The record of `k` decoded as a `T`; None when it is not stored before the end, is a
+    /// dropped identity, or does not decode (the one walk then decides, and refuses as it
+    /// refuses).
+    fn placement_decode<T: serde::de::DeserializeOwned + 'static>(
+        &mut self,
+        k: ObjectKey,
+    ) -> Result<Option<T>, StreamError> {
+        let Some(r @ StreamRecord::Present { .. }) = self.placement_read(k)? else {
+            return Ok(None);
+        };
+        let StreamRecord::Present { payload, .. } = &r else {
+            return Ok(None);
+        };
+        Ok(crate::codec::decode_bounded::<T>(r.raw_kind(), payload).ok())
+    }
+
+    /// Whether the store holds `k` before the end and the walk did not reach it: Unknown
+    /// (another record the one walk reaches may name it), else Out.
+    fn unplaced(&self, k: ObjectKey) -> Result<Placed, StreamError> {
+        Ok(if self.source.holds(k.kind, &k.hash)? {
+            Placed::Unknown
+        } else {
+            Placed::Out
+        })
+    }
+
+    /// Where landing `h` lies: in the closure when the walk reached it or it is a held landing
+    /// of the spine.
+    fn placed_landing(&self, h: Hash) -> Result<Placed, StreamError> {
+        let k = ObjectKey {
+            kind: kinds::LANDING,
+            hash: h,
+        };
+        let spine = self.one.as_ref().is_some_and(|o| o.spine.contains(&h));
+        if spine || self.nodes.contains_key(&k) {
+            return Ok(Placed::In);
+        }
+        self.unplaced(k)
+    }
+
+    /// Where tag `h` lies: a canon history's tag is in the closure when its landing is.
+    fn placed_tag(&mut self, h: Hash) -> Result<Placed, StreamError> {
+        let k = ObjectKey {
+            kind: kinds::TAG,
+            hash: h,
+        };
+        if self.nodes.contains_key(&k) {
+            return Ok(Placed::In);
+        }
+        if !self.source.holds(k.kind, &k.hash)? {
+            return Ok(Placed::Out);
+        }
+        match self.placement_decode::<Tag>(k)? {
+            Some(t) => self.placed_landing(t.landing),
+            None => Ok(Placed::Unknown),
+        }
+    }
+
+    /// Where the target `h` of an answer or a signature lies: a landing or a tag.
+    fn placed_target(&mut self, h: Hash) -> Result<Placed, StreamError> {
+        let landing = self.placed_landing(h)?;
+        if landing == Placed::In {
+            return Ok(Placed::In);
+        }
+        let tag = self.placed_tag(h)?;
+        Ok(Placed::any([landing, tag]))
+    }
+
+    /// Where change `h` lies: in the closure when the walk reached it or the held spine's
+    /// payload holds it.
+    fn placed_change(&self, h: Hash) -> Result<Placed, StreamError> {
+        let k = ObjectKey {
+            kind: kinds::CHANGE,
+            hash: h,
+        };
+        if self.nodes.contains_key(&k) || self.skipped_change(&h)? {
+            return Ok(Placed::In);
+        }
+        self.unplaced(k)
+    }
+
+    /// Where proposal version `h` lies: in the closure when the walk reached it or a held
+    /// landing of the spine names it.
+    fn placed_version(&self, h: Hash) -> Result<Placed, StreamError> {
+        let k = ObjectKey {
+            kind: kinds::PROPOSAL,
+            hash: h,
+        };
+        let named = self
+            .one
+            .as_ref()
+            .and_then(|o| o.cursor.as_ref())
+            .is_some_and(|c| c.proposals.contains(&h));
+        if named || self.nodes.contains_key(&k) {
+            return Ok(Placed::In);
+        }
+        self.unplaced(k)
+    }
+
+    /// Where check request `h` lies: in the closure when the walk reached it, or when its
+    /// subject's change or version is.
+    fn placed_check(&mut self, h: Hash) -> Result<Placed, StreamError> {
+        let k = ObjectKey {
+            kind: kinds::CHECK_REQUEST,
+            hash: h,
+        };
+        if self.nodes.contains_key(&k) {
+            return Ok(Placed::In);
+        }
+        if !self.source.holds(k.kind, &k.hash)? {
+            return Ok(Placed::Out);
+        }
+        match self.placement_decode::<rdy_model::check_request::CheckRequest>(k)? {
+            Some(c) => self.placed_subject(&c),
+            None => Ok(Placed::Unknown),
+        }
+    }
+
+    /// Where the subject of check request `c` lies: its change or its version.
+    fn placed_subject(
+        &self,
+        c: &rdy_model::check_request::CheckRequest,
+    ) -> Result<Placed, StreamError> {
+        let change = match c.subject.change {
+            Some(h) => self.placed_change(h)?,
+            None => Placed::Out,
+        };
+        let version = match c.subject.version {
+            Some(h) => self.placed_version(h)?,
+            None => Placed::Out,
+        };
+        Ok(Placed::any([change, version]))
+    }
+
+    /// Where the scan's attachment `k` lies: in the closure when its target is, as the one
+    /// walk's attachments and passes take it (an answer of a closure landing or tag, a
+    /// signature the index gives a closure landing or tag, the sealed plan the index gives a
+    /// closure landing, a tag, dispute, resolution, check request, review or removal request
+    /// of a closure record).
+    fn placed_attachment(&mut self, k: ObjectKey) -> Result<Placed, StreamError> {
+        let end = self.source.end;
+        let err = |e| store_error(e, Some(k));
+        let unknown = Ok(Placed::Unknown);
+        match k.kind {
+            kinds::ANSWER => {
+                let Some(a) = self.placement_decode::<Answer>(k)? else {
+                    return unknown;
+                };
+                let mut all = Vec::with_capacity(a.targets.len());
+                for t in a.targets {
+                    all.push(self.placed_target(t)?);
+                }
+                Ok(Placed::any(all))
+            }
+            kinds::SIGNATURE => {
+                let Some(s) = self.placement_decode::<rdy_model::signature::Signature>(k)? else {
+                    return unknown;
+                };
+                let placed = self.placed_target(s.subject)?;
+                if placed != Placed::In {
+                    return Ok(placed);
+                }
+                // the signatures the index gives the subject, within its bound
+                let given = self
+                    .source
+                    .read
+                    .signatures_before(&s.subject, crate::signature::MAX_PER_SUBJECT, end)
+                    .map_err(err)?;
+                Ok(if given.contains(&k.hash) {
+                    Placed::In
+                } else {
+                    Placed::Out
+                })
+            }
+            kinds::PLAN => {
+                let Some(p) = self.placement_decode::<rdy_model::plan::Plan>(k)? else {
+                    return unknown;
+                };
+                let Some(seal) = p.seal else {
+                    return Ok(Placed::Out);
+                };
+                let placed = self.placed_landing(seal.landing)?;
+                if placed != Placed::In {
+                    return Ok(placed);
+                }
+                let sealed = self
+                    .source
+                    .read
+                    .plan_seal(&seal.landing)
+                    .map_err(err)?
+                    .filter(|(_, at)| *at < end);
+                Ok(if sealed.is_some_and(|(h, _)| h == k.hash) {
+                    Placed::In
+                } else {
+                    Placed::Out
+                })
+            }
+            kinds::TAG => {
+                let Some(t) = self.placement_decode::<Tag>(k)? else {
+                    return unknown;
+                };
+                self.placed_landing(t.landing)
+            }
+            kinds::DISPUTE => {
+                let Some(d) = self.placement_decode::<rdy_model::dispute::Dispute>(k)? else {
+                    return unknown;
+                };
+                self.placed_landing(d.landing)
+            }
+            kinds::DISPUTE_RESOLUTION => {
+                let Some(r) = self.placement_decode::<rdy_model::dispute::DisputeResolution>(k)?
+                else {
+                    return unknown;
+                };
+                let dispute = ObjectKey {
+                    kind: kinds::DISPUTE,
+                    hash: r.dispute,
+                };
+                if self.nodes.contains_key(&dispute) {
+                    return Ok(Placed::In);
+                }
+                if !self.source.holds(dispute.kind, &dispute.hash)? {
+                    return Ok(Placed::Out);
+                }
+                match self.placement_decode::<rdy_model::dispute::Dispute>(dispute)? {
+                    Some(d) => self.placed_landing(d.landing),
+                    None => unknown,
+                }
+            }
+            kinds::CHECK_REQUEST => {
+                let Some(c) = self.placement_decode::<rdy_model::check_request::CheckRequest>(k)?
+                else {
+                    return unknown;
+                };
+                self.placed_subject(&c)
+            }
+            kinds::REVIEW => {
+                let Some(v) = self.placement_decode::<rdy_model::Review>(k)? else {
+                    return unknown;
+                };
+                match v.subject {
+                    rdy_model::ReviewSubject::Check { request } => self.placed_check(request),
+                    _ => Ok(Placed::Out),
+                }
+            }
+            kinds::REDACTION => {
+                let Some(r) = self.placement_decode::<rdy_model::redaction::Redaction>(k)? else {
+                    return unknown;
+                };
+                let placed = self.placed_change(r.carrier)?;
+                if placed != Placed::In {
+                    return Ok(placed);
+                }
+                // the first request the index keeps for the carrier, as the one walk takes it
+                let first = self
+                    .source
+                    .read
+                    .redaction_carrier(&r.carrier)
+                    .map_err(err)?;
+                Ok(if first == Some(k.hash) {
+                    Placed::In
+                } else {
+                    Placed::Out
+                })
+            }
+            _ => Ok(Placed::Out),
+        }
+    }
+
+    /// The cursor walk's end: the batch of the records it reached that `known` does not hold,
+    /// charged to the bounds in the order the walk expanded them. Undecided when a later
+    /// attachment could not be placed, or a pass met what it cannot decide.
+    fn finish_cursor(mut self) -> Result<(WalkSource<'a>, OneOutcome), StreamError> {
+        let o = self.one.take().expect("a one walk");
+        let c = o.cursor.as_ref().expect("a cursor walk");
+        if o.undecided || c.unknown {
+            return Ok((self.source, OneOutcome::Undecided));
+        }
+        let (mut records, mut edges) = (0u64, 0u64);
+        let mut needs: Vec<crate::format::StoreFeature> = Vec::new();
+        for k in &o.order {
+            if self.known.contains(k) {
+                continue;
+            }
+            if records >= self.bounds.records {
+                return Err(StreamError::limit(None, 0, LIMIT_OBJECT_RECORDS));
+            }
+            let n = &self.nodes[k];
+            edges += n.children.len() as u64 + u64::from(n.proof.is_some());
+            if edges > self.bounds.edges {
+                return Err(StreamError::limit(None, 0, LIMIT_GRAPH_EDGES).with_object(Some(*k)));
+            }
+            records += 1;
+            for f in &n.needs {
+                if !needs.iter().any(|g| g.name == f.name) {
+                    needs.push(f.clone());
+                }
+            }
+        }
+        let needs = crate::format::StoreFeatures::of(needs);
+        let b = assemble(
+            self.purpose,
+            self.root,
+            &self.features,
+            needs,
+            std::mem::take(&mut self.nodes),
+            self.known,
         )?;
         Ok((self.source, OneOutcome::Done(Box::new(b))))
     }
