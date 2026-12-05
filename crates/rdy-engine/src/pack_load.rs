@@ -1,8 +1,8 @@
 //! Loading and reloading the project's pack, and the fingerprint of its files.
 
 use crate::check::rules::{CompiledRules, compile_pack_rules};
-use crate::config::{Config, parse_config, read_config};
-use crate::config_levels;
+use crate::config::{Config, parse_config, read_config, read_config_from};
+use crate::config_levels::{self, ProjectFile};
 use crate::handle::io;
 use crate::{Delta, E_CONFIG, Rdy, RdyError, ServeConfig};
 use rdy_schema::{AreaMatcher, Issue, Pack, PackSet, Severity, TensionKind, TensionSeverity};
@@ -121,6 +121,7 @@ pub(crate) fn read_sources(project: &Path) -> Result<Sources, RdyError> {
     let mut buf = Vec::new();
     for path in paths {
         let mut file = std::fs::File::open(&path).map_err(|e| io_on("open", &path, e))?;
+        config_levels::note_open(&path);
         let stamp = FileStamp::of_open(&file, &path).map_err(io)?;
         let mut bytes = Vec::new();
         std::io::Read::read_to_end(&mut file, &mut bytes).map_err(|e| io_on("read", &path, e))?;
@@ -188,6 +189,12 @@ pub fn resolve_pack(project: &Path, name: &str) -> Result<Pack, RdyError> {
 /// costs no compilation.
 pub fn project_pack(project: &Path) -> Result<Pack, RdyError> {
     let cfg = read_config(project)?;
+    resolve_pack(project, &cfg.pack)
+}
+
+/// [`project_pack`] over `.rdy.yaml` as `config`, one read of it, found it.
+pub(crate) fn project_pack_from(project: &Path, config: &ProjectFile) -> Result<Pack, RdyError> {
+    let cfg = read_config_from(project, config)?;
     resolve_pack(project, &cfg.pack)
 }
 

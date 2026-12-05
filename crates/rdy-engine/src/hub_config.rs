@@ -16,7 +16,9 @@
 //! alias, no tagged key) before the semantic parse, and rely on serde_yaml_ng's own duplicate-key
 //! refusal. Encoding checks the same bounds on the borrowed value and writes through a buffer
 //! that stops at 1 MiB.
-use crate::config_levels::{self, Level, Origin as SettingOrigin, PROJECT_FILE, is_repo_name};
+use crate::config_levels::{
+    self, Level, Origin as SettingOrigin, PROJECT_FILE, ProjectFile, is_repo_name,
+};
 use crate::did_you_mean::nearest;
 use crate::error::{
     E_BAD_INPUT, E_CONFIG, E_LIMIT, E_NOT_FOUND, RdyError, remote_exists, remote_required,
@@ -1055,6 +1057,7 @@ pub(crate) fn merge(
 fn read_levels(
     project: Option<&Path>,
     user_file: Option<&Path>,
+    config: Option<&ProjectFile>,
 ) -> Result<Vec<(Level, Mapping)>, RdyError> {
     let mut files: Vec<(Level, Mapping)> = Vec::new();
     if let Some(uf) = user_file {
@@ -1069,7 +1072,11 @@ fn read_levels(
             (Level::Local, config_levels::local_rel()),
         ] {
             let shown = config_levels::file_name(level, user_file);
-            if let Some(m) = config_levels::read_file(&p.join(rel), &shown)? {
+            let read = match (level, config) {
+                (Level::Project, Some(config)) => config.mapping(&shown)?,
+                _ => config_levels::read_file(&p.join(rel), &shown)?,
+            };
+            if let Some(m) = read {
                 files.push((level, m));
             }
         }
@@ -1118,7 +1125,7 @@ pub fn configured_human_actor(
     user_file: Option<&Path>,
     user: Option<&str>,
 ) -> Result<String, RdyError> {
-    let files = read_levels(project, user_file)?;
+    let files = read_levels(project, user_file, None)?;
     person_of(
         actor_of(&files, Level::Local, user_file).as_ref(),
         actor_of(&files, Level::User, user_file).as_ref(),
@@ -1150,7 +1157,27 @@ impl HubConfig {
     /// origins is `E_LIMIT`, a second share remote `E_REMOTE_EXISTS`; the error carries the
     /// warnings as its issues. The credential file is never opened.
     pub fn load(project: Option<&Path>, user_file: Option<&Path>) -> Result<HubConfig, RdyError> {
-        let files = read_levels(project, user_file)?;
+        let files = read_levels(project, user_file, None)?;
+        HubConfig::of(files, project, user_file)
+    }
+
+    /// [`HubConfig::load`] of `project` with its `.rdy.yaml` as `config`, one read of it, found
+    /// it.
+    pub(crate) fn load_with(
+        project: &Path,
+        user_file: Option<&Path>,
+        config: &ProjectFile,
+    ) -> Result<HubConfig, RdyError> {
+        let files = read_levels(Some(project), user_file, Some(config))?;
+        HubConfig::of(files, Some(project), user_file)
+    }
+
+    /// The settings of the files [`read_levels`] read.
+    fn of(
+        files: Vec<(Level, Mapping)>,
+        project: Option<&Path>,
+        user_file: Option<&Path>,
+    ) -> Result<HubConfig, RdyError> {
         let local_actor = actor_of(&files, Level::Local, user_file);
         let user_actor = actor_of(&files, Level::User, user_file);
         let mut parts = Vec::new();

@@ -1998,3 +1998,101 @@ fn crxna_status_lists_upgrade_backups_with_their_size() {
         "{v}"
     );
 }
+
+/// A local pack named `name` that lowers `unjustified_change`, which a status warns of
+/// (D-ME2HD).
+fn lax_pack(name: &str) -> String {
+    format!(
+        "name: {name}\nversion: \"1\"\nextends: rdy-standard\ntensions:\n  unjustified_change: advisory\n"
+    )
+}
+
+/// A project config that names `pack`, with an unknown key (a config warning) and a share
+/// remote (the hub settings a status reads for its floor rows).
+fn counted_config(pack: &str) -> String {
+    format!(
+        "pack: {pack}\ncolour: blue\nremotes:\n  origin: {{url: \"https://hub.example.com/p\", mode: share}}\n"
+    )
+}
+
+/// A project whose status has something to read in each part it can without a hub: the pack
+/// `lax`, an unknown config key, a share remote with a recorded floor, a landing under a tag
+/// and a view with pending changes.
+fn counted_project() -> (tempfile::TempDir, Local) {
+    let dir = tempfile::tempdir().unwrap();
+    drop(Rdy::init(dir.path(), "rdy-standard").unwrap());
+    std::fs::write(dir.path().join(".rdy/packs/lax.yaml"), lax_pack("lax")).unwrap();
+    std::fs::write(dir.path().join(".rdy.yaml"), counted_config("lax")).unwrap();
+    let e = Local::new(Rdy::open(dir.path()).unwrap());
+    doc(&e, "a");
+    write_typed(&e, |r| {
+        let approver = Session::human("human:t".into(), Role::Approver).unwrap();
+        let p = r.propose(&human(), "work", "p", Some("test summary"))?;
+        r.land_report(&approver, &p.id)?;
+        r.tag(&approver, "v1.0.0", None, None)
+    })
+    .unwrap();
+    doc(&e, "b");
+    let floor = dir.path().join(".rdy/run/hub-floor");
+    std::fs::create_dir_all(&floor).unwrap();
+    std::fs::write(
+        floor.join("origin.json"),
+        r#"{"rdy":"0.1.0","core_features":[],"at":"2026-01-01T00:00:00Z","url":"https://hub.example.com/p"}"#,
+    )
+    .unwrap();
+    (dir, e)
+}
+
+/// One `status` read: its reply and what it cost, counted.
+struct CountedStatus {
+    reply: Value,
+    config_opens: u64,
+}
+
+fn counted_status(e: &Local, cwd: &std::path::Path) -> CountedStatus {
+    let s = human();
+    let c = cx(e, &s, cwd);
+    let config_opens = rdy_engine::config_levels::project_file_opens_on_this_thread();
+    let reply = dispatch(&c, "status", json!({})).unwrap();
+    CountedStatus {
+        config_opens: rdy_engine::config_levels::project_file_opens_on_this_thread() - config_opens,
+        reply,
+    }
+}
+
+/// The status reply's `W_PACK_SEVERITY` lines.
+fn pack_warnings_of(reply: &Value) -> Vec<&str> {
+    reply["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|w| w.starts_with("W_PACK_SEVERITY: "))
+        .collect()
+}
+
+fn lax_warning(name: &str) -> String {
+    format!(
+        "W_PACK_SEVERITY: pack {name} lowers unjustified_change in stable content; rdy keeps it blocking; remove the unjustified_change severity from the pack"
+    )
+}
+
+/// A status read opens `.rdy.yaml` once: the config warnings, the pack warnings and the hub
+/// settings of the floor rows read the same bytes.
+#[test]
+fn r67038_status_reads_config_once() {
+    let (d, e) = counted_project();
+    for i in 0..3 {
+        let read = counted_status(&e, d.path());
+        assert_eq!(read.config_opens, 1, "read {i}");
+        // each part still answers from those bytes
+        let warnings = read.reply["warnings"].to_string();
+        assert!(warnings.contains("W_CONFIG_UNKNOWN"), "{warnings}");
+        assert_eq!(pack_warnings_of(&read.reply), [lax_warning("lax")]);
+        assert_eq!(
+            read.reply["hub_floors"][0]["remote"], "origin",
+            "{}",
+            read.reply
+        );
+    }
+}

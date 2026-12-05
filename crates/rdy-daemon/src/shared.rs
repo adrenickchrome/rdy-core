@@ -10,6 +10,7 @@ use crate::site::live::{LiveSite, spawn_site_worker};
 use crate::watch::PackWatch;
 use crate::writer::{Writer, WriterHandle};
 use arc_swap::ArcSwap;
+use rdy_engine::config_levels::ProjectFile;
 use rdy_engine::engine::{
     Engine, ExportRequest, McpHttpFacts, ReadFn, RenderRequest, SiteFacts, SiteLink, SyncCall,
     WriteFn,
@@ -17,12 +18,14 @@ use rdy_engine::engine::{
 use rdy_engine::hub_publish::PublishRequest;
 use rdy_engine::semantic::lease::LeaseRegistry;
 use rdy_engine::site_target::SiteTarget;
-use rdy_engine::{BriefRegistry, E_SITE, OpenReport, Rdy, RdyError, ReadState, Session};
+use rdy_engine::{
+    BriefRegistry, E_SITE, OpenReport, Rdy, RdyError, ReadState, ServeConfig, Session,
+};
 use rdy_mcp::http::TransportStats;
 use rdy_mcp::notify::NotifyHub;
 use rdy_mcp::server::DaemonBuildWarning;
 use serde_json::Value;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -282,6 +285,28 @@ impl Shared {
 /// The daemon's [`Engine`]: reads load the published state, writes run on the writer.
 pub struct DaemonEngine(Arc<Shared>);
 
+impl DaemonEngine {
+    /// MCP over HTTP as this daemon serves it, with the project's `serve` settings as `settings`
+    /// reads them.
+    fn mcp_http_facts(&self, settings: impl FnOnce(&Path) -> ServeConfig) -> Option<McpHttpFacts> {
+        let admission = self.0.http.get()?;
+        let enabled = settings(&self.0.root).mcp_http;
+        let token_ok = self.0.mcp_token.get().is_some_and(|t| t.is_ok());
+        let url = (enabled && token_ok)
+            .then(|| self.0.site_info.get())
+            .flatten()
+            .and_then(|i| i.url.as_ref().ok())
+            .map(|u| format!("{}/~mcp", u.trim_end_matches('/')));
+        let activity = admission.activity();
+        Some(McpHttpFacts {
+            enabled,
+            url,
+            active_calls: activity.calls,
+            listen_streams: activity.streams,
+        })
+    }
+}
+
 impl Engine for DaemonEngine {
     fn read(&self) -> Arc<ReadState> {
         self.0.state.load_full()
@@ -366,21 +391,11 @@ impl Engine for DaemonEngine {
     /// plus `/~mcp`, named only while the setting is on, the project's token is usable and the
     /// site is bound. Nothing here holds the token. A `Shared` no daemon serves has none.
     fn mcp_http(&self) -> Option<McpHttpFacts> {
-        let admission = self.0.http.get()?;
-        let enabled = rdy_engine::serve_config(&self.0.root).mcp_http;
-        let token_ok = self.0.mcp_token.get().is_some_and(|t| t.is_ok());
-        let url = (enabled && token_ok)
-            .then(|| self.0.site_info.get())
-            .flatten()
-            .and_then(|i| i.url.as_ref().ok())
-            .map(|u| format!("{}/~mcp", u.trim_end_matches('/')));
-        let activity = admission.activity();
-        Some(McpHttpFacts {
-            enabled,
-            url,
-            active_calls: activity.calls,
-            listen_streams: activity.streams,
-        })
+        self.mcp_http_facts(rdy_engine::serve_config)
+    }
+
+    fn mcp_http_from(&self, config: &ProjectFile) -> Option<McpHttpFacts> {
+        self.mcp_http_facts(|root| rdy_engine::serve_config_from(root, config))
     }
 
     /// The person layer through the meta project's own daemon (ain4), as this daemon's version.
@@ -1263,5 +1278,41 @@ mod tests {
             "the run's name is not this session's view"
         );
         sh.shutdown().unwrap();
+    }
+
+    /// A daemon's status reads MCP over HTTP's setting too: it takes `.rdy.yaml` from the one
+    /// read the status makes.
+    #[test]
+    fn r67038_status_reads_config_once_with_mcp_http() {
+        let w = world();
+        let handler = crate::ServeHandler::new(Arc::clone(&w.sh), None);
+        let daemon = crate::Daemon::new(
+            crate::DaemonConfig::new(crate::RunDir::of_project(w.dir.path()), "t".into()),
+            Arc::new(handler),
+        );
+        assert!(w.sh.http.set(daemon.handle().http_admission()).is_ok());
+        std::fs::write(
+            w.dir.path().join(".rdy/local.yaml"),
+            "serve:\n  mcp_http: true\n",
+        )
+        .unwrap();
+        let session =
+            rdy_engine::Session::human("human:t".into(), rdy_model::Role::Writer).unwrap();
+        let engine = w.sh.engine();
+        for i in 0..3 {
+            let before = rdy_engine::config_levels::project_file_opens_on_this_thread();
+            let v = crate::ops::with_direct_context(
+                &*engine,
+                &session,
+                "human:t",
+                w.dir.path(),
+                |cx| crate::ops::dispatch(cx, "status", serde_json::json!({})),
+            )
+            .unwrap();
+            let opens = rdy_engine::config_levels::project_file_opens_on_this_thread() - before;
+            assert_eq!(opens, 1, "read {i}");
+            assert_eq!(v["mcp_http"]["enabled"], true, "{v}");
+        }
+        w.sh.shutdown().unwrap();
     }
 }

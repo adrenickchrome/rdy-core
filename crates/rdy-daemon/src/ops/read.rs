@@ -1,5 +1,6 @@
 //! The read ops: status, show, ls, log, impact, trace, suspects, tags and block.
 use super::*;
+use rdy_engine::config_levels::{ProjectFile, config_warnings_for_env_from};
 use rdy_engine::engine::open_report_json;
 use rdy_engine::show::ShowTarget;
 use rdy_engine::{E_BAD_INPUT, HISTORY_MAX, RdyError, Scope};
@@ -124,7 +125,11 @@ pub(super) fn status(cx: &OpContext, a: StatusArgs) -> Result<Value, RdyError> {
             json!({"name": name, "changes": changes, "owner": owner, "version_position": pos}),
         );
     }
-    for w in rdy_engine::config_levels::config_warnings_for_env(&cx.engine.root()) {
+    // `.rdy.yaml` is read once: the config and pack warnings, MCP over HTTP's setting and the
+    // hub floors below take the file from this read
+    let root = cx.engine.root();
+    let config = ProjectFile::read(&root);
+    for w in config_warnings_for_env_from(&root, &config) {
         warnings.push(format!("{}: {}; {}", w.code, w.message, w.fix));
     }
     // a carried removal this store does not repeat is a warning while a span still holds its
@@ -180,7 +185,7 @@ pub(super) fn status(cx: &OpContext, a: StatusArgs) -> Result<Value, RdyError> {
     }
     // MCP over HTTP: the setting, the endpoint while it serves, and what it does now; never the
     // token. Left out of a run with no daemon.
-    if let Some(h) = cx.engine.mcp_http() {
+    if let Some(h) = cx.engine.mcp_http_from(&config) {
         v["mcp_http"] = h.to_json();
     }
     // ec10 (D-DAGNB): the repo id, and the origin of a clone or a fork
@@ -225,10 +230,11 @@ pub(super) fn status(cx: &OpContext, a: StatusArgs) -> Result<Value, RdyError> {
         v["uncovered_warnings"] = to_json(&uncovered);
     }
     // D-EJ93S: each share remote's recorded floor and the features above it; no record, no member
-    let floors = rdy_engine::hub_floor::status_rows(
+    let floors = rdy_engine::hub_floor::status_rows_from(
         &st,
-        &cx.engine.root(),
+        &root,
         rdy_engine::config_levels::user_file_from_env().as_deref(),
+        &config,
     );
     if !floors.is_empty() {
         v["hub_floors"] = to_json(&floors);

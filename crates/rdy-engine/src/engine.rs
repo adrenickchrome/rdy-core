@@ -1,5 +1,6 @@
 //! The one door to a project: reads from the published state, writes through a closure that
 //! runs against `&mut Rdy` on a single writer, in arrival order.
+use crate::config_levels::ProjectFile;
 use crate::publication::{IMPLICIT_ORG, ResolvedProfile, profile_at};
 use crate::semantic::lease::LeaseRegistry;
 use crate::site_scope::{ScopeRef, proposal_ref};
@@ -89,6 +90,12 @@ pub trait Engine: Send + Sync {
     /// that runs without a daemon (and so has no endpoint). It reads, and starts nothing.
     fn mcp_http(&self) -> Option<McpHttpFacts> {
         None
+    }
+    /// [`Engine::mcp_http`] for a caller that has read `.rdy.yaml` already: an engine that reads
+    /// the setting takes the file from `config`; every other one answers as [`Engine::mcp_http`].
+    fn mcp_http_from(&self, config: &ProjectFile) -> Option<McpHttpFacts> {
+        let _ = config;
+        self.mcp_http()
     }
     /// The facts of the build that serves `target`, all from one captured build (the target is
     /// built first when the site has no build of it). An engine with no site has none.

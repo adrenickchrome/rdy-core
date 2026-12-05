@@ -621,9 +621,35 @@ fn path_of(project: Option<&Path>, level: Level, user_file: Option<&Path>) -> Op
     }
 }
 
+thread_local! {
+    static PROJECT_FILE_OPENS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Test hook: how many times the config readers have opened a project's `.rdy.yaml` on the
+/// calling thread.
+#[doc(hidden)]
+pub fn project_file_opens_on_this_thread() -> u64 {
+    PROJECT_FILE_OPENS.with(std::cell::Cell::get)
+}
+
+/// Counts an open of `path` if it is a project's `.rdy.yaml`.
+pub(crate) fn note_open(path: &Path) {
+    if path.file_name().is_some_and(|n| n == PROJECT_FILE) {
+        PROJECT_FILE_OPENS.with(|n| n.set(n.get() + 1));
+    }
+}
+
 /// A file read as a mapping of settings: `None` if it does not exist; an empty file is an empty
 /// mapping. At most 1 MiB is read: a longer file is `E_LIMIT` before it is parsed.
 pub(crate) fn read_file(path: &Path, shown: &str) -> Result<Option<Mapping>, RdyError> {
+    read_bytes(path, shown)?
+        .map(|bytes| decode_file(&bytes, shown))
+        .transpose()
+}
+
+/// The bytes of the settings file at `path`, at most one past the 1 MiB bound: `None` if it
+/// does not exist.
+fn read_bytes(path: &Path, shown: &str) -> Result<Option<Vec<u8>>, RdyError> {
     use std::io::Read;
     let io_error = |e: std::io::Error| {
         RdyError::new(
@@ -637,24 +663,58 @@ pub(crate) fn read_file(path: &Path, shown: &str) -> Result<Option<Mapping>, Rdy
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(io_error(e)),
     };
+    note_open(path);
     let mut bytes = Vec::new();
     file.take(MAX_CONFIG_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(io_error)?;
+    Ok(Some(bytes))
+}
+
+/// What [`read_bytes`] read, as a mapping of settings.
+fn decode_file(bytes: &[u8], shown: &str) -> Result<Mapping, RdyError> {
     if bytes.len() > MAX_CONFIG_BYTES {
         return Err(crate::hub_config::config_limit(
             MAX_CONFIG_BYTES,
             LimitUnit::Bytes,
         ));
     }
-    let text = String::from_utf8(bytes).map_err(|_| {
+    let text = std::str::from_utf8(bytes).map_err(|_| {
         RdyError::new(
             E_IO,
             format!("{shown}: stream did not contain valid UTF-8"),
             "check the file's permissions",
         )
     })?;
-    parse_file(&text, shown).map(Some)
+    parse_file(text, shown)
+}
+
+/// A project's `.rdy.yaml` as one read of it found it: its bytes, read within the settings
+/// bound; that there is none; or why it could not be read. The parts of one `rdy status` take the
+/// file from it, so it is opened once and they all see the same bytes. Each part reads it as it
+/// reads the file itself.
+#[derive(Debug)]
+pub struct ProjectFile(Result<Option<Vec<u8>>, RdyError>);
+
+impl ProjectFile {
+    /// Reads the `.rdy.yaml` of the project at `project`. It never fails: a part that takes the
+    /// file meets the failure, as it would reading it.
+    pub fn read(project: &Path) -> ProjectFile {
+        ProjectFile(read_bytes(&project.join(PROJECT_FILE), PROJECT_FILE))
+    }
+
+    /// Whether the read found no file.
+    fn is_missing(&self) -> bool {
+        matches!(self.0, Ok(None))
+    }
+
+    /// The file as [`read_file`] gives it.
+    pub(crate) fn mapping(&self, shown: &str) -> Result<Option<Mapping>, RdyError> {
+        match &self.0 {
+            Ok(bytes) => bytes.as_deref().map(|b| decode_file(b, shown)).transpose(),
+            Err(e) => Err(e.clone()),
+        }
+    }
 }
 
 /// A file's bytes, already read, as a mapping of settings (`read_file` without the read).
@@ -701,14 +761,14 @@ fn parse_file(text: &str, shown: &str) -> Result<Mapping, RdyError> {
 /// ([`configured_actor`]): an invalid actor that a valid local one overrides is no error. A key
 /// in a file of a level that does not allow it is a warning, and rdy ignores it.
 pub fn effective(project: &Path, user_file: Option<&Path>) -> Result<Effective, RdyError> {
-    build(Some(project), user_file, Read::Strict, None)
+    build(Some(project), user_file, Read::Strict, Given::Nothing)
 }
 
 /// The settings as `rdy config` shows them: `effective`, except that the selected actor is only
 /// type-checked. An actor outside the form is shown as written; resolving the person, and every
 /// strict read, refuses it. It never creates a session.
 pub fn inspect(project: &Path, user_file: Option<&Path>) -> Result<Effective, RdyError> {
-    build(Some(project), user_file, Read::Inspect, None)
+    build(Some(project), user_file, Read::Inspect, Given::Nothing)
 }
 
 /// The bytes of the project config and of `.rdy/local.yaml` (`None` when it does not exist),
@@ -726,13 +786,49 @@ pub fn effective_from(
     user_file: Option<&Path>,
     given: GivenFiles<'_>,
 ) -> Result<Effective, RdyError> {
-    build(Some(project), user_file, Read::Strict, Some(given))
+    build(Some(project), user_file, Read::Strict, Given::Files(given))
+}
+
+/// What [`build`] takes from its caller instead of reading the file.
+enum Given<'a> {
+    Nothing,
+    /// The project and local files ([`effective_from`]).
+    Files(GivenFiles<'a>),
+    /// The project file alone, as one read of it found it.
+    Project(&'a ProjectFile),
+}
+
+/// `effective` over `.rdy.yaml` as `config`, one read of it, found it.
+pub(crate) fn effective_with(
+    project: &Path,
+    user_file: Option<&Path>,
+    config: &ProjectFile,
+) -> Result<Effective, RdyError> {
+    build(
+        Some(project),
+        user_file,
+        Read::Strict,
+        Given::Project(config),
+    )
 }
 
 /// `effective` that never fails: a wrong value type, or a file that does not read, is left out,
 /// so a client can still start a daemon that then reports the error.
 pub fn effective_lenient(project: &Path, user_file: Option<&Path>) -> Effective {
-    build(Some(project), user_file, Read::Lenient, None).unwrap_or_else(|_| Effective {
+    lenient(project, user_file, Given::Nothing)
+}
+
+/// `effective_lenient` over `.rdy.yaml` as `config`, one read of it, found it.
+pub(crate) fn effective_lenient_with(
+    project: &Path,
+    user_file: Option<&Path>,
+    config: &ProjectFile,
+) -> Effective {
+    lenient(project, user_file, Given::Project(config))
+}
+
+fn lenient(project: &Path, user_file: Option<&Path>, given: Given<'_>) -> Effective {
+    build(Some(project), user_file, Read::Lenient, given).unwrap_or_else(|_| Effective {
         origins: Vec::new(),
         merged: Mapping::new(),
         warnings: Vec::new(),
@@ -745,17 +841,30 @@ pub fn config_warnings(project: &Path, user_file: Option<&Path>) -> Vec<Issue> {
     effective_lenient(project, user_file).warnings
 }
 
-/// `config_warnings` over the environment's user config, then [`pack_warnings`].
+/// `config_warnings` over the environment's user config, then [`pack_warnings`]; `.rdy.yaml`
+/// is read once for both.
 pub fn config_warnings_for_env(project: &Path) -> Vec<Issue> {
-    let mut warnings = config_warnings(project, user_file_from_env().as_deref());
-    warnings.extend(pack_warnings(project));
+    config_warnings_for_env_from(project, &ProjectFile::read(project))
+}
+
+/// [`config_warnings_for_env`] over `config`, the read of the project's `.rdy.yaml` the caller
+/// made.
+pub fn config_warnings_for_env_from(project: &Path, config: &ProjectFile) -> Vec<Issue> {
+    let mut warnings =
+        effective_lenient_with(project, user_file_from_env().as_deref(), config).warnings;
+    warnings.extend(pack_warnings_from(project, config));
     warnings
 }
 
 /// The `W_PACK_SEVERITY` warnings of the project's pack (`pack_load::pack_severity_warnings`);
 /// never fails (a pack that fails to load adds none).
 pub fn pack_warnings(project: &Path) -> Vec<Issue> {
-    crate::pack_load::project_pack(project)
+    pack_warnings_from(project, &ProjectFile::read(project))
+}
+
+/// [`pack_warnings`] over `config`, one read of the project's `.rdy.yaml`.
+fn pack_warnings_from(project: &Path, config: &ProjectFile) -> Vec<Issue> {
+    crate::pack_load::project_pack_from(project, config)
         .map(|pack| crate::pack_load::pack_severity_warnings(&pack))
         .unwrap_or_default()
 }
@@ -765,7 +874,7 @@ pub fn pack_warnings(project: &Path) -> Vec<Issue> {
 /// read and passes, and none that needs a project (its files and its code repos). Never fails:
 /// a file that does not read adds none.
 pub fn user_config_warnings(user_file: &Path) -> Vec<Issue> {
-    build(None, Some(user_file), Read::Lenient, None)
+    build(None, Some(user_file), Read::Lenient, Given::Nothing)
         .map(|e| e.warnings)
         .unwrap_or_default()
 }
@@ -1224,7 +1333,7 @@ fn person_warnings(map: &mut Mapping, user_file: Option<&Path>) -> Vec<Issue> {
 /// exists. It reads no project or local file. File refusals (`E_CONFIG`, `E_LIMIT`, `E_IO`) and
 /// the type check of the selected actor stay as `inspect` has them; key mistakes warn.
 pub fn user_only(user_file: Option<&Path>) -> Result<Effective, RdyError> {
-    build(None, user_file, Read::Inspect, None)
+    build(None, user_file, Read::Inspect, Given::Nothing)
 }
 
 /// The warning for a winning `signing.agent_key` that names the same key as the winning
@@ -1304,13 +1413,16 @@ fn build(
     project: Option<&Path>,
     user_file: Option<&Path>,
     read: Read,
-    given: Option<GivenFiles<'_>>,
+    given: Given<'_>,
 ) -> Result<Effective, RdyError> {
     let lenient = read == Read::Lenient;
     if let Some(p) = project
         && !lenient
-        && given.is_none()
-        && !p.join(PROJECT_FILE).exists()
+        && match &given {
+            Given::Nothing => !p.join(PROJECT_FILE).exists(),
+            Given::Files(_) => false,
+            Given::Project(f) => f.is_missing(),
+        }
     {
         return Err(missing_project(p));
     }
@@ -1322,8 +1434,9 @@ fn build(
         };
         let shown = file_name(level, user_file);
         let read = match (&given, level) {
-            (Some(g), Level::Project) => parse_bytes(g.project, &shown).map(Some),
-            (Some(g), Level::Local) => g.local.map(|b| parse_bytes(b, &shown)).transpose(),
+            (Given::Files(g), Level::Project) => parse_bytes(g.project, &shown).map(Some),
+            (Given::Files(g), Level::Local) => g.local.map(|b| parse_bytes(b, &shown)).transpose(),
+            (Given::Project(f), Level::Project) => f.mapping(&shown),
             _ => read_file(&path, &shown),
         };
         match read {

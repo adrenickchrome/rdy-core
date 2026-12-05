@@ -12,7 +12,7 @@
 //! that a recorded floor does not know warns `W_HUB_FLOOR` and runs. No feature has an older
 //! encoding yet, so no floor changes what rdy writes.
 
-use crate::config_levels::user_file_from_env;
+use crate::config_levels::{ProjectFile, user_file_from_env};
 use crate::error::{E_STORE_FORMAT, HUB_FLOOR_FIX, HUB_FLOOR_MESSAGE, RdyError, hub_floor_warning};
 use crate::hub_config::{HubConfig, RemoteMode, is_remote_name};
 use crate::hub_publish_wire::PublishState;
@@ -311,7 +311,17 @@ pub struct FloorRow {
 /// `user_file`) that has a floor record of its current URL, against the store features of `state`. A status never
 /// fails here: settings that do not load, or features that cannot be read, give no row.
 pub fn status_rows(state: &ReadState, project: &Path, user_file: Option<&Path>) -> Vec<FloorRow> {
-    let Ok(settings) = HubConfig::load(Some(project), user_file) else {
+    status_rows_from(state, project, user_file, &ProjectFile::read(project))
+}
+
+/// [`status_rows`] over `config`, the read of the project's `.rdy.yaml` the caller made.
+pub fn status_rows_from(
+    state: &ReadState,
+    project: &Path,
+    user_file: Option<&Path>,
+    config: &ProjectFile,
+) -> Vec<FloorRow> {
+    let Ok(settings) = HubConfig::load_with(project, user_file, config) else {
         return Vec::new();
     };
     let Some(features) = state

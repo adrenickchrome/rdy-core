@@ -250,7 +250,7 @@ pub use write::{
 
 pub use config::{
     CoverageGate, DEFAULT_LEASE_TTL_MINUTES, DEFAULT_PROPOSE_CHANGES, ProposeCadence, ServeConfig,
-    serve_config,
+    serve_config, serve_config_from,
 };
 pub use engine::{Engine, Local, ReadFn, WriteFn};
 pub use fsck::{FsckHistory, FsckReport};

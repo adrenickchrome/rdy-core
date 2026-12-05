@@ -1,6 +1,7 @@
 //! The project config (`.rdy.yaml`) as rdy reads it.
 
 use crate::config_levels;
+use crate::config_levels::ProjectFile;
 use crate::{E_CONFIG, RdyError};
 use std::net::Ipv4Addr;
 use std::path::Path;
@@ -259,9 +260,19 @@ impl ServeConfig {
 /// client must be able to start a daemon on a project whose config is broken, and the daemon
 /// then reports the config error.
 pub fn serve_config(project: &Path) -> ServeConfig {
-    let merged =
+    serve_of(
         config_levels::effective_lenient(project, config_levels::user_file_from_env().as_deref())
-            .merged;
+            .merged,
+    )
+}
+
+/// [`serve_config`] over `config`, the read of the project's `.rdy.yaml` the caller made.
+pub fn serve_config_from(project: &Path, config: &ProjectFile) -> ServeConfig {
+    let user_file = config_levels::user_file_from_env();
+    serve_of(config_levels::effective_lenient_with(project, user_file.as_deref(), config).merged)
+}
+
+fn serve_of(merged: serde_yaml_ng::Mapping) -> ServeConfig {
     let section = merged.get("serve");
     let value = |key: &str| section.and_then(|s| s.get(key));
     let secs = |key: &str| value(key).and_then(serde_yaml_ng::Value::as_u64);
@@ -385,6 +396,16 @@ impl Config {
 pub(crate) fn read_config(root: &Path) -> Result<Config, RdyError> {
     let effective = config_levels::effective(root, config_levels::user_file_from_env().as_deref())?;
     config_of(effective)
+}
+
+/// [`read_config`] over `.rdy.yaml` as `config`, one read of it, found it.
+pub(crate) fn read_config_from(root: &Path, config: &ProjectFile) -> Result<Config, RdyError> {
+    let user_file = config_levels::user_file_from_env();
+    config_of(config_levels::effective_with(
+        root,
+        user_file.as_deref(),
+        config,
+    )?)
 }
 
 /// The config from the bytes `read_sources` read (the project and local files; the user config
