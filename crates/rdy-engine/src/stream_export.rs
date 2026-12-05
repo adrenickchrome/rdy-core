@@ -22,6 +22,7 @@ use rdy_store::closure::{
     prepared_history_closure_before, write_batch,
 };
 use rdy_store::object_refs::{ObjectKey, ObjectRef};
+use rdy_store::phase;
 use rdy_store::segment::Location;
 use rdy_store::stream_error::{LIMIT_PREREQUISITES, LIMIT_TOTAL_BYTES, Reason, StreamError};
 use rdy_store::sync_proof::ObjectSource;
@@ -364,6 +365,7 @@ impl Selection {
             records: facts,
         } = walk_history(reader, purpose, root, &BTreeSet::new(), base, end).map_err(to_rdy)?;
         count_selection();
+        let _plan = phase::enter("plan");
         let grow = |_| to_rdy(StreamError::allocation(None, 0));
         let mut index = HashMap::new();
         index.try_reserve(found.records.len()).map_err(grow)?;
@@ -462,7 +464,7 @@ impl Selection {
             return Err(key_limit());
         }
         read.ensure_current_epoch()?;
-        let (found, bytes) = self.subset(&wanted)?;
+        let (found, bytes) = phase::time("plan", || self.subset(&wanted))?;
         read.ensure_current_epoch()?;
         let report = emit_history(read, self.purpose, self.root, found, out)?;
         debug_assert_eq!(

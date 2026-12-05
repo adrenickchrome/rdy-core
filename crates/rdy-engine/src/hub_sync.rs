@@ -92,6 +92,7 @@ use rdy_model::Hash;
 use rdy_schema::Issue;
 use rdy_store::kinds;
 use rdy_store::object_refs::ObjectKey;
+use rdy_store::phase;
 use rdy_store::sync_state::{
     KIND_CANON, KIND_VIEW, SyncCanon, SyncHeld, SyncPending, SyncStep, SyncUpload, SyncView,
 };
@@ -839,6 +840,7 @@ impl<'a> SyncService<'a> {
         remote: Option<&str>,
         guarded: bool,
     ) -> Result<(Target, Option<RemoteGuard>, Vec<Issue>), RdyError> {
+        let _phase = phase::enter("target");
         // 1. the remote
         if let Some(name) = remote
             && !hub_config::is_remote_name(name)
@@ -1121,8 +1123,11 @@ impl<'a> SyncService<'a> {
         read: &ReadState,
         views: &[String],
     ) -> Result<(String, SyncState), RdyError> {
+        let discovery = phase::enter("discovery");
         let cx = self.context(t, read, None)?;
         let base_url = self.wire.discovery(&cx, &t.url)?.sync_base;
+        drop(discovery);
+        let _state = phase::enter("state");
         let cx = self.context(t, read, Some(&base_url))?;
         let request = SyncStateRequest::new(&cx.claim).with_views(views);
         let state = self.wire.state(&cx, &request)?;
@@ -1873,6 +1878,7 @@ impl<'a> SyncService<'a> {
                 return Err(view_missing(name, &t.name));
             }
         }
+        let lookups = phase::enter("lookups");
         let (lookup, waited) = self.lookup(engine, t, &base_url, &state)?;
         // an outcome learned after a busy wait ends the write the capture saw running: the rest
         // of the pull compares local state with a fresh capture, never the old one
@@ -1888,6 +1894,7 @@ impl<'a> SyncService<'a> {
             (base_url, state)
         };
         let held = self.held_lookup(engine, t, &base_url)?;
+        drop(lookups);
         let hub = HubState {
             repo_id: state.repo_id,
             canon: state.canon,
@@ -1922,9 +1929,11 @@ impl<'a> SyncService<'a> {
                 strict: request.strict,
             };
             let s = session.clone();
+            let commit = phase::enter("replay_commit");
             out.canon = Some(with_writer_result(engine, move |rdy| {
-                sync_replay::pull(rdy, &s, &req)
+                phase::time("replay_pull", || sync_replay::pull(rdy, &s, &req))
             })?);
+            drop(commit);
             self.clear_held(engine, t)?;
         }
         if let HeldLookup::Unknown(push) = &held {
@@ -2084,13 +2093,16 @@ impl<'a> SyncService<'a> {
         let root_key = ObjectKey { kind, hash: root };
         // the known pages, in the hub's order; the keys this store holds stay home
         let mut want = Vec::new();
-        let (listed, bytes) =
-            self.known_listing(&read, t, base_url, state, purpose, root_key, base)?;
+        let (listed, bytes) = phase::time("known", || {
+            self.known_listing(&read, t, base_url, state, purpose, root_key, base)
+        })?;
+        let has = phase::enter("has_kind");
         for k in listed {
             if !reader.has_kind(k.kind, &k.hash).map_err(store)? {
                 want.push(k);
             }
         }
+        drop(has);
         if want.is_empty() {
             if fetched == Some(root) {
                 return Ok(None);
@@ -2148,8 +2160,11 @@ impl<'a> SyncService<'a> {
             view: view.map(str::to_string),
         };
         drop(read);
+        let _commit = phase::enter("fetch_commit");
         with_writer_result(engine, move |rdy| {
-            crate::sync_fetch::fetch_checked(rdy, &files, &target)
+            phase::time("fetch_checked", || {
+                crate::sync_fetch::fetch_checked(rdy, &files, &target)
+            })
         })
         .map(Some)
     }
@@ -2265,13 +2280,18 @@ impl<'a> SyncService<'a> {
                 }
             };
             let mut file = tempfile::tempfile().map_err(|_| scratch_error())?;
-            match self.get_one(read, t, base_url, state, purpose, root, keys, &mut file)? {
+            let end = phase::time("get", || {
+                self.get_one(read, t, base_url, state, purpose, root, keys, &mut file)
+            })?;
+            match end {
                 GetEnd::Split => {
                     let (front, back) = keys.split_at(keys.len() / 2);
                     split.push(back);
                     split.push(front);
                 }
-                GetEnd::Got(written) => files.push(got(file, written, &mut sizer)?),
+                GetEnd::Got(written) => {
+                    files.push(phase::time("get_check", || got(file, written, &mut sizer))?)
+                }
             }
         }
         Ok(files)

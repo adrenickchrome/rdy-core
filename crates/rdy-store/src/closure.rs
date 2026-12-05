@@ -314,6 +314,7 @@ pub fn prepared_history_closure_before(
     base: Option<Hash>,
     end: Location,
 ) -> Result<PreparedClosure, StreamError> {
+    let _walk = crate::phase::enter("walk");
     if !ORACLE.get() {
         return one_walk(reader, purpose, root, known, base, end);
     }
@@ -425,7 +426,7 @@ fn full_walk(
 ) -> Result<PreparedClosure, StreamError> {
     let mut held: BTreeSet<ObjectKey> = known.clone();
     if let Some(base) = base {
-        link_closure(&mut source, base, &mut held)?;
+        crate::phase::time("walk.held", || link_closure(&mut source, base, &mut held))?;
     }
     let b = batch_of(source, purpose, root, &[], &held, WalkBounds::UPLOAD)?;
     Ok(prepared(b))
@@ -468,7 +469,9 @@ fn one_walk(
     if !source.holds(base.kind, &base.hash)? {
         return Err(StreamError::unresolved(0, 0, base));
     }
-    let spine = held_spine(&mut source, purpose, root, base)?;
+    let spine = crate::phase::time("walk.spine", || {
+        held_spine(&mut source, purpose, root, base)
+    })?;
     let skipping = !spine.landings.is_empty();
     let mut one = OneWalk::new(base, spine);
     let (source, out) = one_walk_from(source, purpose, root, known, one)?;
@@ -632,6 +635,7 @@ fn assemble(
     nodes: BTreeMap<ObjectKey, Node>,
     known: &BTreeSet<ObjectKey>,
 ) -> Result<Batch, StreamError> {
+    let _assemble = crate::phase::enter("walk.assemble");
     // the header names the source store's features (sync format 2), or the records' needs
     // (format 4)
     let manifest = if purpose == StreamPurpose::TagHistory {
@@ -814,6 +818,8 @@ fn walk_from<'a>(
     one: Option<Box<OneWalk>>,
 ) -> Result<Walk<'a>, StreamError> {
     let root = roots[0];
+    // an export's passes are timed ([`crate::phase`]); fsck's read of landings is not
+    let pass = |name| (!lenient).then(|| crate::phase::enter(name));
     let features = source
         .reader
         .store_features_in(&source.read)
@@ -821,6 +827,7 @@ fn walk_from<'a>(
     let carried = if lenient {
         BTreeMap::new()
     } else {
+        let _pass = pass("walk.carried_spans");
         uncovered_carried(&source)?
     };
     let mut w = Walk {
@@ -850,9 +857,11 @@ fn walk_from<'a>(
     loop {
         // forward links and the indexed attachments, to their fixed point
         loop {
+            let links = pass("walk.links");
             while let Some(k) = w.queue.pop() {
                 w.expand(k)?;
             }
+            drop(links);
             // the one walk: the held keys, once the forward links from the root (and so from
             // the base, when the walk reached it) are all in the graph
             if w.one.as_ref().is_some_and(|o| o.held.is_none()) {
@@ -861,9 +870,11 @@ fn walk_from<'a>(
                     w.one.as_mut().expect("a one walk").unreached = true;
                     return Ok(w);
                 }
+                let _pass = pass("walk.held");
                 let held = w.held_closure()?;
                 w.one.as_mut().expect("a one walk").held = Some(held);
             }
+            let _pass = pass("walk.attachments");
             let fresh: Vec<ObjectKey> = w
                 .nodes
                 .iter()
@@ -881,6 +892,7 @@ fn walk_from<'a>(
             }
         }
         // the answers of the landings and tags not asked yet: one pass over the answers
+        let answers = pass("walk.answers");
         let ask: HashSet<Hash> = w
             .nodes
             .keys()
@@ -888,12 +900,23 @@ fn walk_from<'a>(
             .map(|k| k.hash)
             .filter(|h| !w.asked.contains(h))
             .collect();
-        let carried = w.attach_carried()?;
-        let tagged = w.attach_tags()?;
-        let requested = w.attach_requests()?;
+        drop(answers);
+        let carried = {
+            let _pass = pass("walk.carried");
+            w.attach_carried()?
+        };
+        let tagged = {
+            let _pass = pass("walk.tags");
+            w.attach_tags()?
+        };
+        let requested = {
+            let _pass = pass("walk.removals");
+            w.attach_requests()?
+        };
         if ask.is_empty() && !carried && !tagged && !requested {
             break;
         }
+        let _pass = pass("walk.answers");
         w.attach_answers(&ask)?;
         w.asked.extend(ask);
     }
@@ -967,14 +990,13 @@ pub fn write_batch<W: Write>(
     records: &[ObjectKey],
     out: W,
 ) -> Result<(W, StreamTotals), StreamError> {
-    let mut w = StreamWriter::new(out, header)?;
+    let mut w = crate::phase::time("batch.encode", || StreamWriter::new(out, header))?;
     for k in records {
-        let r = source
-            .record(*k)?
+        let r = crate::phase::time("batch.read", || source.record(*k))?
             .ok_or_else(|| StreamError::unresolved(0, 0, *k))?;
-        w.record(&r)?;
+        crate::phase::time("batch.encode", || w.record(&r))?;
     }
-    w.finish()
+    crate::phase::time("batch.encode", || w.finish())
 }
 
 /// A store's records as a proof and batch source: each portable object whose first frame lies
@@ -1888,7 +1910,7 @@ impl<'a> Walk<'a> {
             return Ok((self.source, OneOutcome::Unreached));
         }
         self.one = Some(o);
-        let held = self.held_closure()?;
+        let held = crate::phase::time("walk.held", || self.held_closure())?;
         let o = self.one.take().expect("a one walk");
         let undecided = o.undecided
             || (!o.spine.is_empty()

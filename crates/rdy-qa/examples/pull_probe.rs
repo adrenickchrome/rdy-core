@@ -5,9 +5,14 @@
 //!     --dump <full dump> --runs <n> --mode one-landing|no-change
 //! ```
 //!
-//! It prints one line per run: the pull's total time, then each of its requests with the fixture
-//! hub's own time for it. It writes in scratch directories only, and its only network is
-//! loopback.
+//! It prints one request line per run: the pull's total time, then each of its requests with the
+//! fixture hub's own time for it. Then it prints one phase line per run: each phase of the
+//! client (`client.<phase>`) and of the hub's known and get steps (`known.<phase>`,
+//! `get.<phase>`) with its time in milliseconds, and `x<n>` when it was entered `n` times, more
+//! than once. A phase's time is its own, without the phases inside it: the client's phases add
+//! up to the total (`client.known` and `client.get` are waits for the hub's replies, and what
+//! the client does around them), and the phases of each hub step to the hub's time for its
+//! requests. It writes in scratch directories only, and its only network is loopback.
 
 use clap::{Parser, ValueEnum};
 use rdy_qa::sync_hub::{PullProbeMode, pull_probe_run};
@@ -63,6 +68,25 @@ fn main() {
             i + 1,
             ms(run.total),
             requests.join(", ")
+        );
+    }
+    for (i, run) in runs.iter().enumerate() {
+        let phases: Vec<String> = run
+            .phases
+            .iter()
+            .map(|p| {
+                let times = match p.entered {
+                    0 | 1 => String::new(),
+                    n => format!(" x{n}"),
+                };
+                format!("{} {:.3}{times}", p.name, ms(p.elapsed))
+            })
+            .collect();
+        println!(
+            "{} run {}: phase ms: {}",
+            mode.word(),
+            i + 1,
+            phases.join(", ")
         );
     }
 }

@@ -1645,3 +1645,86 @@ fn r6701_probe_pulls_exactly_one_landing() {
         assert!(!routes.contains(&"objects/get"), "{routes:?}");
     }
 }
+
+/// r67033: a one-landing run of the pull probe reports each named phase once: the client's, the
+/// hub's known step by pass and the hub's get by part. The phases of the known step do not
+/// overlap and leave no large part of its handler out: they sum to within 10 % of the time the
+/// hub reports for the known request.
+#[test]
+fn r67033_probe_reports_every_phase() {
+    const PHASES: [&str; 36] = [
+        "client.other",
+        "client.setup",
+        "client.open",
+        "client.target",
+        "client.discovery",
+        "client.state",
+        "client.lookups",
+        "client.known",
+        "client.has_kind",
+        "client.get",
+        "client.get_check",
+        "client.fetch_commit",
+        "client.fetch_checked",
+        "client.replay_commit",
+        "client.replay_pull",
+        "client.close",
+        "known.other",
+        "known.request",
+        "known.walk",
+        "known.carried_spans",
+        "known.spine",
+        "known.links",
+        "known.held",
+        "known.attachments",
+        "known.carried",
+        "known.tags",
+        "known.removals",
+        "known.answers",
+        "known.assemble",
+        "known.reply",
+        "get.other",
+        "get.request",
+        "get.walk",
+        "get.plan",
+        "get.read",
+        "get.encode",
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("p");
+    std::fs::create_dir(&project).unwrap();
+    let mut r = Rdy::init(&project, "rdy-standard").unwrap();
+    sync_hub::land_doc(&mut r, "a");
+    sync_hub::land_doc(&mut r, "b");
+    let dump = dir.path().join("p.rdydump");
+    r.read().dump(&dump).unwrap();
+    r.close().unwrap();
+
+    let runs = pull_probe_run(&dump, 1, PullProbeMode::OneLanding).unwrap();
+    let run = &runs[0];
+    let mut names: Vec<&str> = run.phases.iter().map(|p| p.name.as_str()).collect();
+    names.sort_unstable();
+    let mut want = PHASES.to_vec();
+    want.sort_unstable();
+    assert_eq!(names, want, "{:?}", run.phases);
+    assert!(run.phases.iter().all(|p| p.entered > 0), "{:?}", run.phases);
+
+    let handler: std::time::Duration = run
+        .requests
+        .iter()
+        .filter(|q| q.route() == "known")
+        .map(|q| q.elapsed)
+        .sum();
+    let known: std::time::Duration = run
+        .phases
+        .iter()
+        .filter(|p| p.name.starts_with("known."))
+        .map(|p| p.elapsed)
+        .sum();
+    assert!(!handler.is_zero(), "{run:?}");
+    assert!(
+        handler.abs_diff(known) * 10 <= handler,
+        "the known step's phases sum to {known:?} of {handler:?}: {:?}",
+        run.phases
+    );
+}

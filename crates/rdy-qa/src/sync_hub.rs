@@ -10,7 +10,9 @@
 //! says the hub takes zstd put bodies and decodes them under the batch limits.
 //!
 //! The one-landing pull probe ([`pull_probe_run`]) runs on a perf-mode hub too: the
-//! `pull_probe` example, the perf tier's pull rows and their test share it.
+//! `pull_probe` example, the perf tier's pull rows and their test share it. It turns the phase
+//! timer ([`rdy_store::phase`]) on for each pull it times, and names where the time went
+//! ([`ProbePhase`]).
 //!
 //! The hub keeps no store of its own for a push: it takes each put batch with core's checks,
 //! holds its keys, and moves canon (or a view) to the batch's root when a write comes. A pull is
@@ -30,6 +32,7 @@ use rdy_engine::hub_types::{Origin, Secret};
 use rdy_engine::{ReadState, now_ms, stream_check, stream_export};
 use rdy_model::Hash;
 use rdy_store::object_refs::ObjectKey;
+use rdy_store::phase;
 use rdy_store::sync_stream::StreamPurpose;
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use serde_json::{Value, json};
@@ -140,6 +143,8 @@ pub struct PerfStats {
     pub raw_object_bytes: u64,
     pub wire_object_bytes: u64,
     pub server_elapsed: Duration,
+    /// The phases of the known and get requests, summed, while `rdy_store::phase` records.
+    pub phases: Vec<ProbePhase>,
 }
 
 /// The perf log: the stats, and whether a request came past the bound.
@@ -667,8 +672,16 @@ fn decode_put(req: &mut Req) -> Result<(), Vec<u8>> {
 /// One request of a perf-mode hub: the put body is decoded, the request is answered and counted,
 /// and no body outlives the call.
 fn perf_answer(mut req: Req, shared: &Shared) -> Option<Vec<u8>> {
-    let started = Instant::now();
     let route = req.route().to_string();
+    // while the probe records, the phases of a known or get request are this thread's (each
+    // request has a thread): `other` is open for the handler's whole time, so they add up to it
+    let side = match route.as_str() {
+        "/known" => Some("known"),
+        "/objects/get" => Some("get"),
+        _ => None,
+    };
+    let started = Instant::now();
+    let whole = side.map(|_| phase::enter("other"));
     let (method, path) = (req.method.clone(), req.path.clone());
     let wire = req.body.len() as u64;
     let mut base_named = false;
@@ -679,6 +692,7 @@ fn perf_answer(mut req: Req, shared: &Shared) -> Option<Vec<u8>> {
             Err(refusal) => Some(refusal),
         }
     } else {
+        let request = phase::enter("request");
         if route == "/known" {
             base_named = !req.json()["base"].is_null();
         }
@@ -694,6 +708,7 @@ fn perf_answer(mut req: Req, shared: &Shared) -> Option<Vec<u8>> {
                 );
             }
         }
+        drop(request);
         answer(&req, shared)
     };
     let decoded = req.body.len() as u64;
@@ -701,7 +716,9 @@ fn perf_answer(mut req: Req, shared: &Shared) -> Option<Vec<u8>> {
     let (status, reply_bytes) = reply
         .as_ref()
         .map_or((0, 0), |r| (status_of(r), body_len_of(r)));
+    drop(whole);
     let elapsed = started.elapsed();
+    let phases = phase::take();
     let mut log = shared.perf.lock().unwrap();
     let entry = PerfEntry {
         method,
@@ -721,6 +738,9 @@ fn perf_answer(mut req: Req, shared: &Shared) -> Option<Vec<u8>> {
         ));
     }
     let stats = &mut log.stats;
+    if let Some(side) = side {
+        add_phases(&mut stats.phases, side, phases);
+    }
     match route.as_str() {
         "/objects/put" => {
             stats.put_requests += 1;
@@ -738,6 +758,32 @@ fn perf_answer(mut req: Req, shared: &Shared) -> Option<Vec<u8>> {
         _ => {}
     }
     reply
+}
+
+/// Adds the sums `totals` of one thread to `into`, each named for its `side`. The hub's known
+/// step keeps each pass of its history walk (`walk.<pass>` is `known.<pass>`); the walk of a get
+/// is one part, `get.walk`, entered as often as the walk was. The records a batch reads and
+/// encodes are `read` and `encode`.
+fn add_phases(into: &mut Vec<ProbePhase>, side: &str, totals: Vec<phase::Total>) {
+    for t in totals {
+        let (name, entered) = match t.name.split_once('.') {
+            Some(("walk", _)) if side == "get" => ("walk", 0),
+            Some((_, part)) => (part, t.entered),
+            None => (t.name, t.entered),
+        };
+        let name = format!("{side}.{name}");
+        match into.iter_mut().find(|p| p.name == name) {
+            Some(p) => {
+                p.elapsed += t.elapsed;
+                p.entered += entered;
+            }
+            None => into.push(ProbePhase {
+                name,
+                elapsed: t.elapsed,
+                entered,
+            }),
+        }
+    }
 }
 
 fn key_json(kind: u8, hash: &str) -> Value {
@@ -870,6 +916,7 @@ fn answer(req: &Req, shared: &Shared) -> Option<Vec<u8>> {
             Some(reply(200, &state))
         }
         ("POST", _, "/known") => {
+            let request = phase::enter("request");
             let r = req.json();
             if r["push"].is_string() {
                 let push = r["push"].as_str().unwrap_or_default();
@@ -897,6 +944,7 @@ fn answer(req: &Req, shared: &Shared) -> Option<Vec<u8>> {
                 .ok()
                 .filter(|b| read.reader().has_kind(b.kind, &b.hash).unwrap_or(false))
                 .map(|b| b.hash);
+            drop(request);
             if r["purpose"] == "canon_state" {
                 let after = serde_json::from_value::<ObjectKey>(r["after"].clone()).ok();
                 return Some(
@@ -918,6 +966,7 @@ fn answer(req: &Req, shared: &Shared) -> Option<Vec<u8>> {
             }
             let purpose = purpose_of(r["purpose"].as_str().unwrap_or("canon_history"));
             let all = history_of(&mut repo, shared.capture, &read, purpose, root.hash, base);
+            let _reply = phase::enter("reply");
             if shared.capture == Capture::Perf {
                 // pages of the history's keys, after the cursor the client sends
                 let start = match serde_json::from_value::<ObjectKey>(r["after"].clone()).ok() {
@@ -970,6 +1019,7 @@ fn answer(req: &Req, shared: &Shared) -> Option<Vec<u8>> {
             Some(reply(200, &json!({"records": records, "bytes": total})))
         }
         ("POST", _, "/objects/get") => {
+            let request = phase::enter("request");
             let r = req.json();
             let read = repo.store.clone()?;
             let root: ObjectKey = serde_json::from_value(r["root"].clone()).ok()?;
@@ -1000,12 +1050,15 @@ fn answer(req: &Req, shared: &Shared) -> Option<Vec<u8>> {
                     .flatten()
                     .filter_map(|k| serde_json::from_value(k.clone()).ok())
                     .collect();
+                drop(request);
                 let mut out = Vec::new();
                 return Some(
                     match stream_export::write_history_keys(
                         &read, purpose, root.hash, &keys, &mut out,
                     ) {
-                        Ok(_) => reply_bytes(200, "application/octet-stream", &out),
+                        Ok(_) => phase::time("batch.encode", || {
+                            reply_bytes(200, "application/octet-stream", &out)
+                        }),
                         Err(e) => hub_error(422, "E_BAD_INPUT", &e.message, &e.fix),
                     },
                 );
@@ -1746,6 +1799,20 @@ pub struct PullProbeRun {
     pub canon_after: Hash,
     /// The keys the pull's get requests asked the hub for.
     pub fetched: Vec<ObjectKey>,
+    /// Where the time went: the client's phases, then the hub's.
+    pub phases: Vec<ProbePhase>,
+}
+
+/// One phase of a probe run, as `rdy_store::phase` recorded it. Its name is its side and the
+/// phase: `client.<phase>`, `known.<phase>` (the hub's known step) or `get.<phase>` (the hub's
+/// get).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProbePhase {
+    pub name: String,
+    /// The time in the phase and in no phase inside it.
+    pub elapsed: Duration,
+    /// How often it was entered.
+    pub entered: u64,
 }
 
 /// A pull publishes nothing, so the probe's sync service renders nothing.
@@ -1813,23 +1880,28 @@ fn serve_source(hub: &Hub, source: &Rdy) -> Result<Hash, String> {
 
 /// One timed `rdy pull` of the project at `client` through the library, as a command with no
 /// daemon runs it: the transports for the hub's install, the project's open, the pull and the
-/// close. Returns that time and the client's canon head before and after the pull.
+/// close. Returns that time, the client's canon head before and after the pull, and the phases
+/// of this thread, whose `other` is open for the whole of the time.
 fn probe_pull(
     client: &Path,
     hub: &Hub,
     home: &Home,
     session: &Session,
-) -> Result<(Duration, Hash, Hash), String> {
+) -> Result<(Duration, Hash, Hash, Vec<ProbePhase>), String> {
     let failed = |e: RdyError| probe_failed("the pull", e);
     let user_file = home.config();
     let install = Origin::parse(hub.origin()).map_err(failed)?;
+    let _ = phase::take();
     let started = Instant::now();
+    let whole = phase::enter("other");
+    let setup = phase::enter("setup");
     let fence = HubConfig::load(Some(client), Some(&user_file))
         .and_then(|c| c.fence(&install))
         .map_err(failed)?;
     let api = HttpHubTransport::new(fence.clone()).map_err(failed)?;
     let wire = HttpSyncWire::new(HttpHubTransport::new(fence).map_err(failed)?);
-    let engine = Local::open(client).map_err(failed)?;
+    drop(setup);
+    let engine = phase::time("open", || Local::open(client)).map_err(failed)?;
     let before = engine.read().canon_head();
     SyncService::new(
         client,
@@ -1842,10 +1914,13 @@ fn probe_pull(
     .pull(&engine, session, PullRequest::default())
     .map_err(failed)?;
     let after = engine.read().canon_head();
-    engine.close().map_err(failed)?;
+    phase::time("close", || engine.close()).map_err(failed)?;
+    drop(whole);
     let total = started.elapsed();
+    let mut phases = Vec::new();
+    add_phases(&mut phases, "client", phase::take());
     match (before, after) {
-        (Some(before), Some(after)) => Ok((total, before, after)),
+        (Some(before), Some(after)) => Ok((total, before, after, phases)),
         _ => Err(probe_failed("the pull", "the client has no canon")),
     }
 }
@@ -1895,7 +1970,11 @@ pub fn pull_probe_run(
             probe_landing(&mut source, run)?;
             tip = serve_source(&hub, &source)?;
         }
-        let (total, canon_before, canon_after) = probe_pull(&client, &hub, &home, &session)?;
+        // the pull's phases, the client's and the hub's: recorded for the pull alone
+        let recording = phase::record();
+        let (total, canon_before, canon_after, mut phases) =
+            probe_pull(&client, &hub, &home, &session)?;
+        drop(recording);
         if canon_after != tip {
             return Err(probe_failed(
                 "the pull",
@@ -1903,12 +1982,14 @@ pub fn pull_probe_run(
             ));
         }
         let (stats, fetched) = hub.take_perf()?;
+        phases.extend(stats.phases);
         out.push(PullProbeRun {
             total,
             requests: stats.entries,
             canon_before,
             canon_after,
             fetched,
+            phases,
         });
     }
     Ok(out)
