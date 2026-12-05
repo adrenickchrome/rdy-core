@@ -568,10 +568,8 @@ fn trusted_scan(reader: &StoreReader, cursor: &[u8], end: Location) -> Option<Cu
                     canon.push(crate::index::hash_from(&r.value, "canon")?);
                 }
             }
-            k if ATTACHMENT_KINDS.contains(&k) => {
-                if read.typed(kind, &hash)? == Some(loc) {
-                    candidates.push(ObjectKey { kind, hash });
-                }
+            k if ATTACHMENT_KINDS.contains(&k) && read.typed(kind, &hash)? == Some(loc) => {
+                candidates.push(ObjectKey { kind, hash });
             }
             _ => {}
         }
