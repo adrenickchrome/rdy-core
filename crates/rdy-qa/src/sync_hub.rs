@@ -2119,7 +2119,8 @@ pub fn pull_probe_run(
 
 /// [`pull_probe_run`] on a hub that keeps each client's pull cursor when `cursors` says so
 /// ([`Hub::keep_cursors`]): from the clone on, each pull with a base is prepared once with the
-/// cursor of the client's last complete pull.
+/// cursor of the client's last complete pull. With `cursors` false it is [`pull_probe_run`], the
+/// full-walk baseline. The `pull_probe` example takes it with `--walk cursor` or `--walk full`.
 pub fn pull_probe_run_with(
     dump: &Path,
     runs: usize,

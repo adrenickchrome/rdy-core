@@ -1,9 +1,14 @@
-//! The command line of the pull probe ([`rdy_qa::sync_hub::pull_probe_run`]):
+//! The command line of the pull probe ([`rdy_qa::sync_hub::pull_probe_run_with`]):
 //!
 //! ```text
 //! cargo run --release -p rdy-qa --example pull_probe -- \
-//!     --dump <full dump> --runs <n> --mode one-landing|no-change
+//!     --dump <full dump> --runs <n> --mode one-landing|no-change [--walk full|cursor]
 //! ```
+//!
+//! `--walk full`, the default, is the baseline: the fixture hub walks each pull's history in
+//! full. `--walk cursor` has the hub keep each client's cursor of its last complete pull and
+//! prepare each pull with it ([`rdy_qa::sync_hub::Hub::keep_cursors`]), so the two runs show the
+//! cursor's gain.
 //!
 //! It prints one request line per run: the pull's total time, then each of its requests with the
 //! fixture hub's own time for it. Then it prints one phase line per run: each phase of the
@@ -12,10 +17,12 @@
 //! than once. A phase's time is its own, without the phases inside it: the client's phases add
 //! up to the total (`client.known` and `client.get` are waits for the hub's replies, and what
 //! the client does around them), and the phases of each hub step to the hub's time for its
-//! requests. It writes in scratch directories only, and its only network is loopback.
+//! requests. Last it prints one walk line per run: the records the hub's history walks read for
+//! the pull's known and get requests, and how many of those walks took the client's cursor. It
+//! writes in scratch directories only, and its only network is loopback.
 
 use clap::{Parser, ValueEnum};
-use rdy_qa::sync_hub::{PullProbeMode, pull_probe_run};
+use rdy_qa::sync_hub::{PullProbeMode, pull_probe_run_with};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -31,6 +38,16 @@ struct Args {
     /// What the hub's project gets before each pull.
     #[arg(long)]
     mode: Mode,
+    /// How the hub walks each pull's history: in full (the baseline), or from the client's
+    /// cursor of its last complete pull.
+    #[arg(long, value_enum, default_value_t = Walk::Full)]
+    walk: Walk,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Walk {
+    Full,
+    Cursor,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -49,7 +66,8 @@ fn main() {
         Mode::OneLanding => PullProbeMode::OneLanding,
         Mode::NoChange => PullProbeMode::NoChange,
     };
-    let runs = match pull_probe_run(&args.dump, args.runs as usize, mode) {
+    let cursors = args.walk == Walk::Cursor;
+    let runs = match pull_probe_run_with(&args.dump, args.runs as usize, mode, cursors) {
         Ok(runs) => runs,
         Err(e) => {
             eprintln!("{e}");
@@ -87,6 +105,17 @@ fn main() {
             mode.word(),
             i + 1,
             phases.join(", ")
+        );
+    }
+    let walk = if cursors { "cursor" } else { "full" };
+    for (i, run) in runs.iter().enumerate() {
+        println!(
+            "{} run {}: {walk} walk: known reads {}, get reads {}, cursor walks {}",
+            mode.word(),
+            i + 1,
+            run.known_walk_reads,
+            run.get_walk_reads,
+            run.cursor_walks
         );
     }
 }
