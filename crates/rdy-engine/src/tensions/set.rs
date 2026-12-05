@@ -20,6 +20,9 @@ use std::sync::{Arc, OnceLock};
 pub struct CanonPart {
     tensions: OrdMap<Hash, Arc<Tension>>,
     by_block: OrdMap<BlockId, OrdSet<Hash>>,
+    /// Canon's shingle index (restatement drift) when the run that found the part built it:
+    /// a landing's carry starts the new canon's from it ([`super::drift::carry_shingles`]).
+    shingles: Option<Arc<super::drift::ShingleIndex>>,
 }
 
 impl CanonPart {
@@ -1066,7 +1069,10 @@ fn canon_part(st: &ReadState, detectors: &[&dyn Detector]) -> Result<CanonPart, 
     for d in detectors.iter().filter(|d| !d.stored()) {
         out.extend(detect_kept(st, &cx, *d, None)?);
     }
-    Ok(CanonPart::of(out))
+    Ok(CanonPart {
+        shingles: cx.canon_shingles_if_built(),
+        ..CanonPart::of(out)
+    })
 }
 
 /// The all-canon tensions of the stored detectors of `detectors` (D-VA8DA: a semantic tension
@@ -1123,6 +1129,10 @@ fn canon_carry(
 ) -> Result<CanonPart, RdyError> {
     let writes = Writes::empty();
     let cx = DetectCx::new(st, &writes, canon_index_of(st)?, DetectScope::Canon);
+    // canon's shingle index: the one before, with the seeds' entries read again
+    if let Some(ix) = &prev.shingles {
+        super::drift::carry_shingles(&cx, ix, seeds)?;
+    }
     // the stored kinds' all-canon tensions follow their records, not canon: they are joined
     // per build, never carried in the memo
     let stored: BTreeSet<_> = st
@@ -1164,7 +1174,10 @@ fn canon_carry(
         around.extend(dropped);
         found.extend(detect_kept(st, &cx, *d, Some(&around))?);
     }
-    Ok(prev.without(&gone).with(found))
+    Ok(CanonPart {
+        shingles: cx.canon_shingles_if_built(),
+        ..prev.without(&gone).with(found)
+    })
 }
 
 /// The canon part of a state's set for `detectors`: canon's memo when `memo` (shared, not

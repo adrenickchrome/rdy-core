@@ -23,9 +23,20 @@
 //! at or above the threshold shares at least `ceil(t * |p| / 100)` shingles with `p`, so it
 //! holds one of any `|p| - ceil(t * |p| / 100) + 1` of them; the rarest are probed. Version
 //! texts are hashed once and kept by version across carries ([`TextCache`]).
+//!
+//! The canon form runs around seeds ([`Detector::canon_seeded`]): a canon drift `(x, y)` reads
+//! `x`'s history and text, `y`'s text and newest landing, and canon's landing order, nothing
+//! else. A landing writes its blocks at the newest landing, so no block it writes is a `y` (a
+//! `y` landed strictly before `x`), and a drift of two blocks it does not write stays as it
+//! was. So a landing's drifts are those of the blocks it writes as `x`: the seeded run walks
+//! the history of each seed alone. Canon's shingle index is carried across a landing too
+//! ([`ShingleIndex::after`]): the entries of the blocks it writes are read again. A history
+//! still arriving (a block behind the frontier has no steps, and counts as older than every
+//! landing) is the exception: there the seeded run is a full run, and every canon block is in
+//! its reach.
 use super::index::has_trait;
-use super::{DetectCx, DetectScope, Detector, Found, TensionKind, Write};
-use crate::RdyError;
+use super::{DetectCx, DetectScope, Detector, Found, SideRef, TensionKind, Write, Writes};
+use crate::{Materialized, RdyError};
 use rdy_model::{Block, BlockId, Hash, decision};
 use rdy_schema::{Pack, Trait};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -33,6 +44,27 @@ use std::sync::{Arc, Mutex};
 
 /// The fewest words a body needs to take part in restatement drift.
 pub const DRIFT_MIN_WORDS: usize = 8;
+
+thread_local! {
+    /// This thread's count of canon blocks the canon form examined (see
+    /// [`canon_blocks_examined`]).
+    static CANON_EXAMINED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts `n` canon blocks examined.
+fn examined(n: usize) {
+    CANON_EXAMINED.with(|c| c.set(c.get() + n as u64));
+}
+
+/// This thread's count so far of the canon blocks drift examined in canon: each block a canon
+/// shingle index reads (a whole index built, or the blocks a carried one reads again), each
+/// block the canon form takes as `x`, and each candidate `y` it checks. A test reads the
+/// difference over a call: a landing's carry examines what the landing writes and the blocks
+/// that restate it, not every block of canon.
+#[doc(hidden)]
+pub fn canon_blocks_examined() -> u64 {
+    CANON_EXAMINED.with(std::cell::Cell::get)
+}
 
 /// The most removed words [`RestatementDrift::seeds_as_y`] filters an unread seed by substring
 /// before it splits the seed's body into words instead.
@@ -216,11 +248,13 @@ pub(crate) fn drifts(p: &[u64], y: &[u64], n: &[u64], threshold: u32) -> bool {
 }
 
 /// An inverted index over the blocks of one materialization that take part: each block's
-/// text, and the blocks that hold each shingle.
-#[derive(Debug, Default)]
+/// text, and the blocks that hold each shingle. Its maps share structure, so the index of the
+/// canon after a landing is this one with the landing's blocks read again
+/// ([`ShingleIndex::after`]), at a cost that follows those blocks.
+#[derive(Clone, Debug, Default)]
 pub struct ShingleIndex {
-    sets: HashMap<BlockId, Arc<Text>>,
-    holders: HashMap<u64, Vec<BlockId>>,
+    sets: imbl::HashMap<BlockId, Arc<Text>>,
+    holders: imbl::HashMap<u64, Vec<BlockId>>,
 }
 
 impl ShingleIndex {
@@ -232,19 +266,63 @@ impl ShingleIndex {
         known: impl Fn(&Block) -> Option<Arc<Text>>,
     ) -> Self {
         let mut ix = ShingleIndex::default();
+        let mut read = 0;
         for b in blocks {
-            if !restating_type(pack, b) {
-                continue;
-            }
-            let t = known(b).unwrap_or_else(|| Arc::new(text_of(&b.body)));
-            if !t.long() {
-                continue;
-            }
-            for s in &t.set {
-                ix.holders.entry(*s).or_default().push(b.id.clone());
-            }
-            ix.sets.insert(b.id.clone(), t);
+            read += 1;
+            ix.put(pack, b, &known);
         }
+        examined(read);
+        ix
+    }
+
+    /// Adds `b` when it takes part.
+    fn put(&mut self, pack: &Pack, b: &Block, known: &impl Fn(&Block) -> Option<Arc<Text>>) {
+        if !restating_type(pack, b) {
+            return;
+        }
+        let t = known(b).unwrap_or_else(|| Arc::new(text_of(&b.body)));
+        if !t.long() {
+            return;
+        }
+        for s in &t.set {
+            self.holders.entry(*s).or_default().push(b.id.clone());
+        }
+        self.sets.insert(b.id.clone(), t);
+    }
+
+    /// This index (of a materialization before some writes) with the entries of `blocks` read
+    /// again from `m`, the materialization after them: each block's old entry removed, and its
+    /// entry in `m` added when it takes part there. When `blocks` holds every block whose
+    /// version differs between the two, it equals [`ShingleIndex::of`] `m` (each shingle's
+    /// holders as a set: the order of a holder list is never read). Structure shared; the cost
+    /// follows `blocks` and the holders of their shingles.
+    pub(crate) fn after<'b>(
+        &self,
+        pack: &Pack,
+        m: &Materialized,
+        blocks: impl IntoIterator<Item = &'b BlockId>,
+        known: impl Fn(&Block) -> Option<Arc<Text>>,
+    ) -> ShingleIndex {
+        let mut ix = self.clone();
+        let mut read = 0;
+        for id in blocks {
+            read += 1;
+            if let Some(old) = ix.sets.remove(id) {
+                for s in &old.set {
+                    let gone = ix.holders.get_mut(s).is_some_and(|h| {
+                        h.retain(|b| b != id);
+                        h.is_empty()
+                    });
+                    if gone {
+                        ix.holders.remove(s);
+                    }
+                }
+            }
+            if let Some(b) = m.get(id) {
+                ix.put(pack, b, &known);
+            }
+        }
+        examined(read);
         ix
     }
 
@@ -253,7 +331,7 @@ impl ShingleIndex {
         self.sets.get(b)
     }
 
-    /// The blocks that hold shingle `s`.
+    /// The blocks that hold shingle `s`, in no set order.
     pub fn holders(&self, s: u64) -> &[BlockId] {
         self.holders.get(&s).map_or(&[][..], Vec::as_slice)
     }
@@ -693,41 +771,72 @@ impl RestatementDrift {
     /// gives `x`, and a block the landing writes is never a `y` (its newest landing is that
     /// landing, never before `x`'s). A block it creates has no canon history: its drifts are
     /// the landing form's.
-    fn canon(cx: &DetectCx<'_>, out: &mut Vec<Found>) -> Result<(), RdyError> {
+    ///
+    /// With `seeds`, only the seeds are taken as `x` (see the module docs): every drift whose
+    /// `x` is a seed, which is every drift that involves a block a landing writes. A history
+    /// still arriving runs in full.
+    fn canon(
+        cx: &DetectCx<'_>,
+        seeds: Option<&BTreeSet<BlockId>>,
+        out: &mut Vec<Found>,
+    ) -> Result<(), RdyError> {
+        let seeds = match seeds {
+            Some(s) if !partial(cx)? => Some(s),
+            _ => None,
+        };
         let pack = cx.st.pack();
         let t = pack.drift_threshold();
         let m = cx.canon_m()?;
         let before = cx.canon_before_m()?;
         let mut steps = cx.st.canon_steps()?;
-        // each block's newest landing; the change and base of its canon version
-        let mut newest: HashMap<BlockId, LandedAt> = HashMap::new();
+        // the blocks taken as x: a block the landing creates has no canon history
+        let xs: Vec<&Block> = match seeds {
+            None => m.iter().filter(|b| restating_type(pack, b)).collect(),
+            Some(seeds) => seeds
+                .iter()
+                .filter_map(|x| m.get(x))
+                .filter(|b| restating_type(pack, b))
+                .collect(),
+        };
+        let xs: Vec<&Block> = xs
+            .into_iter()
+            .filter(|b| !(cx.landing_writes(&b.id) && before.get(&b.id).is_none()))
+            .collect();
+        examined(xs.len());
+        // each x's newest landing; the change and base of its canon version
+        let mut newest = Newest::default();
         let mut edited: Vec<(BlockId, Hash, LandedAt, Hash)> = vec![];
         let mut landings: Vec<LandedAt> = vec![];
-        for b in m.iter().filter(|b| restating_type(pack, b)) {
-            if cx.landing_writes(&b.id) && before.get(&b.id).is_none() {
-                continue;
-            }
+        for b in xs {
             // a block last written behind an incomplete history's frontier has no steps here
             let Some(s) = steps.current(&b.id)? else {
                 continue;
             };
             let (c, step) = (s.0, &s.1);
-            if text_of_len(&b.body) >= DRIFT_MIN_WORDS {
+            if seeds.is_none() && text_of_len(&b.body) >= DRIFT_MIN_WORDS {
                 landings.push(step.landed_at);
             }
             if let Some(base) = step.base {
                 edited.push((b.id.clone(), c, step.landed_at, base));
             }
-            newest.insert(b.id.clone(), step.landed_at);
+            newest.known.insert(b.id.clone(), step.landed_at);
         }
-        landings.sort();
-        // no y can be older than the oldest landing among them
-        let Some(floor) = landings.first().cloned() else {
-            return Ok(());
-        };
-        let any_in = |lo: Option<&LandedAt>, hi: &LandedAt| {
-            let from = lo.map_or(0, |lo| landings.partition_point(|l| l < lo));
-            landings.get(from).is_some_and(|l| l < hi)
+        // the full run reads every block that takes part, so it knows the oldest landing a y
+        // can have (no y is older) and the landings a y can have, and cuts each walk short with
+        // them. A run around seeds reads only the seeds: it reads a y's newest landing when it
+        // meets it, and walks each seed's history whole (with every block's steps at hand, the
+        // cuts drop no drift)
+        let bounds = match seeds {
+            None => {
+                landings.sort();
+                // no y can be older than the oldest landing among them
+                let Some(floor) = landings.first().cloned() else {
+                    return Ok(());
+                };
+                newest.whole = true;
+                Some(Bounds { floor, landings })
+            }
+            Some(_) => None,
         };
         let moved = Moved {
             blocks: vec![],
@@ -735,7 +844,7 @@ impl RestatementDrift {
         };
         let mut found: Vec<(BlockId, BlockId)> = vec![];
         for (x, c, x_landed, base) in edited {
-            if x_landed <= floor {
+            if bounds.as_ref().is_some_and(|b| x_landed <= b.floor) {
                 continue;
             }
             let Some(xb) = m.get(&x) else { continue };
@@ -755,14 +864,15 @@ impl RestatementDrift {
                 // the landings p was x's text through: [its landing, hi); the first text's from
                 // before every landing
                 let lo = step.base.is_some().then_some(&step.landed_at);
-                if any_in(lo, hi) {
+                if bounds.as_ref().is_none_or(|b| b.any_in(lo, hi)) {
                     let p = older_text(cx, &steps, &v)?;
                     if p.long() {
                         for (y, yt) in restating(cx, &moved, &x, &p.set, t)? {
                             if cx.landing_writes(&y) {
                                 continue;
                             }
-                            let y_landed = newest.get(&y).cloned().flatten();
+                            examined(1);
+                            let y_landed = newest.of(&mut steps, &y)?;
                             if lo.is_none_or(|lo| &y_landed >= lo)
                                 && &y_landed < hi
                                 && drifts(&p.set, &yt.set, &n.set, t)
@@ -777,7 +887,9 @@ impl RestatementDrift {
                 if lower {
                     hi_at = Some(s);
                 }
-                if hi_at.as_ref().map_or(&x_landed, |h| &h.1.landed_at) <= &floor {
+                if let Some(b) = &bounds
+                    && hi_at.as_ref().map_or(&x_landed, |h| &h.1.landed_at) <= &b.floor
+                {
                     break;
                 }
             }
@@ -798,6 +910,103 @@ impl RestatementDrift {
         }
         Ok(())
     }
+
+    /// A candidate's landing run (`cx` reads the canon the landing would give in its in-flight
+    /// scope, [`DetectCx::with_canon_groups`]), around `seeds` (the blocks the landing writes,
+    /// with the blocks of the canon drifts it drops): the landing form, and the canon form
+    /// around the seeds over that canon, as a canon run of it would find them. Canon's shingle
+    /// index is carried to that canon across the seeds when it is built. A tension across
+    /// projects is the landing form's (it has a change side), as a run of the landing form
+    /// alone keeps it.
+    fn candidate(
+        &self,
+        cx: &DetectCx<'_>,
+        seeds: &BTreeSet<BlockId>,
+        out: &mut Vec<Found>,
+    ) -> Result<(), RdyError> {
+        Self::inflight(cx, Some(seeds), out)?;
+        let mut across = vec![];
+        self.across(cx, Some(seeds), &mut across)?;
+        out.extend(across.into_iter().filter(|f| {
+            f.involved
+                .iter()
+                .any(|i| matches!(i.side, SideRef::Change(_)))
+        }));
+        let empty = Writes::empty();
+        let landed = cx.landed(&empty);
+        if let Some(ix) = cx.canon_shingles_if_built() {
+            carry_shingles(&landed, &ix, seeds)?;
+        }
+        Self::canon(&landed, Some(seeds), out)
+    }
+}
+
+/// Whether `cx`'s canon history is still arriving (behind its frontier a block has no steps).
+fn partial(cx: &DetectCx<'_>) -> Result<bool, RdyError> {
+    Ok(cx.st.history_frontier()?.is_some())
+}
+
+/// What a full canon run knows of every block that takes part: the oldest newest landing
+/// (`floor`) and every newest landing of a block long enough to restate (`landings`, sorted).
+struct Bounds {
+    floor: LandedAt,
+    landings: Vec<LandedAt>,
+}
+
+impl Bounds {
+    /// Whether some block that may restate has its newest landing in `[lo, hi)` (`lo` none:
+    /// from before every landing).
+    fn any_in(&self, lo: Option<&LandedAt>, hi: &LandedAt) -> bool {
+        let from = lo.map_or(0, |lo| self.landings.partition_point(|l| l < lo));
+        self.landings.get(from).is_some_and(|l| l < hi)
+    }
+}
+
+/// Each block's newest landing as the canon form reads it: every block that takes part, for a
+/// full run (`whole`); else the blocks read so far, and a block met as `y` read when met.
+#[derive(Default)]
+struct Newest {
+    known: HashMap<BlockId, LandedAt>,
+    whole: bool,
+}
+
+impl Newest {
+    /// `y`'s newest landing (`None` when it has no steps: older than every landing).
+    fn of(
+        &mut self,
+        steps: &mut crate::history::CanonSteps<'_>,
+        y: &BlockId,
+    ) -> Result<LandedAt, RdyError> {
+        if let Some(l) = self.known.get(y) {
+            return Ok(*l);
+        }
+        if self.whole {
+            return Ok(None);
+        }
+        let l = steps.current(y)?.and_then(|s| s.1.landed_at);
+        self.known.insert(y.clone(), l);
+        Ok(l)
+    }
+}
+
+/// Seeds canon's shingle index in `cx`, when it is not built yet, with `prev` (the index of the
+/// canon before a landing) carried across `written` (a superset of the blocks the landing
+/// writes) over `cx`'s canon ([`ShingleIndex::after`]). A built index stays.
+pub(crate) fn carry_shingles(
+    cx: &DetectCx<'_>,
+    prev: &ShingleIndex,
+    written: &BTreeSet<BlockId>,
+) -> Result<(), RdyError> {
+    if cx.canon_shingles_if_built().is_some() {
+        return Ok(());
+    }
+    let m = cx.canon_m()?;
+    let texts = cx.writes.texts();
+    let ix = prev.after(cx.st.pack(), &m, written, |b| {
+        m.version_of(&b.id).and_then(|v| texts.get(&v))
+    });
+    cx.seed_canon_shingles(Arc::new(ix));
+    Ok(())
 }
 
 /// The number of words in `body` (see [`text_of`]), without hashing.
@@ -831,18 +1040,50 @@ impl Detector for RestatementDrift {
         super::foreign::run(cx, self.kind(), seeds, out, super::foreign::drift)
     }
 
+    /// A canon drift reads only its two blocks' histories and texts and canon's landing order,
+    /// and no block a landing writes is a `y` (see the module docs): a landing carries the canon
+    /// part around the blocks it writes.
+    fn canon_seeded(&self) -> bool {
+        true
+    }
+
+    /// None in flight. In canon, none while the history is complete; while it is still
+    /// arriving, every canon block that takes part (the seeded run is a full run there, and
+    /// so is the carry).
+    fn reach(
+        &self,
+        cx: &DetectCx<'_>,
+        _seeds: &BTreeSet<BlockId>,
+    ) -> Result<BTreeSet<BlockId>, RdyError> {
+        if cx.scope() == DetectScope::Inflight || !partial(cx)? {
+            return Ok(BTreeSet::new());
+        }
+        let pack = cx.st.pack();
+        Ok(cx
+            .canon_m()?
+            .iter()
+            .filter(|b| restating_type(pack, b))
+            .map(|b| b.id.clone())
+            .collect())
+    }
+
     fn detect(
         &self,
         cx: &DetectCx<'_>,
         seeds: Option<&BTreeSet<BlockId>>,
         out: &mut Vec<Found>,
     ) -> Result<(), RdyError> {
-        match cx.scope() {
-            // the canon part is always a full run
-            DetectScope::Canon => Self::canon(cx, out),
+        match (cx.scope(), seeds) {
+            // the canon part: a full run, or around a landing's blocks
+            (DetectScope::Canon, _) => Self::canon(cx, seeds, out),
+            // a candidate's landing run also reports the canon drifts around its seeds that the
+            // canon the landing would give holds
+            (DetectScope::Inflight, Some(seeds)) if cx.canon_groups() => {
+                self.candidate(cx, seeds, out)
+            }
             // across projects (repo links, D-Y49PX): a delivered change of a pinned block, in
             // flight here; the canon form follows the foreign state and is joined per build
-            DetectScope::Inflight => {
+            (DetectScope::Inflight, _) => {
                 Self::inflight(cx, seeds, out)?;
                 self.across(cx, seeds, out)
             }

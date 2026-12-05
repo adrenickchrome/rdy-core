@@ -31,6 +31,16 @@ impl Rdy {
 
     /// `publish`, returning how many moves the sealed batch logged.
     fn publish_logging(&mut self, delta: Delta) -> Result<usize, RdyError> {
+        self.publish_carrying(delta, None)
+    }
+
+    /// `publish_logging`; with `forward`, a full publish after a fast forward of canon (see
+    /// [`Rdy::publish_fast_forward`]) whose tension set may carry from the logged state's.
+    fn publish_carrying(
+        &mut self,
+        delta: Delta,
+        forward: Option<(Hash, Vec<Op>)>,
+    ) -> Result<usize, RdyError> {
         if matches!(delta, Delta::Full) && self.full_publish_panics > 0 {
             self.full_publish_panics -= 1;
             panic!("test hook: a full publish panics");
@@ -43,7 +53,16 @@ impl Rdy {
         } else {
             delta
         };
-        match self.next_state(&prev, delta) {
+        let built = self.next_state(&prev, delta).map(|mut next| {
+            // a check that cannot read what it compares carries nothing: the set is built
+            if let Some((from, ops)) = forward
+                && let Ok(Some(cell)) = self.forward_tensions(&next, from, ops)
+            {
+                next.tensions = cell;
+            }
+            next
+        });
+        match built {
             Ok(mut next) => {
                 let logged = self.seal_with_moves(&prev, &next, recheck)?;
                 next.seq = self.store.log_end();
@@ -1237,6 +1256,66 @@ impl Rdy {
         self.publish(Delta::Full)
     }
 
+    /// [`Rdy::publish_chain_moved`] after a pull that moved canon forward from `from` by the
+    /// landings whose ops, oldest landing first, are `ops`: the open batch holds the canon move.
+    /// The state is read whole as a chain move reads it. Its tension set carries from the
+    /// logged state's built set across `ops`, as a landing's carries
+    /// ([`TensionCell::after_landing`]), when that state read canon at `from` and reads
+    /// everything else the set reads as the new state does ([`Rdy::forward_tensions`]); else
+    /// it is built in full on first read. A carried set equals a build, so the batch logs the
+    /// same moves either way; the carry's cost follows the landings, not the store. The first
+    /// batch after open has no logged state to carry from and builds in full.
+    pub(crate) fn publish_fast_forward(
+        &mut self,
+        from: Hash,
+        ops: Vec<Op>,
+    ) -> Result<(), RdyError> {
+        self.as_of.clear();
+        *self.vpos.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
+        self.canon_step_cache.clear();
+        self.recheck = Some(Cause::Recheck);
+        self.publish_carrying(Delta::Full, Some((from, ops)))
+            .map(drop)
+    }
+
+    /// The tension cell of `next`, a full state read after a fast forward of canon from `from`
+    /// by `ops`, that carries the logged state's built set across `ops`; `None` (a full build on
+    /// first read) unless the logged state read canon at `from`, holds no error, and reads what
+    /// the set reads besides canon and the in-flight changes as `next` does: the same pack,
+    /// detectors and areas, the same coordination refs, the same delivered foreign sources, the
+    /// same open semantic tensions, and a complete history (a step carry covers a change of
+    /// the in-flight changes or their views itself).
+    fn forward_tensions(
+        &self,
+        next: &ReadState,
+        from: Hash,
+        ops: Vec<Op>,
+    ) -> Result<Option<Arc<TensionCell>>, RdyError> {
+        let Some(base) = self.logged.as_deref() else {
+            return Ok(None);
+        };
+        let same = base.error.is_none()
+            && next.error.is_none()
+            && base.canon_head == Some(from)
+            && Arc::ptr_eq(&base.pack, &next.pack)
+            && std::ptr::eq(base.detectors, next.detectors)
+            && Arc::ptr_eq(&base.areas, &next.areas)
+            && base.coord_heads == next.coord_heads
+            && base.history_frontier()?.is_none()
+            && next.history_frontier()?.is_none()
+            && same_semantic_tensions(&base.semantic, next.reader())?;
+        if !same {
+            return Ok(None);
+        }
+        let foreign = crate::foreign::ForeignState::after(&base.foreign, next.reader(), next.seq)?;
+        if !Arc::ptr_eq(&foreign, &base.foreign) {
+            return Ok(None);
+        }
+        Ok(base
+            .tensions_without_build()
+            .map(|set| Arc::new(TensionCell::after_landing(set, ops))))
+    }
+
     /// Rebuilds the store's index from its log (an open batch is sealed first) and republishes
     /// the state on the new index; the publish logs what moved since the last logged state
     /// (cause `recheck`).
@@ -1247,6 +1326,19 @@ impl Rdy {
         self.recheck = Some(Cause::Recheck);
         self.publish(Delta::Full)
     }
+}
+
+/// Whether `semantic` holds exactly the open semantic tensions `reader` holds, each at the same
+/// version (what the semantic kind reads of the semantic state).
+fn same_semantic_tensions(
+    semantic: &SemanticState,
+    reader: &StoreReader,
+) -> Result<bool, RdyError> {
+    let held = reader.semantic_tensions()?;
+    Ok(held.len() == semantic.tensions().count()
+        && held
+            .iter()
+            .all(|(key, version)| semantic.tension(key).is_some_and(|t| t.version == *version)))
 }
 
 /// An unbuilt entry for view `name` as `reader` holds it (head and set read together); None if

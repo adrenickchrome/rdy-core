@@ -1733,3 +1733,191 @@ fn r67033_probe_reports_every_phase() {
         run.phases
     );
 }
+
+/// The renderer of a pull that publishes nothing (r67036).
+struct RendersNothing;
+
+impl rdy_engine::hub_publish::PublishRenderer for RendersNothing {
+    fn capture(
+        &self,
+        _: &rdy_engine::ReadState,
+        _: &rdy_engine::Scope,
+    ) -> Result<rdy_engine::render_inputs::RenderInputs, rdy_engine::RdyError> {
+        Err(rdy_engine::RdyError::new(
+            rdy_engine::E_INTERNAL,
+            "a pull renders nothing",
+            "report this as a bug",
+        ))
+    }
+
+    fn render(
+        &self,
+        _: &rdy_engine::ReadState,
+        _: &rdy_engine::Scope,
+        _: &str,
+        _: &str,
+        _: &rdy_engine::render_inputs::RenderInputs,
+    ) -> Result<rdy_engine::hub_publish::RenderedUpload, rdy_engine::RdyError> {
+        Err(rdy_engine::RdyError::new(
+            rdy_engine::E_INTERNAL,
+            "a pull renders nothing",
+            "report this as a bug",
+        ))
+    }
+}
+
+/// The text of member `member` of restating group `group` at version `version`: a sentence of
+/// words no other group holds (so groups never restate each other), one word changed per
+/// version, and the second member's text prefixed (it restates the first).
+fn restating_text(group: usize, member: usize, version: usize) -> String {
+    let words: Vec<String> = (0..16)
+        .map(|k| match k {
+            _ if version > 0 && k == 1 + version % 15 => format!("changed{group}v{version}"),
+            _ => format!("t{group}k{k}"),
+        })
+        .collect();
+    let said = words.join(" ");
+    match member {
+        1 => format!("In short: {said}"),
+        2 => format!("{said} Owners may silence it."),
+        _ => said,
+    }
+}
+
+/// The hub project of r67036: `groups` groups of three restating blocks with long texts, and
+/// three more canon versions of each group, each version landing one member's edit (so canon
+/// holds drift between members of a group).
+fn restating_hub(dir: &std::path::Path, groups: usize) -> (Rdy, Vec<rdy_model::BlockId>) {
+    use rdy_qa::fixtures::write as put;
+    let mut r = Rdy::init(dir, "rdy-standard").unwrap();
+    let mut ops = vec![json!({"op": "create", "type": "doc", "id": "$d",
+        "fields": {"name": "rules", "title": "Rules", "doc_type": "page"}})];
+    for i in 0..groups * 3 {
+        ops.push(
+            json!({"op": "create", "type": "prose", "id": format!("$b{i}"), "parent": "$d",
+            "body": restating_text(i / 3, i % 3, 0)}),
+        );
+    }
+    let w = put(&mut r, "seed", json!(ops)).unwrap();
+    land(&mut r, "seed").unwrap();
+    let blocks: Vec<rdy_model::BlockId> = (0..groups * 3)
+        .map(|i| rdy_qa::tensions::created(&w, &format!("$b{i}")))
+        .collect();
+    for version in 1..=3 {
+        let view = format!("v{version}");
+        let ops: Vec<Value> = (0..groups)
+            .map(|g| {
+                let member = version % 3;
+                json!({"op": "update", "id": blocks[g * 3 + member].to_string(),
+                    "body": restating_text(g, member, version)})
+            })
+            .collect();
+        put(&mut r, &view, json!(ops)).unwrap();
+        land(&mut r, &view).unwrap();
+    }
+    (r, blocks)
+}
+
+/// The canon blocks the drift detector examined on the second of two one-landing pulls into a
+/// clone of a hub project of `groups` restating groups, through one engine that stays open (a
+/// warm state, as a daemon holds it). Each hub landing edits the first block of the first group.
+/// Each pull's set equals a full build; the second is carried.
+fn second_pull_examined(groups: usize) -> u64 {
+    use rdy_engine::engine::{Engine, Local};
+    use rdy_engine::hub_sync::{PullRequest, SyncService};
+    use rdy_qa::fixtures::write as put;
+    let dir = tempfile::tempdir().unwrap();
+    let source_dir = dir.path().join("hub");
+    std::fs::create_dir(&source_dir).unwrap();
+    let (mut source, blocks) = restating_hub(&source_dir, groups);
+    let hub = Hub::start_with(Capture::Perf);
+    let serve = |source: &Rdy| {
+        let read = source.read();
+        let tip = read.canon_head().unwrap();
+        let repo_id = read.repo_id().unwrap();
+        hub.serve(read);
+        hub.set_canon(Some(tip), Some(repo_id.to_string()));
+        tip
+    };
+    serve(&source);
+    let home = Home::new(&hub);
+    home.signed_in(hub.origin());
+    let session = rdy_qa::fixtures::approver();
+    let client = dir.path().join("client");
+    let url = format!("{}{REMOTE_PATH}", hub.origin());
+    rdy_engine::clone::clone_url_with_progress(
+        &session,
+        &url,
+        &client,
+        &home.config(),
+        &mut |_| {},
+    )
+    .unwrap();
+    let user_file = home.config();
+    let install = rdy_engine::hub_types::Origin::parse(hub.origin()).unwrap();
+    let fence = rdy_engine::hub_config::HubConfig::load(Some(&client), Some(&user_file))
+        .and_then(|c| c.fence(&install))
+        .unwrap();
+    let api = rdy_engine::hub_http::HttpHubTransport::new(fence.clone()).unwrap();
+    let wire = rdy_engine::hub_sync_wire::HttpSyncWire::new(
+        rdy_engine::hub_http::HttpHubTransport::new(fence).unwrap(),
+    );
+    let engine = Local::open(&client).unwrap();
+    let mut examined = 0;
+    for run in 1..=2 {
+        let view = format!("pull-{run}");
+        put(
+            &mut source,
+            &view,
+            json!([{"op": "update", "id": blocks[0].to_string(),
+                "body": restating_text(0, 0, 3 + run)}]),
+        )
+        .unwrap();
+        land(&mut source, &view).unwrap();
+        let tip = serve(&source);
+        let before = rdy_engine::tensions::drift::canon_blocks_examined();
+        SyncService::new(
+            &client,
+            &user_file,
+            &api,
+            &rdy_engine::hub_types::SystemHubClock,
+            &wire,
+            &RendersNothing,
+        )
+        .pull(&engine, &session, PullRequest::default())
+        .unwrap();
+        examined = rdy_engine::tensions::drift::canon_blocks_examined() - before;
+        let read = engine.read();
+        assert_eq!(read.canon_head(), Some(tip), "pull {run}");
+        // the second pull carried the set its batch logged its moves from, and that set is a
+        // full build's
+        let set = read.tensions().unwrap();
+        if run == 2 {
+            assert_eq!(read.tensions_carried(), Some(true), "pull {run} carried");
+        }
+        let full = read.tensions_rebuilt().unwrap();
+        assert_eq!(
+            set.iter().collect::<Vec<_>>(),
+            full.iter().collect::<Vec<_>>(),
+            "pull {run}"
+        );
+    }
+    engine.close().unwrap();
+    examined
+}
+
+/// r67036: a pull that fast-forwards canon by one landing, in a process that holds its state
+/// built (a daemon, an MCP server), carries the tension set: the drift detector's work on the
+/// second pull follows what the landing writes and the blocks that restate it, not the store.
+/// The count of canon blocks it examines on a hub of many restating blocks with long texts and
+/// several versions each is within 3x of the count on a small one (a count, not a time).
+#[test]
+fn r67036_fast_forward_apply_does_not_grow_with_the_store() {
+    let small = second_pull_examined(2);
+    let large = second_pull_examined(60);
+    assert!(small > 0, "the landing's edit is examined: {small}");
+    assert!(
+        large <= 3 * small,
+        "the second pull examined {large} canon blocks on the large hub, {small} on the small"
+    );
+}

@@ -1178,6 +1178,13 @@ impl<'a> DetectCx<'a> {
         self.canon.shingles.get().cloned()
     }
 
+    /// Sets canon's shingle index to `ix`, one equal to the one [`DetectCx::canon_shingles`]
+    /// would build (a landing's carry, [`super::drift::carry_shingles`]), when it is not built
+    /// yet; a built one stays.
+    pub(crate) fn seed_canon_shingles(&self, ix: Arc<ShingleIndex>) {
+        let _ = self.canon.shingles.set(ix);
+    }
+
     /// The blocks this run's scope moved away from canon whose type takes part in restatement
     /// drift, with their version there: every block a write of the run writes whose version in
     /// the scope's materialization is not canon's (every such block has a write in this run).

@@ -10,6 +10,7 @@ mod tensions_cross_view;
 mod tensions_deprecated;
 mod tensions_dismiss;
 mod tensions_drift;
+mod tensions_drift_carry;
 mod tensions_duplicate;
 mod tensions_events;
 mod tensions_foreign;

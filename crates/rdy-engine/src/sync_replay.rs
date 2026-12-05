@@ -62,7 +62,7 @@ use crate::sync_fetch::HubState;
 use crate::views::{Eligibility, owner_of};
 use crate::{Rdy, Scope, Session};
 use rdy_model::assessment::{AssessedPolicy, AssessmentV2, PolicyRef, PolicyVerdict};
-use rdy_model::{Assurance, Change, ChangeLinks, Hash, LandingRecord, Proposal, StateSnapshot};
+use rdy_model::{Assurance, Change, ChangeLinks, Hash, LandingRecord, Op, Proposal, StateSnapshot};
 use rdy_store::StoreReader;
 use rdy_store::hub_canon::{Replaced, ReplacedKind, replaced_ref};
 use rdy_store::phase;
@@ -722,8 +722,13 @@ pub fn pull(rdy: &mut Rdy, s: &Session, req: &PullRequest) -> Result<PullOutcome
     };
     match second_batch(rdy, s, &st, &inputs, req, &plan, state, eligible.as_mut()) {
         Ok(outcome) => {
+            // a read that fails carries nothing: the publish reads the whole state
+            let forward = forward_ops(st.reader(), &plan).unwrap_or(None);
             drop(st);
-            phase::time("replay.publish", || rdy.publish_chain_moved())?;
+            phase::time("replay.publish", || match forward {
+                Some((from, ops)) => rdy.publish_fast_forward(from, ops),
+                None => rdy.publish_chain_moved(),
+            })?;
             Ok(outcome)
         }
         Err(e) => {
@@ -732,6 +737,47 @@ pub fn pull(rdy: &mut Rdy, s: &Session, req: &PullRequest) -> Result<PullOutcome
             Err(e)
         }
     }
+}
+
+/// The most landings a fast forward's publish carries the tension set across; past it the set
+/// is built in full (a carry around that many blocks costs about as much).
+const FORWARD_CARRY_MAX: usize = 64;
+
+/// For a fast forward of local canon from its tip, that tip and the ops of the landings it
+/// takes, oldest landing first (each landing's changes in its order): what the publish carries
+/// the tension set across ([`Rdy::publish_fast_forward`]). `None` for any other plan, for an
+/// empty local canon, past [`FORWARD_CARRY_MAX`] landings, and when a landing applies a
+/// redaction request (it masks blocks its changes do not write): the publish reads the whole
+/// state, as a chain move does.
+fn forward_ops(reader: &StoreReader, plan: &PullPlan) -> Result<Option<(Hash, Vec<Op>)>, RdyError> {
+    let (PlanKind::FastForward, Some(from), Some(hub)) = (&plan.kind, plan.local_tip, plan.hub_tip)
+    else {
+        return Ok(None);
+    };
+    let mut landings = vec![];
+    let mut at = Some(hub);
+    while let Some(l) = at.filter(|l| *l != from) {
+        if landings.len() == FORWARD_CARRY_MAX {
+            return Ok(None);
+        }
+        let record = reader.landing(&l)?;
+        if !record.checks.is_empty() {
+            return Ok(None);
+        }
+        at = record.prev;
+        landings.push(record);
+    }
+    // the hub chain holds the local tip (a fast forward): a walk that passes the root did not
+    if at.is_none() {
+        return Ok(None);
+    }
+    let mut ops = vec![];
+    for record in landings.iter().rev() {
+        for c in &record.changes {
+            ops.extend(reader.change(c)?.ops);
+        }
+    }
+    Ok(Some((from, ops)))
 }
 
 /// The writes of the second batch, into the open batch (see [`pull`]). `eligible` holds the
