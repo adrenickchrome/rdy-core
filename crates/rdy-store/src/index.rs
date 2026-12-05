@@ -14,6 +14,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 mod stage;
 mod view;
 
+/// Commits `w`. `durable` says whether `w` keeps redb's default durability (`Immediate`): such
+/// a commit is counted ([`crate::durable_count`]); one set to `Durability::None` is not.
+fn commit(w: redb::WriteTransaction, durable: bool) -> Result<(), StoreError> {
+    w.commit().map_err(db)?;
+    if durable {
+        crate::durable_count::index_committed();
+    }
+    Ok(())
+}
+
 pub use stage::IndexDelta;
 use stage::{Def, TableRows, TableSource, Tbl, text_key};
 pub(crate) use view::IndexOverlay;
@@ -1935,7 +1945,7 @@ impl Index {
                 }
             }
         }
-        w.commit().map_err(db)?;
+        commit(w, true)?;
         let redacted = {
             let r = database.begin_read().map_err(db)?;
             let t = r.open_table(REDACTION_ACTIVE).map_err(db)?;
@@ -1981,7 +1991,7 @@ impl Index {
             };
             meta.insert("checkpointed_upto", &upto[..]).map_err(db)?;
         }
-        w.commit().map_err(db)?;
+        commit(w, true)?;
         Ok(())
     }
 
@@ -2005,7 +2015,7 @@ impl Index {
             }
             derived?;
         }
-        w.commit().map_err(db)?;
+        commit(w, !matches!(durability, Durability::None))?;
         Ok(())
     }
 
@@ -2357,7 +2367,7 @@ impl Index {
             let mut t = w.open_table(LANDED).map_err(db)?;
             t.insert(&change.0[..], raw).map_err(db)?;
         }
-        w.commit().map_err(db)
+        commit(w, true)
     }
 
     /// Test hook: removes the landed row of `change`, as an index whose rows follow another
@@ -2369,7 +2379,7 @@ impl Index {
             let mut t = w.open_table(LANDED).map_err(db)?;
             t.remove(&change.0[..]).map_err(db)?;
         }
-        w.commit().map_err(db)
+        commit(w, true)
     }
 
     /// Test hook: removes the landed rows' revision, as an index an earlier rdy wrote lacks it.
@@ -2380,7 +2390,7 @@ impl Index {
             let mut t = w.open_table(META).map_err(db)?;
             t.remove(LANDED_REVISION_KEY).map_err(db)?;
         }
-        w.commit().map_err(db)
+        commit(w, true)
     }
 
     /// Test hook: sets the position the landed rows were last kept at, as an older rdy's write
@@ -2392,7 +2402,7 @@ impl Index {
             let mut t = w.open_table(META).map_err(db)?;
             t.insert(LANDED_UPTO_KEY, &enc(&upto)[..]).map_err(db)?;
         }
-        w.commit().map_err(db)
+        commit(w, true)
     }
 
     /// Every table's rows, from one read transaction.
@@ -2882,7 +2892,7 @@ impl Index {
     pub(crate) fn drop_signature_table_for_tests(&self) -> Result<(), StoreError> {
         let w = self.core.db.begin_write().map_err(db)?;
         w.delete_table(SIGNATURES).map_err(db)?;
-        w.commit().map_err(db)?;
+        commit(w, true)?;
         Ok(())
     }
 
@@ -2989,7 +2999,7 @@ impl Index {
                     .map_err(db)?;
             }
         }
-        w.commit().map_err(db)?;
+        commit(w, false)?;
         Ok(())
     }
 
@@ -3004,7 +3014,7 @@ impl Index {
             .map_err(db)?
             .remove(DIAGRAM_COUNT_KEY)
             .map_err(db)?;
-        w.commit().map_err(db)?;
+        commit(w, true)?;
         Ok(())
     }
 
@@ -3016,7 +3026,7 @@ impl Index {
             .map_err(db)?
             .insert(key, value)
             .map_err(db)?;
-        w.commit().map_err(db)?;
+        commit(w, true)?;
         Ok(())
     }
 
@@ -3067,7 +3077,7 @@ impl Index {
             meta.insert(DIAGRAM_COUNT_KEY, &count.to_le_bytes()[..])
                 .map_err(db)?;
         }
-        w.commit().map_err(db)?;
+        commit(w, false)?;
         Ok(())
     }
 
@@ -3097,7 +3107,7 @@ impl Index {
             meta.insert(DIAGRAM_COUNT_KEY, &0u64.to_le_bytes()[..])
                 .map_err(db)?;
         }
-        w.commit().map_err(db)?;
+        commit(w, true)?;
         Ok(())
     }
 
@@ -3135,7 +3145,7 @@ impl Index {
             let mut t = w.open_table(PRODUCERS).map_err(db)?;
             t.insert(key, &[][..]).map_err(db)?;
         }
-        w.commit().map_err(db)?;
+        commit(w, true)?;
         Ok(())
     }
 
@@ -3190,7 +3200,7 @@ impl Index {
                 .insert(&typed_key(span.kind, &span.hash)[..], &v[..])
                 .map_err(db)?;
         }
-        w.commit().map_err(db)?;
+        commit(w, true)?;
         self.core.redacted.store(true, Ordering::Release);
         Ok(())
     }
@@ -3209,7 +3219,7 @@ impl Index {
             w.delete_table(def).map_err(db)?;
             w.open_table(def).map_err(db)?;
         }
-        w.commit().map_err(db)?;
+        commit(w, true)?;
         self.core.redacted.store(false, Ordering::Release);
         Ok(())
     }

@@ -87,6 +87,7 @@ pub fn sync_dir(path: &Path) -> io::Result<()> {
         }
         // SAFETY: the call succeeded, so `h` is a new handle that nothing else owns.
         let dir = File::from(unsafe { OwnedHandle::from_raw_handle(h) });
+        crate::durable_count::opened();
         flush(&dir, path)
     };
     flushed().map_err(|e| sync_failed(path, e))
@@ -119,7 +120,9 @@ fn flush(dir: &File, path: &Path) -> io::Result<()> {
             }
             Ok(())
         },
-    )
+    )?;
+    crate::durable_count::dir_synced();
+    Ok(())
 }
 
 /// `could not sync directory {path}: {error}`, of the same kind as `e`.

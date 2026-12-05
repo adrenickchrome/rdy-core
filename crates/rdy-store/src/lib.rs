@@ -18,6 +18,7 @@ mod dispute;
 pub mod dump;
 pub mod dump_chain;
 pub mod dump_scan;
+pub mod durable_count;
 pub mod error;
 pub mod fileid;
 pub mod follower;

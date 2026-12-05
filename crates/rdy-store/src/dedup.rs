@@ -456,7 +456,7 @@ impl SpanMap {
         header[..8].copy_from_slice(&MAGIC);
         header[8..].copy_from_slice(&VERSION.to_le_bytes());
         pio::write_all_at(&f, &header, 0)?;
-        f.sync_all()?;
+        crate::durable_count::sync_all(&f)?;
         pio::sync_dir(store_dir)?;
         Ok(())
     }
@@ -526,7 +526,7 @@ impl SpanMap {
                 MapOpen::Writable => {
                     let q = quarantine_tail(&f, store_dir, at as u64, file_len)?;
                     f.set_len(at as u64)?;
-                    f.sync_all()?;
+                    crate::durable_count::sync_all(&f)?;
                     pio::sync_dir(store_dir)?;
                     map.quarantined = Some(q);
                 }
@@ -940,7 +940,7 @@ impl SpanMap {
         }
         f.set_len(end)?;
         event(MapEvent::Sync)?;
-        f.sync_all()?;
+        crate::durable_count::sync_all(f)?;
         fsutil::record(&SpanMap::path_in(store_dir));
         Ok(Staged {
             records,
@@ -1009,7 +1009,7 @@ fn quarantine_tail(
         pio::write_all_at(&q, &buf[..k], at - offset)?;
         at += k as u64;
     }
-    q.sync_all()?;
+    crate::durable_count::sync_all(&q)?;
     pio::sync_dir(store_dir)?;
     Ok(path)
 }

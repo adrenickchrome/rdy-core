@@ -877,7 +877,10 @@ fn quarantine(f: &File, dir: &Path, seg: &Path, offset: u64, file_len: u64) -> i
         };
         let path = dir.join(name);
         match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(q) => break (q, path),
+            Ok(q) => {
+                crate::durable_count::created();
+                break (q, path);
+            }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => n += 1,
             Err(e) => return Err(e),
         }
@@ -891,7 +894,7 @@ fn quarantine(f: &File, dir: &Path, seg: &Path, offset: u64, file_len: u64) -> i
         pio::write_all_at(&q, &buf[..n], at - offset)?;
         at += n as u64;
     }
-    q.sync_all()?;
+    crate::durable_count::sync_all(&q)?;
     sync_dir(dir)?;
     Ok(path)
 }
@@ -1301,7 +1304,9 @@ fn open_readers(dir: &Path) -> io::Result<Vec<File>> {
         readers.push(File::open(seg_path(dir, readers.len() as u32))?);
     }
     if readers.is_empty() {
-        File::create(seg_path(dir, 0))?.sync_all()?;
+        let first = File::create(seg_path(dir, 0))?;
+        crate::durable_count::created();
+        crate::durable_count::sync_all(&first)?;
         sync_dir(dir)?;
         readers.push(File::open(seg_path(dir, 0))?);
     }
@@ -1468,7 +1473,7 @@ impl SegmentLog {
         }
         // a kill can leave complete frames that were written but never fsynced: this open accepts
         // them, so make them durable before an index checkpoint can get ahead of them
-        writer.sync_all()?;
+        crate::durable_count::sync_all(&writer)?;
         crate::fsutil::record(&seg_path(dir, last));
         let log = SegmentLog {
             dir: dir.to_path_buf(),
@@ -1595,7 +1600,7 @@ impl SegmentLog {
         }
         // a kill can leave a complete, marked batch that was written but never fsynced: this
         // open accepts it, so make it durable before an index checkpoint can get ahead of it
-        writer.sync_all()?;
+        crate::durable_count::sync_all(&writer)?;
         crate::fsutil::record(&seg_path(dir, last));
         let log = SegmentLog {
             dir: dir.to_path_buf(),
@@ -1755,6 +1760,7 @@ impl SegmentLog {
                     .write(true)
                     .open(seg_path(&self.dir, to.segment))?,
             );
+            crate::durable_count::opened();
             while self.current() > to.segment {
                 let id = self.current();
                 self.readers.pop();
@@ -1763,7 +1769,7 @@ impl SegmentLog {
             sync_dir(&self.dir)?;
         }
         self.writer()?.set_len(to.offset)?;
-        self.writer()?.sync_all()?;
+        crate::durable_count::sync_all(self.writer()?)?;
         self.len = to.offset;
         // a roll that failed after creating its file may have left the next segment behind
         let stray = seg_path(&self.dir, self.current() + 1);
@@ -1816,13 +1822,14 @@ impl SegmentLog {
     /// only once the file and the directory are durable; on any failure the log is exactly as
     /// before and the new file is removed best-effort (`truncate_to` sweeps a leftover next segment).
     pub(crate) fn roll(&mut self) -> io::Result<()> {
-        self.writer()?.sync_all()?;
+        crate::durable_count::sync_all(self.writer()?)?;
         let path = seg_path(&self.dir, self.readers.len() as u32);
         let writer = OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
             .open(&path)?;
+        crate::durable_count::created();
         match self.finish_roll(&writer, &path) {
             Ok(reader) => {
                 self.writer = Some(writer);
@@ -1840,12 +1847,14 @@ impl SegmentLog {
     }
 
     fn finish_roll(&mut self, writer: &File, path: &Path) -> io::Result<File> {
-        writer.sync_all()?;
+        crate::durable_count::sync_all(writer)?;
         if std::mem::take(&mut self.fail_roll) {
             return Err(io::Error::other("injected roll failure"));
         }
         sync_dir(&self.dir)?;
-        File::open(path)
+        let reader = File::open(path)?;
+        crate::durable_count::opened();
+        Ok(reader)
     }
 
     /// Appends one frame with no batch marker, for tests. Rolls first if it would not fit in the
@@ -2134,7 +2143,7 @@ impl SegmentLog {
         if std::mem::take(&mut self.fail_sync) {
             return Err(io::Error::other("injected sync failure"));
         }
-        self.writer()?.sync_data()
+        crate::durable_count::sync_data(self.writer()?)
     }
 
     /// Reads the frame at `loc` with the payload hash its header carries (already verified).
@@ -2542,11 +2551,12 @@ impl SegmentLog {
     pub(crate) fn sync_segments(&self, segments: &BTreeSet<u32>) -> io::Result<()> {
         self.writer()?;
         for seg in segments {
-            OpenOptions::new()
+            let f = OpenOptions::new()
                 .read(true)
                 .write(true)
-                .open(seg_path(&self.dir, *seg))?
-                .sync_all()?;
+                .open(seg_path(&self.dir, *seg))?;
+            crate::durable_count::opened();
+            crate::durable_count::sync_all(&f)?;
             removal_step(RemovalStep::FileSynced(*seg))?;
         }
         sync_dir(&self.dir)?;

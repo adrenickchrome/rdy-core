@@ -87,6 +87,7 @@ pub fn record_zeroed<T>(f: impl FnOnce() -> T) -> (T, Vec<ZeroedFile>) {
 /// not zeroed, a [`crate::notice`] says so, and the error says why.
 pub fn zero_file(path: &Path) -> io::Result<()> {
     let f = pio::open_no_follow(OpenOptions::new().write(true).read(true), path)?;
+    crate::durable_count::opened();
     let meta = f.metadata()?;
     if !meta.is_file() {
         return Err(io::Error::other(format!(
@@ -124,7 +125,7 @@ pub fn zero_open_file(f: &File, path: &Path) -> io::Result<()> {
         pio::write_all_at(f, &chunk[..n], at)?;
         at += n as u64;
     }
-    f.sync_all()?;
+    crate::durable_count::sync_all(f)?;
     record(path);
     ZEROED.with(|r| {
         if let Some(v) = r.borrow_mut().as_mut() {
@@ -323,8 +324,9 @@ pub fn rename_over_held(from: &Path, to: &Path) -> io::Result<()> {
 pub fn write_durable(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let tmp = temp_beside(path)?;
     let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    crate::durable_count::created();
     f.write_all(bytes)?;
-    f.sync_all()?;
+    crate::durable_count::sync_all(&f)?;
     drop(f);
     pio::rename_durable(&tmp, path)?;
     record(path);
@@ -398,6 +400,7 @@ pub fn replace_in_dir(
         _ => {}
     }
     let f = pio::create_private_at(dir, &tmp_name)?;
+    crate::durable_count::created();
     // from here the temp file is this call's: a failure before the rename removes it
     let staged = stage_private(f, dir, &tmp, &tmp_name, name, bytes, perms);
     if let Err(e) = staged {
@@ -428,7 +431,7 @@ fn stage_private(
     probe(PrivateWriteStage::Created, tmp)?;
     f.write_all(bytes)?;
     probe(PrivateWriteStage::Written, tmp)?;
-    f.sync_all()?;
+    crate::durable_count::sync_all(&f)?;
     probe(PrivateWriteStage::Synced, tmp)?;
     drop(f);
     pio::rename_at(dir, tmp_name, name)
@@ -516,9 +519,10 @@ fn stage_one(path: &Path, bytes: &[u8], staged: &mut Vec<(PathBuf, PathBuf)>) ->
         .write(true)
         .create_new(true)
         .open(&tmp)?;
+    crate::durable_count::created();
     staged.push((tmp, path.to_path_buf()));
     f.write_all(bytes)?;
-    f.sync_all()
+    crate::durable_count::sync_all(&f)
 }
 
 /// Creates `dir` and any missing ancestors, then fsyncs the parent of each directory it created,

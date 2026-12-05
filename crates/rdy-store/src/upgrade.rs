@@ -1464,7 +1464,7 @@ fn write_backup(
             return Err(failed(UpgradeFailure::BackupMismatch, None));
         }
         hit(Phase::Sync(rel))?;
-        dst.sync_all()?;
+        crate::durable_count::sync_all(&dst)?;
         fsutil::record(&copy_path.join(rel));
         files.push(BackupFile {
             path: rel.clone(),

@@ -129,6 +129,7 @@ pub fn privacy(f: &File) -> io::Result<Privacy> {
 /// loss: it opens the directory and calls [`sync_open_dir`].
 pub fn sync_dir(path: &Path) -> io::Result<()> {
     let dir = File::open(path).map_err(|e| sync_failed(path, e))?;
+    crate::durable_count::opened();
     sync_open_dir(&dir, path)
 }
 
@@ -139,7 +140,9 @@ pub fn sync_dir(path: &Path) -> io::Result<()> {
 /// kind as the failed call's.
 pub fn sync_open_dir(dir: &File, path: &Path) -> io::Result<()> {
     durable(|| DurableStep::Flush(path.to_path_buf()), || dir.sync_all())
-        .map_err(|e| sync_failed(path, e))
+        .map_err(|e| sync_failed(path, e))?;
+    crate::durable_count::dir_synced();
+    Ok(())
 }
 
 fn sync_failed(path: &Path, e: io::Error) -> io::Error {

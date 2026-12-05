@@ -32,4 +32,5 @@ mod source_exists;
 mod windows_native_fixtures;
 mod windows_text_paths;
 mod write;
+mod write_counts;
 mod wx27_no_console_window;
