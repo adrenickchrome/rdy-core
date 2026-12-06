@@ -362,6 +362,26 @@ fn project_fetches(src: &Src) -> Laid {
 /// Appends to the closed store at `dir` one sealed batch that holds a copy of frame `f`: its
 /// header (raw kind included) and an all-zero payload. Returns where the copy went.
 fn append_zero_copy(dir: &Path, f: &Framed) -> Location {
+    append_zero_batch(dir, f, Close::Marker)
+}
+
+/// How [`append_zero_batch`] closes the copy it appends.
+#[derive(Clone, Copy, Debug)]
+enum Close {
+    /// A hash-valid marker whose start, frame count and digest match the copy: a complete
+    /// candidate batch.
+    Marker,
+    /// That marker with its last payload byte flipped: its hash does not match.
+    BrokenMarker,
+    /// A hash-valid marker whose digest names a different frame hash: its chain does not match.
+    WrongDigest,
+    /// No marker at all.
+    None,
+}
+
+/// Appends to the closed store at `dir` a copy of frame `f` (its header, raw kind included, and
+/// an all-zero payload), closed as `close` says. Returns where the copy went.
+fn append_zero_batch(dir: &Path, f: &Framed, close: Close) -> Location {
     let name = seg_name(f.loc.segment);
     let seg = log_bytes(dir)[&name].clone();
     let at = seg.len() as u64;
@@ -369,19 +389,29 @@ fn append_zero_copy(dir: &Path, f: &Framed) -> Location {
     let hash = Hash(header[5..37].try_into().unwrap());
     let mut bytes = header.to_vec();
     bytes.extend(std::iter::repeat_n(0u8, f.len as usize));
+    let named = match close {
+        Close::WrongDigest => Hash::of(b"another frame"),
+        _ => hash,
+    };
     let marker = postcard::to_allocvec(&BatchCommit {
         start: Location {
             segment: f.loc.segment,
             offset: at,
         },
         frames: 1,
-        digest: batch_digest([&hash]),
+        digest: batch_digest([&named]),
     })
     .unwrap();
-    bytes.extend_from_slice(&(marker.len() as u32).to_le_bytes());
-    bytes.push(kinds::BATCH_COMMIT);
-    bytes.extend_from_slice(&Hash::of(&marker).0);
-    bytes.extend_from_slice(&marker);
+    if !matches!(close, Close::None) {
+        let mut sealed = marker.clone();
+        if matches!(close, Close::BrokenMarker) {
+            *sealed.last_mut().unwrap() ^= 0x01;
+        }
+        bytes.extend_from_slice(&(marker.len() as u32).to_le_bytes());
+        bytes.push(kinds::BATCH_COMMIT);
+        bytes.extend_from_slice(&Hash::of(&marker).0);
+        bytes.extend_from_slice(&sealed);
+    }
     let mut file = std::fs::OpenOptions::new()
         .append(true)
         .open(dir.join("segments").join(&name))
@@ -436,6 +466,13 @@ fn marker_after(seg: &[u8], from: u64) -> (u64, u64) {
 /// Damages frame `f` of the closed store at `dir` as `how` says, removes its index, and returns
 /// where the damage starts: the place the refusal names.
 fn damage(dir: &Path, f: &Framed, how: Damage) -> Location {
+    let stop = damage_bytes(dir, f, how);
+    std::fs::remove_file(dir.join("index.redb")).unwrap();
+    stop
+}
+
+/// [`damage`], keeping the index.
+fn damage_bytes(dir: &Path, f: &Framed, how: Damage) -> Location {
     let seg = log_bytes(dir)[&seg_name(f.loc.segment)].clone();
     let stop = match how {
         Damage::Header => {
@@ -452,7 +489,6 @@ fn damage(dir: &Path, f: &Framed, how: Damage) -> Location {
             m
         }
     };
-    std::fs::remove_file(dir.join("index.redb")).unwrap();
     Location {
         segment: f.loc.segment,
         offset: stop,
@@ -475,6 +511,11 @@ fn torn_files(dir: &Path) -> Vec<String> {
 /// The read-only open refuses the same way and writes nothing.
 fn assert_refused(dir: &Path, stop: Location) {
     assert!(!dir.join("index.redb").exists(), "no index");
+    assert_refused_whatever_index(dir, stop);
+}
+
+/// [`assert_refused`], with or without the index.
+fn assert_refused_whatever_index(dir: &Path, stop: Location) {
     let before = log_bytes(dir);
     let lengths = |m: &BTreeMap<String, Vec<u8>>| {
         m.iter()
@@ -715,5 +756,234 @@ fn r6804_damage_in_the_last_batch_is_a_torn_tail() {
             q[..] == before[cut..],
             "{how:?}: the quarantine holds the tail"
         );
+    }
+}
+
+// r6902: zero content after a torn batch. The open's tail check counts a whole frame with an
+// all-zero payload as a frame of a candidate batch (a hole reads as zeros), so a complete
+// candidate batch of zeros that nothing authorizes, behind damage in what would otherwise be the
+// last batch, makes the open refuse rather than cut. The ruling is preservation: that refusal is
+// conservative and stays; the zeros authorize no read; and without a valid later marker and
+// chain the damage is still a torn tail.
+
+/// The store an r6902 row builds.
+#[derive(Clone, Copy, Debug)]
+enum Kind {
+    Holder,
+    Project,
+}
+
+/// A store with no removal, so no erasure authority: its path, its frames, and the ends of its
+/// two batches.
+struct Plain {
+    path: PathBuf,
+    frames: Vec<Framed>,
+    /// The end of the first batch.
+    first_end: Location,
+    /// The end of the second and last batch: the end of the log.
+    end: Location,
+}
+
+/// A holder that took `v0` and then `v1` from the source, or a project that fetched canon `l0`
+/// and then `l1` from it. The second batch holds the other block and the secret's CHANGE whole.
+fn plain_store(src: &Src, kind: Kind) -> Plain {
+    let (path, first_end, end) = match kind {
+        Kind::Holder => {
+            let holder = src.at("holder");
+            drop(Store::create_holder(&holder, src.repo()).unwrap());
+            let first_end = take_from(&src.path, &holder, src.v0, &src.at("v0.rdysync"));
+            let end = take_from(&src.path, &holder, src.v1, &src.at("v1.rdysync"));
+            (holder, first_end, end)
+        }
+        Kind::Project => {
+            let project = src.at("project");
+            drop(Store::create_fork_project(&project, src.repo()).unwrap());
+            let first_end = fetch_from(&src.path, &project, src.l0, None, &src.at("l0.rdysync"));
+            let end = fetch_from(
+                &src.path,
+                &project,
+                src.l1,
+                Some(src.l0),
+                &src.at("l1.rdysync"),
+            );
+            (project, first_end, end)
+        }
+    };
+    Plain {
+        frames: framed_at(&path),
+        path,
+        first_end,
+        end,
+    }
+}
+
+impl Plain {
+    /// The other block's frame: in the second batch, the one the damage goes in.
+    fn other(&self, src: &Src) -> Framed {
+        let other = find(&self.frames, kinds::BLOCK, src.other.version_hash());
+        assert!(other.loc >= self.first_end, "the second batch");
+        other
+    }
+
+    /// The secret's CHANGE frame, held whole: the frame the zero copy copies.
+    fn change(&self, src: &Src) -> Framed {
+        let c = find(&self.frames, kinds::CHANGE, src.change_id);
+        let seg = &log_bytes(&self.path)[&seg_name(c.loc.segment)];
+        let start = (c.loc.offset + HEADER) as usize;
+        assert!(
+            seg[start..start + c.len as usize].iter().any(|b| *b != 0),
+            "the change is held whole: nothing authorizes zeros for it"
+        );
+        c
+    }
+
+    /// Appends the zero copy of the secret's CHANGE, closed as `close` says, right at the end
+    /// of the log.
+    fn append_zeros(&self, src: &Src, close: Close) -> Location {
+        let copy = append_zero_batch(&self.path, &self.change(src), close);
+        assert_eq!(copy, self.end, "the copy follows the last batch");
+        copy
+    }
+}
+
+/// Damage in the last batch, followed by a complete candidate batch (whole frame header, a hash-
+/// valid marker whose start, count and digest match) of nonempty zeros that no apply, no
+/// earlier removal and no carried record authorizes. The open refuses: it cuts nothing, changes
+/// no byte and writes no quarantine file, and it names the damage, not the zeros. The read-only
+/// open refuses the same way. With the index kept, its floor is past the damage, and the
+/// refusal is the same diagnostic.
+#[test]
+fn r6902_torn_batch_before_zero_content_refuses_without_cut() {
+    for kind in [Kind::Holder, Kind::Project] {
+        for how in [Damage::Header, Damage::Payload, Damage::Marker] {
+            for keep_index in [false, true] {
+                let src = source();
+                let st = plain_store(&src, kind);
+                let other = st.other(&src);
+                st.append_zeros(&src, Close::Marker);
+                let stop = if keep_index {
+                    damage_bytes(&st.path, &other, how)
+                } else {
+                    damage(&st.path, &other, how)
+                };
+                assert!(stop >= st.first_end && stop < st.end, "{kind:?} {how:?}");
+                assert_eq!(
+                    st.path.join("index.redb").exists(),
+                    keep_index,
+                    "{kind:?} {how:?}"
+                );
+                assert_refused_whatever_index(&st.path, stop);
+            }
+        }
+    }
+}
+
+/// The zeros alone: the same complete candidate batch of unauthorized zeros, with no damage
+/// before it. The tail check's zero rule decides only between a refusal and a cut, and here
+/// there is no damage for it to weigh: the redaction bootstrap reaches the zeros, no apply
+/// authorizes them, and the scan's hash check stops at them, so they are damage in the last
+/// batch. With or without the index, the read-only open ends the log before them and changes
+/// nothing; the open quarantines the batch (its bytes kept aside) and cuts the log there. No
+/// open ever reads the zeros as the frame their header names.
+#[test]
+fn r6902_zero_evidence_never_authorizes_a_read() {
+    for kind in [Kind::Holder, Kind::Project] {
+        for keep_index in [false, true] {
+            let src = source();
+            let st = plain_store(&src, kind);
+            let copy = st.append_zeros(&src, Close::Marker);
+            if !keep_index {
+                std::fs::remove_file(st.path.join("index.redb")).unwrap();
+            }
+            let row = format!("{kind:?} index {keep_index}");
+            let name = seg_name(copy.segment);
+            let before = log_bytes(&st.path)[&name].clone();
+            let ro = Store::open_source_read_only(&st.path).unwrap();
+            assert_eq!(
+                ro.log_end(),
+                copy,
+                "{row}: read-only, the log ends before the zeros"
+            );
+            drop(ro);
+            assert!(
+                log_bytes(&st.path)[&name] == before,
+                "{row}: the read-only open changes nothing"
+            );
+            assert_eq!(torn_files(&st.path), Vec::<String>::new(), "{row}");
+            let s = Store::open(&st.path).unwrap();
+            assert_eq!(s.log_end(), copy, "{row}: the log ends before the zeros");
+            drop(s);
+            let cut = copy.offset as usize;
+            let after = &log_bytes(&st.path)[&name];
+            assert_eq!(after.len(), cut, "{row}: cut at the zeros");
+            assert!(
+                after[..] == before[..cut],
+                "{row}: only the zeros' batch is cut"
+            );
+            let torn = torn_files(&st.path);
+            assert_eq!(torn, vec![format!("{name}.torn-{cut}")], "{row}");
+            let q = std::fs::read(st.path.join("segments").join(&torn[0])).unwrap();
+            assert!(
+                q[..] == before[cut..],
+                "{row}: the quarantine keeps the zeros' batch"
+            );
+            assert!(
+                framed_at(&st.path).iter().all(|f| f.loc < copy),
+                "{row}: no frame of the log is the zeros"
+            );
+        }
+    }
+}
+
+/// The control: the same damage in the last batch, followed by zeros with no valid later marker
+/// and chain (a marker whose hash fails, a marker whose digest names another frame, or no
+/// marker), is a torn tail. The read-only open ignores the tail and changes nothing; the open
+/// quarantines it, zeros included, and cuts the log at the first batch's end.
+#[test]
+fn r6902_no_later_commit_keeps_torn_tail_rule() {
+    let rows = [
+        (Close::BrokenMarker, Damage::Header),
+        (Close::WrongDigest, Damage::Payload),
+        (Close::None, Damage::Marker),
+    ];
+    for kind in [Kind::Holder, Kind::Project] {
+        for (close, how) in rows {
+            let src = source();
+            let st = plain_store(&src, kind);
+            let other = st.other(&src);
+            st.append_zeros(&src, close);
+            damage(&st.path, &other, how);
+            let name = seg_name(other.loc.segment);
+            let before = log_bytes(&st.path)[&name].clone();
+            let ro = Store::open_source_read_only(&st.path).unwrap();
+            assert_eq!(ro.log_end(), st.first_end, "{kind:?} {close:?}: read-only");
+            drop(ro);
+            assert!(
+                log_bytes(&st.path)[&name] == before,
+                "{kind:?} {close:?}: the read-only open changes nothing"
+            );
+            assert_eq!(torn_files(&st.path), Vec::<String>::new());
+            let s = Store::open(&st.path).unwrap();
+            assert_eq!(s.log_end(), st.first_end, "{kind:?} {close:?}");
+            drop(s);
+            let cut = st.first_end.offset as usize;
+            let after = &log_bytes(&st.path)[&name];
+            assert_eq!(after.len(), cut, "{kind:?} {close:?}: cut at the first end");
+            assert!(
+                after[..] == before[..cut],
+                "{kind:?} {close:?}: only the tail"
+            );
+            let torn = torn_files(&st.path);
+            assert_eq!(
+                torn,
+                vec![format!("{name}.torn-{cut}")],
+                "{kind:?} {close:?}"
+            );
+            let q = std::fs::read(st.path.join("segments").join(&torn[0])).unwrap();
+            assert!(
+                q[..] == before[cut..],
+                "{kind:?} {close:?}: the quarantine holds the tail, zeros included"
+            );
+        }
     }
 }

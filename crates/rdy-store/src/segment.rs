@@ -982,7 +982,8 @@ struct TailMemo {
     /// later marker naming such a start meets the same frame before it reaches itself.
     dead_starts: BTreeSet<u64>,
     /// True if a whole frame whose payload is all zero bytes counts as a frame (a hole reads
-    /// as zeros): the open's tail check, which only decides between a refusal and a cut.
+    /// as zeros): the open's tail check, which only decides between a refusal and a cut, and
+    /// errs toward the refusal (`committed_batch_follows`). Never set for a read.
     zeros: bool,
 }
 
@@ -1134,6 +1135,15 @@ fn acknowledged_batch_follows(
 /// (its scan of the sealed batches ends at the damage too) is found, so the open refuses
 /// instead of cutting it. It decides only between a refusal and a cut: reads use the
 /// authorized holes alone.
+///
+/// The rule is conservative on purpose. Behind the damage, zeros that nothing authorizes look
+/// the same as an authorized hole whose authority the bootstrap could not reach, so a complete
+/// candidate batch of unauthorized zeros (whole headers, a matching marker) after a torn last
+/// batch also makes the open refuse, naming the damage. That refusal may be a false positive;
+/// it is kept, because a refusal preserves every byte and a wrong cut would take an
+/// acknowledged batch out of the log. Without such a marker and chain the damage is still a torn tail, and
+/// with no damage before them the zeros are the scan's first bad frame: never read, never
+/// evidence.
 fn committed_batch_follows(
     f: &File,
     seg: u32,
