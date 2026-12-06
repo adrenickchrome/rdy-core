@@ -53,20 +53,16 @@ pub const LOG_HIGH: u64 = 516_777_216;
 /// The repeated landings the generator may make before it refuses.
 pub const MAX_LANDINGS: u64 = 10_000;
 
-/// Disjoint source/restater pairs in one cohort (see [`cohort_landing`]).
-pub const COHORT_PAIRS: usize = 8;
-/// Landings of one cohort: the sources, the restaters, then three edits of the sources.
-pub const COHORT_LANDINGS: u64 = 5;
-/// Words in each source passage and each restater.
-pub const COHORT_WORDS: usize = 64;
-/// How many times the release input repeats the cohort. The production census (commit 278c48e6,
-/// production design dump, sha256 04befc13…d97a) measured V 43,751 canon versions, E 28,136
-/// eligible texts, H 25,970 edited-source history steps and C 17,455 candidate checks; one cohort
-/// adds about 13.9 checks. The log grows with the square of the cohort count (about
-/// 11,920·K² + 162,066·K bytes after K cohorts, and 101,661 + 4,768·K bytes per repeated
-/// landing, measured at K 50 to 250), so matching production's checks does not fit the 500 MB
-/// range. 100 cohorts take about 136 MB and leave room for about 630 repeated landings; the input
-/// does about 1,390 candidate checks, under production's count.
+/// How many times the release input repeats the bulk cohort (see [`PRODUCTION_SHAPE`]). The
+/// count is provisional and is no accepted share: it is chosen only from the bench curve of this
+/// generator (log bytes after K cohorts and each repeated landing's bytes), never from the curve
+/// of the earlier generator (11,920·K² + 162,066·K bytes after K cohorts), which put every cohort
+/// under the document the repeated landings edit. Each cohort is now a document of its own, so a
+/// repeated landing's assessment no longer grows with K (r6906); the bytes counted on a
+/// workstation, a count and not a timing, were 100,982 at K 0 and about 1,429,250 for each cohort
+/// after it (1,429,081 / 1,429,244 / 1,429,354 for the first three), for the bench to confirm.
+/// One cohort adds V 975, E 624, H 576 and C 384 to the counts of the production census (see the tests'
+/// `Census`); the repeated landings add V, E and H 20 each, and no C.
 pub const RELEASE_COHORTS: u64 = 100;
 /// The largest dump file a measurement reads.
 pub const DUMP_FILE_MAX: u64 = 2_147_483_648;
@@ -119,6 +115,8 @@ pub struct InputFacts {
     pub landings: u64,
     pub repeated_landings: u64,
     pub cohort_landings: u64,
+    pub cohorts: u64,
+    pub controls: u64,
     pub log_bytes: u64,
     pub bytes_by_kind: BTreeMap<u8, u64>,
     pub history_bytes: u64,
@@ -135,6 +133,8 @@ impl InputFacts {
             "landings": self.landings,
             "repeated_landings": self.repeated_landings,
             "cohort_landings": self.cohort_landings,
+            "cohorts": self.cohorts,
+            "controls": self.controls,
             "log_bytes": self.log_bytes,
             "bytes_by_kind": self.bytes_by_kind,
             "history_bytes": self.history_bytes,
@@ -151,9 +151,15 @@ struct Bounds {
     low: u64,
     high: u64,
     max_landings: u64,
-    /// Cohorts of restating text landed before the first repeated landing, so the size stop
-    /// cannot end the run short of them.
+    /// Bulk cohorts of restating text landed before the first repeated landing, so the size
+    /// stop cannot end the run short of them; each is a document of its own, made as `shape`
+    /// says.
     cohorts: u64,
+    shape: Shape,
+    /// Drift controls ([`land_control`]) landed before the bulk cohorts, each a document of its
+    /// own: the explicit positive control (eight drifts) and negative control. The release input
+    /// holds none, so it opens no artificial drift.
+    controls: u64,
 }
 
 const RELEASE_BOUNDS: Bounds = Bounds {
@@ -161,6 +167,8 @@ const RELEASE_BOUNDS: Bounds = Bounds {
     high: LOG_HIGH,
     max_landings: MAX_LANDINGS,
     cohorts: RELEASE_COHORTS,
+    shape: PRODUCTION_SHAPE,
+    controls: 0,
 };
 
 /// What the generator does next after a completed repeated landing.
@@ -211,11 +219,14 @@ enum Event {
     Setup { creates: usize, bodies: Vec<usize> },
     /// A repeated landing's write: one update body size for each claim updated.
     Write { view: String, bodies: Vec<usize> },
-    /// A cohort landing's write: the claims it wrote, each with its block id and its body.
+    /// A cohort or control landing's write: the document it is in, the claims it wrote (each
+    /// with its block id and its body) and the titles it gave its sections.
     Cohort {
         view: String,
         step: usize,
+        doc: String,
         claims: Vec<CohortClaim>,
+        titles: Vec<String>,
     },
     /// One `propose`.
     Propose { view: String },
@@ -366,7 +377,63 @@ fn generate(
         .dump(genesis)
         .map_err(|e| rdy_failed("write the genesis dump", e))?;
 
-    // setup: one draft doc, the edited claims, then the dependents of the first one, in one write
+    let Setup { ids } = land_setup(&mut r, &mut observe)?;
+
+    // the drift controls, then the bulk cohorts, each its own document, before any repeated
+    // landing
+    for control in 0..b.controls {
+        let mut made = ControlIds::default();
+        for step in 0..CONTROL_LANDINGS as usize {
+            land_control(&mut r, control, step, &mut made, &mut observe)?;
+        }
+    }
+    for cohort in 0..b.cohorts {
+        land_cohort(&mut r, cohort, &b.shape, &mut observe)?;
+    }
+
+    let repeated = run_until_stop(b, |l| {
+        repeated_landing(&mut r, &ids, l, &mut observe)?;
+        segment_bytes(dir.path())
+    })?;
+
+    r.read()
+        .dump(full)
+        .map_err(|e| rdy_failed("write the full dump", e))?;
+    let log = r.log_bytes().map_err(|e| rdy_failed("count the log", e))?;
+    let read = r.read();
+    let canon = read
+        .canon_head()
+        .ok_or_else(|| "sync perf input has no canon".to_string())?;
+    let (history_records, history_bytes) = history_totals(&read, canon)?;
+    drop(read);
+    let cohort_landings = b.controls * CONTROL_LANDINGS + b.cohorts * b.shape.landings();
+    let facts = InputFacts {
+        full_sha256: file_sha256(full).map_err(|e| rdy_failed("digest the full dump", e))?,
+        genesis_sha256: file_sha256(genesis)
+            .map_err(|e| rdy_failed("digest the genesis dump", e))?,
+        landings: 1 + cohort_landings + repeated,
+        repeated_landings: repeated,
+        cohort_landings,
+        cohorts: b.cohorts,
+        controls: b.controls,
+        log_bytes: segment_bytes(dir.path())?,
+        bytes_by_kind: log.by_kind.iter().map(|k| (k.kind, k.bytes)).collect(),
+        history_bytes,
+        history_records,
+        canon,
+    };
+    r.close().map_err(|e| rdy_failed("close the project", e))?;
+    Ok(facts)
+}
+
+/// What the setup landing wrote: the edited claims.
+struct Setup {
+    ids: Vec<String>,
+}
+
+/// The setup: one draft doc, the edited claims, then the dependents of the first one, in one
+/// write and one landing.
+fn land_setup(r: &mut Rdy, observe: &mut impl FnMut(Event)) -> Result<Setup, String> {
     let mut ops = vec![
         json!({"op": "create", "type": "doc", "id": "$d", "fields": {"name": "sync-perf", "title": "Sync performance", "doc_type": "page"}}),
         json!({"op": "create", "type": "section", "id": "$e", "parent": "$d", "fields": {"title": "Edited"}}),
@@ -386,55 +453,16 @@ fn generate(
         bodies,
     });
     let setup_view = "sync-00000000";
-    let w = crate::fixtures::write(&mut r, setup_view, Value::Array(ops))
+    let w = crate::fixtures::write(r, setup_view, Value::Array(ops))
         .map_err(|e| rdy_failed("write the setup", e))?;
     let ids: Vec<String> = (0..EDITED)
         .map(|i| w.created[&format!("$e{i}")].clone())
         .collect();
-    let doc = w.created["$d"].clone();
-    crate::fixtures::land(&mut r, setup_view).map_err(|e| rdy_failed("land the setup", e))?;
+    crate::fixtures::land(r, setup_view).map_err(|e| rdy_failed("land the setup", e))?;
     observe(Event::Land {
         view: setup_view.to_string(),
     });
-
-    // the cohorts of restating text, before any repeated landing
-    for cohort in 0..b.cohorts {
-        let mut made = CohortIds::default();
-        for step in 0..COHORT_LANDINGS as usize {
-            cohort_landing(&mut r, &doc, cohort, step, &mut made, &mut observe)?;
-        }
-    }
-
-    let repeated = run_until_stop(b, |l| {
-        repeated_landing(&mut r, &ids, l, &mut observe)?;
-        segment_bytes(dir.path())
-    })?;
-
-    r.read()
-        .dump(full)
-        .map_err(|e| rdy_failed("write the full dump", e))?;
-    let log = r.log_bytes().map_err(|e| rdy_failed("count the log", e))?;
-    let read = r.read();
-    let canon = read
-        .canon_head()
-        .ok_or_else(|| "sync perf input has no canon".to_string())?;
-    let (history_records, history_bytes) = history_totals(&read, canon)?;
-    drop(read);
-    let facts = InputFacts {
-        full_sha256: file_sha256(full).map_err(|e| rdy_failed("digest the full dump", e))?,
-        genesis_sha256: file_sha256(genesis)
-            .map_err(|e| rdy_failed("digest the genesis dump", e))?,
-        landings: 1 + b.cohorts * COHORT_LANDINGS + repeated,
-        repeated_landings: repeated,
-        cohort_landings: b.cohorts * COHORT_LANDINGS,
-        log_bytes: segment_bytes(dir.path())?,
-        bytes_by_kind: log.by_kind.iter().map(|k| (k.kind, k.bytes)).collect(),
-        history_bytes,
-        history_records,
-        canon,
-    };
-    r.close().map_err(|e| rdy_failed("close the project", e))?;
-    Ok(facts)
+    Ok(Setup { ids })
 }
 
 /// What a cohort claim is.
@@ -442,9 +470,11 @@ fn generate(
 enum CohortRole {
     /// A claim whose text is edited, landing after landing.
     Source,
-    /// A claim that restates its source's first text and never changes.
+    /// A claim that restates its source's head and never changes.
     Restater,
-    /// A claim that shares a few words with its source and restates nothing.
+    /// A claim of words of its own, which restates nothing and is never edited.
+    Loner,
+    /// A claim that shares a few words with its source and restates nothing (a drift control).
     Control,
 }
 
@@ -452,34 +482,296 @@ enum CohortRole {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CohortClaim {
     id: String,
-    pair: usize,
+    /// The source it is (or restates); the pair of a drift control.
+    group: usize,
     role: CohortRole,
     body: String,
 }
 
-/// The ids of the claims of one cohort, once written: indexed by pair.
+/// What an edit landing of a bulk cohort also creates, beside the edits of every source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Made {
+    /// A restater of the next source, in turn.
+    Restater,
+    /// A claim that restates nothing.
+    Loner,
+    /// Nothing: a landing that only edits (no shape of the release uses it; the tests' do).
+    #[cfg_attr(not(test), allow(dead_code))]
+    Nothing,
+}
+
+/// The shape of one bulk cohort: one document, its own, that holds all of it.
+///
+/// Landing 0 writes the document, `sections` sections and `sources` sources (each under a
+/// section, in turn). Each of the `edits` landings after it rewrites the tail of every source
+/// and retitles every section, and creates what `creates` names for that landing (cyclic, from
+/// the first): a restater (of source `n % sources`, in turn, so a source's fan-out is the
+/// restaters that fall to it) or a loner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Shape {
+    sources: usize,
+    edits: usize,
+    creates: &'static [Made],
+    sections: usize,
+}
+
+impl Shape {
+    /// The landings of one cohort.
+    const fn landings(&self) -> u64 {
+        1 + self.edits as u64
+    }
+
+    /// What edit landing `j` (from 1) creates.
+    fn made(&self, j: usize) -> Made {
+        self.creates[(j - 1) % self.creates.len()]
+    }
+
+    /// The restaters and the loners a cohort makes.
+    #[cfg(test)]
+    fn made_counts(&self) -> (usize, usize) {
+        let count = |m: Made| (1..=self.edits).filter(|j| self.made(*j) == m).count();
+        (count(Made::Restater), count(Made::Loner))
+    }
+}
+
+/// The shape of a release cohort, tuned toward the production census of the 0.68.0 ledger (V
+/// 43,751 versions, E 28,136 eligible, H 25,970 edited-source history steps, C 17,455 candidate
+/// checks: E/V 0.643, H/V 0.594, C/V 0.399, restating fraction 0.711): 24 sources of 24 edits,
+/// 24 restaters (two edit landings in three) and 8 loners, 14 sections retitled in every
+/// landing. Per cohort: V 975, E 624, H 576, C 384 (see [`Shape::expected_census`]).
+const PRODUCTION_SHAPE: Shape = Shape {
+    sources: 24,
+    edits: 24,
+    creates: &[Made::Restater, Made::Restater, Made::Loner],
+    sections: 14,
+};
+
+/// The words of a head: every source has a head of its own, shared by its restaters.
+const HEAD_WORDS: usize = 52;
+/// The words of a tail: rewritten in each edit of a source, and its restaters' own.
+const TAIL_WORDS: usize = 12;
+
+/// `count` words, `prefix` then `tag`, numbered from 0: lowercase alphanumeric words that no
+/// other passage holds, so passages share a shingle only where the generator makes them.
+fn words(prefix: &str, tag: &str, count: usize) -> Vec<String> {
+    (0..count)
+        .map(|i| format!("{prefix}{tag}w{i:02}"))
+        .collect()
+}
+
+fn source_head(cohort: u64, source: usize) -> Vec<String> {
+    words("h", &format!("{cohort:04}s{source:02}"), HEAD_WORDS)
+}
+
+/// Source `source`'s text in version `v`: its head, then a tail no other version holds.
+fn source_text(cohort: u64, source: usize, v: usize) -> String {
+    let mut text = source_head(cohort, source);
+    text.extend(words(
+        "t",
+        &format!("{cohort:04}s{source:02}v{v:02}"),
+        TAIL_WORDS,
+    ));
+    text.join(" ")
+}
+
+/// A restater of `source`, made at edit landing `j`: its head, then a tail of its own. It shares
+/// 50 of its 62 shingles with the source in every version, 67% of their union.
+fn restater_text(cohort: u64, source: usize, j: usize) -> String {
+    let mut text = source_head(cohort, source);
+    text.extend(words("y", &format!("{cohort:04}j{j:02}"), TAIL_WORDS));
+    text.join(" ")
+}
+
+/// A loner made at edit landing `j`: 64 words of its own.
+fn loner_text(cohort: u64, j: usize) -> String {
+    words("n", &format!("{cohort:04}j{j:02}"), HEAD_WORDS + TAIL_WORDS).join(" ")
+}
+
+/// A section's title in version `v`.
+fn section_title(cohort: u64, section: usize, v: usize) -> String {
+    format!("Part {cohort:04} {section:02} edit {v:02}")
+}
+
+/// The block versions of `ids` in canon, in order, from one read.
+fn versions_of(r: &Rdy, ids: &[String]) -> Vec<String> {
+    let read = r.read();
+    let m = read.materialized(&Scope::Canon).expect("canon");
+    ids.iter()
+        .map(|id| {
+            m.version_of(&rdy_model::BlockId::parse(id).expect("block id"))
+                .expect("block in canon")
+                .to_string()
+        })
+        .collect()
+}
+
+/// The ids of the blocks of one cohort document, once written.
 #[derive(Default)]
 struct CohortIds {
+    doc: String,
+    sections: Vec<String>,
+    sources: Vec<String>,
+    restaters: Vec<String>,
+    loners: Vec<String>,
+}
+
+/// Bulk cohort `cohort`: its own document, in `shape.landings()` landings (see [`Shape`]). No
+/// source is edited away from a text a restater shares: every edit rewrites a tail the restaters
+/// do not hold, so the work of drift (a history step for each older text of a source, a
+/// candidate check of each restater that holds its head) is done and no drift opens.
+fn land_cohort(
+    r: &mut Rdy,
+    cohort: u64,
+    shape: &Shape,
+    observe: &mut impl FnMut(Event),
+) -> Result<(), String> {
+    land_cohort_steps(
+        r,
+        cohort,
+        shape,
+        0..shape.edits + 1,
+        &mut CohortIds::default(),
+        observe,
+    )
+}
+
+/// The landings `steps` of bulk cohort `cohort` (see [`land_cohort`]); `made` holds what the
+/// earlier ones wrote.
+fn land_cohort_steps(
+    r: &mut Rdy,
+    cohort: u64,
+    shape: &Shape,
+    steps: std::ops::Range<usize>,
+    made: &mut CohortIds,
+    observe: &mut impl FnMut(Event),
+) -> Result<(), String> {
+    assert!(shape.sections >= 1 && shape.sources >= 1 && !shape.creates.is_empty());
+    assert!(shape.edits < 100 && shape.sources < 100 && shape.sections < 100);
+    for step in steps {
+        let view = format!("sync-bulk-{cohort:04}-{step:02}");
+        let mut ops: Vec<Value> = Vec::new();
+        let mut claims: Vec<(usize, CohortRole, String)> = Vec::new();
+        let mut titles: Vec<String> = Vec::new();
+        if step == 0 {
+            ops.push(json!({"op": "create", "type": "doc", "id": "$d", "fields": {"name": format!("cohort-{cohort:04}"), "title": format!("Cohort {cohort:04}"), "doc_type": "page"}}));
+            for i in 0..shape.sections {
+                let title = section_title(cohort, i, 0);
+                ops.push(json!({"op": "create", "type": "section", "id": format!("$n{i}"), "parent": "$d", "fields": {"title": title}}));
+                titles.push(title);
+            }
+            for s in 0..shape.sources {
+                let text = source_text(cohort, s, 0);
+                ops.push(json!({"op": "create", "type": "claim", "id": format!("$s{s}"), "parent": format!("$n{}", s % shape.sections), "body": text}));
+                claims.push((s, CohortRole::Source, text));
+            }
+        } else {
+            let section_versions = versions_of(r, &made.sections);
+            let source_versions = versions_of(r, &made.sources);
+            for (i, (id, base)) in made.sections.iter().zip(section_versions).enumerate() {
+                let title = section_title(cohort, i, step);
+                ops.push(
+                    json!({"op": "update", "id": id, "base": base, "fields": {"title": title}}),
+                );
+                titles.push(title);
+            }
+            for (s, (id, base)) in made.sources.iter().zip(source_versions).enumerate() {
+                let text = source_text(cohort, s, step);
+                ops.push(json!({"op": "update", "id": id, "base": base, "body": text}));
+                claims.push((s, CohortRole::Source, text));
+            }
+            match shape.made(step) {
+                Made::Restater => {
+                    let s = made.restaters.len() % shape.sources;
+                    let text = restater_text(cohort, s, step);
+                    let parent = &made.sections[made.restaters.len() % shape.sections];
+                    ops.push(json!({"op": "create", "type": "claim", "id": "$m", "parent": parent, "body": text}));
+                    claims.push((s, CohortRole::Restater, text));
+                }
+                Made::Loner => {
+                    let text = loner_text(cohort, step);
+                    let parent = &made.sections[made.loners.len() % shape.sections];
+                    ops.push(json!({"op": "create", "type": "claim", "id": "$m", "parent": parent, "body": text}));
+                    claims.push((made.loners.len(), CohortRole::Loner, text));
+                }
+                Made::Nothing => {}
+            }
+        }
+        let w = crate::fixtures::write(r, &view, Value::Array(ops))
+            .map_err(|e| rdy_failed("write a cohort landing", e))?;
+        if step == 0 {
+            made.doc = w.created["$d"].clone();
+            made.sections = (0..shape.sections)
+                .map(|i| w.created[&format!("$n{i}")].clone())
+                .collect();
+            made.sources = (0..shape.sources)
+                .map(|s| w.created[&format!("$s{s}")].clone())
+                .collect();
+        } else {
+            match shape.made(step) {
+                Made::Restater => made.restaters.push(w.created["$m"].clone()),
+                Made::Loner => made.loners.push(w.created["$m"].clone()),
+                Made::Nothing => {}
+            }
+        }
+        let claims = claims
+            .into_iter()
+            .map(|(group, role, body)| CohortClaim {
+                id: match role {
+                    CohortRole::Source => made.sources[group].clone(),
+                    CohortRole::Restater => made.restaters.last().expect("a restater").clone(),
+                    _ => made.loners.last().expect("a loner").clone(),
+                },
+                group,
+                role,
+                body,
+            })
+            .collect();
+        observe(Event::Cohort {
+            view: view.clone(),
+            step,
+            doc: made.doc.clone(),
+            claims,
+            titles,
+        });
+        crate::fixtures::land(r, &view).map_err(|e| rdy_failed("land a cohort landing", e))?;
+        observe(Event::Land { view });
+    }
+    Ok(())
+}
+
+// ---- the drift controls: the old cohort, a document of its own ----
+
+/// Disjoint source/restater pairs in one drift control.
+pub const CONTROL_PAIRS: usize = 8;
+/// Landings of one drift control: the sources, the restaters, then three edits of the sources.
+pub const CONTROL_LANDINGS: u64 = 5;
+/// Words in each source passage and each restater of a drift control.
+pub const CONTROL_WORDS: usize = 64;
+
+/// The ids of the claims of one drift control, once written: indexed by pair.
+#[derive(Default)]
+struct ControlIds {
+    doc: String,
     section: String,
     sources: Vec<String>,
     restaters: Vec<String>,
     controls: Vec<String>,
 }
 
-/// The word at place `i` of a passage of `tag` in pair `pair` of cohort `cohort`: a lowercase
+/// The word at place `i` of a passage of `tag` in pair `pair` of control `control`: a lowercase
 /// alphanumeric word that no other passage holds, so passages share a shingle only where the
 /// generator makes them.
-fn cohort_word(cohort: u64, pair: usize, tag: char, i: usize) -> String {
-    format!("w{cohort:03}{pair}{tag}{i:02}")
+fn control_word(control: u64, pair: usize, tag: char, i: usize) -> String {
+    format!("w{control:03}{pair}{tag}{i:02}")
 }
 
-/// A passage of [`COHORT_WORDS`] ordered words: `tag`'s word at each place `i`, except the
+/// A passage of [`CONTROL_WORDS`] ordered words: `tag`'s word at each place `i`, except the
 /// places `own` names, which take `other`'s word.
-fn cohort_passage(cohort: u64, pair: usize, tag: char, own: &[usize], other: char) -> String {
-    (0..COHORT_WORDS)
+fn control_passage(control: u64, pair: usize, tag: char, own: &[usize], other: char) -> String {
+    (0..CONTROL_WORDS)
         .map(|i| match own.contains(&i) {
-            true => cohort_word(cohort, pair, other, i),
-            false => cohort_word(cohort, pair, tag, i),
+            true => control_word(control, pair, other, i),
+            false => control_word(control, pair, tag, i),
         })
         .collect::<Vec<_>>()
         .join(" ")
@@ -487,99 +779,98 @@ fn cohort_passage(cohort: u64, pair: usize, tag: char, own: &[usize], other: cha
 
 /// Source `pair`'s text in version `v` (0 to 3): each version is a passage of its own, with no
 /// shingle in common with another.
-fn cohort_source(cohort: u64, pair: usize, v: usize) -> String {
-    cohort_passage(cohort, pair, ['a', 'b', 'c', 'd'][v], &[], 'a')
+fn control_source(control: u64, pair: usize, v: usize) -> String {
+    control_passage(control, pair, ['a', 'b', 'c', 'd'][v], &[], 'a')
 }
 
 /// Source `pair`'s restater: the first text with three words changed (each change takes three
 /// shingles out), so it holds 53 of the source's 62 shingles.
-fn cohort_restater(cohort: u64, pair: usize) -> String {
-    cohort_passage(cohort, pair, 'a', &[10, 31, 52], 'r')
+fn control_restater(control: u64, pair: usize) -> String {
+    control_passage(control, pair, 'a', &[10, 31, 52], 'r')
 }
 
-/// Source `pair`'s control: the first 16 words of its first text, then words of its own, so it
-/// shares 14 shingles and no more.
-fn cohort_control(cohort: u64, pair: usize) -> String {
-    let own: Vec<usize> = (16..COHORT_WORDS).collect();
-    cohort_passage(cohort, pair, 'a', &own, 'k')
+/// Source `pair`'s near miss: the first 16 words of its first text, then words of its own, so it
+/// shares 14 shingles and no more: the negative control.
+fn control_near_miss(control: u64, pair: usize) -> String {
+    let own: Vec<usize> = (16..CONTROL_WORDS).collect();
+    control_passage(control, pair, 'a', &own, 'k')
 }
 
-/// Cohort landing `step` of cohort `cohort`, in a view of its own, under the doc `doc`:
+/// Landing `step` of drift control `control`, in a document of its own:
 ///
-/// - step 0 writes each pair's source and control;
+/// - step 0 writes the document and each pair's source and near miss;
 /// - step 1 writes each pair's restater;
 /// - steps 2 to 4 each replace every source's text with a passage that shares nothing with the
 ///   one before (the restater stays as it was), so each source has four versions in four
-///   landings and the restater drifts from it at the first of them.
-///
-/// Every pair is in the same landing at each step. A step that opens tension items on the plan
-/// answers them before the proposal, as any landing here does.
-fn cohort_landing(
+///   landings and the restater drifts from it at the first of them: the positive control.
+fn land_control(
     r: &mut Rdy,
-    doc: &str,
-    cohort: u64,
+    control: u64,
     step: usize,
-    made: &mut CohortIds,
+    made: &mut ControlIds,
     observe: &mut impl FnMut(Event),
 ) -> Result<(), String> {
-    let view = format!("sync-cohort-{cohort:04}-{step}");
+    let view = format!("sync-control-{control:04}-{step}");
     let mut ops: Vec<Value> = Vec::new();
     let mut bodies: Vec<(usize, CohortRole, String)> = Vec::new();
     match step {
         0 => {
-            ops.push(json!({"op": "create", "type": "section", "id": "$c", "parent": doc, "fields": {"title": format!("Cohort {cohort:03}")}}));
-            for pair in 0..COHORT_PAIRS {
-                let (source, control) =
-                    (cohort_source(cohort, pair, 0), cohort_control(cohort, pair));
+            ops.push(json!({"op": "create", "type": "doc", "id": "$d", "fields": {"name": format!("control-{control:04}"), "title": format!("Control {control:04}"), "doc_type": "page"}}));
+            ops.push(json!({"op": "create", "type": "section", "id": "$c", "parent": "$d", "fields": {"title": format!("Control {control:03}")}}));
+            for pair in 0..CONTROL_PAIRS {
+                let (source, near) = (
+                    control_source(control, pair, 0),
+                    control_near_miss(control, pair),
+                );
                 ops.push(json!({"op": "create", "type": "claim", "id": format!("$s{pair}"), "parent": "$c", "body": source}));
-                ops.push(json!({"op": "create", "type": "claim", "id": format!("$k{pair}"), "parent": "$c", "body": control}));
+                ops.push(json!({"op": "create", "type": "claim", "id": format!("$k{pair}"), "parent": "$c", "body": near}));
                 bodies.push((pair, CohortRole::Source, source));
-                bodies.push((pair, CohortRole::Control, control));
+                bodies.push((pair, CohortRole::Control, near));
             }
         }
         1 => {
-            for pair in 0..COHORT_PAIRS {
-                let text = cohort_restater(cohort, pair);
+            for pair in 0..CONTROL_PAIRS {
+                let text = control_restater(control, pair);
                 ops.push(json!({"op": "create", "type": "claim", "id": format!("$r{pair}"), "parent": made.section, "body": text}));
                 bodies.push((pair, CohortRole::Restater, text));
             }
         }
         2..=4 => {
-            for pair in 0..COHORT_PAIRS {
-                let text = cohort_source(cohort, pair, step - 1);
-                let id = &made.sources[pair];
-                let base = crate::fixtures::version_of(r, &Scope::Canon, id);
+            let bases = versions_of(r, &made.sources);
+            for (pair, (id, base)) in made.sources.iter().zip(&bases).enumerate() {
+                let text = control_source(control, pair, step - 1);
                 ops.push(json!({"op": "update", "id": id, "base": base, "body": text}));
                 bodies.push((pair, CohortRole::Source, text));
             }
         }
-        _ => return Err(format!("sync perf input has no cohort step {step}")),
+        _ => return Err(format!("sync perf input has no control step {step}")),
     }
     let w = crate::fixtures::write(r, &view, Value::Array(ops))
-        .map_err(|e| rdy_failed("write a cohort landing", e))?;
+        .map_err(|e| rdy_failed("write a control landing", e))?;
     if step == 0 {
+        made.doc = w.created["$d"].clone();
         made.section = w.created["$c"].clone();
-        made.sources = (0..COHORT_PAIRS)
+        made.sources = (0..CONTROL_PAIRS)
             .map(|p| w.created[&format!("$s{p}")].clone())
             .collect();
-        made.controls = (0..COHORT_PAIRS)
+        made.controls = (0..CONTROL_PAIRS)
             .map(|p| w.created[&format!("$k{p}")].clone())
             .collect();
     }
     if step == 1 {
-        made.restaters = (0..COHORT_PAIRS)
+        made.restaters = (0..CONTROL_PAIRS)
             .map(|p| w.created[&format!("$r{p}")].clone())
             .collect();
     }
     let claims = bodies
         .into_iter()
-        .map(|(pair, role, body)| CohortClaim {
+        .map(|(group, role, body)| CohortClaim {
             id: match role {
-                CohortRole::Source => made.sources[pair].clone(),
-                CohortRole::Restater => made.restaters[pair].clone(),
-                CohortRole::Control => made.controls[pair].clone(),
+                CohortRole::Source => made.sources[group].clone(),
+                CohortRole::Restater => made.restaters[group].clone(),
+                _ => made.controls[group].clone(),
             },
-            pair,
+            group,
             role,
             body,
         })
@@ -587,21 +878,23 @@ fn cohort_landing(
     observe(Event::Cohort {
         view: view.clone(),
         step,
+        doc: made.doc.clone(),
         claims,
+        titles: vec![],
     });
-    crate::fixtures::land(r, &view).map_err(|e| rdy_failed("land a cohort landing", e))?;
+    crate::fixtures::land(r, &view).map_err(|e| rdy_failed("land a control landing", e))?;
     observe(Event::Land { view });
     Ok(())
 }
 
 /// One repeated landing `l`: 20 updates in one write, one proposal, ten answers (one version
-/// each) and the landing.
+/// each) and the landing. Returns the proposal's version.
 fn repeated_landing(
     r: &mut Rdy,
     ids: &[String],
     l: u64,
     observe: &mut impl FnMut(Event),
-) -> Result<(), String> {
+) -> Result<String, String> {
     let view = format!("sync-{l:08}");
     let mut bodies = Vec::new();
     let ops: Vec<Value> = ids
@@ -647,7 +940,7 @@ fn repeated_landing(
     r.land(&approver(), &p.id)
         .map_err(|e| rdy_failed("land", e))?;
     observe(Event::Land { view });
-    Ok(())
+    Ok(p.id)
 }
 
 /// The records and bytes of the complete reachable canon closure of `canon`, as one full batch.
@@ -813,6 +1106,8 @@ fn load_input(cfg: &Config, limits: &Limits, base: &Path) -> Result<Input, Strin
 struct Sample {
     elapsed_ms: f64,
     stats: PerfStats,
+    /// Keys a clone asked for again after a split (0 for a push).
+    repeated_keys: u64,
 }
 
 /// The one thing a sampler is given to time: a real CLI invocation.
@@ -911,7 +1206,11 @@ fn push_once(
         return Err("sync perf: the push did not use the put and write routes".to_string());
     }
     hub.finish();
-    Ok(Sample { elapsed_ms, stats })
+    Ok(Sample {
+        elapsed_ms,
+        stats,
+        repeated_keys: 0,
+    })
 }
 
 /// One clone repetition: a hub that serves the input, an absent target and a person signed in;
@@ -951,20 +1250,59 @@ fn pull_once(
     }
     let clone = Rdy::open(&target).map_err(|_| "sync perf: the clone does not open".to_string())?;
     let read = clone.read();
-    let same =
-        read.canon_head() == Some(input.canon) && history_keys(&read, input.canon)? == input.keys;
+    let canon_held = read.canon_head() == Some(input.canon);
+    let held = history_keys(&read, input.canon)?;
     drop(read);
     clone
         .close()
         .map_err(|_| "sync perf: the clone does not close".to_string())?;
-    if !same {
-        return Err("sync perf: the clone's canon history is not the served one".to_string());
+    if !canon_held {
+        return Err(ERR_CLONE_HISTORY.to_string());
     }
-    if stats.get_keys != input.keys.len() as u64 {
-        return Err("sync perf: the clone did not fetch every reachable object".to_string());
-    }
+    let work = check_clone_history(&held, &input.keys, stats.get_keys)?;
     hub.finish();
-    Ok(Sample { elapsed_ms, stats })
+    Ok(Sample {
+        elapsed_ms,
+        stats,
+        repeated_keys: work.repeated,
+    })
+}
+
+const ERR_CLONE_HISTORY: &str = "sync perf: the clone's canon history is not the served one";
+const ERR_CLONE_FETCH: &str = "sync perf: the clone did not fetch every reachable object";
+
+/// What a clone's fetch asked for: the distinct keys of the history it holds, every key it
+/// requested in all (a group that came back over the hub's cap is split and its halves are asked
+/// for again) and the requests past the first of a key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CloneWork {
+    distinct: u64,
+    requested: u64,
+    repeated: u64,
+}
+
+/// The clone row's completeness proof. The history the clone holds must be exactly the one the
+/// input served: a key missing or a key extra refuses. That set is the proof; the number of keys
+/// requested is work accounting, because a split re-asks the keys of its halves. A clone with no
+/// held history asked for each of its keys at least once, so fewer keys requested than held
+/// refuses; more are the re-asks, counted in [`CloneWork::repeated`].
+fn check_clone_history(
+    held: &BTreeSet<ObjectKey>,
+    expected: &BTreeSet<ObjectKey>,
+    requested: u64,
+) -> Result<CloneWork, String> {
+    if held != expected {
+        return Err(ERR_CLONE_HISTORY.to_string());
+    }
+    let distinct = held.len() as u64;
+    if requested < distinct {
+        return Err(ERR_CLONE_FETCH.to_string());
+    }
+    Ok(CloneWork {
+        distinct,
+        requested,
+        repeated: requested - distinct,
+    })
 }
 
 /// The row of `samples`: median and p95 of the sorted times, as the other perf rows read them.
@@ -991,6 +1329,8 @@ struct RunRow {
     get_requests: u64,
     write_requests: u64,
     server_elapsed_ms: f64,
+    get_keys: u64,
+    repeated_keys: u64,
 }
 
 /// `sync-500mb.json`: the facts of the input and every run, in this order.
@@ -1079,6 +1419,8 @@ fn measure_rows(
                 get_requests: s.stats.get_requests,
                 write_requests: s.stats.write_requests,
                 server_elapsed_ms: s.stats.server_elapsed.as_secs_f64() * 1000.0,
+                get_keys: s.stats.get_keys,
+                repeated_keys: s.repeated_keys,
             });
         }
     };
@@ -1131,6 +1473,17 @@ mod tests {
         high: 4_000_000,
         max_landings: 20,
         cohorts: 1,
+        shape: SMALL_SHAPE,
+        controls: 1,
+    };
+
+    /// A small bulk cohort: three sources of four edits, restaters in three landings of four
+    /// (the fourth makes a loner) and two sections.
+    const SMALL_SHAPE: Shape = Shape {
+        sources: 3,
+        edits: 4,
+        creates: &[Made::Restater, Made::Restater, Made::Loner, Made::Restater],
+        sections: 2,
     };
 
     /// One tiny generated input, made once: its dump, genesis dump and facts.
@@ -1296,6 +1649,8 @@ mod tests {
             high: 150,
             max_landings: 10,
             cohorts: 0,
+            shape: SMALL_SHAPE,
+            controls: 0,
         };
         let mut calls = 0;
         let n = run_until_stop(&b, |n| {
@@ -1507,15 +1862,24 @@ mod tests {
         assert!(src.contains(&ignored), "the writer is ignored");
     }
 
-    /// The claims one cohort step wrote, by (pair, role), from the events.
+    /// The claims each cohort or control step wrote, from the events: (view, step, claims).
     fn cohort_events(events: &[Event]) -> Vec<(&str, usize, &[CohortClaim])> {
         events
             .iter()
             .filter_map(|e| match e {
-                Event::Cohort { view, step, claims } => Some((view.as_str(), *step, &claims[..])),
+                Event::Cohort {
+                    view, step, claims, ..
+                } => Some((view.as_str(), *step, &claims[..])),
                 _ => None,
             })
             .collect()
+    }
+
+    /// The steps of the drift controls only.
+    fn control_events(events: &[Event]) -> Vec<(&str, usize, &[CohortClaim])> {
+        let mut all = cohort_events(events);
+        all.retain(|(view, _, _)| view.starts_with("sync-control-"));
+        all
     }
 
     /// The pack's default drift match percent (`rdy-standard` sets none): a restater matches its
@@ -1541,10 +1905,13 @@ mod tests {
     fn r6809_input_has_cross_landing_drift() {
         use rdy_engine::tensions::TensionKind;
         let t = tiny();
-        let cohort = cohort_events(&t.events);
-        assert_eq!(COHORT_LANDINGS, 5);
-        assert_eq!(cohort.len() as u64, TINY.cohorts * COHORT_LANDINGS);
-        assert_eq!(t.facts.cohort_landings, TINY.cohorts * COHORT_LANDINGS);
+        let cohort = control_events(&t.events);
+        assert_eq!(CONTROL_LANDINGS, 5);
+        assert_eq!(cohort.len() as u64, TINY.controls * CONTROL_LANDINGS);
+        assert_eq!(
+            t.facts.cohort_landings,
+            TINY.controls * CONTROL_LANDINGS + TINY.cohorts * TINY.shape.landings()
+        );
         // the cohort comes before the first repeated write, after the setup landing
         let first_repeat = t
             .events
@@ -1564,11 +1931,11 @@ mod tests {
         assert_eq!(
             sizes,
             vec![
-                2 * COHORT_PAIRS,
-                COHORT_PAIRS,
-                COHORT_PAIRS,
-                COHORT_PAIRS,
-                COHORT_PAIRS
+                2 * CONTROL_PAIRS,
+                CONTROL_PAIRS,
+                CONTROL_PAIRS,
+                CONTROL_PAIRS,
+                CONTROL_PAIRS
             ]
         );
         let views: BTreeSet<&str> = cohort.iter().map(|(v, _, _)| *v).collect();
@@ -1578,12 +1945,12 @@ mod tests {
             cohort
                 .iter()
                 .flat_map(|(_, step, c)| c.iter().map(move |c| (*step, c)))
-                .filter(|(_, c)| c.pair == pair && c.role == role)
+                .filter(|(_, c)| c.group == pair && c.role == role)
                 .collect()
         };
         let mut eligible = 0;
         let mut seen: Vec<BTreeSet<u64>> = Vec::new();
-        for pair in 0..COHORT_PAIRS {
+        for pair in 0..CONTROL_PAIRS {
             let sources = of(pair, CohortRole::Source);
             let restaters = of(pair, CohortRole::Restater);
             let controls = of(pair, CohortRole::Control);
@@ -1598,11 +1965,11 @@ mod tests {
             let versions: Vec<(usize, BTreeSet<u64>)> =
                 sources.iter().map(|(_, c)| texture(&c.body)).collect();
             for (words, set) in &versions {
-                assert_eq!(*words, COHORT_WORDS);
+                assert_eq!(*words, CONTROL_WORDS);
                 assert!(set.len() >= 48, "{} distinct shingles", set.len());
             }
             let (rw, rset) = texture(&restaters[0].1.body);
-            assert_eq!(rw, COHORT_WORDS);
+            assert_eq!(rw, CONTROL_WORDS);
             let shared = versions[0].1.intersection(&rset).count();
             assert!(
                 shared * 100 >= 80 * versions[0].1.len(),
@@ -1637,7 +2004,7 @@ mod tests {
                     .collect(),
             );
         }
-        assert_eq!(eligible, 2 * COHORT_PAIRS, "16 eligible pair bodies");
+        assert_eq!(eligible, 2 * CONTROL_PAIRS, "16 eligible pair bodies");
         for a in 0..seen.len() {
             for b in a + 1..seen.len() {
                 assert_eq!(
@@ -1647,7 +2014,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(all.len(), 6 * COHORT_PAIRS);
+        assert_eq!(all.len(), 6 * CONTROL_PAIRS);
 
         // canon holds the eight drifts the cohort was built for, and none for a control
         let dir = tempfile::tempdir().unwrap();
@@ -1665,7 +2032,7 @@ mod tests {
             .collect();
         let id = |c: &CohortClaim| rdy_model::BlockId::parse(&c.id).unwrap();
         let mut pairs = 0;
-        for pair in 0..COHORT_PAIRS {
+        for pair in 0..CONTROL_PAIRS {
             let source = id(of(pair, CohortRole::Source)[0].1);
             let restater = id(of(pair, CohortRole::Restater)[0].1);
             let control = id(of(pair, CohortRole::Control)[0].1);
@@ -1679,7 +2046,7 @@ mod tests {
                 "the control of pair {pair} drifts"
             );
         }
-        assert_eq!(pairs, COHORT_PAIRS, "{drifts:?}");
+        assert_eq!(pairs, CONTROL_PAIRS, "{drifts:?}");
         drop(read);
         r.close().unwrap();
     }
@@ -1716,15 +2083,26 @@ mod tests {
         }
     }
 
-    /// r6809: a client that holds the cohort up to its second landing, closed and opened again
-    /// (no state of the engine is warm), pulls the third: the sources' first edits. The tension
-    /// set it holds, and the tensions that landing opened and resolved, are those of a forced
-    /// full build over the same two states, and the eight intended drifts are among them. The
-    /// detector's own counts show the work was real, not an index visit: at least eight
-    /// candidate pairs checked and eight history steps read (the counters are this thread's, so
-    /// the pull must run here).
-    #[test]
-    fn r6809_cold_pull_matches_full_detection() {
+    /// What a cold client's pull of one landing found, against a full build over the same two
+    /// states.
+    struct ColdPull {
+        /// The pulled set's tension ids equal a forced full build's.
+        same_set: bool,
+        /// The tensions the landing opened and resolved equal a forced full build's.
+        same_moves: bool,
+        resolved: usize,
+        /// The blocks of each restatement drift the landing opened.
+        drifts_opened: Vec<Vec<rdy_model::BlockId>>,
+        /// The detector's counts over the pull and the set it built (candidate checks, history
+        /// steps), and over a forced full build of the state after it.
+        pulled: (u64, u64),
+        full: (u64, u64),
+    }
+
+    /// A client that holds the state `drive(source, 0)` made, closed and opened again (no state
+    /// of the engine is warm), pulls the one landing `drive(source, 1)` made. The counters are
+    /// this thread's, so the pull runs here.
+    fn cold_one_landing_pull(mut drive: impl FnMut(&mut Rdy, usize)) -> ColdPull {
         use rdy_engine::engine::{Engine, Local};
         use rdy_engine::hub_sync::{PullRequest, SyncService};
         use rdy_engine::tensions::TensionKind;
@@ -1736,24 +2114,7 @@ mod tests {
         let source_dir = dir.path().join("hub");
         std::fs::create_dir(&source_dir).unwrap();
         let mut source = Rdy::init(&source_dir, "rdy-standard").unwrap();
-        let made = crate::fixtures::write(
-            &mut source,
-            "doc",
-            json!([{"op": "create", "type": "doc", "id": "$d", "fields": {"name": "cohort", "title": "Cohort", "doc_type": "page"}}]),
-        )
-        .unwrap();
-        let doc = made.created["$d"].clone();
-        crate::fixtures::land(&mut source, "doc").unwrap();
-        let mut ids = CohortIds::default();
-        let mut claims: Vec<CohortClaim> = Vec::new();
-        for step in 0..2 {
-            cohort_landing(&mut source, &doc, 0, step, &mut ids, &mut |e| {
-                if let Event::Cohort { claims: c, .. } = e {
-                    claims.extend(c);
-                }
-            })
-            .unwrap();
-        }
+        drive(&mut source, 0);
 
         let hub = Hub::start_with(Capture::Perf);
         let serve = |source: &Rdy| {
@@ -1779,13 +2140,8 @@ mod tests {
         )
         .unwrap();
 
-        // the next landing: the first edit of every source
-        cohort_landing(&mut source, &doc, 0, 2, &mut ids, &mut |e| {
-            if let Event::Cohort { claims: c, .. } = e {
-                claims.extend(c);
-            }
-        })
-        .unwrap();
+        // the next landing
+        drive(&mut source, 1);
         let tip = serve(&source);
 
         let user_file = home.config();
@@ -1827,20 +2183,20 @@ mod tests {
         let after = engine.read();
         assert_eq!(after.canon_head(), Some(tip));
         let set = after.tensions().unwrap();
-        let (checks, steps) = (
+        let pulled = (
             candidate_pairs_checked() - checks,
             history_steps_read() - steps,
         );
 
+        let (checks, steps) = (candidate_pairs_checked(), history_steps_read());
         let full = after.tensions_rebuilt().unwrap();
+        let full_counts = (
+            candidate_pairs_checked() - checks,
+            history_steps_read() - steps,
+        );
         let ids_of = |s: &rdy_engine::tensions::set::TensionSet| -> Vec<Hash> {
             s.iter().map(|t| t.id).collect()
         };
-        assert_eq!(
-            ids_of(&set),
-            ids_of(&full),
-            "the pulled set is a full build's"
-        );
         let moves = |a: &rdy_engine::tensions::set::TensionSet,
                      b: &rdy_engine::tensions::set::TensionSet| {
             let (opened, resolved) = a.diff(b);
@@ -1850,38 +2206,78 @@ mod tests {
             )
         };
         let (opened, resolved) = moves(&before_set, &set);
-        assert_eq!(
-            (opened.clone(), resolved.clone()),
-            moves(&before_full, &full)
-        );
-        assert!(resolved.is_empty(), "{resolved:?}");
-
-        // the eight drifts the landing opened
-        let drifts: Vec<Vec<rdy_model::BlockId>> = set
+        let same_moves = (opened.clone(), resolved.clone()) == moves(&before_full, &full);
+        let drifts_opened = set
             .iter()
             .filter(|t| opened.contains(&t.id) && t.kind == TensionKind::RestatementDrift)
             .map(|t| t.blocks())
             .collect();
-        for pair in 0..COHORT_PAIRS {
+        let out = ColdPull {
+            same_set: ids_of(&set) == ids_of(&full),
+            same_moves,
+            resolved: resolved.len(),
+            drifts_opened,
+            pulled,
+            full: full_counts,
+        };
+        drop(after);
+        engine.close().unwrap();
+        hub.finish();
+        source.close().unwrap();
+        out
+    }
+
+    /// r6809: a client that holds a drift control up to its second landing, closed and opened
+    /// again (no state of the engine is warm), pulls the third: the sources' first edits. The
+    /// tension set it holds, and the tensions that landing opened and resolved, are those of a
+    /// forced full build over the same two states, and the eight intended drifts are among
+    /// them. The detector's own counts show the work was real, not an index visit: at least
+    /// eight candidate pairs checked and eight history steps read.
+    ///
+    /// r6906 changes the claims this reads, not what it proves: the cohort it pulled was every
+    /// cohort's recipe, and is now the explicit positive control ([`land_control`]), in a
+    /// document of its own; the old test had written one document for it by hand first.
+    #[test]
+    fn r6809_cold_pull_matches_full_detection() {
+        let mut ids = ControlIds::default();
+        let mut claims: Vec<CohortClaim> = Vec::new();
+        let pull = cold_one_landing_pull(|source, phase| {
+            let steps = if phase == 0 { 0..2 } else { 2..3 };
+            for step in steps {
+                land_control(source, 0, step, &mut ids, &mut |e| {
+                    if let Event::Cohort { claims: c, .. } = e {
+                        claims.extend(c);
+                    }
+                })
+                .unwrap();
+            }
+        });
+        assert!(pull.same_set, "the pulled set is a full build's");
+        assert!(pull.same_moves);
+        assert_eq!(pull.resolved, 0);
+        // the eight drifts the landing opened
+        for pair in 0..CONTROL_PAIRS {
             let pick = |role| {
                 let c = claims
                     .iter()
-                    .find(|c| c.pair == pair && c.role == role)
+                    .find(|c| c.group == pair && c.role == role)
                     .unwrap();
                 rdy_model::BlockId::parse(&c.id).unwrap()
             };
             let mut want = vec![pick(CohortRole::Source), pick(CohortRole::Restater)];
             want.sort();
-            assert!(drifts.contains(&want), "pair {pair}: {drifts:?}");
+            assert!(
+                pull.drifts_opened.contains(&want),
+                "pair {pair}: {:?}",
+                pull.drifts_opened
+            );
         }
+        let (checks, steps) = pull.pulled;
         assert!(
-            checks >= COHORT_PAIRS as u64,
+            checks >= CONTROL_PAIRS as u64,
             "{checks} candidate pairs checked"
         );
-        assert!(steps >= COHORT_PAIRS as u64, "{steps} history steps read");
-        engine.close().unwrap();
-        hub.finish();
-        source.close().unwrap();
+        assert!(steps >= CONTROL_PAIRS as u64, "{steps} history steps read");
     }
 
     /// The one-time writer of the frozen inputs. The orchestrator runs it once, on the build that
@@ -2509,5 +2905,870 @@ mod tests {
         );
         // the rows and the other names stay apart
         assert_eq!(target_class("sync_push_500mb_extra"), None);
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // r6906: the clone row's completeness proof
+    // -----------------------------------------------------------------------------------------
+
+    /// The keys of the tiny input's canon history, in the order a history is fetched.
+    fn tiny_keys() -> Vec<ObjectKey> {
+        let t = tiny();
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("p");
+        std::fs::create_dir_all(&project).unwrap();
+        rdy_engine::load::load(&t.full, &project).expect("load the full dump");
+        let r = Rdy::open(&project).unwrap();
+        let keys = history_keys(&r.read(), t.facts.canon).unwrap();
+        r.close().unwrap();
+        keys.into_iter().collect()
+    }
+
+    /// What a fetch of `want` asks for when a group whose reply does not `fit` is split in two
+    /// and its halves are asked for in turn, front first (the client's schedule in
+    /// `get_all_with`), starting from groups of `first` keys: the keys asked for in all, and the
+    /// keys held at the end. A single key that does not fit is an error, as in the client.
+    fn fetch_with_splits(
+        want: &[ObjectKey],
+        first: usize,
+        fits: impl Fn(&[ObjectKey]) -> bool,
+    ) -> Result<(u64, BTreeSet<ObjectKey>), String> {
+        let (mut requested, mut held) = (0u64, BTreeSet::new());
+        let mut split: Vec<&[ObjectKey]> = Vec::new();
+        let mut rest = want;
+        loop {
+            let keys = match split.pop() {
+                Some(k) => k,
+                None if rest.is_empty() => break,
+                None => {
+                    let (k, r) = rest.split_at(first.min(rest.len()));
+                    rest = r;
+                    k
+                }
+            };
+            requested += keys.len() as u64;
+            if fits(keys) {
+                held.extend(keys.iter().copied());
+                continue;
+            }
+            if keys.len() == 1 {
+                return Err("a key past the cap".to_string());
+            }
+            let (front, back) = keys.split_at(keys.len() / 2);
+            split.push(back);
+            split.push(front);
+        }
+        Ok((requested, held))
+    }
+
+    /// r6906: a clone whose fetch split a group and asked for its halves again holds the whole
+    /// history, and the row accepts it. The keys asked for in all exceed the distinct keys by
+    /// the repeats (the base compared the two for equality and refused, with the whole history
+    /// held). The set of held keys is the proof and the repeats are counted.
+    #[test]
+    fn r6906_clone_accepts_complete_history_after_split_reasks() {
+        let keys = tiny_keys();
+        assert!(keys.len() >= 40, "{} keys", keys.len());
+        let expected: BTreeSet<ObjectKey> = keys.iter().copied().collect();
+        // groups of 16 keys, and a reply that holds at most 5 of them
+        let (requested, held) =
+            fetch_with_splits(&keys, 16, |g| g.len() <= 5).expect("the fetch ends");
+        assert_eq!(
+            held, expected,
+            "every key came, though halves were asked again"
+        );
+        let distinct = keys.len() as u64;
+        assert!(
+            requested > distinct,
+            "{requested} requests for {distinct} keys"
+        );
+        let work = check_clone_history(&held, &expected, requested).expect("a complete history");
+        assert_eq!(
+            work,
+            CloneWork {
+                distinct,
+                requested,
+                repeated: requested - distinct
+            }
+        );
+        assert!(work.repeated > 0);
+        // the count of repeats follows the schedule: each split asks its keys twice more
+        let (again, _) = fetch_with_splits(&keys, 16, |g| g.len() <= 5).unwrap();
+        assert_eq!(again, requested, "the schedule is deterministic");
+        // a larger cap splits less, and asks again less
+        let (fewer, _) = fetch_with_splits(&keys, 16, |g| g.len() <= 8).unwrap();
+        assert!(fewer < requested && fewer >= distinct);
+    }
+
+    /// r6906: the set of held keys stays exact. A key missing or a key extra refuses, whatever
+    /// the number of keys asked for; fewer keys asked for than held refuses too.
+    #[test]
+    fn r6906_clone_rejects_missing_or_extra_history() {
+        let keys = tiny_keys();
+        let expected: BTreeSet<ObjectKey> = keys.iter().copied().collect();
+        let (requested, held) = fetch_with_splits(&keys, 16, |g| g.len() <= 5).unwrap();
+        // a key missing, with the requests that would have satisfied the old equality
+        for total in [requested, expected.len() as u64, expected.len() as u64 - 1] {
+            let mut short = held.clone();
+            let gone = *short.iter().next().unwrap();
+            short.remove(&gone);
+            assert_eq!(
+                check_clone_history(&short, &expected, total),
+                Err(ERR_CLONE_HISTORY.to_string()),
+                "a key missing, {total} asked for"
+            );
+        }
+        // a key extra
+        let mut extra = held.clone();
+        extra.insert(ObjectKey {
+            kind: 255,
+            hash: Hash::of(b"a key the input does not hold"),
+        });
+        for total in [requested, extra.len() as u64] {
+            assert_eq!(
+                check_clone_history(&extra, &expected, total),
+                Err(ERR_CLONE_HISTORY.to_string()),
+                "a key extra, {total} asked for"
+            );
+        }
+        // one swapped for another: the same count, the wrong set
+        let mut swapped = held.clone();
+        let gone = *swapped.iter().next().unwrap();
+        swapped.remove(&gone);
+        swapped.insert(ObjectKey {
+            kind: 255,
+            hash: Hash::of(b"another key"),
+        });
+        assert_eq!(swapped.len(), held.len());
+        assert_eq!(
+            check_clone_history(&swapped, &expected, requested),
+            Err(ERR_CLONE_HISTORY.to_string())
+        );
+        // the right set, asked for less than once each
+        assert_eq!(
+            check_clone_history(&held, &expected, expected.len() as u64 - 1),
+            Err(ERR_CLONE_FETCH.to_string())
+        );
+        assert_eq!(
+            check_clone_history(&held, &expected, 0),
+            Err(ERR_CLONE_FETCH.to_string())
+        );
+        // the empty history of an empty input is complete, and asked for nothing
+        assert_eq!(
+            check_clone_history(&BTreeSet::new(), &BTreeSet::new(), 0),
+            Ok(CloneWork {
+                distinct: 0,
+                requested: 0,
+                repeated: 0
+            })
+        );
+    }
+
+    /// r6906: a clone that needed no split gives the same result it gave: every key asked for
+    /// once, no repeats. The real CLI clones the tiny input from the loopback hub.
+    #[test]
+    fn r6906_clone_without_split_keeps_the_same_result() {
+        let keys = tiny_keys();
+        let expected: BTreeSet<ObjectKey> = keys.iter().copied().collect();
+        let (requested, held) = fetch_with_splits(&keys, 16, |_| true).unwrap();
+        assert_eq!(requested, expected.len() as u64);
+        assert_eq!(
+            check_clone_history(&held, &expected, requested),
+            Ok(CloneWork {
+                distinct: requested,
+                requested,
+                repeated: 0
+            })
+        );
+        // and the row itself, on the real hub and the real CLI: no split on a tiny input
+        let report = tempfile::tempdir().unwrap();
+        let (cfg, limits) = tiny_config(report.path());
+        let work = tempfile::tempdir().unwrap();
+        let base = work.path().join("base");
+        let input = load_input(&cfg, &limits, &base).expect("load the input");
+        assert_eq!(input.keys, expected);
+        let served = Rdy::open(&base).unwrap();
+        let read = served.read();
+        let mut sampler = |run: Run<'_>| -> Result<f64, String> {
+            run()?;
+            Ok(1.0)
+        };
+        let sample = pull_once(&read, &input, &cfg, &limits, &mut sampler).expect("the clone row");
+        drop(read);
+        served.close().unwrap();
+        assert_eq!(sample.repeated_keys, 0);
+        assert_eq!(sample.stats.get_keys, expected.len() as u64);
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // r6906: document isolation (temporary base form)
+    // -----------------------------------------------------------------------------------------
+
+    /// The assessment of one landing: its frame bytes in the log, the assessment records it
+    /// added, and the blocks and issues of its scope.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct AssessmentProbe {
+        frame_bytes: u64,
+        records: u64,
+        scope: usize,
+        issues: usize,
+    }
+
+    fn assessment_totals(r: &Rdy) -> (u64, u64) {
+        let bytes = r
+            .log_bytes()
+            .unwrap()
+            .by_kind
+            .iter()
+            .filter(|k| k.kind == rdy_store::kinds::ASSESSMENT)
+            .map(|k| k.bytes)
+            .sum();
+        let read = r.read();
+        let canon = read.canon_head().unwrap();
+        let records = history_keys(&read, canon)
+            .unwrap()
+            .iter()
+            .filter(|k| k.kind == rdy_store::kinds::ASSESSMENT)
+            .count() as u64;
+        (bytes, records)
+    }
+
+    /// The second repeated landing of a store that `build` made after the setup.
+    fn second_landing_assessment(build: impl FnOnce(&mut Rdy, &Setup)) -> AssessmentProbe {
+        let _ids = SeededIds::new();
+        let _clock = pin_clock(CLOCK_MS);
+        let (_dir, mut r) = crate::fixtures::project();
+        let setup = land_setup(&mut r, &mut |_| {}).unwrap();
+        build(&mut r, &setup);
+        repeated_landing(&mut r, &setup.ids, 1, &mut |_| {}).unwrap();
+        let before = assessment_totals(&r);
+        let version = repeated_landing(&mut r, &setup.ids, 2, &mut |_| {}).unwrap();
+        let after = assessment_totals(&r);
+        let read = r.read();
+        let version: Hash = version.parse().unwrap();
+        let found = read
+            .reader()
+            .assessment_of_proposal(&version, read.seq())
+            .unwrap()
+            .expect("the landing's assessment");
+        let a = read.reader().assessment(&found).unwrap();
+        let probe = AssessmentProbe {
+            frame_bytes: after.0 - before.0,
+            records: after.1 - before.1,
+            scope: a.scope.blocks.len(),
+            issues: a.issues.len(),
+        };
+        drop(read);
+        r.close().unwrap();
+        probe
+    }
+
+    /// The document at the root of block `id` in `m`.
+    fn doc_of(m: &rdy_engine::Materialized, id: &str) -> rdy_model::BlockId {
+        let mut at = rdy_model::BlockId::parse(id).unwrap();
+        while let Some(p) = m.get(&at).and_then(|b| b.parent.clone()) {
+            at = p;
+        }
+        at
+    }
+
+    /// r6906: each cohort and each drift control is a document of its own, apart from the
+    /// document the repeated landings edit. The base put every cohort under that document
+    /// (one document for all of them, 33 scope blocks growing to 133 at four cohorts).
+    #[test]
+    fn r6906_cohorts_have_separate_documents() {
+        let mut events = Vec::new();
+        let b = Bounds {
+            cohorts: 2,
+            controls: 1,
+            ..TINY
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (full, genesis) = (dir.path().join("f"), dir.path().join("g"));
+        generate(&full, &genesis, &b, |e| events.push(e)).unwrap();
+        let project = dir.path().join("p");
+        std::fs::create_dir_all(&project).unwrap();
+        rdy_engine::load::load(&full, &project).unwrap();
+        let r = Rdy::open(&project).unwrap();
+        let read = r.read();
+        let m = read.materialized(&Scope::Canon).unwrap();
+
+        // the document of the repeated landings: the edited claims' root
+        let edited = events
+            .iter()
+            .find_map(|e| match e {
+                Event::Write { .. } => Some(()),
+                _ => None,
+            })
+            .is_some();
+        assert!(edited);
+        let mut docs_by_view: BTreeMap<String, BTreeSet<rdy_model::BlockId>> = BTreeMap::new();
+        for e in &events {
+            if let Event::Cohort {
+                view, doc, claims, ..
+            } = e
+            {
+                let owner = rdy_model::BlockId::parse(doc).unwrap();
+                for c in claims {
+                    assert_eq!(doc_of(&m, &c.id), owner, "{view}: claim {}", c.id);
+                }
+                let family = view.rsplit_once('-').unwrap().0.to_string();
+                docs_by_view.entry(family).or_default().insert(owner);
+            }
+        }
+        // one document for each of the three, each in every one of its landings
+        assert_eq!(docs_by_view.len(), 3, "{:?}", docs_by_view.keys());
+        for (family, docs) in &docs_by_view {
+            assert_eq!(docs.len(), 1, "{family}");
+        }
+        let all: BTreeSet<_> = docs_by_view.values().flatten().cloned().collect();
+        assert_eq!(all.len(), 3, "three cohort documents, all different");
+        // none of them holds the repeated landings' claims
+        let setup_doc = m
+            .iter()
+            .filter(|b| b.block_type == "doc")
+            .map(|b| b.id.clone())
+            .find(|d| !all.contains(d))
+            .expect("the setup document");
+        let edited_ids: BTreeSet<_> = m
+            .iter()
+            .filter(|b| b.body.starts_with("landing="))
+            .map(|b| b.id.clone())
+            .collect();
+        assert_eq!(edited_ids.len(), EDITED);
+        for id in &edited_ids {
+            assert_eq!(doc_of(&m, &id.to_string()), setup_doc);
+        }
+        assert_eq!(m.iter().filter(|b| b.block_type == "doc").count(), 4);
+        drop(read);
+        r.close().unwrap();
+    }
+
+    /// r6906: the second repeated landing's assessment ignores the completed unrelated cohorts
+    /// that came before it: with none, one, two and four, the same scope blocks, issues and
+    /// records, and the same encoded bytes. The base grew with each cohort (7,474 / 12,242 /
+    /// 17,011 / 26,548 bytes, 33 / 58 / 83 / 133 scope blocks, 51 / 91 / 131 / 211 issues at
+    /// 0 / 1 / 2 / 4 cohorts): every cohort's blocks were in the edited document's scope.
+    #[test]
+    fn r6906_repeated_assessment_bytes_ignore_unrelated_cohorts() {
+        let probes: Vec<(u64, AssessmentProbe)> = [0u64, 1, 2, 4]
+            .iter()
+            .map(|k| {
+                (
+                    *k,
+                    second_landing_assessment(|r, _| {
+                        for cohort in 0..*k {
+                            land_cohort(r, cohort, &SMALL_SHAPE, &mut |_| {}).unwrap();
+                        }
+                    }),
+                )
+            })
+            .collect();
+        let base = &probes[0].1;
+        assert_eq!(base.records, 1);
+        for (k, p) in &probes {
+            assert_eq!(p.scope, base.scope, "scope blocks at {k} cohorts");
+            assert_eq!(p.issues, base.issues, "issues at {k} cohorts");
+            assert_eq!(p.records, base.records, "records at {k} cohorts");
+            assert_eq!(
+                p.frame_bytes, base.frame_bytes,
+                "assessment bytes at {k} cohorts"
+            );
+        }
+        assert_eq!(base.scope, 33, "the setup document's blocks");
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // r6906: the census of a build, as the production census counted it
+    // -----------------------------------------------------------------------------------------
+
+    /// What a full tension build over canon counted, in the terms of the production census (the
+    /// 0.68.0 ledger, 2026-12-06 08:47Z):
+    ///
+    /// - V, `versions`: the block versions reachable from canon's history;
+    /// - E, `eligible`: of those, the versions of a block whose type has the normative or
+    ///   informative trait and is not a decision, and whose body has at least
+    ///   [`DRIFT_MIN_WORDS`] words (they can be a text drift compares);
+    /// - H, `history_steps`: the history steps the canon form read in the build, each older
+    ///   version of an edited block ([`history_steps_read`]);
+    /// - C, `candidates`: the candidate pairs it checked ([`candidate_pairs_checked`]): a block
+    ///   that holds one of the probed shingles of an older text, once for each such text;
+    /// - the restating fraction is `restating_blocks / eligible_blocks`: of the canon blocks
+    ///   that are eligible now, those whose text matches another eligible canon block's text at
+    ///   the pack's drift threshold or more (the blocks a restatement relates).
+    ///
+    /// The production probe's source was a scratch file that was removed; these are the terms of
+    /// the plan's census step, read from the plan's text, so the production figures and these
+    /// are the same counts only to the extent that reading holds.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    struct Census {
+        versions: u64,
+        eligible: u64,
+        history_steps: u64,
+        candidates: u64,
+        eligible_blocks: u64,
+        restating_blocks: u64,
+        drifts: u64,
+        other_tensions: u64,
+    }
+
+    impl Census {
+        fn ratio(a: u64, b: u64) -> f64 {
+            a as f64 / b as f64
+        }
+
+        /// E/V, H/V, C/V and the restating fraction, as the ledger prints them.
+        fn ratios(&self) -> [f64; 4] {
+            [
+                Self::ratio(self.eligible, self.versions),
+                Self::ratio(self.history_steps, self.versions),
+                Self::ratio(self.candidates, self.versions),
+                Self::ratio(self.restating_blocks, self.eligible_blocks),
+            ]
+        }
+
+        fn json(&self) -> Value {
+            let [ev, hv, cv, restating] = self.ratios();
+            json!({
+                "V": self.versions, "E": self.eligible, "H": self.history_steps, "C": self.candidates,
+                "E/V": ev, "H/V": hv, "C/V": cv,
+                "C/H": Self::ratio(self.candidates, self.history_steps),
+                "eligible_blocks": self.eligible_blocks, "restating_blocks": self.restating_blocks,
+                "restating_fraction": restating,
+                "drifts": self.drifts, "other_tensions": self.other_tensions,
+            })
+        }
+    }
+
+    /// The census of `r`'s canon: a full build of its tension set, counted on this thread.
+    fn census(r: &Rdy) -> Census {
+        use rdy_engine::tensions::TensionKind;
+        use rdy_engine::tensions::drift::{
+            DRIFT_MIN_WORDS, candidate_pairs_checked, history_steps_read, text_of,
+        };
+        let read = r.read();
+        let canon = read.canon_head().expect("a canon");
+        let pack = read.pack();
+        let takes_part = |b: &rdy_model::Block| {
+            b.block_type != rdy_model::decision::DECISION
+                && pack.block_types.get(&b.block_type).is_some_and(|d| {
+                    d.traits.contains(&rdy_schema::Trait::Normative)
+                        || d.traits.contains(&rdy_schema::Trait::Informative)
+                })
+                && text_of(&b.body).words >= DRIFT_MIN_WORDS
+        };
+        let mut c = Census::default();
+        for key in history_keys(&read, canon).unwrap() {
+            if key.kind != rdy_store::kinds::BLOCK {
+                continue;
+            }
+            c.versions += 1;
+            let block = read.reader().get_block(&key.hash).unwrap();
+            if takes_part(&block) {
+                c.eligible += 1;
+            }
+        }
+        // the restating fraction, over canon's current texts
+        let m = read.materialized(&Scope::Canon).unwrap();
+        let texts: Vec<BTreeSet<u64>> = m
+            .iter()
+            .filter(|b| takes_part(b))
+            .map(|b| rdy_engine::tensions::drift::shingles(&b.body))
+            .collect();
+        let mut holders: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+        for (i, t) in texts.iter().enumerate() {
+            for s in t {
+                holders.entry(*s).or_default().push(i);
+            }
+        }
+        let threshold = pack.drift_threshold() as u64;
+        c.eligible_blocks = texts.len() as u64;
+        for (i, t) in texts.iter().enumerate() {
+            let mut shared: BTreeMap<usize, u64> = BTreeMap::new();
+            for s in t {
+                for j in &holders[s] {
+                    if *j != i {
+                        *shared.entry(*j).or_default() += 1;
+                    }
+                }
+            }
+            let restates = shared
+                .iter()
+                .any(|(j, n)| n * 100 / (t.len() as u64 + texts[*j].len() as u64 - n) >= threshold);
+            c.restating_blocks += u64::from(restates);
+        }
+        // the full build, from nothing
+        let (checks, steps) = (candidate_pairs_checked(), history_steps_read());
+        let set = read.tensions_rebuilt().unwrap();
+        c.candidates = candidate_pairs_checked() - checks;
+        c.history_steps = history_steps_read() - steps;
+        for t in set.iter() {
+            match t.kind == TensionKind::RestatementDrift {
+                true => c.drifts += 1,
+                false => c.other_tensions += 1,
+            }
+        }
+        c
+    }
+
+    /// A project of the setup, `controls` drift controls and `cohorts` bulk cohorts of `shape`,
+    /// and no repeated landing.
+    fn built(cohorts: u64, controls: u64, shape: &Shape) -> (tempfile::TempDir, Rdy) {
+        let (dir, mut r) = crate::fixtures::project();
+        land_setup(&mut r, &mut |_| {}).unwrap();
+        for control in 0..controls {
+            let mut made = ControlIds::default();
+            for step in 0..CONTROL_LANDINGS as usize {
+                land_control(&mut r, control, step, &mut made, &mut |_| {}).unwrap();
+            }
+        }
+        for cohort in 0..cohorts {
+            land_cohort(&mut r, cohort, shape, &mut |_| {}).unwrap();
+        }
+        (dir, r)
+    }
+
+    /// One bulk cohort's share of the census, from its shape alone: V, E, H, C, its eligible
+    /// blocks and the blocks that restate or are restated. A cohort is its own document, so the
+    /// share does not depend on the cohorts beside it.
+    fn cohort_share(shape: &Shape) -> Census {
+        let (restaters, loners) = shape.made_counts();
+        let (s, e) = (shape.sources as u64, shape.edits as u64);
+        let (restaters, loners) = (restaters as u64, loners as u64);
+        let eligible = s * (e + 1) + restaters + loners;
+        Census {
+            // the document, and each section in each of its versions
+            versions: eligible + 1 + shape.sections as u64 * (e + 1),
+            eligible,
+            // each older text of each source
+            history_steps: s * e,
+            // each restater is a candidate for each older text of its source
+            candidates: e * restaters,
+            eligible_blocks: s + restaters + loners,
+            // a restater, and the source it restates (once)
+            restating_blocks: restaters + restaters.min(s),
+            drifts: 0,
+            other_tensions: 0,
+        }
+    }
+
+    /// The census of the setup alone: 33 blocks, 20 of them eligible (the edited claims; the ten
+    /// dependents are too short), and the one tension the setup opens.
+    fn setup_share() -> Census {
+        Census {
+            versions: 33,
+            eligible: 20,
+            eligible_blocks: 20,
+            other_tensions: 1,
+            ..Census::default()
+        }
+    }
+
+    fn plus(a: &Census, b: &Census, times: u64) -> Census {
+        Census {
+            versions: a.versions + times * b.versions,
+            eligible: a.eligible + times * b.eligible,
+            history_steps: a.history_steps + times * b.history_steps,
+            candidates: a.candidates + times * b.candidates,
+            eligible_blocks: a.eligible_blocks + times * b.eligible_blocks,
+            restating_blocks: a.restating_blocks + times * b.restating_blocks,
+            drifts: a.drifts + times * b.drifts,
+            other_tensions: a.other_tensions + times * b.other_tensions,
+        }
+    }
+
+    /// Three fan-outs and edit histories: a source for each restater and a loner now and then,
+    /// three restaters for each of two sources, and one source edited eight times with no
+    /// restater at all.
+    const FANOUT_SHAPE: Shape = Shape {
+        sources: 2,
+        edits: 6,
+        creates: &[Made::Restater],
+        sections: 1,
+    };
+    const LONG_SHAPE: Shape = Shape {
+        sources: 1,
+        edits: 8,
+        creates: &[Made::Loner, Made::Nothing],
+        sections: 1,
+    };
+
+    /// r6906: a small cohort's counts are exact and follow its shape. For each shape, the census
+    /// of a full build after open is the setup's plus each cohort's share, for one cohort and
+    /// for two (so they add up: a cohort's work does not depend on the cohorts beside it), and
+    /// the exact figures are pinned:
+    ///
+    /// | shape | V | E | H | C | restating / eligible blocks |
+    /// |---|---|---|---|---|---|
+    /// | small (3 sources, 4 edits, 3 restaters, 1 loner) | 30 | 19 | 12 | 12 | 6 / 7 |
+    /// | fan-out (2 sources, 6 edits, 6 restaters) | 28 | 20 | 12 | 36 | 8 / 8 |
+    /// | long history (1 source, 8 edits, 4 loners) | 23 | 13 | 8 | 0 | 0 / 5 |
+    ///
+    /// (shares of one cohort; the build adds the setup's 33 / 20 / 0 / 0). The cold one-landing
+    /// pull of a cohort's last landing reads the history of the sources that landing wrote and
+    /// the candidates of those texts, and nothing of a block it left alone.
+    #[test]
+    fn r6906_small_shape_pins_versions_eligibility_history_and_candidates() {
+        let _ids = SeededIds::new();
+        let _clock = pin_clock(CLOCK_MS);
+        let literal = |shape: &Shape| {
+            let c = cohort_share(shape);
+            (
+                c.versions,
+                c.eligible,
+                c.history_steps,
+                c.candidates,
+                c.restating_blocks,
+                c.eligible_blocks,
+            )
+        };
+        assert_eq!(literal(&SMALL_SHAPE), (30, 19, 12, 12, 6, 7));
+        assert_eq!(literal(&FANOUT_SHAPE), (28, 20, 12, 36, 8, 8));
+        assert_eq!(literal(&LONG_SHAPE), (23, 13, 8, 0, 0, 5));
+        for shape in [&SMALL_SHAPE, &FANOUT_SHAPE, &LONG_SHAPE] {
+            for cohorts in [1u64, 2] {
+                let (_dir, r) = built(cohorts, 0, shape);
+                let got = census(&r);
+                r.close().unwrap();
+                assert_eq!(
+                    got,
+                    plus(&setup_share(), &cohort_share(shape), cohorts),
+                    "{shape:?} at {cohorts} cohorts"
+                );
+                assert_eq!((got.drifts, got.other_tensions), (0, 1));
+            }
+        }
+
+        // a cold client pulls the last landing of one cohort
+        let mut ids = CohortIds::default();
+        let shape = SMALL_SHAPE;
+        let pull = cold_one_landing_pull(|source, phase| {
+            let steps = match phase {
+                0 => {
+                    land_setup(source, &mut |_| {}).unwrap();
+                    0..shape.edits
+                }
+                _ => shape.edits..shape.edits + 1,
+            };
+            land_cohort_steps(source, 0, &shape, steps, &mut ids, &mut |_| {}).unwrap();
+        });
+        assert!(pull.same_set && pull.same_moves);
+        assert!(pull.drifts_opened.is_empty() && pull.resolved == 0);
+        // the cold client's pull rebuilds in full: the same checks and steps as a full build
+        // after open, which are the cohort's own (production counted the two alike)
+        let share = cohort_share(&shape);
+        assert_eq!(pull.full, (share.candidates, share.history_steps));
+        assert_eq!(pull.pulled, pull.full);
+    }
+
+    /// The census of a generated input of `b`, loaded and opened as a client would, and its
+    /// facts.
+    fn generated_census(b: &Bounds) -> (Census, InputFacts) {
+        let dir = tempfile::tempdir().unwrap();
+        let (full, genesis) = (dir.path().join("f"), dir.path().join("g"));
+        let facts = generate(&full, &genesis, b, |_| {}).unwrap();
+        let project = dir.path().join("p");
+        std::fs::create_dir_all(&project).unwrap();
+        rdy_engine::load::load(&full, &project).expect("load the full dump");
+        let r = Rdy::open(&project).unwrap();
+        let got = census(&r);
+        r.close().unwrap();
+        (got, facts)
+    }
+
+    /// One drift control's share of the census: eight sources of four texts, eight restaters
+    /// and eight near misses (24 eligible blocks, none restating at the drift threshold now:
+    /// every source was edited away from the text its restater holds), and eight drifts.
+    fn control_share() -> Census {
+        Census {
+            versions: 1 + 1 + 8 * 4 + 8 + 8,
+            eligible: 8 * 4 + 8 + 8,
+            history_steps: 8 * 3,
+            candidates: 15,
+            eligible_blocks: 24,
+            restating_blocks: 0,
+            drifts: 8,
+            other_tensions: 0,
+        }
+    }
+
+    /// What `b` makes, from its parts: the setup, each control, each bulk cohort, and each
+    /// repeated landing (20 edited claims, each one more eligible version and one more history
+    /// step, and no candidate: no block holds a shingle of their text). The first bulk cohort
+    /// of an input with no control has nothing older than itself, so the full build ends the
+    /// walk of each of its sources one text early: one history step of each source, and one
+    /// candidate check for each of its restaters, fewer.
+    fn generated_model(b: &Bounds, repeated: u64) -> Census {
+        let mut c = plus(&setup_share(), &control_share(), b.controls);
+        c = plus(&c, &cohort_share(&b.shape), b.cohorts);
+        c.versions += repeated * EDITED as u64;
+        c.eligible += repeated * EDITED as u64;
+        c.history_steps += repeated * EDITED as u64;
+        if b.controls == 0 && b.cohorts > 0 {
+            let (restaters, _) = b.shape.made_counts();
+            c.history_steps -= b.shape.sources as u64;
+            c.candidates -= restaters as u64;
+        }
+        c
+    }
+
+    /// r6906: the generated input's census is its parts': for a tiny input with a control and a
+    /// cohort, with one cohort alone and with two, a full build after open counts the setup, the
+    /// control, each cohort and each repeated landing at their shares, and a loaded dump opens
+    /// to the same counts as the project that wrote it. The drifts are the control's eight.
+    #[test]
+    fn r6906_generated_input_census_follows_its_parts() {
+        for (cohorts, controls) in [(1u64, 1u64), (1, 0), (2, 0), (0, 1)] {
+            let b = Bounds {
+                cohorts,
+                controls,
+                ..TINY
+            };
+            let (got, facts) = generated_census(&b);
+            assert_eq!(
+                got,
+                generated_model(&b, facts.repeated_landings),
+                "{cohorts} cohorts, {controls} controls, {} repeated",
+                facts.repeated_landings
+            );
+            assert_eq!(got.drifts, 8 * controls);
+            assert_eq!((facts.cohorts, facts.controls), (cohorts, controls));
+            assert_eq!(
+                facts.cohort_landings,
+                controls * CONTROL_LANDINGS + cohorts * b.shape.landings()
+            );
+        }
+    }
+
+    /// r6906: the explicit controls. The positive control still drifts (eight drifts, one for
+    /// each pair, and none for a near miss), and it is the only place the input opens a drift.
+    /// The bulk cohort does the work that drift does and opens none: it reads history steps and
+    /// checks candidates, and its restaters hold more than the drift threshold of their
+    /// sources' text, so a detector that is off or an edit that removed the shared text would
+    /// show here. Added to each other, the two contribute their own counts.
+    #[test]
+    fn r6906_positive_and_negative_drift_controls() {
+        let _ids = SeededIds::new();
+        let _clock = pin_clock(CLOCK_MS);
+        let shape = SMALL_SHAPE;
+
+        let (_d, r) = built(0, 1, &shape);
+        let positive = census(&r);
+        r.close().unwrap();
+        assert_eq!(positive, plus(&setup_share(), &control_share(), 1));
+        assert_eq!(positive.drifts, 8);
+
+        let (_d, r) = built(2, 0, &shape);
+        let negative = census(&r);
+        r.close().unwrap();
+        assert_eq!(negative.drifts, 0, "the bulk cohorts open no drift");
+        assert_eq!(
+            negative.other_tensions, 1,
+            "and no other tension: the setup's one"
+        );
+        assert_eq!(negative.history_steps, 24);
+        assert_eq!(negative.candidates, 24);
+        // the restatement holds: each restater is more than the threshold of its source's text
+        assert_eq!(negative.restating_blocks, 12);
+        let src = source_text(0, 0, 3);
+        let res = restater_text(0, 0, 1);
+        let sim = rdy_engine::tensions::drift::similarity_pct(
+            &rdy_engine::tensions::drift::shingles(&src),
+            &rdy_engine::tensions::drift::shingles(&res),
+        );
+        assert!(sim >= DRIFT_PCT, "{sim}");
+        // and each edit leaves every shingle a restater shares in the source's new text
+        for v in 0..=shape.edits {
+            let kept = rdy_engine::tensions::drift::shingles(&source_text(0, 0, v));
+            let shared: BTreeSet<u64> = kept
+                .intersection(&rdy_engine::tensions::drift::shingles(&res))
+                .copied()
+                .collect();
+            let last = rdy_engine::tensions::drift::shingles(&source_text(0, 0, shape.edits));
+            assert!(shared.is_subset(&last), "version {v}");
+        }
+
+        let (_d, r) = built(2, 1, &shape);
+        let both = census(&r);
+        r.close().unwrap();
+        assert_eq!(both.drifts, 8, "the control's, and the bulk adds none");
+        assert_eq!(both.candidates, positive.candidates + negative.candidates);
+        assert_eq!(
+            both.history_steps,
+            positive.history_steps + negative.history_steps
+        );
+    }
+
+    /// The production census of the 0.68.0 ledger (2026-12-06 08:47Z, dump sha256 04befc13…d97a):
+    /// V, E, H, C and the restating fraction.
+    const PRODUCTION: Census = Census {
+        versions: 43_751,
+        eligible: 28_136,
+        history_steps: 25_970,
+        candidates: 17_455,
+        eligible_blocks: 0,
+        restating_blocks: 0,
+        drifts: 0,
+        other_tensions: 0,
+    };
+    const PRODUCTION_RESTATING: f64 = 0.711;
+
+    /// r6906: the release cohort, built whole once: its counts are the shape's (V 975, E 624, H
+    /// 576, C 384, 48 eligible blocks of which 32 restate or are restated) and its ratios sit
+    /// near the production census's. Differences stay: the restating fraction is 0.667 against
+    /// 0.711, and a release input adds the repeated landings, each 20 eligible versions and 20
+    /// history steps and no candidate, which raise E/V and H/V and lower C/V as they grow.
+    #[test]
+    fn r6906_release_shape_matches_its_counted_expectations() {
+        let _ids = SeededIds::new();
+        let _clock = pin_clock(CLOCK_MS);
+        let share = cohort_share(&PRODUCTION_SHAPE);
+        assert_eq!(
+            (
+                share.versions,
+                share.eligible,
+                share.history_steps,
+                share.candidates,
+                share.eligible_blocks,
+                share.restating_blocks
+            ),
+            (975, 624, 576, 384, 48, 32)
+        );
+        let (_d, r) = built(1, 0, &PRODUCTION_SHAPE);
+        let got = census(&r);
+        r.close().unwrap();
+        assert_eq!(got, plus(&setup_share(), &share, 1));
+        // the cohort's own ratios against production's
+        let [ev, hv, cv, restating] = share.ratios();
+        let prod = PRODUCTION.ratios();
+        for (name, mine, theirs) in [
+            ("E/V", ev, prod[0]),
+            ("H/V", hv, prod[1]),
+            ("C/V", cv, prod[2]),
+            ("restating fraction", restating, PRODUCTION_RESTATING),
+        ] {
+            assert!(
+                (mine - theirs).abs() < 0.05,
+                "{name}: {mine:.3} against production {theirs:.3}"
+            );
+        }
+    }
+
+    /// The census of the frozen input, for the orchestrator to run on the bench after it has
+    /// generated the release input: `RDY_QA_SYNC_DUMP` names the frozen full dump. It loads a
+    /// copy into a temporary directory, builds the tension set from nothing and prints V, E, H,
+    /// C, their ratios, the restating fraction and the drifts, as JSON. Read-only on the dump.
+    #[test]
+    #[ignore]
+    fn r6906_census_of_the_frozen_input() {
+        let dump = std::env::var(ENV_DUMP).expect("RDY_QA_SYNC_DUMP");
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("p");
+        std::fs::create_dir_all(&project).unwrap();
+        rdy_engine::load::load(Path::new(&dump), &project).expect("load the frozen dump");
+        let r = Rdy::open(&project).unwrap();
+        let got = census(&r);
+        r.close().unwrap();
+        println!("{}", serde_json::to_string_pretty(&got.json()).unwrap());
     }
 }
