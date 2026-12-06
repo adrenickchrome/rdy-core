@@ -6241,6 +6241,11 @@ impl CursorWorld {
     /// The full walk's batch of the next canon pull: the hub's history of its canon above the
     /// base the client sends, less what the client holds.
     fn full_batch(&self) -> BTreeSet<ObjectKey> {
+        self.full_walk().unwrap()
+    }
+
+    /// [`Self::full_batch`], or the full walk's refusal.
+    fn full_walk(&self) -> Result<BTreeSet<ObjectKey>, rdy_store::stream_error::StreamError> {
         let tip = self.hub.state.lock().unwrap().canon.unwrap();
         let read = self.e.engine.read();
         let reader = read.reader();
@@ -6249,11 +6254,19 @@ impl CursorWorld {
             .and_then(|c| c.fetched)
             .filter(|f| reader.has_kind(kinds::LANDING, f).unwrap())
             .filter(|f| hub_read.reader().has_kind(kinds::LANDING, f).unwrap());
-        self.hub
-            .history(StreamPurpose::CanonHistory, tip, base)
+        let found = rdy_store::closure::history_closure_before(
+            hub_read.reader(),
+            StreamPurpose::CanonHistory,
+            tip,
+            &BTreeSet::new(),
+            base,
+            hub_read.seq(),
+        )?;
+        Ok(found
+            .records
             .into_iter()
             .filter(|k| !reader.has_kind(k.kind, &k.hash).unwrap())
-            .collect()
+            .collect())
     }
 
     /// The keys the canon gets asked for since the hub's get log was cleared.
@@ -6288,8 +6301,9 @@ impl CursorWorld {
 }
 
 /// r6805 (D-5Y276): the cursor advances only at the successful end of the whole pull. An
-/// interrupted get, a batch that is not taken, a replay that fails, and a canon success followed
-/// by a view failure each leave the old cache; a complete pull, and a no-change pull, keep the
+/// interrupted get, a batch that fails its check, a checked batch whose take fails in the
+/// store's append, a replay that fails, and a canon success followed by a view failure each
+/// leave the old cache; a complete pull, and a no-change pull, keep the
 /// hub's cursor of that pull's snapshot. A cache that cannot be replaced leaves no newer usable
 /// cursor and does not undo the taken batch.
 #[test]
@@ -6313,10 +6327,51 @@ fn r6805_cursor_kept_only_after_a_complete_pull() {
     err(w.pull());
     assert_eq!(kept(&w.e).as_deref(), Some(c1.as_str()), "interrupted get");
 
-    // a batch that is not taken
+    // a batch that fails its check
     *w.hub.get_bytes.lock().unwrap() = Some(b"not a batch".to_vec());
     err(w.pull());
-    assert_eq!(kept(&w.e).as_deref(), Some(c1.as_str()), "batch not taken");
+    assert_eq!(
+        kept(&w.e).as_deref(),
+        Some(c1.as_str()),
+        "batch not checked"
+    );
+
+    // a checked batch whose take fails: the hub serves the full walk's batch, its check
+    // passes, and the store's first append in the take fails; the take rolls back
+    let full = w.full_batch();
+    assert!(!full.is_empty());
+    let takes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    {
+        let takes = takes.clone();
+        rdy_engine::engine::with_writer_result(&w.e.engine, move |r| {
+            r.store_mut().on_take_append_for_tests(move |_| {
+                takes.fetch_add(1, Ordering::SeqCst);
+            });
+            r.store_mut().fail_append_at_frame_for_tests(Some((0, 0)));
+            Ok(())
+        })
+        .unwrap();
+    }
+    w.clear_logs();
+    let x = w.pull().unwrap_err();
+    rdy_engine::engine::with_writer_result(&w.e.engine, |r| {
+        r.store_mut().fail_append_at_frame_for_tests(None);
+        r.store_mut().on_take_append_for_tests(|_| {});
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(w.got(), full, "the hub served the whole batch: {x:?}");
+    let sent = w.hub.sent_cursors();
+    assert!(
+        !sent.is_empty() && sent.iter().all(|c| c.as_deref() == Some(c1.as_str())),
+        "{sent:?}"
+    );
+    assert!(takes.load(Ordering::SeqCst) > 0, "the take began: {x:?}");
+    assert!(
+        full.iter().all(|k| !w.holds(*k)),
+        "the take rolled back: {x:?}"
+    );
+    assert_eq!(kept(&w.e).as_deref(), Some(c1.as_str()), "take failure");
 
     // canon succeeds, then a requested view fails
     w.hub.views.lock().unwrap().insert(
@@ -6755,11 +6810,278 @@ fn round_any(w: &CursorWorld, what: &str) {
     assert_eq!(kept(&w.e), Some(w.hub_cursor()), "{what}");
 }
 
+/// The client tags landing `l1` as `name` and pushes; the hub takes the pushed batch into its
+/// store, after anything it gained since. Returns the tag.
+fn push_tag(w: &CursorWorld, l1: Hash, name: &'static str) -> Hash {
+    w.hub.keep_put_bodies();
+    *w.hub.held.lock().unwrap() = closure(&w.e, w.e.engine.read().canon_head().unwrap(), None);
+    let first = l1.to_string();
+    let mine: Hash = rdy_engine::engine::with_writer_result(&w.e.engine, move |r| {
+        Ok(r.tag(&founder(), name, Some(&first), None)?
+            .tag
+            .parse()
+            .unwrap())
+    })
+    .unwrap();
+    Sync::new(&w.e, &w.hub)
+        .push(PushRequest::default())
+        .unwrap();
+    let bodies = w.hub.put_bodies.lock().unwrap().clone().unwrap();
+    assert!(!bodies.is_empty(), "the tag was pushed");
+    let tip = w.hub.state.lock().unwrap().canon.unwrap();
+    w.on_hub(move |r| {
+        for (i, b) in bodies.iter().enumerate() {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join(format!("{i}.rdysync"));
+            std::fs::write(&file, b).unwrap();
+            r.seal_open().unwrap();
+            r.store_mut().set_held(false).unwrap();
+            r.store_mut()
+                .take_fetched::<std::convert::Infallible>(
+                    &[std::fs::File::open(&file).unwrap()],
+                    &rdy_store::take_batch::FetchTarget {
+                        remote: "alice".into(),
+                        url: "https://127.0.0.1/acme/docs".into(),
+                        purpose: StreamPurpose::CanonHistory,
+                        root: tip,
+                        view: None,
+                    },
+                    |_, _| Ok(()),
+                )
+                .unwrap();
+            r.store_mut().set_held(true).unwrap();
+        }
+    });
+    let held = w
+        .hub
+        .store
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap()
+        .reader()
+        .has_kind(kinds::TAG, &mine)
+        .unwrap();
+    assert!(held, "the hub took the tag");
+    mine
+}
+
+/// A pull where the hub cannot trust the kept cursor, against the same pull in full. The pull
+/// sends the kept cursor and takes no cursor walk. Either it gets the full walk's batch, each of
+/// `carried` arrives, and it keeps the hub's new cursor; or it is refused as the hub's full walk
+/// is, keeps the old cursor, and the same pull with no cursor is refused with the same code,
+/// message and fix (the old cursor is put back after it). Returns the refusal.
+fn same_as_full(w: &CursorWorld, what: &str, carried: &[ObjectKey]) -> Option<RdyError> {
+    let before = kept(&w.e);
+    assert!(before.is_some(), "{what}");
+    let full = w.full_walk();
+    let walks = w.walks();
+    w.clear_logs();
+    let pulled = w.pull();
+    let sent = w.hub.sent_cursors();
+    assert!(
+        !sent.is_empty() && sent.iter().all(|c| *c == before),
+        "{what}: {sent:?}"
+    );
+    assert_eq!(w.walks(), walks, "{what}: no cursor walk");
+    match pulled {
+        Ok(_) => {
+            let full = full.unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            assert_eq!(
+                w.got(),
+                full,
+                "{what}: the cursor's batch is the full walk's"
+            );
+            for k in carried {
+                assert!(full.contains(k), "{what}: the full walk carries {k:?}");
+                assert!(w.holds(*k), "{what}: {k:?} arrived");
+            }
+            assert_eq!(kept(&w.e), Some(w.hub_cursor()), "{what}");
+            None
+        }
+        Err(x) => {
+            let walk = full.expect_err(what);
+            assert_eq!(
+                (x.code, &x.message, &x.fix),
+                (walk.code, &walk.message, &walk.fix),
+                "{what}: the hub's full walk refuses the same way"
+            );
+            assert_eq!(
+                kept(&w.e),
+                before,
+                "{what}: a refused pull keeps the old cursor"
+            );
+            let rdy = w.e.project.join(".rdy");
+            hub_cursor::clear(&rdy, "shared").unwrap();
+            w.clear_logs();
+            let y = w.pull().unwrap_err();
+            assert!(w.hub.sent_cursors().iter().all(Option::is_none), "{what}");
+            assert_eq!(
+                (&x.code, &x.message, &x.fix),
+                (&y.code, &y.message, &y.fix),
+                "{what}: the pull in full is refused the same way"
+            );
+            hub_cursor::record(
+                &rdy,
+                "shared",
+                &w.e.url,
+                repo_of(&w.e),
+                before.as_deref().unwrap(),
+            )
+            .unwrap();
+            Some(x)
+        }
+    }
+}
+
+/// A ref update frame of `name` to `value`, as a store writes one.
+fn ref_frame(name: &str, value: Vec<u8>) -> (u8, Vec<u8>) {
+    (
+        kinds::REF_UPDATE,
+        postcard::to_allocvec(&kinds::RefUpdate {
+            name: name.to_string(),
+            value,
+            at: rdy_store::segment::Location {
+                segment: 0,
+                offset: 0,
+            },
+        })
+        .unwrap(),
+    )
+}
+
+/// A copy of the hub's project whose store is ingested again, as a stopped load builds one
+/// (`tests/history/carried_warning.rs`), with one carried record (D-0VG72) over the frames of
+/// the block whose body holds `needle` and of the change that wrote it, both held: carried spans
+/// that no apply of the copy covers.
+fn carried_hub(w: &CursorWorld, needle: &str) -> (tempfile::TempDir, Local) {
+    use rdy_model::redaction::{
+        BlockResidue, CarriedSpan, ChangeResidue, FramePlace, ReasonClass, RedactTarget,
+        RedactionCarried, RedactionResidue,
+    };
+    use rdy_model::{Block, Change, Op};
+    use rdy_store::redaction::StoredFrame;
+    use rdy_store::segment::Location;
+    let dir = private_dir();
+    let project = dir.path().join("carried");
+    copy_tree(&w._dir.path().join("hub"), &project);
+    let store = project.join(".rdy").join(rdy_store::layout::STORE_DIR);
+    let aside = dir.path().join("store-aside");
+    std::fs::rename(&store, &aside).unwrap();
+    let s = rdy_store::Store::open(&aside).unwrap();
+    let reader = s.reader();
+    // the frames to carry: (place, hash, payload length, residue)
+    let mut block = None;
+    let mut change = None;
+    let mut target = None;
+    reader
+        .for_each_record_from(
+            Location {
+                segment: 0,
+                offset: 0,
+            },
+            s.log_end(),
+            |loc, f, _| {
+                if let StoredFrame::Present {
+                    kind,
+                    hash,
+                    payload,
+                } = f
+                {
+                    if kind == kinds::BLOCK
+                        && let Ok(b) = rdy_store::bounded::decode::<Block>(payload)
+                        && b.body.contains(needle)
+                    {
+                        target = Some(RedactTarget::Version {
+                            id: b.id.clone(),
+                            version: b.version_hash(),
+                        });
+                        let r = RedactionResidue::Block(BlockResidue::of(&b));
+                        block = Some((loc, hash, payload.len() as u32, kinds::BLOCK, r));
+                    }
+                    if rdy_store::codec::logical_kind(kind) == kinds::CHANGE
+                        && let Ok(c) = rdy_store::codec::decode_bounded::<Change>(kind, payload)
+                        && c.ops.iter().any(|op| match op {
+                            Op::Create { block } | Op::Update { block, .. } => {
+                                block.body.contains(needle)
+                            }
+                            Op::Delete { .. } => false,
+                        })
+                    {
+                        let r = RedactionResidue::Change(ChangeResidue::of(&c));
+                        change = Some((loc, hash, payload.len() as u32, kinds::CHANGE, r));
+                    }
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+    let frames = [
+        block.expect("the block frame"),
+        change.expect("the change frame"),
+    ];
+    let encode = |v: &RedactionResidue| {
+        let mut buf = vec![0u8; 1 << 20];
+        rdy_model::redaction::encode_into(v, &mut buf)
+            .unwrap()
+            .to_vec()
+    };
+    let mut spans: Vec<CarriedSpan> = frames
+        .iter()
+        .map(|(loc, hash, len, kind, residue)| CarriedSpan {
+            place: FramePlace {
+                segment: loc.segment,
+                offset: loc.offset,
+            },
+            kind: *kind,
+            hash: *hash,
+            len: *len,
+            residue: Some(Hash::of(
+                &rdy_store::codec::frame_latest(kinds::REDACTION_RESIDUE, encode(residue)).1,
+            )),
+            held: true,
+        })
+        .collect();
+    spans.sort_by_key(|s| s.place);
+    let record = RedactionCarried {
+        request: Hash::of(b"request carried"),
+        apply: Hash::of(b"apply carried"),
+        landing: Hash::of(b"landing carried"),
+        approved_by: person(Role::Approver),
+        reason_class: ReasonClass::Secret,
+        targets: vec![target.unwrap()],
+        spans,
+    };
+    let mut batches = vec![];
+    reader
+        .for_each_batch(s.log_end(), |b| {
+            batches.push(b);
+            Ok(())
+        })
+        .unwrap();
+    let features = s.features().clone();
+    drop(reader);
+    drop(s);
+    let mut i = rdy_store::ingest::Ingest::create(&store).unwrap();
+    for (n, b) in batches.iter().enumerate() {
+        i.batch(n as u64 + 1, b).unwrap();
+    }
+    let residues: Vec<RedactionResidue> = frames.iter().map(|f| f.4.clone()).collect();
+    i.append_carried(&residues, &[record]).unwrap();
+    i.upgrade(&rdy_store::format::DumpStore::Features(features))
+        .unwrap();
+    i.finish().unwrap();
+    let carried = Local::new(Rdy::open(&project).unwrap());
+    (dir, carried)
+}
+
 /// r6805 (D-5Y276): through the client, a pull with the kept cursor gets the full walk's batch.
 /// After a complete pull, each attachment kind (answer, signature, sealed plan, dispute and its
 /// resolution, check request and its review, tag, removal apply and proof) on a held record
-/// reaches the hub, and the next pull carries it; an attachment the client pushed itself, and
-/// the hub took after the cursor, stays home.
+/// reaches the hub, and the next pull carries it. Attachment, push, pull: an answer the client
+/// has not seen reaches the hub, the client pushes and the hub takes the push after it, and the
+/// next pull carries the answer. A carried span of a held record never travels: the pull with
+/// the cursor is refused as the full walk is.
 #[test]
 fn r6805_cursor_exchange_equals_full_walk() {
     let w = CursorWorld::new(3);
@@ -6866,62 +7188,30 @@ fn r6805_cursor_exchange_equals_full_walk() {
     });
     round(&w, "tag", &[key(kinds::TAG, t)], Some(true));
 
-    // attachment, push, pull: the client's own tag reaches the hub after the cursor
-    w.hub.keep_put_bodies();
-    *w.hub.held.lock().unwrap() = closure(&w.e, w.e.engine.read().canon_head().unwrap(), None);
-    let first = l1.to_string();
-    let mine: Hash = rdy_engine::engine::with_writer_result(&w.e.engine, move |r| {
-        Ok(r.tag(&founder(), "v9.3.0", Some(&first), None)?
-            .tag
-            .parse()
-            .unwrap())
-    })
-    .unwrap();
-    let pushed = Sync::new(&w.e, &w.hub)
-        .push(PushRequest::default())
-        .unwrap();
-    let _ = pushed;
-    let bodies = w.hub.put_bodies.lock().unwrap().clone().unwrap();
-    assert!(!bodies.is_empty(), "the tag was pushed");
-    let tip = w.hub.state.lock().unwrap().canon.unwrap();
-    w.on_hub(move |r| {
-        for (i, b) in bodies.iter().enumerate() {
-            let dir = tempfile::tempdir().unwrap();
-            let file = dir.path().join(format!("{i}.rdysync"));
-            std::fs::write(&file, b).unwrap();
-            r.seal_open().unwrap();
-            r.store_mut().set_held(false).unwrap();
-            r.store_mut()
-                .take_fetched::<std::convert::Infallible>(
-                    &[std::fs::File::open(&file).unwrap()],
-                    &rdy_store::take_batch::FetchTarget {
-                        remote: "alice".into(),
-                        url: "https://127.0.0.1/acme/docs".into(),
-                        purpose: StreamPurpose::CanonHistory,
-                        root: tip,
-                        view: None,
-                    },
-                    |_, _| Ok(()),
-                )
-                .unwrap();
-            r.store_mut().set_held(true).unwrap();
-        }
+    // a first push the hub takes: a take's first use of its store features moves the FORMAT
+    // digest, which no source trusts (r6704 takes a push before its cursor for the same reason)
+    let early = push_tag(&w, l1, "v9.3.0");
+    w.lands("w-after-first-push");
+    round_any(&w, "a first push");
+    assert!(w.holds(key(kinds::TAG, early)));
+
+    // attachment, push, pull (D-5Y276): an answer the client has not seen reaches the hub after
+    // its last pull; then the client pushes its own tag, which the hub takes after that answer.
+    // The push keeps the cursor, the hub still trusts it, and the next pull carries the answer.
+    let theirs = w.on_hub(move |r| {
+        r.store_mut()
+            .put_answer(&answer(l1, "item-theirs@1"))
+            .unwrap()
     });
-    assert!(
-        w.hub
-            .store
-            .lock()
-            .unwrap()
-            .clone()
-            .unwrap()
-            .reader()
-            .has_kind(kinds::TAG, &mine)
-            .unwrap()
-    );
+    let theirs = key(kinds::ANSWER, theirs);
+    assert!(!w.holds(theirs));
+    let before_push = kept(&w.e);
+    assert!(before_push.is_some());
+    let mine = push_tag(&w, l1, "v9.4.0");
+    assert_eq!(kept(&w.e), before_push, "the push kept the cursor");
+    assert!(!w.holds(theirs));
     w.lands("w-after-push");
-    // the client holds what it pushed: the batch is the full walk's (whether the hub, which took
-    // the push after the cursor, still trusts it is the source's rule, r6704)
-    round_any(&w, "attachment, push, pull");
+    round(&w, "attachment, push, pull", &[theirs], Some(true));
     assert!(w.holds(key(kinds::TAG, mine)));
 
     // the removal: its apply and proof reach the hub; the cursor is not trusted past an apply,
@@ -6964,12 +7254,26 @@ fn r6805_cursor_exchange_equals_full_walk() {
         &[key(kinds::ANSWER, a)],
         None,
     );
+
+    // a carried span (D-0VG72) of a held record: the client pulls a block, then the hub's
+    // project is ingested again, as a stopped load leaves it, with a carried record over that
+    // block and its change. A carried record never travels, and a walk that reaches a span no
+    // apply covers is refused: the pull with the kept cursor is refused as the full walk is
+    w.on_hub(|r| prose_doc(r, "work", "The code is ZEBRA-4242."));
+    w.lands("w-held-secret");
+    round_any(&w, "a held block");
+    let (_carried_dir, carried) = carried_hub(&w, "ZEBRA-4242");
+    let tip = land_in(&carried, "w-carried");
+    w.hub.serve(carried.read());
+    w.hub.state.lock().unwrap().canon = Some(tip);
+    let x = same_as_full(&w, "a carried span", &[]).expect("the carried span is refused");
+    assert_eq!(x.code, "E_REDACTED", "{x:?}");
 }
 
 /// r6805 (D-5Y276, D-FAPGJ): every case the hub cannot trust the kept cursor in gives the full
 /// walk's batch, with no error: another log of the same repo, a store feature first used after
-/// the cursor (an upgrade of the store's manifest), a history removal; a load of the hub's dump
-/// and a compaction keep the batch too. On the client: an interrupted pull keeps the older
+/// the cursor (an upgrade of the store's manifest), a history removal, a force move of the
+/// hub's canon; a load of the hub's dump and a compaction keep the batch too. On the client: an interrupted pull keeps the older
 /// cursor, whose pull is still the full walk's batch; an absent cache sends none; a record of
 /// another URL or hub repo is none.
 #[test]
@@ -7047,6 +7351,31 @@ fn r6805_cursor_fallbacks_equal_full_walk() {
     });
     w.lands("w-compacted");
     round_any(&w, "a compaction");
+
+    // a force move after the cursor: the hub's canon leaves its chain for a new landing on the
+    // first one, and its old tip is marked replaced. The hub cannot trust the cursor; the
+    // pull with it ends as the same pull in full does
+    let old_tip = w.hub.state.lock().unwrap().canon.unwrap();
+    w.on_hub(move |r| {
+        use rdy_store::hub_canon::{CANON_REF, Replaced, ReplacedKind, replaced_ref};
+        let mark = Replaced {
+            kind: ReplacedKind::Landing,
+            by: l1,
+            at_ms: 1,
+        };
+        r.store_mut()
+            .write_guarded_for_tests(vec![
+                ref_frame(CANON_REF, l1.0.to_vec()),
+                ref_frame(&replaced_ref(&old_tip), mark.encode()),
+            ])
+            .unwrap();
+    });
+    let forced = w.lands("w-forced");
+    let prev = w.store.read().reader().landing(&forced).unwrap().prev;
+    assert_eq!(prev, Some(l1), "canon left its chain");
+    let refused = same_as_full(&w, "a force move", &[landing(forced)]);
+    assert!(refused.is_none(), "{refused:?}");
+    assert_eq!(canon_of(&w.e, "shared").unwrap().applied, Some(forced));
 
     // an absent cache sends none
     hub_cursor::clear(&w.e.project.join(".rdy"), "shared").unwrap();
