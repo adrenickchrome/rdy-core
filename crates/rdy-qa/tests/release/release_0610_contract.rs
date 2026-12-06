@@ -1,8 +1,8 @@
 //! r6116 (D-TXFHR, D-E30RA): the contract fixture of release 0.61.0.
 //!
 //! `rdy-0610-v1.json` was the current fixture until its successor `rdy-0630-v1.json` (itself
-//! succeeded by `rdy-0640-v1.json`, `rdy-0650-v1.json`, `rdy-0660-v1.json` and
-//! `rdy-0670-v1.json`), and
+//! succeeded by `rdy-0640-v1.json`, `rdy-0650-v1.json`, `rdy-0660-v1.json`,
+//! `rdy-0670-v1.json` and `rdy-0680-v1.json`), and
 //! release 0.61.0 shipped with it; it is frozen since. It started as a byte copy of
 //! `rdy-0590-v1.json`, the fixture release 0.60.0 shipped with, which is frozen from here on. The tests here keep every earlier fixture as it was, pin the leaf delta
 //! from the predecessor to the tasks of this release, and pin that nothing vanishes: no
@@ -38,11 +38,15 @@ const NEXT: &str = "rdy-0640-v1.json";
 const AFTER_NEXT: &str = "rdy-0650-v1.json";
 
 /// The successor of [`AFTER_NEXT`] that 0.66.0 shipped with: every selector named it until its
-/// own successor [`LATEST`].
+/// own successor [`AFTER_LAST`].
 const AFTER_THAT: &str = "rdy-0660-v1.json";
 
+/// The successor of [`AFTER_THAT`] that 0.67.0 shipped with: every selector named it until its
+/// own successor [`LATEST`].
+const AFTER_LAST: &str = "rdy-0670-v1.json";
+
 /// The latest successor, which every selector names now.
-const LATEST: &str = "rdy-0670-v1.json";
+const LATEST: &str = "rdy-0680-v1.json";
 
 /// The source file of each current-fixture selector, from the workspace root.
 const SELECTORS: [&str; 3] = [
@@ -298,7 +302,9 @@ fn r6116_successor_keeps_every_frozen_fixture() {
             text.contains(&format!("fixtures/contracts/{LATEST}\"")),
             "{file} selects {LATEST}"
         );
-        for former in [SELECTED, SUCCESSOR, NEXT, AFTER_NEXT, AFTER_THAT] {
+        for former in [
+            SELECTED, SUCCESSOR, NEXT, AFTER_NEXT, AFTER_THAT, AFTER_LAST,
+        ] {
             assert!(
                 !text.contains(&format!("contracts/{former}\"")),
                 "{file} no longer selects {former}"
@@ -333,13 +339,15 @@ fn r6116_successor_keeps_every_frozen_fixture() {
     let mut want: Vec<&str> = FROZEN
         .iter()
         .map(|(n, _)| *n)
-        .chain([SELECTED, SUCCESSOR, NEXT, AFTER_NEXT, AFTER_THAT, LATEST])
+        .chain([
+            SELECTED, SUCCESSOR, NEXT, AFTER_NEXT, AFTER_THAT, AFTER_LAST, LATEST,
+        ])
         .collect();
     want.sort();
     assert_eq!(
         names, want,
         "the folder holds every frozen fixture, {SELECTED}, {SUCCESSOR}, {NEXT}, {AFTER_NEXT}, \
-         {AFTER_THAT} and {LATEST}"
+         {AFTER_THAT}, {AFTER_LAST} and {LATEST}"
     );
 }
 
