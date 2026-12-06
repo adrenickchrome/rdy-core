@@ -34759,10 +34759,10 @@
       "records": 221
     },
     "fixture_digests": {
-      "sync-client-wire-v1.json": "8720 fbdbe2c50bf20f43d371759865b1a20aa35748b11dde7c6bb3a4120c1d768bf6",
-      "sync-client-wire-v2.json": "495471 2726bfc5fb1ad9ad3c8e71b3880c4fd0abc720ad5adfeaeb3b0de37aa3813f62",
-      "sync-client-wire-v3a.json": "45913 bffef1f9dea6593efd567d0b881ae940fbc28e272ee7e2f39dcfcb9eab306e57",
-      "sync-client-wire-v4.json": "345892 b172cc12f60c23d0c8439302ed6e2f8920cb61e24ed1f6723a1735a6572bf82b",
+      "sync-client-wire-v1.json": "8720 8d6628082f00af3aca7f2a4872362209f68dc3b4e54cec65dfd7b207d5375a72",
+      "sync-client-wire-v2.json": "495619 553fc92efc29319cb66da0e6ee78bdf5d97681fa4585621a9f988b8a9f26bc30",
+      "sync-client-wire-v3a.json": "45913 6faee6cd2a1c8c91cf7d7f99371c853ec787273bab0107f2f350f56dede51901",
+      "sync-client-wire-v4.json": "346111 8a9f9c2d301229ef10718d11678d166718798e217e98de14610e00600ff8c51c",
       "sync-client-wire-v5.json": "18838 30da4b03d6804f9845b3417e1e4ac4b3192c6adfd885265cd53da356eceae892",
       "sync-client-wire-v6.json": "18482 476f6d49dc7609c6c9088e539a8004d7621101a863db75180f559c921c91dfd2",
       "sync4-canon-history.bin": "5884 8d51365e1d9bd84bf9c00526e672d401298d0128cdf3590d1c09f50eb5f746e4",
