@@ -2332,10 +2332,9 @@ fn r6806_daemon_status_sees_next_config_change() {
     shared.shutdown().unwrap();
 }
 
-#[allow(dead_code)]
+// both carry `#![allow(dead_code)]`: each build script uses a part of them
 #[path = "../build_support.rs"]
 mod build_support;
-#[allow(dead_code)]
 #[path = "../../rdy-engine/build/source_identity.rs"]
 mod source_identity;
 

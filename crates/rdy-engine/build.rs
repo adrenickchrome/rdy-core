@@ -9,7 +9,6 @@ mod guide;
 #[allow(dead_code)]
 #[path = "build/kungfu.rs"]
 mod kungfu;
-#[allow(dead_code)]
 #[path = "build/source_identity.rs"]
 mod source_identity;
 
