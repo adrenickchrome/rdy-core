@@ -2619,6 +2619,9 @@ mod r6903 {
         forged: Vec<(&'static str, &'static str)>,
     }
 
+    /// How a test bends one landing of a history.
+    type Bend<'a> = Box<dyn Fn(&mut Spec) + 'a>;
+
     fn spec(parent: Option<usize>, blocks: Vec<Block>) -> Spec {
         Spec {
             parent,
@@ -2831,7 +2834,7 @@ mod r6903 {
                 Some(blk("G-00010", "folder", Some("F-00001"), "loop", "")),
             )
         };
-        let bends: Vec<(&str, usize, Box<dyn Fn(&mut Spec)>)> = vec![
+        let bends: Vec<(&str, usize, Bend<'_>)> = vec![
             (
                 "orphan on a branch",
                 4,
