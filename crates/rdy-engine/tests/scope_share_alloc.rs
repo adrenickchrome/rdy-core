@@ -95,6 +95,9 @@ mod live_alloc {
         static ANY: AtomicBool = AtomicBool::new(false);
         /// Each recorded allocation still live: its size and where it was made.
         static LIVE: Mutex<Option<HashMap<usize, (usize, Backtrace)>>> = Mutex::new(None);
+        /// While set, the recorded allocations freed meanwhile, kept with where each was made
+        /// ([`bury`]).
+        static GRAVE: Mutex<Option<Vec<(usize, Backtrace)>>> = Mutex::new(None);
 
         thread_local! {
             /// Set while this thread records or forgets one (the recording allocates itself).
@@ -137,7 +140,11 @@ mod live_alloc {
                     .unwrap_or_else(|e| e.into_inner())
                     .as_mut()
                     .and_then(|m| m.remove(&(p as usize)));
-                drop(gone);
+                if let Some(g) = gone
+                    && let Some(grave) = GRAVE.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+                {
+                    grave.push(g);
+                }
             });
         }
 
@@ -191,6 +198,29 @@ mod live_alloc {
                 out = Some(f(live));
             });
             ANY.store(false, Ordering::SeqCst);
+            out
+        }
+
+        /// Starts keeping the recorded allocations freed from now on, with where each was made.
+        pub fn bury() {
+            guarded(|| {
+                *GRAVE.lock().unwrap_or_else(|e| e.into_inner()) = Some(vec![]);
+            });
+        }
+
+        /// Stops keeping freed allocations, after `f` read those kept since [`bury`] as (size,
+        /// where it was made). `f` runs inside the recorder, as for [`take`].
+        pub fn unbury<R>(f: impl FnOnce(Vec<(usize, String)>) -> R) -> Option<R> {
+            let mut out = None;
+            guarded(|| {
+                let g = GRAVE.lock().unwrap_or_else(|e| e.into_inner()).take();
+                let freed = g
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(size, bt)| (size, format!("{bt}")))
+                    .collect();
+                out = Some(f(freed));
+            });
             out
         }
 
@@ -970,6 +1000,9 @@ struct Released {
     /// checkpoint's release to this checkpoint that are still live after its release, by owner
     /// ([`attribute`]). Made inside the recorder: dropped with `drop_uncounted`.
     survivors: Option<Survivors>,
+    /// At the last checkpoint of a tracked run: the allocations of the same window that the
+    /// index database's release (the reindex) freed, by owner ([`attribute`]).
+    reindexed: Option<Survivors>,
 }
 
 /// The owner of an allocation that stays live after every release: the innermost frame of a
@@ -996,6 +1029,15 @@ fn owner_of(bt: &str) -> Option<&'static str> {
             // entries its byte budget held at once
             return Some("store's landing snapshot maps (table capacity)");
         }
+        if name.starts_with("rdy_store::store::StoreReader>::cache_set") {
+            // the included set the store's readers cache per view name (`ReaderShared::sets`):
+            // a reindex clears it, and its table keeps its capacity
+            return Some("store's included sets by view name");
+        }
+        if name.starts_with("redb::") {
+            // the index database's own: its page cache and the state of its open file
+            return Some("index database (redb)");
+        }
         if name.starts_with("rdy_store::store::Store>::append_held") {
             // a held batch's frames, kept by the store as its last batch once sealed
             // (`Store::last_batch`): one batch's
@@ -1014,6 +1056,22 @@ fn owner_of(bt: &str) -> Option<&'static str> {
         }
     }
     None
+}
+
+/// The innermost frame of rdy's code or of the index database's, by function name: how the
+/// census prints an allocation of no named owner.
+fn first_frame(bt: &str) -> &str {
+    bt.lines()
+        .map(str::trim)
+        .filter_map(|l| l.split_once(": "))
+        .filter(|(n, _)| n.parse::<usize>().is_ok())
+        .map(|(_, name)| name)
+        .find(|name| {
+            let name = name.trim_start_matches('<');
+            (name.starts_with("rdy_") || name.starts_with("redb::"))
+                && !name.starts_with("rdy_model::")
+        })
+        .unwrap_or("(no frame of rdy's)")
 }
 
 /// Sorts what the window left live by owner: (owner, bytes, allocations), and those of no
@@ -1083,7 +1141,10 @@ fn release_all(c: &mut Census, old: Option<std::sync::Arc<ReadState>>) -> Releas
     }
     push(freed_by(|| c.r.republish_for_tests().unwrap()));
     push(freed_by(|| c.r.republish_for_tests().unwrap()));
+    live_alloc::sites::bury();
     push(freed_by(|| c.r.reindex().unwrap()));
+    // made inside the recorder, uncounted: the census copies it once it has counted
+    let reindexed = live_alloc::sites::unbury(attribute);
     push(freed_by(|| reads(&c.r, None)));
     Released {
         at: 0,
@@ -1091,6 +1152,7 @@ fn release_all(c: &mut Census, old: Option<std::sync::Arc<ReadState>>) -> Releas
         logged_published,
         excess: 0,
         survivors: None,
+        reindexed: reindexed.filter(|(named, unnamed)| !named.is_empty() || !unnamed.is_empty()),
     }
 }
 
@@ -1162,6 +1224,10 @@ fn census(kind: Kind, reader: bool, tracked: bool) -> (Vec<Row>, Vec<Released>) 
         let held = live_alloc::now() - start - c.own_bytes() as isize;
         let drift = c.r.read().drift_cache_stats().map_or(0, |d| d.bytes) as isize;
         rel.excess = (held - drift) - (fresh.0 - fresh.1 as isize);
+        if let Some(r) = rel.reindexed.take() {
+            rel.reindexed = Some(r.clone());
+            live_alloc::sites::drop_uncounted(r);
+        }
         rel.at = i;
         if last
             && tracked
@@ -1274,6 +1340,26 @@ fn r6901_retained_bytes_census() {
                     "{kind:?} {}: still live from the window: {owner}: {bytes} B in {n}",
                     rel.at
                 );
+            }
+            if let Some((named, unnamed)) = &rel.reindexed {
+                for (owner, bytes, n) in named {
+                    eprintln!(
+                        "{kind:?} {}: the reindex freed from the window: {owner}: {bytes} B in {n}",
+                        rel.at
+                    );
+                }
+                let mut by: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+                for (size, bt) in unnamed {
+                    let e = by.entry(first_frame(bt)).or_default();
+                    e.0 += size;
+                    e.1 += 1;
+                }
+                for (frame, (bytes, n)) in by {
+                    eprintln!(
+                        "{kind:?} {}: the reindex freed from the window, no named owner: {bytes} B in {n}, innermost at {frame}",
+                        rel.at
+                    );
+                }
             }
             for (size, bt) in &unnamed {
                 eprintln!(
