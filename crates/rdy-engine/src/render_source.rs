@@ -1866,8 +1866,7 @@ impl DeltaCheck {
         fresh: &mut BTreeMap<Hash, Block>,
     ) -> Result<(), RdyError> {
         let (mut charges, mut tally) = self.held.take().expect("a held snapshot");
-        let mut removed: Vec<(Hash, Block, BlockCharge)> = Vec::new();
-        let mut added: Vec<(Hash, Taken)> = Vec::new();
+        let mut moved = RowMoves::default();
         let kept = self.move_rows(
             source,
             map,
@@ -1875,7 +1874,7 @@ impl DeltaCheck {
             last,
             fresh,
             (&mut charges, &mut tally),
-            (&mut removed, &mut added),
+            &mut moved,
         );
         if kept {
             self.held = Some((charges, tally));
@@ -1884,7 +1883,7 @@ impl DeltaCheck {
         // the base check of this snapshot, from what the base check would hold: the blocks of
         // the snapshot checked last, and this landing's rule-6 reads
         LANDING_RECHECKS.with(|c| c.set(c.get().wrapping_add(1)));
-        for (version, from) in added.into_iter().rev() {
+        for (version, from) in moved.added.into_iter().rev() {
             let Some(b) = last.remove(&version) else {
                 continue;
             };
@@ -1892,7 +1891,7 @@ impl DeltaCheck {
                 fresh.insert(version, b);
             }
         }
-        for (version, b, _) in removed {
+        for (version, b, _) in moved.removed {
             last.insert(version, b);
         }
         *last = map_blocks(source, state, map, last, fresh)?;
@@ -1900,9 +1899,9 @@ impl DeltaCheck {
         Ok(())
     }
 
-    /// The moves and checks of [`DeltaCheck::rows`]: each block it takes out of `last` noted in
-    /// `moves.0`, each it puts in noted in `moves.1`. Whether the snapshot keeps every limit;
-    /// on a refusal the held charges and tally are spent.
+    /// The moves and checks of [`DeltaCheck::rows`]: each block it takes out of `last` or puts
+    /// in noted in `moved`. Whether the snapshot keeps every limit; on a refusal the held
+    /// charges and tally are spent.
     #[allow(
         clippy::too_many_arguments,
         reason = "the reads of the rows, and what they moved for a recheck"
@@ -1915,11 +1914,9 @@ impl DeltaCheck {
         last: &mut BTreeMap<Hash, Block>,
         fresh: &mut BTreeMap<Hash, Block>,
         (charges, tally): (&mut HashMap<Hash, BlockCharge>, &mut SnapshotTally),
-        (removed, added): (
-            &mut Vec<(Hash, Block, BlockCharge)>,
-            &mut Vec<(Hash, Taken)>,
-        ),
+        moved: &mut RowMoves,
     ) -> bool {
+        let RowMoves { removed, added } = moved;
         // the blocks the snapshot no longer holds first: the counts then only grow
         for (then, _) in rows.values() {
             let Some(v) = then else {
@@ -1986,6 +1983,14 @@ impl DeltaCheck {
         }
         !tally.has_long_rows() || long_rows_keep(last, charges)
     }
+}
+
+/// What [`DeltaCheck::move_rows`] moved, to give back for the base check: each block taken
+/// out of `last` with its charge, and each version put in with where it came from.
+#[derive(Default)]
+struct RowMoves {
+    removed: Vec<(Hash, Block, BlockCharge)>,
+    added: Vec<(Hash, Taken)>,
 }
 
 /// Whether the reference rows of snapshot `blocks` keep their bounds
