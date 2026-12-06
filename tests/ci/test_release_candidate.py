@@ -1257,6 +1257,16 @@ class agi6_Candidate(Fixture):
         windows = manifest['target']["cfg(windows)"]['dependencies']
         self.assertEqual(sorted(windows), ['windows-sys'])
         self.assertFalse(windows['windows-sys'].get('optional', False))
+        # rdy-cli alone resolves the windows-sys that `platform` needs: the workspace entry carries
+        # its groups, so the second call compiles no engine, daemon or tokio unit again on Windows.
+        # Win32_System_Memory is on in rdy-cli's own graph (schannel, stacker).
+        workspace = tomllib.loads((ROOT / 'Cargo.toml').read_text())
+        shared = set(workspace['workspace']['dependencies']['windows-sys']['features'])
+        for group in ('Win32_Security_Authorization', 'Win32_NetworkManagement_IpHelper',
+                      'Win32_System_Diagnostics_ToolHelp', 'Win32_System_JobObjects'):
+            self.assertIn(group, shared)
+        self.assertTrue(windows['windows-sys']['workspace'])
+        self.assertEqual(sorted(set(windows['windows-sys'].get('features', [])) - shared), ['Win32_System_Memory'])
         # no other feature turns `qa` or a QA-only dependency back on
         for name, enabled in features.items():
             if name in ('default', 'qa'):
