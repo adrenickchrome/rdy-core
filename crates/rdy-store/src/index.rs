@@ -15,6 +15,22 @@ mod held;
 mod stage;
 mod view;
 
+/// The page cache of every index database the store opens, in bytes: 64 MiB, the figure of the
+/// landing-map cache's cap ([`crate::snapshot::MAP_CACHE_BYTES`]). redb's default is 1 GiB per
+/// database, and the pages a session writes stay cached until the database closes, so a
+/// long-lived process would hold up to that. A constant, not a setting. An in-memory index
+/// ([`Index::in_memory`]) is capped the same way: its backend already holds every page, and the
+/// cache would hold a second copy of each one read or written.
+pub const INDEX_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+/// A redb builder with the index's page cache capped at [`INDEX_CACHE_BYTES`]: every index
+/// database opens through it.
+fn capped_builder() -> redb::Builder {
+    let mut b = redb::Builder::new();
+    b.set_cache_size(INDEX_CACHE_BYTES);
+    b
+}
+
 /// Commits `w`. `durable` says whether `w` keeps redb's default durability (`Immediate`): such
 /// a commit is counted ([`crate::durable_count`]); one set to `Durability::None` is not.
 fn commit(w: redb::WriteTransaction, durable: bool) -> Result<(), StoreError> {
@@ -1829,7 +1845,11 @@ pub(crate) fn derive_rows(
 
 impl Index {
     pub fn open(path: &Path) -> Result<Index, StoreError> {
-        Index::with_tables(Database::create(path).map_err(|e| open_error(path, e))?)
+        Index::with_tables(
+            capped_builder()
+                .create(path)
+                .map_err(|e| open_error(path, e))?,
+        )
     }
 
     /// Opens the index and verifies every page checksum (about 30 ms per 300k objects). Whether
@@ -1849,7 +1869,7 @@ impl Index {
     pub(crate) fn open_checked_or_outdated(path: &Path) -> Result<Checked, StoreError> {
         let repaired = Arc::new(AtomicBool::new(false));
         let seen = Arc::clone(&repaired);
-        let mut database = redb::Builder::new()
+        let mut database = capped_builder()
             .set_repair_callback(move |_| seen.store(true, Ordering::Relaxed))
             .create(path)
             .map_err(|e| open_error(path, e))?;
@@ -2098,6 +2118,31 @@ impl Index {
     #[doc(hidden)]
     pub fn read_transactions(&self) -> u64 {
         self.core.reads.load(Ordering::Relaxed)
+    }
+
+    /// The bytes the database's page cache holds now, read and write buffers together, as redb
+    /// measures them (its `cache_metrics` counters): at most [`INDEX_CACHE_BYTES`].
+    pub fn cache_bytes(&self) -> usize {
+        self.core.db.cache_stats().used_bytes()
+    }
+
+    /// Writes `rows` rows of `size` bytes each to a table of their own, `per` rows to a durable
+    /// commit: pages the database's cache takes as they are written (a test hook that fills the
+    /// cache past its cap; no store path reads the table).
+    #[cfg(test)]
+    pub(crate) fn fill_cache_for_tests(&self, rows: usize, size: usize, per: usize) {
+        const FILL: TableDefinition<u64, &[u8]> = TableDefinition::new("test_cache_fill");
+        let value = vec![0x5a_u8; size];
+        for start in (0..rows).step_by(per.max(1)) {
+            let w = self.core.db.begin_write().unwrap();
+            {
+                let mut t = w.open_table(FILL).unwrap();
+                for i in start..(start + per).min(rows) {
+                    t.insert(i as u64, &value[..]).unwrap();
+                }
+            }
+            commit(w, true).unwrap();
+        }
     }
 
     /// One read transaction for a closure walk ([`IndexRead`]): every query of the walk reads
@@ -3158,7 +3203,7 @@ impl Index {
     /// An empty index in memory, for deriving the redaction rows a log's records give
     /// (`Store::redaction_index_matches`). Nothing is written to disk.
     pub(crate) fn in_memory() -> Result<Index, StoreError> {
-        let database = redb::Builder::new()
+        let database = capped_builder()
             .create_with_backend(redb::backends::InMemoryBackend::new())
             .map_err(db)?;
         Index::with_tables(database)

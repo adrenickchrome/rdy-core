@@ -268,13 +268,20 @@ pub(super) fn status(cx: &OpContext, a: StatusArgs) -> Result<Value, RdyError> {
         // glibc, else null) and the bytes the capped caches say they hold. A run with no daemon
         // has no long-lived process to report on, so it leaves it out.
         if cx.engine.daemon_identity().is_some() {
-            v["memory"] = json!({
-                "live_bytes": crate::sys::malloc_live_bytes(),
-                "capped_cache_bytes": st.reader().map_cache_bytes(),
-            });
+            v["memory"] = memory_report(st.reader());
         }
     }
     Ok(v)
+}
+
+/// The daemon's memory report: the allocator's live bytes (Linux with glibc, else null) and the
+/// bytes the store's capped caches say they hold, the landing-map cache and the index
+/// database's page cache together (`StoreReader::capped_cache_bytes`).
+fn memory_report(reader: &rdy_store::StoreReader) -> Value {
+    json!({
+        "live_bytes": crate::sys::malloc_live_bytes(),
+        "capped_cache_bytes": reader.capped_cache_bytes(),
+    })
 }
 
 pub(super) fn show(cx: &OpContext, a: ShowArgs) -> Result<Value, RdyError> {
@@ -478,4 +485,28 @@ pub(super) fn block(cx: &OpContext, a: BlockArgs) -> Result<Value, RdyError> {
         "conflict": conflict,
         "yaml": st.block_yaml(&scope, &b)?,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    /// r6913: the memory report's capped caches count the index database's page cache beside
+    /// the landing-map cache: a store's first writes leave pages in the index cache, and the
+    /// report says so.
+    #[test]
+    fn r6913_memory_report_counts_the_index_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = rdy_store::Store::create(&dir.path().join("s")).unwrap();
+        for i in 0..4 {
+            s.put_blob(format!("blob {i}").as_bytes()).unwrap();
+        }
+        let r = s.reader();
+        let index = r.index_cache_bytes();
+        assert!(index > 0, "the writes' pages are cached");
+        let v = super::memory_report(&r);
+        assert_eq!(
+            v["capped_cache_bytes"].as_u64(),
+            Some((r.map_cache_bytes() + index) as u64),
+            "{v}"
+        );
+    }
 }

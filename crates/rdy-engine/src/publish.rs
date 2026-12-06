@@ -1474,6 +1474,23 @@ impl Rdy {
         self.publish(Delta::Full)
     }
 
+    /// Test hook: publishes, in the published state's place, a copy of it with the cells of
+    /// kind `kind` empty (one of [`ReadState::CELL_KINDS`]; none: a copy that keeps every cell),
+    /// on the same index and with every cache kept ([`ReadState::emptied_for_tests`]). The logged
+    /// state follows when it is the published one. Task accounting of retained memory: what the
+    /// published state's cells of one kind alone held is what this frees. No result changes:
+    /// each empty cell is built again on its next read.
+    #[doc(hidden)]
+    pub fn publish_emptied_for_tests(&mut self, kind: Option<&str>) {
+        let old = self.read();
+        let next = Arc::new(old.emptied_for_tests(kind));
+        if self.logged.as_ref().is_some_and(|l| Arc::ptr_eq(l, &old)) {
+            self.logged = Some(Arc::clone(&next));
+        }
+        drop(old);
+        self.state.store(next);
+    }
+
     /// Rebuilds the store's index from its log (an open batch is sealed first) and republishes
     /// the state on the new index; the publish logs what moved since the last logged state
     /// (cause `recheck`).

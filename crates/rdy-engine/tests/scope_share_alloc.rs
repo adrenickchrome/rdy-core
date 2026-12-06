@@ -936,6 +936,10 @@ struct Row {
     owners: rdy_engine::tensions::set::RetainedOwners,
     /// The briefing records the handle's registry holds, and their entries (`Rdy::briefs`).
     briefs: (usize, usize),
+    /// The bytes the index database's page cache holds, as redb measures them.
+    index_cache: usize,
+    /// The view names whose included set the store's readers keep.
+    included_sets: usize,
 }
 
 impl Row {
@@ -967,7 +971,12 @@ fn fresh_open(c: &Census, reindexed: bool) -> (isize, usize) {
 /// with every owner before it already released. The order puts each owner before those that
 /// would drop it too: a republish would drop a state's caches, and a reindex republishes the
 /// state and empties canon's version steps.
-const RELEASES: [&str; 16] = [
+///
+/// The old reader and the published state are each released a cell kind at a time
+/// ([`ReadState::CELL_KINDS`]): a copy that keeps every cell first (what it frees is what a copy
+/// does not take), then a copy with one more kind empty, each in the last one's place, and last
+/// the rest (the reader dropped; the state republished whole on the same index).
+const RELEASES: [&str; 26] = [
     "open batch sealed",
     "as-of and proposal-version entries (old scopes)",
     "landing-read memos",
@@ -979,12 +988,27 @@ const RELEASES: [&str; 16] = [
     "canon's version steps",
     "store's landing snapshot maps",
     "logged state",
-    "old reader",
-    "published state (republished on the same index)",
+    "old reader: copied (every cell kept)",
+    "old reader: tension set",
+    "old reader: graphs",
+    "old reader: builds",
+    "old reader: materializations",
+    "old reader: the rest (dropped)",
+    "published state: copied (every cell kept)",
+    "published state: tension set",
+    "published state: graphs",
+    "published state: builds",
+    "published state: materializations",
+    "published state: the rest (republished on the same index)",
     "republished again (nothing built)",
     "index database (reindex)",
     "the fresh open's reads",
 ];
+
+/// The cell kinds in the order [`RELEASES`] empties them, none (a copy) first.
+fn cell_steps() -> impl Iterator<Item = Option<&'static str>> {
+    std::iter::once(None).chain(ReadState::CELL_KINDS.iter().copied().map(Some))
+}
 
 /// What a census released at a checkpoint.
 #[derive(Debug, Clone)]
@@ -1003,6 +1027,26 @@ struct Released {
     /// At the last checkpoint of a tracked run: the allocations of the same window that the
     /// index database's release (the reindex) freed, by owner ([`attribute`]).
     reindexed: Option<Survivors>,
+}
+
+impl Released {
+    /// What step `what` of [`RELEASES`] freed.
+    fn freed(&self, what: &str) -> isize {
+        self.freed
+            .iter()
+            .find(|(w, _)| *w == what)
+            .unwrap_or_else(|| panic!("no step {what:?}"))
+            .1
+    }
+
+    /// What the steps of [`RELEASES`] named `of: ...` freed, in order.
+    fn parts(&self, of: &str) -> Vec<(&'static str, isize)> {
+        self.freed
+            .iter()
+            .filter(|(w, _)| w.strip_prefix(of).is_some_and(|r| r.starts_with(": ")))
+            .copied()
+            .collect()
+    }
 }
 
 /// The owner of an allocation that stays live after every release: the innermost frame of a
@@ -1030,6 +1074,7 @@ fn owner_of(bt: &str) -> Option<&'static str> {
             return Some("store's landing snapshot maps (table capacity)");
         }
         if name.starts_with("rdy_store::store::StoreReader>::cache_set")
+            || name.starts_with("rdy_store::store::IncludedSets>::")
             || name.starts_with("rdy_store::store::StoreReader>::included_at")
             || name.starts_with("rdy_store::store::StoreReader>::set_at")
         {
@@ -1144,13 +1189,38 @@ fn release_all(c: &mut Census, old: Option<std::sync::Arc<ReadState>>) -> Releas
         .is_some_and(|l| std::sync::Arc::ptr_eq(l, &st));
     drop(st);
     push(freed_by(|| drop(logged)));
-    let gone = old.as_ref().map(std::sync::Arc::downgrade);
-    push(freed_by(|| drop(old)));
-    if let Some(w) = gone {
-        assert!(
-            w.upgrade().is_none(),
-            "nothing else holds the old reader's state"
-        );
+    // the old reader, a cell kind at a time: each copy takes the last one's place, and nothing
+    // else holds the state it replaces (its weak handle, dropped inside the step, would keep
+    // the state's own allocation)
+    let mut old = old;
+    for kind in cell_steps() {
+        push(freed_by(|| {
+            if let Some(o) = old.take() {
+                let next = std::sync::Arc::new(o.emptied_for_tests(kind));
+                let gone = std::sync::Arc::downgrade(&o);
+                drop(o);
+                assert!(
+                    gone.upgrade().is_none(),
+                    "nothing else holds the old reader's state"
+                );
+                drop(gone);
+                old = Some(next);
+            }
+        }));
+    }
+    push(freed_by(|| {
+        if let Some(o) = old.take() {
+            let gone = std::sync::Arc::downgrade(&o);
+            drop(o);
+            assert!(
+                gone.upgrade().is_none(),
+                "nothing else holds the old reader's state"
+            );
+        }
+    }));
+    // the published state, a cell kind at a time, then the rest
+    for kind in cell_steps() {
+        push(freed_by(|| c.r.publish_emptied_for_tests(kind)));
     }
     push(freed_by(|| c.r.republish_for_tests().unwrap()));
     push(freed_by(|| c.r.republish_for_tests().unwrap()));
@@ -1184,6 +1254,8 @@ fn census(kind: Kind, reader: bool, window: Option<(usize, usize)>) -> (Vec<Row>
     let mut before: Option<std::sync::Weak<ReadState>> = None;
     let row = |c: &Census, at: usize| -> Row {
         let held = live_alloc::now() - start - c.own_bytes() as isize;
+        let index_cache = c.r.read().reader().index_cache_bytes();
+        let included_sets = c.r.read().reader().included_sets_for_tests().len();
         let owners = c.r.read().retained_owners_for_tests();
         let drift = owners.drift.map_or(0, |d| d.bytes);
         let (fresh, fresh_drift) = fresh_open(c, false);
@@ -1201,6 +1273,8 @@ fn census(kind: Kind, reader: bool, window: Option<(usize, usize)>) -> (Vec<Row>
             copied,
             owners,
             briefs: (c.r.briefs().len(), c.r.briefs().entries()),
+            index_cache,
+            included_sets,
         }
     };
     for i in 0..=CENSUS_AT[3] {
@@ -1266,6 +1340,69 @@ fn census(kind: Kind, reader: bool, window: Option<(usize, usize)>) -> (Vec<Row>
     (rows, released)
 }
 
+/// One census run: its workload, whether it held an old reader from landing 5, its rows and
+/// its releases.
+struct Run {
+    kind: Kind,
+    reader: bool,
+    rows: Vec<Row>,
+    released: Vec<Released>,
+}
+
+/// The census's four runs, made once and read by each census pin under the binary's lock:
+/// reused names, a new view closed per landing, real content added per landing, and the second
+/// workload again with an old reader held from landing 5 to the release at 96. Where each
+/// allocation is made is kept between the two releases in the run that adds content, which
+/// takes the path a new view closed per landing takes too, and over landings 1 to 5 (the old
+/// reader's) in both runs of the second workload: the recorder captures a backtrace for each
+/// allocation, so the other runs keep the binary's time down.
+fn runs() -> &'static [Run] {
+    static RUNS: std::sync::OnceLock<Vec<Run>> = std::sync::OnceLock::new();
+    RUNS.get_or_init(|| {
+        [
+            (Kind::Reused, false),
+            (Kind::NewClosed, false),
+            (Kind::Content, false),
+            (Kind::NewClosed, true),
+        ]
+        .into_iter()
+        .map(|(kind, reader)| {
+            let window = match kind {
+                Kind::Content => Some((25, CENSUS_AT[3])),
+                Kind::NewClosed => Some((1, 5)),
+                Kind::Reused => None,
+            };
+            let (rows, released) = census(kind, reader, window);
+            Run {
+                kind,
+                reader,
+                rows,
+                released,
+            }
+        })
+        .collect()
+    })
+}
+
+/// The run of workload `kind`, with or without the old reader.
+fn run_of(kind: Kind, reader: bool) -> &'static Run {
+    runs()
+        .iter()
+        .find(|r| r.kind == kind && r.reader == reader)
+        .unwrap()
+}
+
+/// Prints what each step of a release freed.
+fn print_release(kind: Kind, reader: bool, rel: &Released) {
+    for (what, bytes) in &rel.freed {
+        eprintln!(
+            "{kind:?}{} {}: releasing {what} frees {bytes}",
+            if reader { " (reader)" } else { "" },
+            rel.at
+        );
+    }
+}
+
 /// r6901: the same-workload census, reconciled owner by owner. In each workload (reused
 /// names, a new view closed per landing, and real content added per landing) what the
 /// project's handle retains beyond a fresh open of the same project, less both drift caches,
@@ -1287,27 +1424,14 @@ fn census(kind: Kind, reader: bool, window: Option<(usize, usize)>) -> (Vec<Row>
 #[test]
 fn r6901_retained_bytes_census() {
     let _serial = serial();
-    let mut plain = None;
-    for (kind, reader) in [
-        (Kind::Reused, false),
-        (Kind::NewClosed, false),
-        (Kind::Content, false),
-        (Kind::NewClosed, true),
-    ] {
-        // where each allocation is made is kept between the two releases in the run that adds
-        // content, which takes the path a new view closed per landing takes too, and over the
-        // old reader's landings in the reader's run: the recorder captures a backtrace for each
-        // allocation, so the other runs keep the binary's time down
-        let window = match (kind, reader) {
-            (Kind::Content, false) => Some((25, CENSUS_AT[3])),
-            (_, true) => Some((1, 5)),
-            _ => None,
-        };
-        let tracked = window.is_some();
-        let (rows, released) = census(kind, reader, window);
-        for r in &rows {
+    let plain = &run_of(Kind::NewClosed, false).released;
+    for run in runs() {
+        let (kind, reader, rows, released) = (run.kind, run.reader, &run.rows, &run.released);
+        // the run whose 72 landings between the releases are tracked
+        let tracked = kind == Kind::Content;
+        for r in rows {
             eprintln!(
-                "{kind:?} {}: held {} fresh {} excess {} drift {} / {} model {} copied {}: {} open, {} closed views, {} plan heads, {} as-of, {} memo, {} coverage carried, store maps {} / {} B, briefs {} / {} entries",
+                "{kind:?} {}: held {} fresh {} excess {} drift {} / {} model {} copied {}: {} open, {} closed views, {} plan heads, {} as-of, {} memo, {} coverage carried, store maps {} / {} B, briefs {} / {} entries, index cache {} B, included sets {}",
                 r.at,
                 r.held,
                 r.fresh,
@@ -1326,6 +1450,8 @@ fn r6901_retained_bytes_census() {
                 r.owners.store_map_bytes,
                 r.briefs.0,
                 r.briefs.1,
+                r.index_cache,
+                r.included_sets,
             );
             assert!(
                 r.copied > 0 && r.copied as usize <= r.model,
@@ -1335,16 +1461,14 @@ fn r6901_retained_bytes_census() {
                 r.model
             );
         }
-        for rel in &released {
-            for (what, bytes) in &rel.freed {
-                eprintln!("{kind:?} {}: releasing {what} frees {bytes}", rel.at);
-            }
+        for rel in released {
+            print_release(kind, reader, rel);
             eprintln!(
                 "{kind:?} {}: the logged state was the published one: {}; excess once released {}",
                 rel.at, rel.logged_published, rel.excess
             );
             let row = rows.iter().find(|r| r.at == rel.at).unwrap();
-            let drift = rel.freed[3].1;
+            let drift = rel.freed("drift text cache");
             assert!(
                 drift > 0 && drift as usize <= row.drift,
                 "{kind:?} {}: the drift cache freed {drift}, accounted {}",
@@ -1389,8 +1513,8 @@ fn r6901_retained_bytes_census() {
         if reader {
             // two runs of one workload differ by their hash seeds (and so by their tables'
             // capacities): the plain run's excess at 96 is reported beside, not compared
-            let base: &Released = plain.as_ref().expect("the plain run went first");
-            let freed = late.freed[11].1;
+            let base = &plain[1];
+            let freed: isize = late.parts("old reader").iter().map(|p| p.1).sum();
             eprintln!(
                 "{kind:?} with an old reader: it frees {freed} when dropped; the excess at 96 is then {} (the run without it: {})",
                 late.excess, base.excess
@@ -1407,14 +1531,21 @@ fn r6901_retained_bytes_census() {
             );
             continue;
         }
-        if kind == Kind::NewClosed {
-            plain = Some(late.clone());
-        }
         eprintln!(
             "{kind:?}: once released, the excess grew {} bytes over 72 landings",
             late.excess - early.excess
         );
         let last = rows.last().unwrap();
+        for r in rows {
+            assert!(
+                r.index_cache <= rdy_store::index::INDEX_CACHE_BYTES
+                    && r.included_sets <= rdy_store::StoreReader::INCLUDED_SETS_MAX,
+                "{kind:?} {}: index cache {} B, {} included sets",
+                r.at,
+                r.index_cache,
+                r.included_sets
+            );
+        }
         assert!(
             last.briefs.0 <= rdy_engine::brief::BRIEF_REGISTRY_CAP
                 && last.briefs.1 <= rdy_engine::brief::BRIEF_REGISTRY_ENTRIES,
@@ -1454,4 +1585,58 @@ fn r6901_retained_bytes_census() {
             unnamed.len()
         );
     }
+}
+
+/// r6913: the published state's release, split by cell kind ([`ReadState::CELL_KINDS`]). At 24
+/// and 96 in every census run, the published state is replaced by a copy that keeps every cell,
+/// then by copies with its tension set, its graphs, its builds' other values and its
+/// materializations emptied in turn, and last republished whole on the same index. What each
+/// step frees is what that kind alone held.
+#[test]
+fn r6913_published_state_release_by_cell_kind() {
+    let _serial = serial();
+    for run in runs() {
+        for rel in &run.released {
+            let parts = rel.parts("published state");
+            let total: isize = parts.iter().map(|p| p.1).sum();
+            for (what, bytes) in &parts {
+                eprintln!(
+                    "{:?} {} {}: {what} frees {bytes}",
+                    run.kind, run.reader, rel.at
+                );
+            }
+            eprintln!(
+                "{:?} {} {}: the published state frees {total} in all; republished again: {}",
+                run.kind,
+                run.reader,
+                rel.at,
+                rel.freed("republished again (nothing built)")
+            );
+        }
+    }
+}
+
+/// r6913: the old reader's release, reconciled at one checkpoint. In the second workload's run
+/// with an old reader (held from landing 5), the reader is released at 96 a cell kind at a time
+/// and then dropped. The run without the reader tracks the same landings (1 to 5): at the same
+/// checkpoint, once every owner is released, what those landings leave live is the same in both
+/// runs, owner by owner.
+#[test]
+fn r6913_reader_release_reconciles_at_one_checkpoint() {
+    let _serial = serial();
+    let with = run_of(Kind::NewClosed, true);
+    let without = run_of(Kind::NewClosed, false);
+    let (w, wo) = (&with.released[1], &without.released[1]);
+    assert_eq!((w.at, wo.at), (CENSUS_AT[3], CENSUS_AT[3]));
+    for (what, bytes) in w.parts("old reader") {
+        eprintln!("reader 96: {what} frees {bytes}");
+    }
+    eprintln!(
+        "reader 96: excess {} against {} without the reader",
+        w.excess, wo.excess
+    );
+    let (wn, wu) = w.survivors.clone().expect("tracked");
+    let (won, wou) = wo.survivors.clone().expect("tracked");
+    eprintln!("with: {wn:?}, {} unnamed", wu.len());
+    eprintln!("without: {won:?}, {} unnamed", wou.len());
 }

@@ -200,10 +200,10 @@ impl LogView {
 struct ReaderShared {
     dir: PathBuf,
     segments: SegmentReader,
-    /// Per view, the head last read by `included` and the set it gave (chain1). A write never
-    /// updates it: the next read walks back to the cached head or to a checkpoint. `reindex`
-    /// clears it.
-    sets: Mutex<HashMap<String, CachedSet>>,
+    /// Per view, the head last read by `included` and the set it gave (chain1), for at most
+    /// [`StoreReader::INCLUDED_SETS_MAX`] view names ([`IncludedSets`]). A write never updates
+    /// it: the next read walks back to the cached head or to a checkpoint. `reindex` clears it.
+    sets: Mutex<IncludedSets>,
     /// Object frames read by `get_raw` and `get_kind` (a test hook; reads take `&self`).
     frames_read: AtomicU64,
     /// Ref entries read by `refs_with_prefix` and `open_proposal_refs` (a test hook).
@@ -493,6 +493,59 @@ const ORIGIN: Location = Location {
 
 /// A view's head and the included set the walk gave at it (chain1).
 pub(crate) type CachedSet = (Hash, Arc<Vec<Hash>>);
+
+/// The included sets the store's readers keep, by view name: at most
+/// [`StoreReader::INCLUDED_SETS_MAX`] names, the least recently read dropped first. A dropped
+/// name's next read walks back to a checkpoint, as a read under no cache does, and gives the
+/// same set: the bound changes no result, only how far a read walks.
+#[derive(Default)]
+struct IncludedSets {
+    /// Each kept name's set and the tick of its last read or write.
+    by_name: HashMap<String, (CachedSet, u64)>,
+    /// The last tick given.
+    tick: u64,
+}
+
+impl IncludedSets {
+    fn tick(&mut self) -> u64 {
+        self.tick += 1;
+        self.tick
+    }
+
+    /// The set of view `name`, if kept; a read makes it the most recently read.
+    fn get(&mut self, name: &str) -> Option<CachedSet> {
+        let now = self.tick();
+        let (set, at) = self.by_name.get_mut(name)?;
+        *at = now;
+        Some(set.clone())
+    }
+
+    /// Keeps `set` as view `name`'s, then drops the least recently read names past the bound.
+    fn put(&mut self, name: &str, set: CachedSet) {
+        let now = self.tick();
+        match self.by_name.get_mut(name) {
+            Some(kept) => *kept = (set, now),
+            None => {
+                self.by_name.insert(name.to_string(), (set, now));
+            }
+        }
+        while self.by_name.len() > StoreReader::INCLUDED_SETS_MAX {
+            let Some(oldest) = self
+                .by_name
+                .iter()
+                .min_by_key(|(_, (_, at))| *at)
+                .map(|(n, _)| n.clone())
+            else {
+                break;
+            };
+            self.by_name.remove(&oldest);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.by_name.clear();
+    }
+}
 
 /// How an index open went: the index, its acknowledged boundary (None if it has none yet), whether
 /// it was set aside and replaced by an empty one, and whether redb repaired it.
@@ -2616,7 +2669,7 @@ impl Store {
         let shared = Arc::new(ReaderShared {
             dir: dir.to_path_buf(),
             segments: SegmentReader::open_with(&segments, Arc::clone(&spans)),
-            sets: Mutex::new(HashMap::new()),
+            sets: Mutex::new(IncludedSets::default()),
             frames_read: AtomicU64::new(0),
             refs_read: AtomicU64::new(0),
             kind_walks: AtomicU64::new(0),
@@ -2825,7 +2878,7 @@ impl Store {
         let shared = Arc::new(ReaderShared {
             dir: dir.to_path_buf(),
             segments: SegmentReader::open_with(&segments, Arc::clone(&spans)),
-            sets: Mutex::new(HashMap::new()),
+            sets: Mutex::new(IncludedSets::default()),
             frames_read: AtomicU64::new(0),
             refs_read: AtomicU64::new(0),
             kind_walks: AtomicU64::new(0),
@@ -4822,30 +4875,56 @@ impl StoreReader {
         Ok(())
     }
 
-    /// The view sets this reader caches: the store's, or its overlay's own, so a set read
-    /// under an overlay never serves a reader of another state.
-    fn sets(&self) -> &Mutex<HashMap<String, CachedSet>> {
-        match self.overlay() {
-            Some(o) => &o.sets,
-            None => &self.shared.sets,
-        }
-    }
+    /// The most view names whose included set the store's readers keep ([`IncludedSets`]).
+    pub const INCLUDED_SETS_MAX: usize = 64;
 
-    /// The cached (head, set) of view `name`, if `included` has read one.
+    /// The cached (head, set) of view `name`, if `included` has read one. The view sets this
+    /// reader caches are the store's ([`IncludedSets`], bounded by view names), or its overlay's
+    /// own, so a set read under an overlay never serves a reader of another state. An overlay's
+    /// lives as long as one prepared move, which reads the views of one state.
     pub(crate) fn cached_set(&self, name: &str) -> Option<CachedSet> {
-        self.sets()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(name)
-            .cloned()
+        match self.overlay() {
+            Some(o) => o
+                .sets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(name)
+                .cloned(),
+            None => self
+                .shared
+                .sets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(name),
+        }
     }
 
     /// Caches `set` as view `name`'s included set at `head`.
     pub(crate) fn cache_set(&self, name: &str, head: Hash, set: Arc<Vec<Hash>>) {
-        self.sets()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(name.to_string(), (head, set));
+        match self.overlay() {
+            Some(o) => {
+                o.sets
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(name.to_string(), (head, set));
+            }
+            None => self
+                .shared
+                .sets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .put(name, (head, set)),
+        }
+    }
+
+    /// The view names whose included set the store's readers keep, sorted (a test hook; reads
+    /// none of them, so no name becomes more recently read).
+    #[doc(hidden)]
+    pub fn included_sets_for_tests(&self) -> Vec<String> {
+        let sets = self.shared.sets.lock().unwrap_or_else(|e| e.into_inner());
+        let mut names: Vec<String> = sets.by_name.keys().cloned().collect();
+        names.sort();
+        names
     }
 
     /// Calls `f(location, kind, hash, payload, next)` for every frame in `[from, upto)`, batch
@@ -5857,6 +5936,19 @@ impl StoreReader {
     /// daemon's live memory.
     pub fn map_cache_bytes(&self) -> usize {
         self.shared.maps.stats().1
+    }
+
+    /// The bytes the index database's page cache holds, as redb measures them: at most
+    /// [`crate::index::INDEX_CACHE_BYTES`] (`Index::cache_bytes`).
+    pub fn index_cache_bytes(&self) -> usize {
+        self.index().cache_bytes()
+    }
+
+    /// The bytes the store's capped caches hold: the map cache ([`StoreReader::map_cache_bytes`])
+    /// and the index database's page cache ([`StoreReader::index_cache_bytes`]). The deep-gate
+    /// memory soak subtracts it from the daemon's live memory.
+    pub fn capped_cache_bytes(&self) -> usize {
+        self.map_cache_bytes() + self.index_cache_bytes()
     }
 
     /// The deps the store gives `change` when it commits it to `view` (or, with no view, through
@@ -7414,6 +7506,222 @@ fn unchecked_put(kind: u8) -> StoreError {
 mod tests {
     use super::*;
     use crate::format::{FeatureClass, StoreFeature, StoreFeatures, UpgradeReceipt};
+
+    /// r6913: the bytes of one row of the fill that overruns the index cache, and the rows: 8
+    /// MiB past the cap.
+    const FILL_ROW: usize = 1 << 20;
+    const FILL_ROWS: usize = crate::index::INDEX_CACHE_BYTES / FILL_ROW + 8;
+
+    /// r6913: every index database the store opens caches at most `INDEX_CACHE_BYTES` of pages,
+    /// and the store reports what that cache holds among its capped caches. Pages past the cap
+    /// are written through each open path (create, a reopen after a check, a reindex) and to an
+    /// in-memory index: the cache fills (at least half the cap held) and stays within the cap.
+    #[test]
+    fn r6913_index_cache_is_capped_and_reported() {
+        use crate::index::INDEX_CACHE_BYTES;
+        let base = tempfile::tempdir().unwrap();
+        let dir = base.path().join("s");
+        let check = |s: &Store, how: &str| {
+            s.reader()
+                .index()
+                .fill_cache_for_tests(FILL_ROWS, FILL_ROW, 8);
+            let r = s.reader();
+            let held = r.index_cache_bytes();
+            eprintln!("{how}: the index cache holds {held} B after the fill");
+            assert!(
+                held >= INDEX_CACHE_BYTES / 2 && held <= INDEX_CACHE_BYTES,
+                "{how}: the index cache holds {held} B, the cap is {INDEX_CACHE_BYTES}"
+            );
+            assert_eq!(
+                r.capped_cache_bytes(),
+                r.map_cache_bytes() + held,
+                "{how}: the report counts the index cache"
+            );
+        };
+        let mut s = Store::create(&dir).unwrap();
+        for i in 0..8 {
+            s.put_blob(format!("blob {i}").as_bytes()).unwrap();
+        }
+        let r = s.reader();
+        let written = r.index_cache_bytes();
+        assert!(written > 0, "the pages the writes made are cached");
+        assert_eq!(r.capped_cache_bytes(), r.map_cache_bytes() + written);
+        drop(r);
+        check(&s, "created");
+        drop(s);
+        let mut s = Store::open(&dir).unwrap();
+        check(&s, "reopened");
+        s.reindex().unwrap();
+        check(&s, "reindexed");
+        drop(s);
+        let mem = crate::index::Index::in_memory().unwrap();
+        mem.fill_cache_for_tests(FILL_ROWS, FILL_ROW, 8);
+        let held = mem.cache_bytes();
+        assert!(
+            held >= INDEX_CACHE_BYTES / 2 && held <= INDEX_CACHE_BYTES,
+            "in memory: the index cache holds {held} B"
+        );
+    }
+
+    fn r6913_prov() -> rdy_model::Provenance {
+        rdy_model::Provenance {
+            actor: "agent:a".into(),
+            run: Some("r".into()),
+            role: rdy_model::Role::Writer,
+            at_ms: 7,
+        }
+    }
+
+    /// r6913: commits a block `id` to view `view`.
+    fn r6913_commit(s: &mut Store, view: &str, id: &str) -> Hash {
+        let block = rdy_model::Block {
+            id: rdy_model::BlockId::parse(id).unwrap(),
+            block_type: "claim".into(),
+            parent: None,
+            order: "V".into(),
+            fields: Default::default(),
+            body: "body".into(),
+            links: Default::default(),
+            pins: Default::default(),
+            foreign: Default::default(),
+            read_identity: None,
+        };
+        let change = rdy_model::Change {
+            view: view.into(),
+            ops: vec![rdy_model::Op::Create { block }],
+            deps: vec![],
+            provenance: r6913_prov(),
+            justification: None,
+            message: String::new(),
+            links: Default::default(),
+            read_identity: None,
+        };
+        s.commit_to_view(view, change).unwrap()
+    }
+
+    /// r6913: the view names of the included-set pins, more than the cache keeps.
+    fn r6913_names() -> Vec<String> {
+        (0..StoreReader::INCLUDED_SETS_MAX + 36)
+            .map(|i| format!("v-{i:03}"))
+            .collect()
+    }
+
+    /// r6913: the store's included sets keep at most `INCLUDED_SETS_MAX` view names, the least
+    /// recently read dropped first. Each view is read in turn, and the first is read again after
+    /// each: the cache never holds more than the bound, and at the end it holds the first view
+    /// and the views read last.
+    #[test]
+    fn r6913_included_sets_keep_at_most_the_bound() {
+        let base = tempfile::tempdir().unwrap();
+        let mut s = Store::create(&base.path().join("s")).unwrap();
+        let names = r6913_names();
+        for (i, n) in names.iter().enumerate() {
+            r6913_commit(&mut s, n, &format!("c-{:05}", i + 1));
+        }
+        s.reindex().unwrap();
+        let r = s.reader();
+        assert!(
+            r.included_sets_for_tests().is_empty(),
+            "a reindex clears it"
+        );
+        for (i, n) in names.iter().enumerate() {
+            assert_eq!(r.included(n).unwrap().len(), 1);
+            r.included(&names[0]).unwrap();
+            let kept = r.included_sets_for_tests();
+            assert!(
+                kept.len() <= StoreReader::INCLUDED_SETS_MAX,
+                "after {} views read, {} names kept",
+                i + 1,
+                kept.len()
+            );
+            assert!(kept.contains(n) && kept.contains(&names[0]));
+        }
+        let mut expected: Vec<String> =
+            names[names.len() - (StoreReader::INCLUDED_SETS_MAX - 1)..].to_vec();
+        expected.insert(0, names[0].clone());
+        assert_eq!(r.included_sets_for_tests(), expected);
+    }
+
+    /// r6913: a view whose included set the bound dropped reads the same set as a fresh walk
+    /// (a reopened store, whose cache is empty), before and after more ops on it, and so do the
+    /// views the cache kept.
+    #[test]
+    fn r6913_evicted_included_set_equals_a_fresh_walk() {
+        use crate::view::ViewOpKind;
+        let base = tempfile::tempdir().unwrap();
+        let dir = base.path().join("s");
+        let mut s = Store::create(&dir).unwrap();
+        let names = r6913_names();
+        let mut id = 0;
+        let mut next = || {
+            id += 1;
+            format!("c-{id:05}")
+        };
+        for (i, n) in names.iter().enumerate() {
+            let mut cs = vec![];
+            for _ in 0..1 + i % 3 {
+                cs.push(r6913_commit(&mut s, n, &next()));
+            }
+            if i % 2 == 0 {
+                s.view_append(
+                    n,
+                    vec![ViewOpKind::Exclude {
+                        changes: vec![cs[0]],
+                    }],
+                    &r6913_prov(),
+                )
+                .unwrap();
+            }
+        }
+        // the sets a fresh store walks for every view: a reopen starts with no set cached
+        let fresh = |s: Store| -> (Store, Vec<Vec<Hash>>) {
+            drop(s);
+            let s = Store::open(&dir).unwrap();
+            let r = s.reader();
+            assert!(r.included_sets_for_tests().is_empty());
+            let sets = names
+                .iter()
+                .map(|n| r.included(n).unwrap().as_ref().clone())
+                .collect();
+            drop(r);
+            (s, sets)
+        };
+        // the reopened store kept the names it read last: each first read below drops one
+        let (mut s, walked) = fresh(s);
+        let r = s.reader();
+        for (n, w) in names.iter().zip(&walked) {
+            assert_eq!(r.included(n).unwrap().as_ref(), w, "{n}: the first read");
+        }
+        assert!(
+            !r.included_sets_for_tests().contains(&names[0]),
+            "the first view read was dropped"
+        );
+        for (n, w) in names.iter().zip(&walked) {
+            assert_eq!(r.included(n).unwrap().as_ref(), w, "{n}: read again");
+        }
+        drop(r);
+        // more ops on a dropped view and on a kept one: each read walks to its cached head or
+        // to a checkpoint, and gives the fresh walk's set
+        for n in [&names[0], &names[1], &names[names.len() - 1]] {
+            let c = r6913_commit(&mut s, n, &next());
+            s.view_append(
+                n,
+                vec![ViewOpKind::Exclude { changes: vec![c] }],
+                &r6913_prov(),
+            )
+            .unwrap();
+            r6913_commit(&mut s, n, &next());
+        }
+        let r = s.reader();
+        let after: Vec<Vec<Hash>> = names
+            .iter()
+            .map(|n| r.included(n).unwrap().as_ref().clone())
+            .collect();
+        drop(r);
+        let (_s, now) = fresh(s);
+        assert_eq!(after, now);
+        assert_ne!(after[0], walked[0], "the first view moved");
+    }
 
     /// ok1: the upgrade transaction's commit writes exactly the features and receipt refs in one
     /// unheld batch, after the receipt's own checks, and returns that batch's marker hash.

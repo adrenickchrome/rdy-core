@@ -1962,7 +1962,168 @@ fn build_merged(
     Ok(Built::new(m, Arc::new(conflicts)))
 }
 
+/// Tests only: which cells [`ReadState::emptied_for_tests`] empties.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CellKind {
+    TensionSet,
+    Graphs,
+    Builds,
+    Materializations,
+}
+
 impl ReadState {
+    /// Tests only: the cell kinds a state holds, as [`ReadState::emptied_for_tests`] names them.
+    /// - `tension set`: the event-derived tension set, and the tension inputs each build
+    ///   memoises (canon's tension index and the canon part);
+    /// - `graphs`: each build's block graph, and the coordination graph;
+    /// - `builds`: what each build derives besides its graph and its tension inputs (the tree,
+    ///   the lexicon, the vector weights, the structural layer, the mention scans, canon's store
+    ///   state, the deletes of a canon built in memory), and each entry's memoised conflict count
+    ///   and touched blocks;
+    /// - `materializations`: each scope's build itself, its materialization and its conflicts
+    ///   (the build cells emptied), and the in-flight scope's cell.
+    #[doc(hidden)]
+    pub const CELL_KINDS: [&'static str; 4] =
+        ["tension set", "graphs", "builds", "materializations"];
+
+    /// Test hook: a copy of this state with the cells of kind `kind` (one of
+    /// [`ReadState::CELL_KINDS`]) empty, and every other cell, cache and value shared with this
+    /// state; with no kind, a copy that keeps every cell. A build or entry two scopes share
+    /// stays shared in the copy. A test publishes the copy in this state's place and reads the
+    /// bytes dropping this state frees as the bytes that kind alone held (after a copy with
+    /// none, which frees only what a copy does not take: the memos, which it starts empty). No
+    /// result changes: each empty cell is built again on its next read.
+    #[doc(hidden)]
+    pub fn emptied_for_tests(&self, kind: Option<&str>) -> ReadState {
+        let kind = kind.map(|k| match k {
+            "tension set" => CellKind::TensionSet,
+            "graphs" => CellKind::Graphs,
+            "builds" => CellKind::Builds,
+            "materializations" => CellKind::Materializations,
+            other => panic!("no cell kind {other:?}: {:?}", ReadState::CELL_KINDS),
+        });
+        let empties = |k: CellKind| kind == Some(k);
+        let mut builts: HashMap<*const Built, Arc<Built>> = HashMap::new();
+        let mut entries: HashMap<*const Entry, Arc<Entry>> = HashMap::new();
+        /// `cell`'s value shared, or an empty cell.
+        fn kept<T: Clone>(cell: &OnceLock<T>, empty: bool) -> OnceLock<T> {
+            if empty { OnceLock::new() } else { cell.clone() }
+        }
+        let mut copy_built = |b: &Arc<Built>| -> Arc<Built> {
+            Arc::clone(builts.entry(Arc::as_ptr(b)).or_insert_with(|| {
+                Arc::new(Built {
+                    m: Arc::clone(&b.m),
+                    conflicts: Arc::clone(&b.conflicts),
+                    graph: kept(&b.graph, empties(CellKind::Graphs)),
+                    tree: kept(&b.tree, empties(CellKind::Builds)),
+                    lexicon: kept(&b.lexicon, empties(CellKind::Builds)),
+                    weights: kept(&b.weights, empties(CellKind::Builds)),
+                    structural: kept(&b.structural, empties(CellKind::Builds)),
+                    structural_from: kept(&b.structural_from, empties(CellKind::Builds)),
+                    mentions: Mutex::new(if empties(CellKind::Builds) {
+                        vec![]
+                    } else {
+                        b.mentions.lock().unwrap_or_else(|e| e.into_inner()).clone()
+                    }),
+                    tension_index: kept(&b.tension_index, empties(CellKind::TensionSet)),
+                    tension_canon: kept(&b.tension_canon, empties(CellKind::TensionSet)),
+                    snapshot: kept(&b.snapshot, empties(CellKind::Builds)),
+                    deletes: kept(&b.deletes, empties(CellKind::Builds)),
+                })
+            }))
+        };
+        let mut copy_entry = |e: &Arc<Entry>| -> Arc<Entry> {
+            if let Some(c) = entries.get(&Arc::as_ptr(e)) {
+                return Arc::clone(c);
+            }
+            let cell = match e.cell.get() {
+                _ if empties(CellKind::Materializations) => OnceLock::new(),
+                Some(Ok(b)) => OnceLock::from(Ok(copy_built(b))),
+                Some(Err(err)) => OnceLock::from(Err(err.clone())),
+                None => OnceLock::new(),
+            };
+            let builds = empties(CellKind::Builds);
+            let c = Arc::new(Entry {
+                name: e.name.clone(),
+                base: e.base,
+                head: e.head.clone(),
+                included: Arc::clone(&e.included),
+                cell,
+                conflict_count: kept(&e.conflict_count, builds),
+                touched: kept(&e.touched, builds),
+            });
+            entries.insert(Arc::as_ptr(e), Arc::clone(&c));
+            c
+        };
+        let canon = copy_entry(&self.canon);
+        let mut views = self.views.clone();
+        for (name, e) in self.views.iter() {
+            views.insert(name.clone(), copy_entry(e));
+        }
+        let inflight_cell = if empties(CellKind::Materializations) {
+            Arc::default()
+        } else {
+            Arc::new(InflightCell {
+                set: self.inflight_cell.set.clone(),
+                entry: match self.inflight_cell.entry.get() {
+                    Some(Ok(e)) => OnceLock::from(Ok(copy_entry(e))),
+                    Some(Err(err)) => OnceLock::from(Err(err.clone())),
+                    None => OnceLock::new(),
+                },
+                last: self.inflight_cell.last.clone(),
+            })
+        };
+        ReadState {
+            seq: self.seq,
+            check_records: self.check_records,
+            canon_head: self.canon_head,
+            canon,
+            views,
+            tags: Arc::clone(&self.tags),
+            pack: Arc::clone(&self.pack),
+            areas: Arc::clone(&self.areas),
+            rules: self.rules.clone(),
+            root: Arc::clone(&self.root),
+            reads_files: self.reads_files,
+            explicit_base: self.explicit_base,
+            name: Arc::clone(&self.name),
+            description: self.description.clone(),
+            require_up_to_date: self.require_up_to_date,
+            idle_days: self.idle_days,
+            coverage_target: self.coverage_target,
+            coverage_gate: self.coverage_gate,
+            propose_cadence: self.propose_cadence,
+            propose_changes: self.propose_changes,
+            decisions_home: self.decisions_home.clone(),
+            site_base_path: self.site_base_path.clone(),
+            reader: self.reader.clone(),
+            as_of: Arc::clone(&self.as_of),
+            vpos: Arc::clone(&self.vpos),
+            proposal_touched: self.proposal_touched.clone(),
+            canon_step_cache: Arc::clone(&self.canon_step_cache),
+            inflight_cell,
+            coord_heads: Arc::clone(&self.coord_heads),
+            foreign: Arc::clone(&self.foreign),
+            plan_heads: self.plan_heads.clone(),
+            retirement_origins: Arc::clone(&self.retirement_origins),
+            coord: kept(&self.coord, empties(CellKind::Graphs)),
+            tensions: if empties(CellKind::TensionSet) {
+                Arc::default()
+            } else {
+                Arc::clone(&self.tensions)
+            },
+            dismissals: Arc::clone(&self.dismissals),
+            mention_dismissals: Arc::clone(&self.mention_dismissals),
+            semantic: Arc::clone(&self.semantic),
+            lease_ttl_ms: self.lease_ttl_ms,
+            coverage_memo: Default::default(),
+            memo: Default::default(),
+            history: Arc::clone(&self.history),
+            detectors: self.detectors,
+            error: self.error.clone(),
+        }
+    }
+
     /// The name of the project as a site shows it, as parsed when this state was published.
     pub fn project_name(&self) -> String {
         self.name.to_string()

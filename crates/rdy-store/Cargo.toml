@@ -10,7 +10,9 @@ rdy-model.workspace = true
 blake3.workspace = true
 serde.workspace = true
 postcard.workspace = true
-redb.workspace = true
+# `cache_metrics`: the index reports the bytes its page cache holds (`Index::cache_bytes`),
+# which the daemon's memory report counts among the capped caches.
+redb = { workspace = true, features = ["cache_metrics"] }
 thiserror.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
