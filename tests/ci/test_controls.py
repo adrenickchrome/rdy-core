@@ -1944,7 +1944,8 @@ class NightlyPolicy(unittest.TestCase):
     def test_whole_suite_lines(self):
         lines = [line.strip() for line in self.text.splitlines() if 'cargo qa' in line]
         suite = 'run: cargo qa --tier nightly --skip-perf --require-all'
-        self.assertEqual(lines, [suite, suite, suite, 'run: cargo qa --deep --require-all'])
+        # the bench's deep gate runs in the shell that holds the bench lock, with that descriptor closed for it
+        self.assertEqual(lines, [suite, suite, suite, 'cargo qa --deep --require-all 9>&-'])
         # The nightly run meets the real disk: no RAM disk and no budget.
         code = '\n'.join(line for line in self.text.splitlines() if not line.lstrip().startswith('#'))
         for word in ('--tmp-root', '--budget-secs', '/dev/shm', 'hdiutil', 'RDY_GATE_BUDGET_SECS'):
