@@ -2372,7 +2372,9 @@ class ReducedReleaseTools(unittest.TestCase):
         self.assertNotIn('as the default tools', done.stdout)
         self.assertIn('no line count', done.stderr)
         # the unpadded count is the only one interpolated: no raw `wc -l` inside the line
-        self.assertNotIn('$(wc -l', self.step()['run'])
+        says = [line for line in self.step()['run'].splitlines() if line.startswith('echo "reduced tools:')]
+        self.assertEqual(says, ['echo "reduced tools: $sources source crates, $entries archive entries, '
+                                'as the default tools"'])
 
 
 # The two stand-ins of the bench step. `cargo` records each call and proves the bench lock is held by the
