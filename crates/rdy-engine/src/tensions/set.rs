@@ -2003,6 +2003,10 @@ pub struct RetainedOwners {
     pub coverage_carried: usize,
     /// The drift text cache the state's tension set holds (built sets only).
     pub drift: Option<super::drift::CacheStats>,
+    /// The entries of the store's landing snapshot map cache and the bytes it charges against
+    /// its budget (`rdy_store::snapshot::MAP_CACHE_BYTES`).
+    pub store_map_entries: usize,
+    pub store_map_bytes: usize,
     /// The blocks of canon's shingle index the set's canon part holds.
     pub canon_shingle_blocks: Option<usize>,
 }
@@ -2190,6 +2194,14 @@ pub enum CacheOwner {
     ProposalTouched,
     /// The state's coverage memo (the entries it worked out; not those carried from before).
     Coverage,
+    /// The older states' coverage inputs the state's coverage memo may carry from (each a
+    /// label's structural layer, build, graph and tension set).
+    CoverageCarried,
+    /// Canon's version steps, kept across canon builds (`history::StepCache`).
+    CanonSteps,
+    /// The store's cache of landing snapshot maps (`rdy_store::snapshot::MapCache`, within its
+    /// byte budget); emptied, its tables keep their capacity.
+    StoreMaps,
 }
 
 impl ReadState {
@@ -2240,6 +2252,7 @@ impl ReadState {
         out.memo_entries = self.memo.held();
         out.as_of_entries = self.as_of.held();
         out.coverage_carried = self.coverage_memo.carried();
+        (out.store_map_entries, out.store_map_bytes) = self.reader().map_cache_stats_for_tests();
         if let Some(Ok(set)) = self.tensions.set.get() {
             out.drift = Some(set.writes.texts().stats());
             out.canon_shingle_blocks = set.canon.shingles.as_ref().map(|ix| ix.len());
@@ -2310,6 +2323,9 @@ impl ReadState {
                 .unwrap_or_else(|e| e.into_inner())
                 .clear(),
             CacheOwner::Coverage => self.coverage_memo.release(),
+            CacheOwner::CoverageCarried => self.coverage_memo.release_carried(),
+            CacheOwner::CanonSteps => self.canon_step_cache.clear(),
+            CacheOwner::StoreMaps => self.reader().clear_map_cache_for_tests(),
         }
     }
 

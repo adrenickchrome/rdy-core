@@ -1455,6 +1455,25 @@ impl Rdy {
         Ok(Arc::ptr_eq(&foreign, &base.foreign))
     }
 
+    /// Test hook: takes the logged state, the state the next batch's moves are computed from
+    /// (task accounting of retained memory: a test drops it to read what it alone held). The
+    /// next batch then logs its moves as the first batch after open does.
+    #[doc(hidden)]
+    pub fn take_logged_for_tests(&mut self) -> Option<Arc<ReadState>> {
+        self.logged.take()
+    }
+
+    /// Test hook: seals an open batch and publishes one state read whole from the store, as a
+    /// reindex does but on the same index and with every cache kept (task accounting of
+    /// retained memory: what the published state alone held is what this frees, before any
+    /// read builds the new one).
+    #[doc(hidden)]
+    pub fn republish_for_tests(&mut self) -> Result<(), RdyError> {
+        self.seal_open()?;
+        self.recheck = Some(Cause::Recheck);
+        self.publish(Delta::Full)
+    }
+
     /// Rebuilds the store's index from its log (an open batch is sealed first) and republishes
     /// the state on the new index; the publish logs what moved since the last logged state
     /// (cause `recheck`).

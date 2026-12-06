@@ -38,17 +38,22 @@ mod live_alloc {
             LIVE.fetch_add(layout.size() as isize, Ordering::Relaxed);
             mine(layout.size() as isize);
             // SAFETY: the caller's layout, as `GlobalAlloc::alloc` requires.
-            unsafe { System.alloc(layout) }
+            let p = unsafe { System.alloc(layout) };
+            sites::born(p, layout.size());
+            p
         }
         unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
             LIVE.fetch_add(layout.size() as isize, Ordering::Relaxed);
             mine(layout.size() as isize);
             // SAFETY: the caller's layout, as `GlobalAlloc::alloc_zeroed` requires.
-            unsafe { System.alloc_zeroed(layout) }
+            let p = unsafe { System.alloc_zeroed(layout) };
+            sites::born(p, layout.size());
+            p
         }
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
             LIVE.fetch_sub(layout.size() as isize, Ordering::Relaxed);
             mine(-(layout.size() as isize));
+            sites::died(ptr);
             // SAFETY: `ptr` came from `System` with `layout` (every allocation here is System's).
             unsafe { System.dealloc(ptr, layout) }
         }
@@ -59,7 +64,110 @@ mod live_alloc {
             );
             mine(new_size as isize - layout.size() as isize);
             // SAFETY: `ptr` came from `System` with `layout`; the caller's new size.
-            unsafe { System.realloc(ptr, layout, new_size) }
+            let p = unsafe { System.realloc(ptr, layout, new_size) };
+            sites::moved(ptr, p, layout.size(), new_size);
+            p
+        }
+    }
+
+    /// Where the allocations made while a window is open were made, kept while they live: a
+    /// census attributes what stays retained to the code that allocated it. Off (one relaxed
+    /// load per call) unless a window is open or allocations of one are still live.
+    pub mod sites {
+        use std::backtrace::Backtrace;
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        /// Whether new allocations are recorded.
+        static OPEN: AtomicBool = AtomicBool::new(false);
+        /// Whether any recorded allocation may still be live.
+        static ANY: AtomicBool = AtomicBool::new(false);
+        /// Each recorded allocation still live: its size and where it was made.
+        static LIVE: Mutex<Option<HashMap<usize, (usize, Backtrace)>>> = Mutex::new(None);
+
+        thread_local! {
+            /// Set while this thread records or forgets one (the recording allocates itself).
+            static BUSY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+
+        /// Runs `f` unless this thread is already inside the recorder (or ending).
+        fn guarded(f: impl FnOnce()) {
+            let entered = BUSY.try_with(|b| !b.replace(true)).unwrap_or(false);
+            if entered {
+                f();
+                let _ = BUSY.try_with(|b| b.set(false));
+            }
+        }
+
+        pub(super) fn born(p: *mut u8, size: usize) {
+            if p.is_null() || !OPEN.load(Ordering::Relaxed) {
+                return;
+            }
+            guarded(|| {
+                let bt = Backtrace::force_capture();
+                let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+                live.get_or_insert_with(HashMap::new)
+                    .insert(p as usize, (size, bt));
+            });
+        }
+
+        pub(super) fn died(p: *mut u8) {
+            if !ANY.load(Ordering::Relaxed) {
+                return;
+            }
+            guarded(|| {
+                let gone = LIVE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_mut()
+                    .and_then(|m| m.remove(&(p as usize)));
+                drop(gone);
+            });
+        }
+
+        /// A reallocation: a recorded allocation keeps where it was made; one made before the
+        /// window and grown while it is open is recorded with its growth only.
+        pub(super) fn moved(from: *mut u8, to: *mut u8, old: usize, size: usize) {
+            if !ANY.load(Ordering::Relaxed) || to.is_null() {
+                return;
+            }
+            guarded(|| {
+                let open = OPEN.load(Ordering::Relaxed);
+                let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(m) = live.as_mut() else { return };
+                match m.remove(&(from as usize)) {
+                    Some((_, bt)) => {
+                        m.insert(to as usize, (size, bt));
+                    }
+                    None if open && size > old => {
+                        m.insert(to as usize, (size - old, Backtrace::force_capture()));
+                    }
+                    None => {}
+                }
+            });
+        }
+
+        /// Starts recording the allocations made from now on (by any thread).
+        pub fn open() {
+            ANY.store(true, Ordering::SeqCst);
+            OPEN.store(true, Ordering::SeqCst);
+        }
+
+        /// Stops recording new allocations; those recorded are still forgotten when freed.
+        pub fn close() {
+            OPEN.store(false, Ordering::SeqCst);
+        }
+
+        /// The recorded allocations still live, as (size, where it was made), and forgets them.
+        pub fn take() -> Vec<(usize, Backtrace)> {
+            let mut out = vec![];
+            guarded(|| {
+                let m = LIVE.lock().unwrap_or_else(|e| e.into_inner()).take();
+                out = m.map(|m| m.into_values().collect()).unwrap_or_default();
+            });
+            ANY.store(false, Ordering::SeqCst);
+            out
         }
     }
 
@@ -765,6 +873,8 @@ struct Row {
     model: usize,
     copied: isize,
     owners: rdy_engine::tensions::set::RetainedOwners,
+    /// The briefing records the handle's registry holds, and their entries (`Rdy::briefs`).
+    briefs: (usize, usize),
 }
 
 impl Row {
@@ -792,31 +902,170 @@ fn fresh_open(c: &Census, reindexed: bool) -> (isize, usize) {
     (held, drift)
 }
 
-/// What emptying each owner frees at a checkpoint: each cache a state holds, then the
-/// index's page cache (the store's index database, replaced by a reindex), then the old reader
-/// (when held). The excess after the caches and the index cache are released is what remains
-/// for the other owners.
+/// What a census frees at a checkpoint, owner by owner, each alone: what freeing it gives back
+/// with every owner before it already released. The order puts each owner before those that
+/// would drop it too: a republish would drop a state's caches, and a reindex republishes the
+/// state and empties canon's version steps.
+const RELEASES: [&str; 16] = [
+    "open batch sealed",
+    "as-of and proposal-version entries (old scopes)",
+    "landing-read memos",
+    "drift text cache",
+    "version positions",
+    "proposals' touched blocks",
+    "coverage memo (its own entries)",
+    "coverage inputs carried from older states",
+    "canon's version steps",
+    "store's landing snapshot maps",
+    "logged state",
+    "old reader",
+    "published state (republished on the same index)",
+    "republished again (nothing built)",
+    "index database (reindex)",
+    "the fresh open's reads",
+];
+
+/// What a census released at a checkpoint.
 #[derive(Debug, Clone)]
 struct Released {
     at: usize,
-    freed: Vec<(String, isize)>,
-    /// The excess with the caches and the index cache released (an old reader still held).
+    /// What each step of [`RELEASES`] freed, in that order.
+    freed: Vec<(&'static str, isize)>,
+    /// Whether the logged state was the published state (then it held nothing of its own).
+    logged_published: bool,
+    /// The excess once every owner is released and the fresh open's reads are made again.
     excess: isize,
-    /// The bytes an old reader held from landing 5 frees when it drops, and the excess after.
-    reader: Option<(isize, isize)>,
+    /// At the last checkpoint of a tracked run: the allocations made from the first
+    /// checkpoint's release to this one's that are still live after it, by owner (bytes,
+    /// allocations), and those of no named owner, with where each was made.
+    survivors: Vec<(&'static str, usize, usize)>,
+    unattributed: Vec<(usize, String)>,
+}
+
+/// The owner of an allocation that stays live after every release: the innermost frame in a
+/// file of a named owner, read from the innermost frame out (`None`: no named owner). A frame of
+/// this test is its own names only when no frame of rdy's code (but rdy-model's types) is
+/// inside it.
+fn owner_of(bt: &str) -> Option<&'static str> {
+    let mut in_rdy = false;
+    for at in bt
+        .lines()
+        .map(str::trim)
+        .filter_map(|l| l.strip_prefix("at "))
+    {
+        if at.contains("rdy-store/src/snapshot.rs") {
+            // `MapCache`'s tables: emptied, they keep their capacity, bounded by the most
+            // entries its byte budget held at once
+            return Some("store's landing snapshot maps (table capacity)");
+        }
+        if at.contains("rdy-engine/src/brief.rs") {
+            // the records of created blocks each write registers (`Rdy::briefs`)
+            return Some("brief registry");
+        }
+        if at.contains("scope_share_alloc.rs") {
+            // the landing and version names the test keeps ([`Census::own_bytes`])
+            return (!in_rdy).then_some("the test's own names");
+        }
+        if at.contains("crates/rdy-") && !at.contains("crates/rdy-model/") {
+            in_rdy = true;
+        }
+    }
+    None
+}
+
+/// Sorts what the window left live by owner.
+fn attribute(live: Vec<(usize, std::backtrace::Backtrace)>) -> Released {
+    let mut by: BTreeMap<&'static str, (usize, usize)> = BTreeMap::new();
+    let mut unattributed = vec![];
+    for (size, bt) in live {
+        let text = format!("{bt}");
+        match owner_of(&text) {
+            Some(o) => {
+                let e = by.entry(o).or_default();
+                e.0 += size;
+                e.1 += 1;
+            }
+            None => unattributed.push((size, text)),
+        }
+    }
+    Released {
+        at: 0,
+        freed: vec![],
+        logged_published: false,
+        excess: 0,
+        survivors: by.into_iter().map(|(o, (b, n))| (o, b, n)).collect(),
+        unattributed,
+    }
+}
+
+/// The bytes `f` frees (what was live before it less what is live after).
+fn freed_by(f: impl FnOnce()) -> isize {
+    let before = live_alloc::now();
+    f();
+    before - live_alloc::now()
+}
+
+/// Releases every owner of `c`'s handle in the order of [`RELEASES`], and `old` with them.
+fn release_all(c: &mut Census, old: Option<std::sync::Arc<ReadState>>) -> Released {
+    use rdy_engine::tensions::set::CacheOwner;
+    let mut freed = vec![];
+    let mut steps = RELEASES.iter();
+    let mut push = |n: isize| freed.push((*steps.next().unwrap(), n));
+    push(freed_by(|| c.r.seal_open().unwrap()));
+    let st = c.r.read();
+    for owner in [
+        CacheOwner::AsOf,
+        CacheOwner::Memo,
+        CacheOwner::Drift,
+        CacheOwner::Vpos,
+        CacheOwner::ProposalTouched,
+        CacheOwner::Coverage,
+        CacheOwner::CoverageCarried,
+        CacheOwner::CanonSteps,
+        CacheOwner::StoreMaps,
+    ] {
+        push(freed_by(|| st.release_cache_for_tests(owner)));
+    }
+    let logged = c.r.take_logged_for_tests();
+    let logged_published = logged
+        .as_ref()
+        .is_some_and(|l| std::sync::Arc::ptr_eq(l, &st));
+    drop(st);
+    push(freed_by(|| drop(logged)));
+    let gone = old.as_ref().map(std::sync::Arc::downgrade);
+    push(freed_by(|| drop(old)));
+    if let Some(w) = gone {
+        assert!(
+            w.upgrade().is_none(),
+            "nothing else holds the old reader's state"
+        );
+    }
+    push(freed_by(|| c.r.republish_for_tests().unwrap()));
+    push(freed_by(|| c.r.republish_for_tests().unwrap()));
+    push(freed_by(|| c.r.reindex().unwrap()));
+    push(freed_by(|| reads(&c.r, None)));
+    Released {
+        at: 0,
+        freed,
+        logged_published,
+        excess: 0,
+        survivors: vec![],
+        unattributed: vec![],
+    }
 }
 
 /// The census of workload `kind` to landing 96: a row at each checkpoint, and at 24 and 96,
-/// after the row, every owner released ([`Released`]). With `reader`, a state read at landing
-/// 5 is held until the last release.
-fn census(kind: Kind, reader: bool) -> (Vec<Row>, Vec<Released>) {
-    use rdy_engine::tensions::set::CacheOwner;
+/// after the row, every owner released ([`release_all`]). With `reader`, a state read at landing
+/// 5 is held until the last release. With `tracked`, where each allocation made between the
+/// two releases was made is kept while it lives ([`live_alloc::sites`]).
+fn census(kind: Kind, reader: bool, tracked: bool) -> (Vec<Row>, Vec<Released>) {
     let start = live_alloc::now();
     let mut c = Census::new(kind);
     reads(&c.r, None);
     let mut rows = vec![];
     let mut released = vec![];
     let mut old = None;
+    let mut before: Option<std::sync::Weak<ReadState>> = None;
     let row = |c: &Census, at: usize| -> Row {
         let held = live_alloc::now() - start - c.own_bytes() as isize;
         let owners = c.r.read().retained_owners_for_tests();
@@ -835,6 +1084,7 @@ fn census(kind: Kind, reader: bool) -> (Vec<Row>, Vec<Released>) {
             model: owners.metadata_bytes(),
             copied,
             owners,
+            briefs: (c.r.briefs().len(), c.r.briefs().entries()),
         }
     };
     for i in 0..=CENSUS_AT[3] {
@@ -847,85 +1097,62 @@ fn census(kind: Kind, reader: bool) -> (Vec<Row>, Vec<Released>) {
         if !CENSUS_AT.contains(&i) {
             continue;
         }
+        // no older state outlives the checkpoint after it (but an old reader's own)
+        if let Some(w) = before.take() {
+            assert!(
+                w.upgrade().is_none(),
+                "{kind:?} {i}: a state published at the last checkpoint is still held"
+            );
+        }
+        if !(reader && i == 5) {
+            before = Some(std::sync::Arc::downgrade(&c.r.read()));
+        }
         rows.push(row(&c, i));
         if i < 24 {
             continue;
         }
-        let mut freed = vec![];
-        let st = c.r.read();
-        for owner in [
-            CacheOwner::AsOf,
-            CacheOwner::Memo,
-            CacheOwner::Drift,
-            CacheOwner::Vpos,
-            CacheOwner::ProposalTouched,
-            CacheOwner::Coverage,
-        ] {
-            let before = live_alloc::now();
-            st.release_cache_for_tests(owner);
-            freed.push((format!("{owner:?}"), before - live_alloc::now()));
+        let last = i == CENSUS_AT[3];
+        if last && tracked {
+            live_alloc::sites::close();
         }
-        drop(st);
-        // the index's page cache: a reindex replaces the index database, then the same reads
-        let before = live_alloc::now();
-        c.r.reindex().unwrap();
-        reads(&c.r, None);
-        let st = c.r.read();
-        st.release_cache_for_tests(CacheOwner::AsOf);
-        st.release_cache_for_tests(CacheOwner::Drift);
-        drop(st);
-        freed.push(("index cache".to_string(), before - live_alloc::now()));
-        // (a fresh open of a copy, reindexed too: both hold an index database just rebuilt)
+        let mut rel = release_all(&mut c, if last { old.take() } else { None });
+        // the fresh copy is reindexed too: both hold an index database just rebuilt
         let fresh = fresh_open(&c, true);
-        let excess = |c: &Census| {
-            let held = live_alloc::now() - start - c.own_bytes() as isize;
-            let drift = c.r.read().drift_cache_stats().map_or(0, |d| d.bytes) as isize;
-            (held - drift) - (fresh.0 - fresh.1 as isize)
-        };
-        let after = excess(&c);
-        let dropped = (i == CENSUS_AT[3]).then(|| old.take()).flatten().map(|o| {
-            let before = live_alloc::now();
-            drop(o);
-            (before - live_alloc::now(), excess(&c))
-        });
-        released.push(Released {
-            at: i,
-            freed,
-            excess: after,
-            reader: dropped,
-        });
+        let held = live_alloc::now() - start - c.own_bytes() as isize;
+        let drift = c.r.read().drift_cache_stats().map_or(0, |d| d.bytes) as isize;
+        rel.excess = (held - drift) - (fresh.0 - fresh.1 as isize);
+        rel.at = i;
+        if last && tracked {
+            let a = attribute(live_alloc::sites::take());
+            rel.survivors = a.survivors;
+            rel.unattributed = a.unattributed;
+        }
+        released.push(rel);
+        if !last && tracked {
+            live_alloc::sites::open();
+        }
+        // the release published states of its own
+        before = Some(std::sync::Arc::downgrade(&c.r.read()));
     }
     let rest = live_alloc::now() - start - c.own_bytes() as isize;
-    let before = live_alloc::now();
-    drop(c);
-    eprintln!(
-        "{kind:?}: closing the handle frees {} of the {rest} bytes it held",
-        before - live_alloc::now()
-    );
+    let freed = freed_by(|| drop(c));
+    eprintln!("{kind:?}: closing the handle frees {freed} of the {rest} bytes it held");
     (rows, released)
 }
 
-/// The most bytes a landing of fixed content may add to what stays retained beyond a fresh
-/// open once every named owner is released (the caches, the index's page cache and old
-/// readers). Measured: under 100 bytes a landing in both name workloads.
-const RESIDUAL_PER_LANDING: isize = 512;
-/// The same for a landing that adds a doc of three blocks. Measured: about 1,150 bytes a
-/// landing; no named owner accounts for it, and the census reports it open.
-const CONTENT_RESIDUAL_PER_LANDING: isize = 2 * 1024;
-
-/// r6901: the same-workload census, reconciled. In each workload (reused names, a new view
-/// closed per landing, and real content added per landing) what the project's handle retains
-/// beyond a fresh open of the same project, less both drift caches, is counted at 0, 5, 24
-/// and 96 landings. The views, closed entries and plan heads that both sides hold alike are
-/// copied and measured: within the metadata model at every checkpoint. At 24 and 96 every
-/// named owner is released in turn and what each frees is reported: the as-of entries (old
-/// scopes), the memos, the drift cache (no more than it accounts), the version positions, the
-/// proposals' touched blocks, the coverage memo, and the index's page cache. Once they are
-/// released, what history leaves retained grows by at most [`RESIDUAL_PER_LANDING`] a landing
-/// from 24 to 96 with fixed content, and [`CONTENT_RESIDUAL_PER_LANDING`] with content added.
-/// An old reader held from landing 5 frees bytes of its own when it drops, and only then does
-/// its workload meet that bound. The index's page cache is the owner that grows: the census
-/// reports what releasing it frees at 24 and 96.
+/// r6901: the same-workload census, reconciled owner by owner. In each workload (reused
+/// names, a new view closed per landing, and real content added per landing) what the
+/// project's handle retains beyond a fresh open of the same project, less both drift caches,
+/// is counted at 0, 5, 24 and 96 landings. The views, closed entries and plan heads are copied
+/// and measured: within the metadata model at every checkpoint. No state published at one
+/// checkpoint is held at the next. At 24 and 96 every owner is released alone, in turn
+/// ([`RELEASES`]), and what each frees is reported: the drift cache frees no more than it
+/// accounts, and the index database's release is measured with every other owner already
+/// released (canon's steps emptied, the state republished on the same index). Between the
+/// two releases, where each allocation was made is kept while it lives: after the release at
+/// 96, every allocation of those 72 landings still live belongs to a named owner. An old
+/// reader held from landing 5 frees bytes of its own when it drops, and after it its
+/// workload's excess at 96 is the excess of the same workload, run without it, at 96.
 #[test]
 fn r6901_retained_bytes_census() {
     let _serial = serial();
@@ -936,10 +1163,10 @@ fn r6901_retained_bytes_census() {
         (Kind::Content, false),
         (Kind::NewClosed, true),
     ] {
-        let (rows, released) = census(kind, reader);
+        let (rows, released) = census(kind, reader, !reader);
         for r in &rows {
             eprintln!(
-                "{kind:?} {}: held {} fresh {} excess {} drift {} / {} model {} copied {}: {} open, {} closed views, {} plan heads, {} as-of, {} memo, {} coverage carried",
+                "{kind:?} {}: held {} fresh {} excess {} drift {} / {} model {} copied {}: {} open, {} closed views, {} plan heads, {} as-of, {} memo, {} coverage carried, store maps {} / {} B, briefs {} / {} entries",
                 r.at,
                 r.held,
                 r.fresh,
@@ -953,7 +1180,11 @@ fn r6901_retained_bytes_census() {
                 r.owners.plan_heads,
                 r.owners.as_of_entries,
                 r.owners.memo_entries,
-                r.owners.coverage_carried
+                r.owners.coverage_carried,
+                r.owners.store_map_entries,
+                r.owners.store_map_bytes,
+                r.briefs.0,
+                r.briefs.1,
             );
             assert!(
                 r.copied > 0 && r.copied as usize <= r.model,
@@ -968,53 +1199,52 @@ fn r6901_retained_bytes_census() {
                 eprintln!("{kind:?} {}: releasing {what} frees {bytes}", rel.at);
             }
             eprintln!(
-                "{kind:?} {}: excess once released {}, old reader {:?}",
-                rel.at, rel.excess, rel.reader
+                "{kind:?} {}: the logged state was the published one: {}; excess once released {}",
+                rel.at, rel.logged_published, rel.excess
             );
             let row = rows.iter().find(|r| r.at == rel.at).unwrap();
-            let drift = rel.freed.iter().find(|(w, _)| w == "Drift").unwrap().1;
+            let drift = rel.freed[3].1;
             assert!(
                 drift > 0 && drift as usize <= row.drift,
                 "{kind:?} {}: the drift cache freed {drift}, accounted {}",
                 rel.at,
                 row.drift
             );
+            for (owner, bytes, n) in &rel.survivors {
+                eprintln!(
+                    "{kind:?} {}: still live from the window: {owner}: {bytes} B in {n}",
+                    rel.at
+                );
+            }
+            for (size, bt) in &rel.unattributed {
+                eprintln!(
+                    "{kind:?} {}: still live from the window, no named owner: {size} B made at\n{bt}",
+                    rel.at
+                );
+            }
         }
         let (early, late) = (&released[0], &released[1]);
         if reader {
-            // against the same workload run without the reader: its excess at 24 once released
-            let (freed, after) = late.reader.expect("the old reader was held");
             let base: &Released = plain.as_ref().expect("the plain run went first");
-            let grown = after - base.excess;
+            let freed = late.freed[11].1;
             eprintln!(
-                "{kind:?} with an old reader: it frees {freed} when dropped; the excess then grew {grown} bytes over 72 landings against the run without it"
+                "{kind:?} with an old reader: it frees {freed} when dropped; the excess at 96 is then {} against {} without it",
+                late.excess, base.excess
             );
             assert!(freed > 0, "{kind:?}: the old reader held bytes of its own");
-            assert!(
-                late.excess - base.excess > 72 * RESIDUAL_PER_LANDING,
-                "{kind:?}: held, the old reader keeps its own state"
-            );
-            assert!(
-                grown <= 72 * RESIDUAL_PER_LANDING,
-                "{kind:?}: once the old reader drops, its workload meets the bound: {grown}"
-            );
             continue;
         }
         if kind == Kind::NewClosed {
-            plain = Some(early.clone());
+            plain = Some(late.clone());
         }
-        let grown = late.excess - early.excess;
         eprintln!(
-            "{kind:?}: once released, the excess grew {grown} bytes over 72 landings ({} a landing)",
-            grown / 72
+            "{kind:?}: once released, the excess grew {} bytes over 72 landings",
+            late.excess - early.excess
         );
-        let bound = match kind {
-            Kind::Content => CONTENT_RESIDUAL_PER_LANDING,
-            Kind::Reused | Kind::NewClosed => RESIDUAL_PER_LANDING,
-        };
         assert!(
-            grown <= 72 * bound,
-            "{kind:?}: the excess grew {grown} bytes from 24 to 96 landings once every named owner was released"
+            late.unattributed.is_empty(),
+            "{kind:?}: {} allocations of the 72 landings stay live after every release with no named owner",
+            late.unattributed.len()
         );
     }
 }

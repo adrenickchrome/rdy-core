@@ -71,7 +71,9 @@ const MEMO_SCOPES: usize = 8;
 #[derive(Default)]
 pub(crate) struct CoverageMemo {
     entries: Mutex<VecDeque<(String, Arc<Memoised>)>>,
-    prev: Vec<(String, Arc<Memoised>)>,
+    /// Behind a lock only so a test can release what it carries
+    /// ([`CoverageMemo::release_carried`]); set once, when the state is made.
+    prev: Mutex<Vec<(String, Arc<Memoised>)>>,
     /// perf4: the block entries briefings of this state worked out on their own, by scope
     /// label (at most [`LOCAL_CAP`] a label), so a second briefing of the state reads them.
     /// Never carried to the next state.
@@ -90,7 +92,13 @@ impl CoverageMemo {
     /// nothing reads in between). A carry checks every input against the entry, so an older
     /// entry is safe. At most [`MEMO_SCOPES`] labels, the latest kept.
     pub(crate) fn after(prev: &CoverageMemo) -> CoverageMemo {
-        let mut out: VecDeque<(String, Arc<Memoised>)> = prev.prev.iter().cloned().collect();
+        let mut out: VecDeque<(String, Arc<Memoised>)> = prev
+            .prev
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect();
         for (label, m) in prev
             .entries
             .lock()
@@ -105,7 +113,7 @@ impl CoverageMemo {
         }
         CoverageMemo {
             entries: Mutex::default(),
-            prev: out.into(),
+            prev: Mutex::new(out.into()),
             local: Mutex::default(),
         }
     }
@@ -117,10 +125,16 @@ impl CoverageMemo {
         *self.local.lock().unwrap_or_else(|e| e.into_inner()) = BTreeMap::new();
     }
 
+    /// Tests only (`ReadState::release_cache_for_tests`): drops the entries this state may carry
+    /// from (the older states' inputs it holds). A first read then builds in full.
+    pub(crate) fn release_carried(&self) {
+        *self.prev.lock().unwrap_or_else(|e| e.into_inner()) = Vec::new();
+    }
+
     /// How many labels the memo may carry from (each an older state's inputs; at most
     /// [`MEMO_SCOPES`]).
     pub(crate) fn carried(&self) -> usize {
-        self.prev.len()
+        self.prev.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 }
 
@@ -453,12 +467,15 @@ impl ReadState {
                 return Ok(Some(Arc::clone(hit)));
             }
         }
-        let prev = self
+        let prev: Option<Arc<Memoised>> = self
             .coverage_memo
             .prev
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .find(|(l, _)| *l == label)
-            .map(|(_, p)| p);
+            .map(|(_, p)| Arc::clone(p));
+        let prev = prev.as_ref();
         // perf4: when only a full build would give the entry, a caller that does not want one
         // pays for no inputs (the suspects are a walk of the whole graph)
         if !full && !prev.is_some_and(|p| self.may_carry(scope, p)) {
