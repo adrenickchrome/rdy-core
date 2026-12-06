@@ -1043,6 +1043,14 @@ fn owner_of(bt: &str) -> Option<&'static str> {
             // the index database's own: its page cache and the state of its open file
             return Some("index database (redb)");
         }
+        if name.starts_with("rdy_store::format::StoreFeatures>::merged")
+            || name.starts_with("rdy_store::store::first_use_items")
+            || name.starts_with("rdy_store::store::Store>::first_use")
+        {
+            // the features the store records once, when a write first uses one: a closed set
+            // (`rdy_store::format`), kept for the store's life
+            return Some("store's features (recorded on first use)");
+        }
         if name.starts_with("rdy_store::store::Store>::append_held") {
             // a held batch's frames, kept by the store as its last batch once sealed
             // (`Store::last_batch`): one batch's
