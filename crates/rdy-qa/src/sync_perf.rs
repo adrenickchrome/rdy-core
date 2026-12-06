@@ -1793,10 +1793,22 @@ mod tests {
         let wire = rdy_engine::hub_sync_wire::HttpSyncWire::new(
             rdy_engine::hub_http::HttpHubTransport::new(fence).unwrap(),
         );
-        // opened in this thread, with nothing built: a cold state
+        // the expected before-set comes from an earlier engine, closed before the pull
+        let first = Local::open(&client).unwrap();
+        let (before_set, before_full) = {
+            let before = first.read();
+            (
+                before.tensions().unwrap(),
+                before.tensions_rebuilt().unwrap(),
+            )
+        };
+        first.close().unwrap();
+        // reopened in this thread, with nothing built: a cold state
         let engine = Local::open(&client).unwrap();
-        let before = engine.read();
-        let before_set = before.tensions().unwrap();
+        assert!(
+            !engine.read().tensions_built(),
+            "the tension set is unbuilt before the pull"
+        );
         let (checks, steps) = (candidate_pairs_checked(), history_steps_read());
         SyncService::new(
             &client,
@@ -1825,7 +1837,6 @@ mod tests {
             ids_of(&full),
             "the pulled set is a full build's"
         );
-        let before_full = before.tensions_rebuilt().unwrap();
         let moves = |a: &rdy_engine::tensions::set::TensionSet,
                      b: &rdy_engine::tensions::set::TensionSet| {
             let (opened, resolved) = a.diff(b);
