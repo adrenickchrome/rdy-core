@@ -1667,7 +1667,7 @@ mod tests {
             let control = id(of(pair, CohortRole::Control)[0].1);
             let mut want = vec![source.clone(), restater];
             want.sort();
-            if drifts.iter().any(|b| *b == want) {
+            if drifts.contains(&want) {
                 pairs += 1;
             }
             assert!(
