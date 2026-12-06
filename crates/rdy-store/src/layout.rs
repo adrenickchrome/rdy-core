@@ -15,6 +15,10 @@ pub const LOADING_DIR: &str = "store.loading";
 pub const RUN_DIR: &str = "run";
 /// The project's start lock in the run directory (see `start_lock`).
 pub const START_LOCK_FILE: &str = "start.lock";
+/// The transition baseline record in the run directory, a cache of the engine's
+/// (`rdy_engine::transition_cache`). A daemon's start makes it, empty, with its start lock
+/// ([`StartGuard::make_record_file`]); a write only replaces the bytes of a file that stands.
+pub const TRANSITION_RECORD_FILE: &str = "transition-baseline.json";
 
 /// Renames the finished `.rdy/store.loading` of the project whose `.rdy` directory is `rdy_dir` to
 /// `.rdy/store`, the one installation of every load. `lock` is that store's lock, which this call

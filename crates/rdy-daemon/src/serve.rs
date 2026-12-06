@@ -425,14 +425,20 @@ fn take_start(opts: &ServeOptions) -> Result<Option<StartGuard>, ServeError> {
     }
     let run = RunDir::of_project(&opts.project);
     run.ensure().map_err(ServeError::Bind)?;
-    if !opts.detach {
-        return own_start(&opts.project, &run, Instant::now() + LOCKED_RETRY).map(Some);
-    }
-    let until = Instant::now() + rdy_engine::serve_config(&opts.project).start_timeout;
-    match crate::spawn::inherited_token(until) {
-        Some(token) => claim_start(&opts.project, &run, &token, until).map(Some),
-        None => own_start(&opts.project, &run, until).map(Some),
-    }
+    let start = if !opts.detach {
+        own_start(&opts.project, &run, Instant::now() + LOCKED_RETRY)?
+    } else {
+        let until = Instant::now() + rdy_engine::serve_config(&opts.project).start_timeout;
+        match crate::spawn::inherited_token(until) {
+            Some(token) => claim_start(&opts.project, &run, &token, until)?,
+            None => own_start(&opts.project, &run, until)?,
+        }
+    };
+    // the transition baseline record's file, with the start lock: the record's writes while
+    // this daemon serves replace its bytes and make no name in the run directory (D-77GYQ with
+    // df3). One that cannot be made only costs a full reconcile.
+    let _ = start.make_record_file();
+    Ok(Some(start))
 }
 
 /// `start.lock` could not be taken: the file's or the system's own reason.

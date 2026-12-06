@@ -554,11 +554,17 @@ fn df3_the_reconcile_record_makes_nothing_in_a_project_being_deleted() {
             .shared()
             .writer
             .read(Box::new(|_| Ok(serde_json::Value::Null)));
-        let made: Vec<String> = std::fs::read_dir(endpoint.path())
+        // the start made the record's file, empty: the held write wrote nothing into it and
+        // made no other name
+        let record = endpoint.path().join("transition-baseline.json");
+        let mut made: Vec<String> = std::fs::read_dir(endpoint.path())
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|n| n.starts_with("transition-baseline"))
+            .filter(|n| n.starts_with("transition-baseline") && n != "transition-baseline.json")
             .collect();
+        if std::fs::read(&record).is_ok_and(|b| !b.is_empty()) {
+            made.push("a written record".into());
+        }
         assert!(
             made.is_empty(),
             "the record was made in a project being deleted ({}): {made:?}",
@@ -575,6 +581,119 @@ fn df3_the_reconcile_record_makes_nothing_in_a_project_being_deleted() {
         assert_eq!(run.wait().unwrap(), rdy_daemon::ExitReason::ProjectGone);
         wait_endpoint_gone(&endpoint);
     }
+}
+
+/// D-122E5 with df3: the record write of the reconcile after `ready` (D-77GYQ) makes no entry in
+/// the run directory that a recursive delete listed before it. A recursive delete lists
+/// `.rdy/run`, removes what it listed, then removes the directory: a name made after the listing
+/// stops that last step ("Directory not empty"). The write is held (a test hook, no sleep) while
+/// the delete lists, then let go and waited for, before the delete removes what it listed. Every
+/// check before the write passes then, as it does part way through a real delete.
+#[test]
+fn df3_the_record_write_makes_no_name_a_delete_did_not_list() {
+    let base = short_tempdir();
+    let project = long_project(base.path());
+    let (reached, release) = rdy_engine::transition_cache::hold_record_write(&project);
+    let run = rdy_daemon::start(rdy_daemon::ServeOptions {
+        project: project.clone(),
+        version: "t".into(),
+        detach: false,
+        idle_timeout: None,
+        human_actor: None,
+        site_lan_override: None,
+    })
+    .unwrap();
+    let endpoint = RunDir::of_project(&project);
+    reached
+        .recv_timeout(std::time::Duration::from_secs(120))
+        .expect("the reconcile after ready writes its record");
+    let names = |dir: &Path| -> std::collections::BTreeSet<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect()
+    };
+    // the delete lists the run directory
+    let listed = names(endpoint.path());
+    release.send(()).unwrap();
+    // the writer serves in order: this read ends after the reconcile and its record write
+    run.shared()
+        .writer
+        .read(Box::new(|_| Ok(serde_json::Value::Null)))
+        .unwrap();
+    let after = names(endpoint.path());
+    let made: Vec<&String> = after.difference(&listed).collect();
+    assert!(
+        made.is_empty(),
+        "the record write made a name the delete did not list: {made:?} (listed {listed:?})"
+    );
+    // the delete removes what it listed, then the directory (Unix: a name removed while a
+    // process holds it open is gone at once)
+    #[cfg(unix)]
+    {
+        for n in &listed {
+            std::fs::remove_file(endpoint.path().join(n)).unwrap();
+        }
+        std::fs::remove_dir(endpoint.path()).unwrap_or_else(|e| {
+            panic!(
+                "the run directory: {e}; it holds {:?}",
+                names(endpoint.path())
+            )
+        });
+    }
+    remove_dir_all_retrying(&project);
+    run.handle().tick();
+    assert_eq!(run.wait().unwrap(), rdy_daemon::ExitReason::ProjectGone);
+    wait_endpoint_gone(&endpoint);
+}
+
+/// D-122E5 with df3: a daemon's start makes the record's file (D-77GYQ), empty, beside its start
+/// lock, before it serves: a foreground start (its record write held, a test hook) and a start a
+/// client launched.
+#[test]
+fn df3_a_daemon_start_makes_the_record_file_with_its_start_lock() {
+    let base = short_tempdir();
+    let project = long_project(base.path());
+    let endpoint = RunDir::of_project(&project);
+    let record = endpoint.path().join("transition-baseline.json");
+    assert!(!record.exists(), "the init left a record file");
+    let (reached, release) = rdy_engine::transition_cache::hold_record_write(&project);
+    let run = rdy_daemon::start(rdy_daemon::ServeOptions {
+        project: project.clone(),
+        version: "t".into(),
+        detach: false,
+        idle_timeout: None,
+        human_actor: None,
+        site_lan_override: None,
+    })
+    .unwrap();
+    reached
+        .recv_timeout(std::time::Duration::from_secs(120))
+        .expect("the reconcile after ready writes its record");
+    assert!(endpoint.start_lock().is_file(), "the start lock");
+    assert_eq!(
+        std::fs::read(&record).expect("the start made the record's file"),
+        b"",
+        "the start's record file is empty"
+    );
+    drop(release);
+    run.handle().stop();
+    run.wait().unwrap();
+
+    // a start a client launched
+    let base = short_tempdir();
+    let project = long_project(base.path());
+    let record = RunDir::of_project(&project)
+        .path()
+        .join("transition-baseline.json");
+    let _stop = StopOnDrop(&project);
+    ok(&human_command(&project, &[], &["--json", "status"])
+        .output()
+        .unwrap());
+    assert!(record.is_file(), "the launched daemon made no record file");
+    ok(&human_command(&project, &[], &["serve", "--stop"])
+        .output()
+        .unwrap());
 }
 
 /// A foreground daemon of a [`long_project`] under `base`, its project, and its run directory.

@@ -2429,10 +2429,11 @@ mod r68010 {
     fn fixture() -> (tempfile::TempDir, BlockId) {
         let d = tempfile::tempdir().unwrap();
         let mut r = Rdy::init(d.path(), "rdy-standard").unwrap();
-        // the run directory a daemon's start leaves, with its start lock: the record goes only
-        // there
+        // the run directory a daemon's start leaves, with its start lock and the record's empty
+        // file: the record goes only there
         std::fs::create_dir(d.path().join(".rdy/run")).unwrap();
         std::fs::write(d.path().join(".rdy/run/start.lock"), b"").unwrap();
+        std::fs::write(d.path().join(".rdy/run/transition-baseline.json"), b"").unwrap();
         let w = put(
             &mut r,
             "base",
@@ -2552,7 +2553,8 @@ mod r68010 {
             before,
             "a reconcile that reused wrote to the log"
         );
-        set_record_bytes_for_tests(dir, None).unwrap();
+        // the empty file a daemon's start leaves
+        set_record_bytes_for_tests(dir, Some(b"")).unwrap();
         let rep = reconcile(dir, |_| {});
         assert_eq!(rep.path, FirstBatchPath::Full("no_record"));
         assert!(rep.logged.is_empty(), "{:?}", rep.logged);

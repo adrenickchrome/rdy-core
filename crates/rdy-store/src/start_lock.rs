@@ -35,9 +35,13 @@
 //! as the load ends, while it holds it, so a load adds no run state to its target. A taker that
 //! opened the file before that checks the name after it locks ([`FileLock::is_at`]), so a lock on
 //! a removed file is no guard.
+//!
+//! A daemon's start also makes the engine's transition baseline record file beside the start lock
+//! ([`StartGuard::make_record_file`]): that cache's writes then never make a name in the run
+//! directory while the daemon serves.
 
 use crate::fileid::FileId;
-use crate::layout::{RUN_DIR, START_LOCK_FILE};
+use crate::layout::{RUN_DIR, START_LOCK_FILE, TRANSITION_RECORD_FILE};
 use crate::pio;
 use rdy_model::{Hash, RepoId};
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -307,6 +311,21 @@ impl StartGuard {
     /// The project this guard names: the identity of its `.rdy`.
     pub fn project(&self) -> FileId {
         self.project
+    }
+
+    /// Makes the transition baseline record's file ([`TRANSITION_RECORD_FILE`]) beside the start
+    /// lock, empty (private, never through a link), when no file stands there; one that stands
+    /// keeps its bytes. A daemon calls it as it takes its start, before it serves: the engine's
+    /// record writes only replace the bytes of this file and never make a name in the run
+    /// directory, so a person who deletes the project meanwhile meets no name made after their
+    /// delete listed the directory. An empty file is no record.
+    pub fn make_record_file(&self) -> io::Result<()> {
+        let path = self.rdy_dir.join(RUN_DIR).join(TRANSITION_RECORD_FILE);
+        pio::open_no_follow(
+            pio::private_file(OpenOptions::new().write(true).create(true).truncate(false)),
+            &path,
+        )
+        .map(drop)
     }
 
     /// Records the start of the launched process `pid`, which `token` lets claim it. `Ok(None)`

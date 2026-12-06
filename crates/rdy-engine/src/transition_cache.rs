@@ -17,10 +17,14 @@
 //! the record was replaced, a pack or build change) takes the full reconcile, as before. Either
 //! path logs exactly what the full reconcile gives.
 //!
-//! The record is a cache: it is never synced, and a lost or stale one only costs a full
-//! reconcile. Nothing is written into the store, so its format does not change. It is written
-//! only into a run directory that stands, as a daemon's start leaves it: an open, a load or a
-//! host that embeds rdy makes no run state, and there the first batch reconciles in full.
+//! The record is a cache: it is never synced, and a lost, torn or stale one only costs a full
+//! reconcile. Nothing is written into the store, so its format does not change. A write makes no
+//! name in the run directory: a daemon's start makes the record's file, empty, with its start lock
+//! (`rdy_store::start_lock::StartGuard::make_record_file`), and a write replaces that file's bytes
+//! in place, and only while the file stands. So a person's recursive delete of the project never
+//! meets a name made after it listed `.rdy/run` (D-122E5 with df3). An empty or torn file reads as
+//! no record (a proper prefix of a record is never JSON). An open, a load or a host that embeds
+//! rdy makes no run state and no record file, and there the first batch reconciles in full.
 
 use crate::read_state::ReadState;
 use crate::tensions::set::{CarryStep, TensionSet};
@@ -36,8 +40,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 /// The record's directory under a project's `.rdy`, and its file.
-const RECORD_DIR: &str = "run";
-const RECORD_FILE: &str = "transition-baseline.json";
+const RECORD_DIR: &str = rdy_store::layout::RUN_DIR;
+const RECORD_FILE: &str = rdy_store::layout::TRANSITION_RECORD_FILE;
 /// The most bytes of a record that is read; a record past it is no record.
 const MAX_RECORD_BYTES: u64 = 1024;
 /// The record's format.
@@ -86,37 +90,27 @@ fn read_record(root: &Path) -> Option<Record> {
         .filter(|r| r.format == FORMAT)
 }
 
-/// Replaces the record of the project at `root` whole: a private file beside it, renamed over
-/// it. Not synced: a record lost to a crash costs a full reconcile, never a wrong one. Only into
-/// a run directory that stands as a daemon's start leaves it, with its start lock (an open, a
-/// load or a host that embeds rdy writes no run state, `rdy_store::start_lock`, so without one
-/// there is no record and the first batch after open reconciles in full), and only while the
-/// project's store stands. A project being deleted gets nothing (D-122E5 with df3): its parts
-/// are checked right before the file is made, and again after the rename, which takes back what
-/// it made when they went meanwhile. Nothing written is no error: the old record, if any, stays.
+/// Replaces the record of the project at `root`: the bytes of the record file that stands,
+/// truncated and written in place. It makes no name: no file, no temporary file, no rename. A
+/// daemon's start made the file (`StartGuard::make_record_file`); with none there (a delete
+/// removed it, or an open, a load or a host that embeds rdy made the run state) nothing is
+/// written. Not synced, and not atomic: a reader that meets the write part way reads an empty or
+/// torn file, which is no record and costs a full reconcile, never a wrong one. Only while the
+/// project stands as a running daemon keeps it (D-122E5 with df3); a delete that lists the run
+/// directory after this check finds the file's name there already. Nothing written is no error.
 fn write_record(root: &Path, record: &Record) -> io::Result<()> {
-    let dir = root.join(".rdy").join(RECORD_DIR);
+    let path = record_path(root);
     let bytes = serde_json::to_vec(record)?;
     hold_before_write(root);
-    if !project_stands(root) {
+    if !project_stands(root) || !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
         return Ok(());
     }
-    let tmp = dir.join(format!("{RECORD_FILE}.{}.tmp", std::process::id()));
-    let _ = std::fs::remove_file(&tmp);
-    let written = pio::open_no_follow(
-        pio::private_file(OpenOptions::new().write(true).create_new(true)),
-        &tmp,
-    )
-    .and_then(|mut f| f.write_all(&bytes))
-    .and_then(|()| std::fs::rename(&tmp, dir.join(RECORD_FILE)));
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    if !project_stands(root) {
-        remove_record_in(&dir);
-        return Ok(());
-    }
-    written
+    let mut file = match pio::open_no_follow(OpenOptions::new().write(true).truncate(true), &path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    file.write_all(&bytes)
 }
 
 /// Whether the project at `root` stands as a running daemon keeps it: its store and the store's
@@ -183,12 +177,10 @@ fn hold_before_write(root: &Path) {
     }
 }
 
-/// Removes the record, and this process's temporary file beside it, from the run directory
-/// `run`: an entry point that made the run directory removes what a batch under it kept there
-/// (`handle::ProjectEntry`), so a direct open or init leaves no run state.
+/// Removes the record from the run directory `run`: an entry point that made the run directory
+/// removes it as it ends (`handle::ProjectEntry`), so a direct open or init leaves no run state.
 pub(crate) fn remove_record_in(run: &Path) {
     let _ = std::fs::remove_file(run.join(RECORD_FILE));
-    let _ = std::fs::remove_file(run.join(format!("{RECORD_FILE}.{}.tmp", std::process::id())));
 }
 
 /// Test hook: which path the first batch after open took.
@@ -481,11 +473,12 @@ mod tests {
     fn fixture(unrelated: usize) -> (tempfile::TempDir, Claims) {
         let d = tempfile::tempdir().unwrap();
         let mut r = Rdy::init(d.path(), "rdy-standard").unwrap();
-        // the run directory a daemon's start leaves, with its start lock: the record goes only
-        // there
+        // the run directory a daemon's start leaves, with its start lock and the record's empty
+        // file: the record goes only there
         let run = d.path().join(".rdy").join(RECORD_DIR);
         pio::create_private_dir(&run).unwrap();
         std::fs::write(run.join(rdy_store::layout::START_LOCK_FILE), b"").unwrap();
+        std::fs::write(run.join(RECORD_FILE), b"").unwrap();
         let w = put(
             &mut r,
             "base",
@@ -881,6 +874,67 @@ mod tests {
         assert_eq!(
             seen[0], seen[1],
             "the work does not follow the store's size"
+        );
+    }
+
+    /// D-122E5 with df3: a record write into a run directory with no record file (a delete
+    /// removed it, or no daemon's start made it) makes nothing there: no record, no temporary
+    /// file, no other name. The first batch after that reconciles in full and writes nothing.
+    #[test]
+    fn df3_a_record_write_without_its_file_makes_no_name() {
+        let (d, c) = fixture(0);
+        let dir = d.path();
+        let run = dir.join(".rdy").join(RECORD_DIR);
+        set_record_bytes_for_tests(dir, None).unwrap();
+        let names = || -> Vec<String> {
+            let mut n: Vec<String> = std::fs::read_dir(&run)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            n.sort();
+            n
+        };
+        let before = names();
+        let mut r = reopen(dir);
+        upd(&mut r, "v", &c.support, "Support answers in a day, by v.");
+        full(&r, "no record file", "no_record");
+        upd(
+            &mut r,
+            "v",
+            &c.support,
+            "Support answers in a day, by v again.",
+        );
+        r.close().unwrap();
+        assert_eq!(names(), before, "a record write made a name");
+        assert!(record_bytes_for_tests(dir).is_none(), "a record was made");
+    }
+
+    /// D-77GYQ: a write replaces the record's bytes in place, so a reader may meet an empty file
+    /// or a part of a record. Neither reads as a record: the first batch reconciles in full. A
+    /// record file left from an earlier start keeps its bytes when a start makes the file.
+    #[test]
+    fn r68010_an_empty_or_torn_record_is_no_record() {
+        let (d, _) = fixture(0);
+        let dir = d.path();
+        let whole = record_bytes_for_tests(dir).expect("the fixture's batches left a record");
+        assert!(read_record(dir).is_some(), "the whole record reads");
+        for len in 0..whole.len() {
+            set_record_bytes_for_tests(dir, Some(&whole[..len])).unwrap();
+            assert!(
+                read_record(dir).is_none(),
+                "a prefix of {len} bytes read as a record"
+            );
+        }
+        set_record_bytes_for_tests(dir, Some(&whole)).unwrap();
+        let start = rdy_store::start_lock::StartGuard::try_take(&dir.join(".rdy"))
+            .unwrap()
+            .expect("the start lock");
+        start.make_record_file().unwrap();
+        drop(start);
+        assert_eq!(
+            record_bytes_for_tests(dir),
+            Some(whole),
+            "the start kept the record"
         );
     }
 }
