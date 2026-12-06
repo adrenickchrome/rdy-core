@@ -1027,6 +1027,9 @@ struct Released {
     /// At the last checkpoint of a tracked run: the allocations of the same window that the
     /// index database's release (the reindex) freed, by owner ([`attribute`]).
     reindexed: Option<Survivors>,
+    /// The bytes the page cache of the old reader's index database held before its release
+    /// (0: no old reader).
+    reader_index_cache: usize,
 }
 
 impl Released {
@@ -1192,6 +1195,7 @@ fn release_all(c: &mut Census, old: Option<std::sync::Arc<ReadState>>) -> Releas
     // the old reader, a cell kind at a time: each copy takes the last one's place, and nothing
     // else holds the state it replaces (its weak handle, dropped inside the step, would keep
     // the state's own allocation)
+    let reader_index_cache = old.as_ref().map_or(0, |o| o.reader().index_cache_bytes());
     let mut old = old;
     for kind in cell_steps() {
         push(freed_by(|| {
@@ -1236,6 +1240,7 @@ fn release_all(c: &mut Census, old: Option<std::sync::Arc<ReadState>>) -> Releas
         excess: 0,
         survivors: None,
         reindexed: reindexed.filter(|(named, unnamed)| !named.is_empty() || !unnamed.is_empty()),
+        reader_index_cache,
     }
 }
 
@@ -1587,17 +1592,31 @@ fn r6901_retained_bytes_census() {
     }
 }
 
+/// r6913: how far apart two releases of the same state's metadata may fall: two republishes of
+/// a state with nothing built differ by up to 4,128 B (the layouts of its maps' tables), so a
+/// copy or a remainder past twice that is a value the four cell kinds missed.
+const REPUBLISH_NOISE: isize = 8 * 1024;
+
 /// r6913: the published state's release, split by cell kind ([`ReadState::CELL_KINDS`]). At 24
 /// and 96 in every census run, the published state is replaced by a copy that keeps every cell,
 /// then by copies with its tension set, its graphs, its builds' other values and its
 /// materializations emptied in turn, and last republished whole on the same index. What each
-/// step frees is what that kind alone held.
+/// step frees is what that kind alone held: each kind holds bytes, and the four reconcile the
+/// state's whole release, since the copy and the remainder each free no more than a republish
+/// of a state with nothing built does ([`REPUBLISH_NOISE`]).
 #[test]
 fn r6913_published_state_release_by_cell_kind() {
     let _serial = serial();
     for run in runs() {
+        for r in &run.rows {
+            eprintln!(
+                "{:?} {} {}: index cache {} B, included sets {}",
+                run.kind, run.reader, r.at, r.index_cache, r.included_sets
+            );
+        }
         for rel in &run.released {
             let parts = rel.parts("published state");
+            assert_eq!(parts.len(), ReadState::CELL_KINDS.len() + 2);
             let total: isize = parts.iter().map(|p| p.1).sum();
             for (what, bytes) in &parts {
                 eprintln!(
@@ -1612,15 +1631,37 @@ fn r6913_published_state_release_by_cell_kind() {
                 rel.at,
                 rel.freed("republished again (nothing built)")
             );
+            let (copy, rest) = (parts[0], parts[parts.len() - 1]);
+            for (what, bytes) in [copy, rest] {
+                assert!(
+                    bytes.abs() <= REPUBLISH_NOISE,
+                    "{:?} {}: {what} frees {bytes}: a value no cell kind counts",
+                    run.kind,
+                    rel.at
+                );
+            }
+            for (what, bytes) in &parts[1..parts.len() - 1] {
+                assert!(
+                    *bytes > 0,
+                    "{:?} {}: {what} frees {bytes}",
+                    run.kind,
+                    rel.at
+                );
+            }
         }
     }
 }
 
 /// r6913: the old reader's release, reconciled at one checkpoint. In the second workload's run
 /// with an old reader (held from landing 5), the reader is released at 96 a cell kind at a time
-/// and then dropped. The run without the reader tracks the same landings (1 to 5): at the same
-/// checkpoint, once every owner is released, what those landings leave live is the same in both
-/// runs, owner by owner.
+/// and then dropped:
+/// - each of its cell kinds holds bytes of its own, and the drop frees at least what its index
+///   database's page cache held (the database replaced by the reindex at 24, which the reader
+///   alone keeps open);
+/// - the run without the reader tracks the same landings (1 to 5): at the same checkpoint, 96,
+///   once every owner is released, what those landings leave live is the same in both runs,
+///   owner by owner, bytes and allocations, and none of it is without a named owner. Holding
+///   the reader leaves nothing behind once it drops.
 #[test]
 fn r6913_reader_release_reconciles_at_one_checkpoint() {
     let _serial = serial();
@@ -1628,15 +1669,53 @@ fn r6913_reader_release_reconciles_at_one_checkpoint() {
     let without = run_of(Kind::NewClosed, false);
     let (w, wo) = (&with.released[1], &without.released[1]);
     assert_eq!((w.at, wo.at), (CENSUS_AT[3], CENSUS_AT[3]));
-    for (what, bytes) in w.parts("old reader") {
+    let parts = w.parts("old reader");
+    assert_eq!(parts.len(), ReadState::CELL_KINDS.len() + 2);
+    for (what, bytes) in &parts {
         eprintln!("reader 96: {what} frees {bytes}");
     }
+    let total: isize = parts.iter().map(|p| p.1).sum();
+    let rest = parts[parts.len() - 1].1;
     eprintln!(
-        "reader 96: excess {} against {} without the reader",
-        w.excess, wo.excess
+        "reader 96: the reader frees {total} in all; its index database's page cache held {} B, and the rest of its drop {} B more; excess {} against {} without the reader",
+        w.reader_index_cache,
+        rest - w.reader_index_cache as isize,
+        w.excess,
+        wo.excess
     );
-    let (wn, wu) = w.survivors.clone().expect("tracked");
-    let (won, wou) = wo.survivors.clone().expect("tracked");
-    eprintln!("with: {wn:?}, {} unnamed", wu.len());
-    eprintln!("without: {won:?}, {} unnamed", wou.len());
+    for (what, bytes) in &parts[1..parts.len() - 1] {
+        assert!(*bytes > 0, "reader 96: {what} frees {bytes}");
+    }
+    assert!(
+        w.reader_index_cache > 0 && rest >= w.reader_index_cache as isize,
+        "reader 96: the drop frees {rest}, its index cache held {}",
+        w.reader_index_cache
+    );
+    for r in [w, wo] {
+        assert_eq!(
+            r.parts("old reader").iter().map(|p| p.1).sum::<isize>() != 0,
+            std::ptr::eq(r, w),
+            "only the run with the reader releases one"
+        );
+    }
+    let (wn, wu) = w
+        .survivors
+        .clone()
+        .expect("the reader's landings were tracked");
+    let (won, wou) = wo
+        .survivors
+        .clone()
+        .expect("the same landings were tracked");
+    eprintln!("reader 96: landings 1 to 5 leave live, with the reader: {wn:?}");
+    eprintln!("reader 96: landings 1 to 5 leave live, without it: {won:?}");
+    assert!(
+        wu.is_empty() && wou.is_empty(),
+        "reader 96: {} and {} allocations with no named owner",
+        wu.len(),
+        wou.len()
+    );
+    assert_eq!(
+        wn, won,
+        "reader 96: what landings 1 to 5 leave live, with the reader and without it"
+    );
 }
