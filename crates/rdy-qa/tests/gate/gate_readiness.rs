@@ -4,6 +4,7 @@
 //! stable content an open change-plan item is the issue `E_PLAN_OPEN`; on drafts it stays the
 //! warning `W_PLAN_OPEN`. A stable change with no briefing is not ready, unless the log holds it
 //! before the first briefed change or `rdy import` wrote it.
+use rdy_engine::alt::AltMemberInput;
 use rdy_engine::brief::E_BRIEF_REQUIRED;
 use rdy_engine::pending::{CARD_MAX_TOKENS, ItemKind, Pending, PendingQuery};
 use rdy_engine::plan::compute::plan_computes_for_tests;
@@ -12,9 +13,11 @@ use rdy_engine::readiness::check::BRIEFING_FIX;
 use rdy_engine::readiness::{
     Candidate, PlanSource, assess, candidate_builds_for_tests, readiness, readiness_calls_for_tests,
 };
-use rdy_engine::tensions::set::landing_detections_for_tests;
+use rdy_engine::tensions::set::{landing_detections_for_tests, landing_reuse_for_tests};
+use rdy_engine::tensions::{Tension, TensionKind};
 use rdy_engine::{
-    DecisionInput, E_BLOCKING_TENSION, E_PLAN_OPEN, E_PROPOSAL_NOT_READY, ProposalInfo, Rdy, Scope,
+    DecisionInput, E_BLOCKING_TENSION, E_PLAN_OPEN, E_PROPOSAL_NOT_READY, ProposalInfo, Rdy,
+    ReloadOutcome, Scope,
 };
 use rdy_model::plan::PlanAct;
 use rdy_model::{ActorRun, BlockId, Change, ChangeLinks, Hash, Op};
@@ -22,7 +25,10 @@ use rdy_qa::fixtures::{approver, land, writer};
 use rdy_qa::intake::{PERSON, TEST_SUMMARY, answer_open_items, confirm_before_landing};
 use rdy_qa::tensions::{ag, j_typo, put, put_j, try_briefed, upd};
 use rdy_schema::{Issue, Severity};
+use rdy_store::kinds;
+use rdy_store::transition::{Cause, Transitions};
 use serde_json::json;
+use std::sync::Arc;
 
 /// Canon: a stable doc whose claim `b` references claim `a`, and a draft doc whose claim `y`
 /// references claim `x`.
@@ -681,9 +687,10 @@ fn rg8_readiness_follows_an_in_hand_plan_the_store_does_not_bind() {
 }
 
 /// rgperf (speed only, D-ME2HD): a propose computes its change plan once and runs the landing
-/// detection of its changes once on its state. Readiness reads the plan the propose computed
-/// for the version it binds, and the landing reads the propose made, on the same state; the
-/// reply reads the tensions again on the state the propose publishes.
+/// detection of its changes once. Readiness reads the plan the propose computed for the version
+/// it binds, and the landing reads the propose made, on the same state; the reply reads the
+/// tensions on the state the propose publishes, which keeps the landing readiness detected: the
+/// batch moves nothing the detection reads (r6808).
 #[test]
 fn rgperf_a_propose_computes_its_plan_and_its_landing_once() {
     let mut w = world();
@@ -700,7 +707,7 @@ fn rgperf_a_propose_computes_its_plan_and_its_landing_once() {
         );
         assert_eq!(
             landing_detections_for_tests() - landings,
-            2,
+            1,
             "landing detections of {view}"
         );
     }
@@ -750,4 +757,247 @@ fn rgperf_readiness_on_one_state_is_the_same_on_each_read() {
     assert_eq!(first[0].0, vec![plan_open(1)]);
     assert!(first[1].0.is_empty(), "{:#?}", first[1].0);
     assert!(first[0].3.is_none() && first[1].3.is_some());
+}
+
+/// r6808: the clock the seeded runs pin.
+const R6808_CLOCK: i64 = 1_765_000_000_000;
+
+/// The record that ends the store's last batch, if it has one.
+fn last_record(r: &Rdy) -> Option<Transitions> {
+    let (k, h) = *r.store().last_batch().last()?;
+    (k == kinds::TRANSITION).then(|| r.read().reader().transitions(&h).unwrap())
+}
+
+/// The changes of the version `p` names, as the store holds them.
+fn changes_of(r: &Rdy, p: &ProposalInfo) -> Vec<Hash> {
+    let pref = r.resolve_proposal(&p.r#ref).unwrap();
+    r.read().reader().proposal(&pref.version).unwrap().changes
+}
+
+/// Runs `f` on a thread whose ids and clock are seeded, so two runs write the same records, with
+/// the reuse of a landing across a publish on (`reuse`) or off: off, every read on the state a
+/// publish builds detects afresh.
+fn seeded<T>(reuse: bool, f: impl FnOnce() -> T) -> T {
+    rdy_model::seed_ids_for_tests(6808);
+    let clock = rdy_engine::pin_clock(R6808_CLOCK);
+    let was = landing_reuse_for_tests(reuse);
+    let out = f();
+    landing_reuse_for_tests(was);
+    drop(clock);
+    rdy_model::unseed_ids_for_tests();
+    out
+}
+
+/// What one seeded run of two proposes gives: a version that is not ready (a blocking tension:
+/// an unjustified change on stable content) and a ready one.
+#[derive(Debug, PartialEq)]
+struct Proposed {
+    /// Each propose's landing detections.
+    detections: Vec<u64>,
+    /// Each reply, whole.
+    replies: Vec<serde_json::Value>,
+    /// Each version's landing set on the state its propose published.
+    landings: Vec<Vec<Arc<Tension>>>,
+    /// The same set, detected afresh on that state's inputs (a full publish, empty memos).
+    fresh: Vec<Vec<Arc<Tension>>>,
+    /// The record that ends each propose's batch.
+    records: Vec<Option<Transitions>>,
+}
+
+fn seeded_proposes(reuse: bool) -> Proposed {
+    seeded(reuse, || {
+        let mut w = world();
+        put_j(&mut w.r, "a", upd(&w.a, "A holds 31 days."), None);
+        draft_change(&mut w, "b");
+        let mut out = Proposed {
+            detections: vec![],
+            replies: vec![],
+            landings: vec![],
+            fresh: vec![],
+            records: vec![],
+        };
+        for view in ["a", "b"] {
+            let n = landing_detections_for_tests();
+            let p = propose(&mut w.r, view);
+            out.detections.push(landing_detections_for_tests() - n);
+            out.records.push(last_record(&w.r));
+            out.replies.push(serde_json::to_value(&p).unwrap());
+            let changes = changes_of(&w.r, &p);
+            out.landings
+                .push(w.r.read().landing_tensions(view, &changes).unwrap());
+            // the deliberate fresh run: the same inputs, read again in full
+            w.r.invalidate();
+            out.fresh
+                .push(w.r.read().landing_tensions(view, &changes).unwrap());
+        }
+        out
+    })
+}
+
+/// r6808 (speed only, D-Z0EMP): the reply's landing reuses the one readiness detected, and is
+/// what a fresh detection on the same inputs gives: the same sets, the same reply and the same
+/// records, version by version.
+#[test]
+fn r6808_reused_landing_equals_fresh() {
+    let reused = seeded_proposes(true);
+    let fresh = seeded_proposes(false);
+    assert_eq!(reused.detections, [1, 1], "the reply reuses the landing");
+    assert_eq!(fresh.detections, [2, 2], "the reply detects again");
+    assert!(
+        reused.landings[0]
+            .iter()
+            .any(|t| t.kind == TensionKind::UnjustifiedChange),
+        "a's landing holds its blocking tension: {:#?}",
+        reused.landings[0]
+    );
+    assert_eq!(reused.landings, reused.fresh);
+    assert_eq!(reused.landings, fresh.landings);
+    assert_eq!(reused.fresh, fresh.fresh);
+    assert_eq!(reused.replies, fresh.replies);
+    assert_eq!(reused.records, fresh.records);
+}
+
+/// The landing detections one read of `changes` proposed from `view` runs on `r`'s state.
+fn detects(r: &Rdy, view: &str, changes: &[Hash]) -> u64 {
+    let n = landing_detections_for_tests();
+    r.read().landing_tensions(view, changes).unwrap();
+    landing_detections_for_tests() - n
+}
+
+/// r6808: a publish keeps a landing only when nothing the detection reads moved. A read with
+/// another key detects, and so does a read after a write that moves a state input: in-flight
+/// changes, the proposing view's merge, canon, the alternative sets, the pack, or a batch that
+/// holds a frame the detection may read. Before each write, the landing is read on the state
+/// the write starts from, so only the write's publish decides.
+#[test]
+fn r6808_each_changed_detection_input_recomputes() {
+    let mut w = world();
+    put_j(&mut w.r, "a", upd(&w.a, "A holds 31 days."), None);
+    draft_change(&mut w, "b");
+    let p = propose(&mut w.r, "a");
+    let a = changes_of(&w.r, &p);
+    let b = w.r.read().included("b").to_vec();
+    assert_eq!(
+        detects(&w.r, "a", &a),
+        0,
+        "the propose's publish kept the landing"
+    );
+    // the key: the view, the changes
+    assert_eq!(detects(&w.r, "b", &a), 1, "another view");
+    assert_eq!(detects(&w.r, "a", &b), 1, "other changes");
+    let step = |w: &mut World, what: &str, write: &mut dyn FnMut(&mut World)| {
+        detects(&w.r, "a", &a);
+        assert_eq!(detects(&w.r, "a", &a), 0, "held before {what}");
+        write(w);
+        assert_eq!(detects(&w.r, "a", &a), 1, "after {what}");
+    };
+    // a batch with a frame the detection may read, sealed by a publish that moves nothing
+    step(&mut w, "a raw change", &mut |w| {
+        let mut blk = w.r.read().block(&Scope::Canon, &w.x).unwrap();
+        let base = blk.version_hash();
+        blk.body = "X holds raw.".into();
+        w.r.store_mut()
+            .commit_to_view(
+                "raw",
+                Change {
+                    view: "raw".into(),
+                    ops: vec![Op::Update { base, block: blk }],
+                    deps: vec![],
+                    provenance: writer().provenance(),
+                    justification: j_typo(),
+                    message: "raw".into(),
+                    links: ChangeLinks::default(),
+                    read_identity: None,
+                },
+            )
+            .unwrap();
+        w.r.seal_open().unwrap();
+    });
+    step(&mut w, "another view's change", &mut |w| {
+        put(&mut w.r, "c", upd(&w.x, "X holds in c."));
+    });
+    step(&mut w, "a change to the proposing view", &mut |w| {
+        put_j(&mut w.r, "a", upd(&w.x, "X holds in a."), j_typo());
+    });
+    step(&mut w, "an alternative set", &mut |w| {
+        put(&mut w.r, "d", upd(&w.x, "X holds in d."));
+        w.r.alt_create(
+            &writer(),
+            "T",
+            None,
+            &[
+                AltMemberInput {
+                    label: "x".into(),
+                    view: "c".into(),
+                },
+                AltMemberInput {
+                    label: "y".into(),
+                    view: "d".into(),
+                },
+            ],
+        )
+        .unwrap();
+    });
+    step(&mut w, "a pack reload", &mut |w| {
+        let dir = w._dir.path();
+        std::fs::write(
+            dir.join(".rdy/packs/soft.yaml"),
+            "name: soft\nversion: \"1\"\nextends: rdy-standard\ntensions:\n  edit_collision: advisory\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join(".rdy.yaml"), "pack: soft\n").unwrap();
+        assert!(matches!(w.r.reload_pack(), Ok(ReloadOutcome::Reloaded)));
+    });
+    step(&mut w, "a landing", &mut |w| {
+        land(&mut w.r, "b").unwrap();
+    });
+}
+
+/// One seeded run that logs moves with causes and re-keys around two proposes: a collision
+/// opened by two views, a propose of one, its landing (which re-keys the collision under its
+/// landing), and a propose of a third view. Returns each batch's record and the landing
+/// detections of the run.
+fn seeded_log(reuse: bool) -> (Vec<Option<Transitions>>, u64) {
+    seeded(reuse, || {
+        let (d, mut r) = rdy_qa::fixtures::project();
+        let s = rdy_qa::edit_loop::spec_doc(&mut r);
+        let n = landing_detections_for_tests();
+        let mut records = vec![];
+        put(&mut r, "a", upd(&s.a, "A by a."));
+        records.push(last_record(&r));
+        put(&mut r, "b", upd(&s.a, "A by b."));
+        records.push(last_record(&r));
+        propose(&mut r, "a");
+        records.push(last_record(&r));
+        land(&mut r, "a").unwrap();
+        records.push(last_record(&r));
+        put(&mut r, "c", upd(&s.b, "B by c."));
+        records.push(last_record(&r));
+        propose(&mut r, "c");
+        records.push(last_record(&r));
+        let detections = landing_detections_for_tests() - n;
+        // the log folds to the sets a full computation gives: reopened, nothing is left to log
+        r.close().unwrap();
+        let mut again = Rdy::open(d.path()).unwrap();
+        assert_eq!(again.reconcile_transitions().unwrap(), 0);
+        (records, detections)
+    })
+}
+
+/// r6808: a propose whose reply reuses the landing logs the same moves, with the same causes and
+/// re-keys, as one that detects afresh; and the log folds to the sets a full computation gives.
+#[test]
+fn r6808_transition_records_unchanged() {
+    let (reused, n_reused) = seeded_log(true);
+    let (fresh, n_fresh) = seeded_log(false);
+    assert!(n_reused < n_fresh, "{n_reused} reused, {n_fresh} fresh");
+    assert_eq!(reused, fresh);
+    let moves: Vec<&Transitions> = reused.iter().flatten().collect();
+    assert!(
+        moves.iter().any(|t| t
+            .resolved
+            .iter()
+            .any(|m| m.why.cause == Cause::Landed && m.rekey.is_some())),
+        "the landing re-keys the collision: {moves:#?}"
+    );
 }

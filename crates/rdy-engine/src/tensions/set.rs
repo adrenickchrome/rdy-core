@@ -490,6 +490,25 @@ pub fn landing_detections_for_tests() -> u64 {
     LANDING_DETECTIONS.with(std::cell::Cell::get)
 }
 
+thread_local! {
+    /// Whether a publish on this thread may keep the landing detections of the state before
+    /// (see `landing_reuse_for_tests`); on unless a test turns it off.
+    static LANDING_REUSE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Tests only: lets a publish on this thread keep the landing detections of the state before
+/// when nothing they read moved (`on`, the default), or makes every state detect afresh (off).
+/// Returns the setting before.
+#[doc(hidden)]
+pub fn landing_reuse_for_tests(on: bool) -> bool {
+    LANDING_REUSE.with(|r| r.replace(on))
+}
+
+/// Whether a publish on this thread may keep the landing detections of the state before.
+pub(crate) fn landing_reuse() -> bool {
+    LANDING_REUSE.with(std::cell::Cell::get)
+}
+
 /// This thread's count of full tension-set builds so far (a state's set built without a
 /// carry). A test reads the difference over a call to check that the call built no whole set.
 #[doc(hidden)]
@@ -1390,7 +1409,9 @@ impl ReadState {
 
     /// [`ReadState::landing_detect`] onto the canon `canon` reads (canon, or canon as of a
     /// landing): that canon is the run's canon throughout. A run of the state's own detectors
-    /// is memoised on the state, keyed by every other input ([`LandingKey`]).
+    /// is memoised on the state, keyed by every other input ([`LandingKey`]); a publish that
+    /// moves none of the state's inputs keeps the memo's entries
+    /// ([`crate::read_state::memo::LandingInputs`]).
     fn landing_detect_in(
         &self,
         view: &str,

@@ -3473,7 +3473,10 @@ impl Rdy {
         let canon_at = stored.canon_at;
         // tgat1: the version's tensions, read after a re-key change (if any) was committed. The
         // proposal is stored and published by now: a read error leaves the tensions out and is
-        // reported, as a briefing's `tensions_error` is, and the reply keeps the proposal.
+        // reported, as a briefing's `tensions_error` is, and the reply keeps the proposal. The
+        // publish moved nothing the landing detection reads (its batch holds the proposal's own
+        // records), so the state keeps the landing readiness detected and this read reuses it
+        // (D-Z0EMP, `ReadMemo::keeping_landing`); any other publish detects again.
         let (tensions, tensions_omitted, mut tensions_error) = match self.read().proposal_tensions(
             view,
             &stored.changes,

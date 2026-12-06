@@ -2,6 +2,7 @@
 
 use crate::config::site_identity;
 use crate::handle::EpochCaches;
+use crate::read_state::memo::{LandingInputs, ReadMemo};
 use crate::read_state::{self, CoordHeads, Entry, InflightCell, StateRules};
 use crate::semantic::state::SemanticState;
 use crate::tensions::set::TensionCell;
@@ -9,9 +10,19 @@ use crate::{Delta, Event, Rdy, RdyError, ReadState, events, transitions};
 use rdy_model::{Hash, Op, Tag, Verdict};
 use rdy_store::segment::Location;
 use rdy_store::transition::{Cause, TransitionsV1};
-use rdy_store::{StoreError, StoreReader};
+use rdy_store::{StoreError, StoreReader, kinds};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, OnceLock};
+
+/// The prefixes of the refs a proposal's own records move, which no landing detection reads
+/// (`Rdy::batch_keeps_landing`).
+const LANDING_UNREAD_REFS: [&str; 5] = [
+    "proposal/",
+    "open/",
+    rdy_store::plan::PLAN_REF,
+    rdy_store::ANSWER_REF,
+    rdy_store::PENDING_REF,
+];
 
 impl Rdy {
     /// Publishes the state after a write (snap1), re-reading what `delta` names and carrying the
@@ -395,6 +406,11 @@ impl Rdy {
         }
         let seq = self.store.log_end();
         let canon_head = self.store.canon_head()?;
+        // D-Z0EMP: a publish that moves nothing a landing detection reads may keep the landings
+        // the state before detected (checked once the next state is built)
+        let may_keep_landing = matches!(delta, Delta::Seq)
+            && crate::tensions::set::landing_reuse()
+            && self.batch_keeps_landing();
         // fix round 2 (FW-PF2): a first coverage read may carry the coverage the state before
         // memoised (the carry checks what it read); a full publish starts over
         let coverage_memo = crate::coverage::CoverageMemo::after(&prev.coverage_memo);
@@ -685,7 +701,7 @@ impl Rdy {
                 Arc::clone(&prev.inflight_cell),
             ),
         };
-        Ok(ReadState {
+        let mut next = ReadState {
             seq,
             check_records: crate::read_state::check_records(&self.store),
             canon_head,
@@ -731,6 +747,33 @@ impl Rdy {
             )),
             detectors: self.detectors,
             error: None,
+        };
+        if may_keep_landing && LandingInputs::of(prev).same(&LandingInputs::of(&next)) {
+            next.memo = ReadMemo::keeping_landing(&prev.memo);
+        }
+        Ok(next)
+    }
+
+    /// Whether the open batch holds only frames no landing detection reads: a proposal's
+    /// version, its plan, its assessment and its answers, with their refs (`proposal/`,
+    /// `open/`, `plan/`, `answer/`, `pending/`), and the manifest a feature's first use records.
+    /// The proposal's own records move the store's sequence, never what its landing reads.
+    /// With no open batch, what was written since the state before is not known; a ref update
+    /// that cannot be read is not known either. Neither keeps anything.
+    fn batch_keeps_landing(&self) -> bool {
+        let Some(frames) = self.store.open_batch() else {
+            return false;
+        };
+        let reader = self.store.reader();
+        frames.iter().all(|(kind, h)| match *kind {
+            kinds::PROPOSAL | kinds::PLAN | kinds::ASSESSMENT | kinds::ANSWER => true,
+            kinds::REF_UPDATE => reader
+                .get_typed::<kinds::RefUpdate>(kinds::REF_UPDATE, h)
+                .is_ok_and(|r| {
+                    LANDING_UNREAD_REFS.iter().any(|p| r.name.starts_with(p))
+                        || r.name == rdy_store::format::REF_STORE_FEATURES
+                }),
+            _ => false,
         })
     }
 
