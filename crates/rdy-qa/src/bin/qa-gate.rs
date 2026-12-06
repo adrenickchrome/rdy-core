@@ -2,11 +2,11 @@
 use clap::Parser;
 use rdy_qa::gate_steps::{
     Allowances, AreaEnv, BINARY_JOBS, BUILD_STEP, CEILING_FACTOR, ChildOutput, Clock, Lints,
-    PYTHON_CI_GATE, SERIAL_AREAS, StagePlan, Stages, TestBinary, TestExe, UNBOUNDED,
+    PYTHON_CI_GATE, PoolCheck, SERIAL_AREAS, StagePlan, Stages, TestBinary, TestExe, UNBOUNDED,
     UNBUDGETED_BINARY_DEADLINE, budget_row, build_steps, cargo, deadline_line, discover_command,
-    gate_exit, heavy_jobs, is_heavy, isolate_area_person, launch_area, not_started, on_real_disk,
-    over_target_row, parse_test_binaries, pool_order, probe_envs, run_areas, run_areas_capped,
-    run_bounded, run_stage, stale_units, start_guarded_listing,
+    finish_guarded_listing, gate_exit, heavy_jobs, is_heavy, isolate_area_person, launch_area,
+    not_started, on_real_disk, over_target_row, parse_test_binaries, pool_order, probe_envs,
+    run_areas, run_areas_checked, run_bounded, run_stage, stale_units, start_guarded_listing,
 };
 use rdy_qa::perf::{self, Baseline, Measure};
 use rdy_qa::report::{self, Area, Gate, Report, StageRecord, Timing};
@@ -210,6 +210,51 @@ fn git(args: &[&str]) -> Option<String> {
     o.status
         .success()
         .then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
+}
+
+/// The rdy-qa area that needs the release preflight.
+const RELEASE_AREA: &str = "release";
+
+/// What the gate does with one rdy-qa area binary of the plan once the pool has ended.
+enum Pending {
+    /// A step it needs failed: its skipped row.
+    Skipped(Gate),
+    /// Its binary was not built: a missing area.
+    Missing,
+    /// It ran.
+    Run,
+    /// The release area: its preflight decides ([`after_preflight`]).
+    Preflight,
+}
+
+/// The release preflight of this run, timed in the log: it starts git and `rdy --version`.
+fn release_preflight() -> Result<String, String> {
+    eprintln!("==> release preflight beside the pool");
+    let t = Instant::now();
+    let revision = git(&["rev-parse", "--short", "HEAD"]);
+    let git_secs = t.elapsed().as_secs_f64();
+    let result = rdy_qa::release_preflight::run(&root(), revision);
+    let secs = t.elapsed().as_secs_f64();
+    eprintln!(
+        "==> release preflight: {secs:.1} s (git {git_secs:.1} s, rdy --version and paths {:.1} s)",
+        secs - git_secs
+    );
+    if let Err(e) = &result {
+        eprintln!("release preflight refused: {e}");
+    }
+    result
+}
+
+/// The release preflight's row, and whether the release area runs: a passing row that names
+/// the revision, or the refusal's failed row, and then the area is missing.
+fn after_preflight(result: Result<String, String>) -> (Gate, bool) {
+    match result {
+        Ok(rev) => (
+            Gate::ran("release preflight", true, format!("revision {rev}")),
+            true,
+        ),
+        Err(e) => (Gate::ran("release preflight", false, e), false),
+    }
 }
 
 /// The `rdy-qa` test directory: one test binary per area, `tests/<area>/main.rs`.
@@ -950,6 +995,7 @@ fn main() {
     // Each executable lists its own tests, run directly (no shell); its stdout is the listing.
     // The listings run BINARY_JOBS at a time (gate_steps::list_guarded). The listing runs beside
     // the test pool, because it needs only the built binaries.
+    let listing_start = Instant::now();
     let guarded_listing = (plan.guarded && discovery_ran).then(|| {
         eprintln!("==> list guarded tests");
         let exes: Vec<TestExe> = qa_exes
@@ -969,11 +1015,6 @@ fn main() {
     // `engine_read`, sums them, and each binary keeps its own evidence row). After a failed
     // discovery each binary is a skipped row instead, unless --all-stages. The rows and areas
     // keep the plan's order however the binaries ran.
-    enum Pending {
-        Skipped(Gate),
-        Missing(Option<Gate>),
-        Run(Option<Gate>),
-    }
     let mut pending = Vec::with_capacity(plan.files.len());
     let mut to_run: Vec<String> = vec![];
     for binary in &plan.files {
@@ -983,32 +1024,16 @@ fn main() {
             continue;
         }
         if !qa_exes.iter().any(|e| &e.name == binary) {
-            pending.push(Pending::Missing(None));
+            pending.push(Pending::Missing);
             continue;
         }
-        let mut pre = None;
-        if binary == "release" {
-            match rdy_qa::release_preflight::run(&root(), git(&["rev-parse", "--short", "HEAD"])) {
-                Ok(rev) => {
-                    pre = Some(Gate::ran(
-                        "release preflight",
-                        true,
-                        format!("revision {rev}"),
-                    ))
-                }
-                Err(e) => {
-                    eprintln!("release preflight refused: {e}");
-                    pending.push(Pending::Missing(Some(Gate::ran(
-                        "release preflight",
-                        false,
-                        e,
-                    ))));
-                    continue;
-                }
-            }
-        }
         to_run.push(binary.clone());
-        pending.push(Pending::Run(pre));
+        // the release area's preflight runs beside the pool; the area waits for it
+        pending.push(if binary == RELEASE_AREA {
+            Pending::Preflight
+        } else {
+            Pending::Run
+        });
     }
 
     // the rdy-qa unit tests
@@ -1074,41 +1099,68 @@ fn main() {
         Job::Area(a) => area_step(a).id,
         Job::Lib => lib.id.clone(),
     };
-    let ran = run_areas_capped(&jobs, alone, BINARY_JOBS, heavy, heavy_cap, |j| match j {
-        Job::Workspace(b) => launch.run(b, &label(j)).0,
-        Job::Area(binary) => {
-            let id = label(j);
-            let exe = qa_exes
-                .iter()
-                .find(|e| e.name == *binary)
-                .expect("only found binaries run");
-            eprintln!("==> {id}");
-            let (out, elapsed) = launch.run(exe, &id);
-            eprintln!("==> {id}: {:.1} s", elapsed.as_secs_f64());
-            out
-        }
-        Job::Lib => {
-            eprintln!("==> {}", lib.id);
-            match lib_bin {
-                Some(exe) => launch.run(exe, &lib.id).0,
-                None => ChildOutput {
-                    stderr: "the build named no rdy-qa unit-test executable".into(),
-                    ..ChildOutput::default()
-                },
-            }
-        }
+    // The release preflight starts `rdy --version` and git. It runs on its own thread beside the
+    // pool: only the release area waits for it, and runs only when it passed.
+    let needs_preflight = |j: &Job| matches!(j, Job::Area(a) if *a == RELEASE_AREA);
+    let preflight = jobs.iter().any(needs_preflight).then(|| PoolCheck {
+        needs: &needs_preflight,
+        check: Box::new(release_preflight),
     });
+    if guarded_listing.is_some() {
+        eprintln!(
+            "==> pool start: {:.1} s after the guarded listing started",
+            listing_start.elapsed().as_secs_f64()
+        );
+    }
+    let (ran, mut preflight) = run_areas_checked(
+        &jobs,
+        alone,
+        BINARY_JOBS,
+        heavy,
+        heavy_cap,
+        preflight,
+        |j| match j {
+            Job::Workspace(b) => launch.run(b, &label(j)).0,
+            Job::Area(binary) => {
+                let id = label(j);
+                let exe = qa_exes
+                    .iter()
+                    .find(|e| e.name == *binary)
+                    .expect("only found binaries run");
+                eprintln!("==> {id}");
+                let (out, elapsed) = launch.run(exe, &id);
+                eprintln!("==> {id}: {:.1} s", elapsed.as_secs_f64());
+                out
+            }
+            Job::Lib => {
+                eprintln!("==> {}", lib.id);
+                match lib_bin {
+                    Some(exe) => launch.run(exe, &lib.id).0,
+                    None => ChildOutput {
+                        stderr: "the build named no rdy-qa unit-test executable".into(),
+                        ..ChildOutput::default()
+                    },
+                }
+            }
+        },
+    );
     let pool_secs = t.elapsed().as_secs_f64();
-    let jobs_empty = jobs.is_empty();
-    if !jobs.is_empty() {
-        record("test pool", pool_secs, ran.iter().all(|o| o.ok));
+    // a refused preflight's release area did not run: it is in neither the pool nor its results
+    let ran: Vec<(&Job, ChildOutput)> = jobs
+        .iter()
+        .zip(ran)
+        .filter_map(|(j, out)| out.map(|out| (j, out)))
+        .collect();
+    let jobs_empty = ran.is_empty();
+    if !jobs_empty {
+        record("test pool", pool_secs, ran.iter().all(|(_, o)| o.ok));
     }
     let mut failed_binaries: Vec<String> = vec![];
     let mut ws_out: Vec<(&TestBinary, ChildOutput)> = vec![];
     let mut area_out: BTreeMap<String, ChildOutput> = BTreeMap::new();
     let mut lib_out: Option<ChildOutput> = None;
     let mut hung: Vec<Gate> = vec![];
-    for (j, out) in jobs.iter().zip(ran) {
+    for (j, out) in ran {
         if !out.ok {
             failed_binaries.push(job_key(j));
         }
@@ -1170,14 +1222,24 @@ fn main() {
                 gates.push(g);
                 continue;
             }
-            Pending::Missing(pre) => {
-                gates.extend(pre);
+            Pending::Missing => {
                 report::add_missing(&mut areas, binary);
                 continue;
             }
-            Pending::Run(pre) => {
-                gates.extend(pre);
-                area_out.remove(binary).expect("one output per run")
+            Pending::Run => area_out.remove(binary).expect("one output per run"),
+            Pending::Preflight => {
+                let result = preflight.take().expect("the release area's preflight ran");
+                match after_preflight(result) {
+                    (row, true) => {
+                        gates.push(row);
+                        area_out.remove(binary).expect("one output per run")
+                    }
+                    (row, false) => {
+                        gates.push(row);
+                        report::add_missing(&mut areas, binary);
+                        continue;
+                    }
+                }
             }
         };
         let text = out.combined();
@@ -1270,16 +1332,8 @@ fn main() {
     };
 
     // The guarded listing started after discovery; its notes keep their place in the report.
-    let guarded = match guarded_listing {
-        Some(listing) => {
-            let (guarded, problems) = listing.finish();
-            for p in problems {
-                notes.push(format!("guarded-id listing failed: {p}"));
-            }
-            guarded
-        }
-        None => BTreeMap::new(),
-    };
+    let (guarded, listing_notes) = finish_guarded_listing(guarded_listing);
+    notes.extend(listing_notes);
 
     let dirty = git(&["status", "--porcelain"]).is_some_and(|s| !s.is_empty());
     let mut mode = if args.deep { "deep" } else { "standard" }.to_string();
@@ -1390,6 +1444,92 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<Args, clap::Error> {
         Args::try_parse_from(std::iter::once("qa-gate").chain(args.iter().copied()))
+    }
+
+    /// The test pool of `jobs` as main runs it, with a release preflight that waits until
+    /// another binary has started (a hang guard of 60 s) and then passes, or refuses with
+    /// `refusal`. Gives each job's result, the preflight's row and whether the release area
+    /// runs, and the log of starts.
+    fn pool_beside_preflight(
+        jobs: &[&str],
+        refusal: Option<&str>,
+    ) -> (Vec<Option<String>>, (Gate, bool), Vec<String>) {
+        use std::sync::mpsc;
+        let (started, seen) = mpsc::channel::<String>();
+        let log = Mutex::new(vec![]);
+        let needs = |j: &&str| *j == RELEASE_AREA;
+        let refusal = refusal.map(String::from);
+        let preflight_log = &log;
+        let check = PoolCheck {
+            needs: &needs,
+            check: Box::new(move || {
+                let first = seen
+                    .recv_timeout(Duration::from_secs(60))
+                    .map_err(|_| "no other binary started beside the preflight".to_string())?;
+                preflight_log
+                    .lock()
+                    .unwrap()
+                    .push(format!("preflight after {first}"));
+                refusal.map_or_else(|| Ok("abc1234".to_string()), Err)
+            }),
+        };
+        let heavy = |j: &&str| !j.starts_with("workspace");
+        let (out, result) = run_areas_checked(
+            jobs,
+            |_| false,
+            BINARY_JOBS,
+            heavy,
+            2,
+            Some(check),
+            |j| {
+                log.lock().unwrap().push(format!("start {j}"));
+                // the preflight hears only the first start
+                let _ = started.send(j.to_string());
+                j.to_string()
+            },
+        );
+        let row = after_preflight(result.expect("the preflight ran"));
+        (out, row, log.into_inner().unwrap())
+    }
+
+    #[test]
+    fn r6801_measured_blocker_does_not_hold_unrelated_jobs() {
+        // The release preflight held the Windows pool's start: it ran on the main thread before
+        // the pool. Its stand-in here passes only once another binary has started, so run
+        // before the pool it would wait out its guard and refuse.
+        let jobs = ["release", "cli", "workspace rdy-store/test/durability"];
+        let (out, (row, runs), log) = pool_beside_preflight(&jobs, None);
+        assert_eq!(row.name, "release preflight");
+        assert!(row.pass, "{}", row.detail);
+        assert_eq!(row.detail, "revision abc1234");
+        assert!(runs);
+        assert_eq!(
+            out,
+            jobs.iter().map(|j| Some(j.to_string())).collect::<Vec<_>>()
+        );
+        // an unrelated binary started first, and the release area waited for the preflight
+        let at = |line: &str| log.iter().position(|l| l.starts_with(line)).expect(line);
+        assert!(at("preflight after") < at("start release"), "{log:?}");
+        let first = &log[0];
+        assert!(
+            first.starts_with("start ") && first != "start release",
+            "{log:?}"
+        );
+
+        // a refused preflight: the release area never starts, its row fails with the refusal's
+        // text, and the other binaries run
+        let refusal = "bundle is 0.49.0, expected 0.49.1";
+        let (out, (row, runs), log) = pool_beside_preflight(&jobs, Some(refusal));
+        assert_eq!(
+            (row.name.as_str(), row.pass, row.detail.as_str(), runs),
+            ("release preflight", false, refusal, false)
+        );
+        assert_eq!(out[0], None);
+        assert_eq!(
+            out[1..],
+            [Some(jobs[1].to_string()), Some(jobs[2].to_string())]
+        );
+        assert!(!log.contains(&"start release".to_string()), "{log:?}");
     }
 
     #[test]

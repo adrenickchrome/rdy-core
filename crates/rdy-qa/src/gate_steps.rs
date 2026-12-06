@@ -1015,6 +1015,25 @@ impl GuardedListing {
     }
 }
 
+/// The guarded ids of a run's listing and the report notes of its failed listings: one
+/// `guarded-id listing failed: <problem>` note for each problem line of [`GuardedListing::finish`].
+/// With no listing, no ids and no notes.
+pub fn finish_guarded_listing(
+    listing: Option<GuardedListing>,
+) -> (BTreeMap<String, BTreeSet<String>>, Vec<String>) {
+    match listing {
+        Some(listing) => {
+            let (guarded, problems) = listing.finish();
+            let notes = problems
+                .into_iter()
+                .map(|p| format!("guarded-id listing failed: {p}"))
+                .collect();
+            (guarded, notes)
+        }
+        None => (BTreeMap::new(), vec![]),
+    }
+}
+
 /// The message of a panic payload.
 fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
     p.downcast_ref::<&str>()
@@ -1521,6 +1540,70 @@ pub fn run_areas_capped<T: Sync, R: Send>(
         .into_iter()
         .map(|r| r.expect("every item ran"))
         .collect()
+}
+
+/// A check that some items of a pool must pass before they run: the release preflight, which
+/// the release area needs ([`run_areas_checked`]).
+pub struct PoolCheck<'a, T, A, E> {
+    /// Whether an item needs the check.
+    pub needs: &'a (dyn Fn(&T) -> bool + Sync),
+    /// The check: `Ok` lets the items that need it run, `Err` is its refusal.
+    pub check: Box<dyn FnOnce() -> Result<A, E> + Send + 'a>,
+}
+
+/// [`run_areas_capped`], with an optional [`PoolCheck`]. The check runs on its own thread beside
+/// the pool, so the items that do not need it start at once. An item that needs it waits for it
+/// on its worker, and runs only when it passed: its result is `None` when the check refused it.
+/// The second value is the check's result, `None` with no check. A check that panics refuses
+/// every item that needs it, and its panic goes on once the pool has ended.
+pub fn run_areas_checked<T: Sync, R: Send, A: Send, E: Send>(
+    items: &[T],
+    alone: impl Fn(&T) -> bool,
+    jobs: usize,
+    heavy: impl Fn(&T) -> bool + Sync,
+    cap: usize,
+    check: Option<PoolCheck<'_, T, A, E>>,
+    run: impl Fn(&T) -> R + Sync,
+) -> (Vec<Option<R>>, Option<Result<A, E>>) {
+    use std::sync::{Condvar, Mutex};
+    enum State<A, E> {
+        Running,
+        Done(Result<A, E>),
+        Panicked(Box<dyn std::any::Any + Send>),
+    }
+    let Some(PoolCheck { needs, check }) = check else {
+        let out = run_areas_capped(items, alone, jobs, heavy, cap, run);
+        return (out.into_iter().map(Some).collect(), None);
+    };
+    let state = Mutex::new(State::Running);
+    let ended = Condvar::new();
+    let out = std::thread::scope(|s| {
+        s.spawn(|| {
+            let done = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(check)) {
+                Ok(result) => State::Done(result),
+                Err(p) => State::Panicked(p),
+            };
+            *state.lock().unwrap_or_else(|p| p.into_inner()) = done;
+            ended.notify_all();
+        });
+        run_areas_capped(items, alone, jobs, heavy, cap, |item| {
+            if needs(item) {
+                let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
+                while matches!(*st, State::Running) {
+                    st = ended.wait(st).unwrap_or_else(|p| p.into_inner());
+                }
+                if !matches!(*st, State::Done(Ok(_))) {
+                    return None;
+                }
+            }
+            Some(run(item))
+        })
+    });
+    match state.into_inner().unwrap_or_else(|p| p.into_inner()) {
+        State::Done(result) => (out, Some(result)),
+        State::Panicked(p) => std::panic::resume_unwind(p),
+        State::Running => unreachable!("the check's thread ended with the scope"),
+    }
 }
 
 /// The working directory and the whole environment that `cargo test` gives an `rdy-qa` test
@@ -3222,6 +3305,139 @@ not json
         let secs: Vec<f64> = order.iter().map(|&i| mac[&keys[i]]).collect();
         assert!(secs.windows(2).all(|w| w[0] >= w[1]), "{secs:?}");
         assert_eq!(ours.allowance("linux", "no/such/binary"), 0.0);
+    }
+
+    /// The binaries of the 0.67.0 Windows gate (its first report) that took more than 26 s,
+    /// slowest first, with their seconds.
+    const WINDOWS_0670_SLOW: [(&str, f64); 13] = [
+        ("rdy-qa/test/io", 270.4420),
+        ("rdy-store/test/durability", 256.0280),
+        ("rdy-qa/test/cli", 216.1603),
+        ("rdy-daemon/test/windows_lifecycle", 126.3822),
+        ("rdy-store/test/format", 98.4424),
+        ("rdy-qa/test/release", 92.1601),
+        ("rdy-store/test/sync", 82.6306),
+        ("rdy-store/test/redaction", 79.9036),
+        ("rdy-qa/test/mcp", 74.0485),
+        ("rdy-store/test/landing", 71.7934),
+        ("rdy-qa/test/wc", 56.2842),
+        ("rdy-qa/test/store", 46.6728),
+        ("rdy-qa/test/daemon", 45.6092),
+    ];
+
+    #[test]
+    fn r6801_windows_pool_orders_by_windows_times() {
+        let (ours, keys) = windows_tier();
+        let keys: Vec<String> = keys.into_iter().collect();
+        let windows = &ours.platforms["windows"];
+        let order = pool_order(&keys, "windows", &ours);
+        // the binary with the largest windows allowance starts first
+        let largest = windows
+            .iter()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(k, _)| k.clone())
+            .expect("a windows list");
+        assert_eq!(keys[order[0]], largest);
+        // each slow binary's allowance is its 0.67.0 Windows time times 1.25, rounded up, so
+        // they lead the pool in the order of those times
+        for (key, secs) in WINDOWS_0670_SLOW {
+            assert_eq!(windows[key], (secs * 1.25).ceil(), "{key}");
+        }
+        let lead: Vec<&str> = order[..WINDOWS_0670_SLOW.len()]
+            .iter()
+            .map(|&i| keys[i].as_str())
+            .collect();
+        let measured: Vec<&str> = WINDOWS_0670_SLOW.iter().map(|(k, _)| *k).collect();
+        assert_eq!(lead, measured);
+        // the heavy binaries share HEAVY_JOBS lanes on Windows (2): each starts in the lane that
+        // ends first, in the pool's order. The lanes' planned sums differ by less than the
+        // smallest heavy allowance.
+        let heavy: Vec<f64> = order
+            .iter()
+            .map(|&i| keys[i].as_str())
+            .filter(|k| {
+                let mut p = k.splitn(3, '/');
+                is_heavy(p.next().unwrap(), p.next().unwrap(), p.next().unwrap_or(""))
+            })
+            .map(|k| windows[k])
+            .collect();
+        assert_eq!(heavy.len(), 7, "{heavy:?}");
+        let mut lanes = [0.0_f64; 2];
+        for secs in &heavy {
+            let first = if lanes[0] <= lanes[1] { 0 } else { 1 };
+            lanes[first] += secs;
+        }
+        let smallest = heavy.iter().copied().fold(f64::INFINITY, f64::min);
+        assert!(
+            (lanes[0] - lanes[1]).abs() < smallest,
+            "lanes {lanes:?}, smallest heavy allowance {smallest}"
+        );
+    }
+
+    #[test]
+    fn r6801_a_check_that_panics_refuses_its_items_and_panics_after_the_pool() {
+        use std::sync::Mutex;
+        let ran = Mutex::new(vec![]);
+        let needs = |i: &usize| *i == 0;
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_areas_checked(
+                &[0_usize, 1, 2],
+                |_| false,
+                BINARY_JOBS,
+                |_| true,
+                2,
+                Some(PoolCheck::<usize, (), ()> {
+                    needs: &needs,
+                    check: Box::new(|| panic!("the check broke")),
+                }),
+                |i| ran.lock().unwrap().push(*i),
+            )
+        }));
+        let p = caught.expect_err("the check's panic goes on");
+        assert_eq!(panic_text(p.as_ref()), "the check broke");
+        let mut ran = ran.into_inner().unwrap();
+        ran.sort();
+        assert_eq!(ran, [1, 2], "the item that needs the check never ran");
+        // with no check every item runs, as on the capped pool
+        let (out, result) = run_areas_checked::<_, _, (), ()>(
+            &[3_usize, 4],
+            |_| false,
+            BINARY_JOBS,
+            |_| true,
+            1,
+            None,
+            |i| i * 2,
+        );
+        assert_eq!((out, result), (vec![Some(6), Some(8)], None));
+    }
+
+    #[test]
+    fn r6801_a_listing_failure_still_fails_the_gate() {
+        // the daemon binary's `--list` exits 101: the run's notes say so in today's words, and
+        // the other binary's ids are kept
+        let listing = start_guarded_listing(
+            vec![exe("engine_read"), exe("daemon")],
+            PathBuf::from("/w"),
+            |c| match c.get_program().to_str().unwrap() {
+                "/t/daemon" => ChildOutput {
+                    ok: false,
+                    code: Some(101),
+                    stderr: "error: could not load the test list".into(),
+                    ..ChildOutput::default()
+                },
+                _ => done(true, 0, "m::ord1_a: test\n"),
+            },
+        );
+        let (guarded, notes) = finish_guarded_listing(Some(listing));
+        assert_eq!(
+            notes,
+            [
+                "guarded-id listing failed: `daemon` listing exited with exit 101: error: could not load the test list"
+            ]
+        );
+        assert_eq!(guarded["engine"].iter().collect::<Vec<_>>(), ["ord1"]);
+        // with no listing there is nothing to say
+        assert_eq!(finish_guarded_listing(None), (BTreeMap::new(), vec![]));
     }
 
     /// The test binaries of the 0.66.0 release gate (its three reports): Linux and macOS ran the
