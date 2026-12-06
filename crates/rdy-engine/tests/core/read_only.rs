@@ -520,3 +520,53 @@ fn ok11_a_pending_upgrade_this_rdy_cannot_finish_refuses_the_dry_run() {
     }
     assert_eq!(tree(&p.root), before, "no project byte changed");
 }
+
+/// r6904: a read-only project's opens (a refused write and the reopened reconcile included,
+/// and an open as a port's source) and a refused entry (a holder open of the project) make no
+/// run state where none stood, and leave the run state a daemon's start left, its record's
+/// bytes included, as it stood.
+#[test]
+fn r6904_read_only_and_failed_entry_leave_no_run_state() {
+    let p = read_only_project();
+    let run = p.root.join(".rdy").join("run");
+    let entries = |root: &Path| {
+        let mut r = Rdy::open(root).unwrap();
+        assert_read_only(&r.ensure_writable().unwrap_err());
+        let e = r
+            .write(
+                &session(Role::Writer),
+                WriteRequest {
+                    view: "draft".into(),
+                    ops: serde_json::from_value(json!([
+                        {"op": "create", "type": "doc", "fields": {"title": "New", "doc_type": "page"}}
+                    ]))
+                    .unwrap(),
+                    justification: None,
+                    message: String::new(),
+                },
+            )
+            .unwrap_err();
+        assert_read_only(&e);
+        assert_eq!(r.reconcile_transitions().unwrap(), 0);
+        r.close().unwrap();
+        Rdy::open_source_read_only(root).unwrap().close().unwrap();
+        assert!(
+            Rdy::open_holder(root).is_err(),
+            "a holder open of a project"
+        );
+    };
+    assert!(!run.exists(), "the fixture left run state");
+    entries(&p.root);
+    assert!(
+        !run.exists(),
+        "a read-only open or a refused entry left run state"
+    );
+
+    // the run state a daemon's start left, with a record's bytes
+    std::fs::create_dir(&run).unwrap();
+    std::fs::write(run.join("start.lock"), b"").unwrap();
+    std::fs::write(run.join("transition-baseline.json"), b"a record's bytes").unwrap();
+    let before = tree(&run);
+    entries(&p.root);
+    assert_eq!(tree(&run), before, "the run state changed");
+}

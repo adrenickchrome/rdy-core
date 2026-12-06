@@ -2676,3 +2676,104 @@ mod r68010 {
         );
     }
 }
+
+mod r6904 {
+    //! The daemon's writer under the record's lifecycle: its record writes replace the
+    //! bytes of the file a start made, in place, and make no name in `.rdy/run`.
+    use rdy_daemon::Shared;
+    use rdy_engine::transition_cache::{
+        FirstBatchPath, first_batch_for_tests, record_bytes_for_tests, set_record_bytes_for_tests,
+        watch_first_batch_for_tests,
+    };
+    use rdy_engine::{Rdy, Session, WriteRequest};
+    use rdy_model::Role;
+    use rdy_store::start_lock::StartGuard;
+    use serde_json::{Value, json};
+    use std::path::Path;
+
+    /// The names in the project's `.rdy/run`, sorted.
+    fn names(dir: &Path) -> Vec<String> {
+        let mut n: Vec<String> = std::fs::read_dir(dir.join(".rdy/run"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        n.sort();
+        n
+    }
+
+    /// Serves `dir`, runs the reconcile after ready and returns its path; it logged what the
+    /// full reconcile gives.
+    fn reconcile(dir: &Path) -> FirstBatchPath {
+        let r = Rdy::open(dir).unwrap();
+        let root = r.root().to_path_buf();
+        watch_first_batch_for_tests(&root, true);
+        let shared = Shared::new(r);
+        shared.writer.reconcile_soon();
+        // the writer serves in order: this read runs after the reconcile
+        shared.writer.read(Box::new(|_| Ok(Value::Null))).unwrap();
+        let rep = first_batch_for_tests(&root).expect("the reconcile's batch");
+        shared.shutdown().unwrap();
+        let (mut logged, mut full) = (rep.logged, rep.full.expect("the shadow reconcile"));
+        (logged.at_ms, full.at_ms) = (0, 0);
+        assert_eq!(logged, full, "{:?}", rep.path);
+        rep.path
+    }
+
+    /// r6904: an empty or torn record (a write part way, a crash) reads as no record: the
+    /// reconcile builds in full and then replaces the bytes of the same file, with no name made.
+    #[test]
+    fn r6904_partial_record_is_replaced_in_place() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        let mut r = Rdy::init(dir, "rdy-standard").unwrap();
+        r.write(
+            &Session::human("human:w".into(), Role::Writer).unwrap(),
+            WriteRequest {
+                view: "w".into(),
+                ops: serde_json::from_value(json!([
+                    {"op": "create", "type": "doc", "fields": {"title": "T", "doc_type": "page"}}
+                ]))
+                .unwrap(),
+                justification: None,
+                message: String::new(),
+            },
+        )
+        .unwrap();
+        r.close().unwrap();
+        // the run state a daemon's start leaves
+        let start = StartGuard::try_take(&dir.join(".rdy")).unwrap().unwrap();
+        start.make_record_file().unwrap();
+        drop(start);
+        let before = names(dir);
+        assert_eq!(reconcile(dir), FirstBatchPath::Full("no_record"));
+        let whole = record_bytes_for_tests(dir)
+            .filter(|b| !b.is_empty())
+            .expect("the reconcile replaced the record");
+        #[cfg(unix)]
+        let ino = {
+            use std::os::unix::fs::MetadataExt;
+            let at = dir.join(".rdy/run/transition-baseline.json");
+            move || std::fs::metadata(&at).unwrap().ino()
+        };
+        #[cfg(unix)]
+        let file = ino();
+        for len in [0, 1, whole.len() / 2, whole.len() - 1] {
+            set_record_bytes_for_tests(dir, Some(&whole[..len])).unwrap();
+            assert_eq!(
+                reconcile(dir),
+                FirstBatchPath::Full("no_record"),
+                "{len} bytes"
+            );
+            assert_eq!(names(dir), before, "{len} bytes: a name was made");
+            assert_eq!(
+                record_bytes_for_tests(dir).as_ref(),
+                Some(&whole),
+                "{len} bytes"
+            );
+            #[cfg(unix)]
+            assert_eq!(ino(), file, "{len} bytes: the record is another file");
+        }
+        assert_eq!(reconcile(dir), FirstBatchPath::Reused);
+        assert_eq!(names(dir), before);
+    }
+}

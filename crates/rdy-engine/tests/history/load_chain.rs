@@ -1937,3 +1937,144 @@ fn wx12a_load_fault_fixture_preserves_rollback() {
         assert_log_is_a_prefix(&to, &d.join("p"));
     }
 }
+
+/// The names in the `.rdy/run` of the project at `project`, sorted; None when it does not stand.
+fn run_names(project: &Path) -> Option<Vec<String>> {
+    let entries = std::fs::read_dir(project.join(".rdy").join(RUN_DIR)).ok()?;
+    let mut n: Vec<String> = entries
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    n.sort();
+    Some(n)
+}
+
+/// The first batch after open of the project at `project` (a doc of its own): its path, and
+/// that it logged exactly what the full reconcile gives.
+fn first_batch_path(project: &Path, case: &str) -> rdy_engine::transition_cache::FirstBatchPath {
+    use rdy_engine::transition_cache::{first_batch_for_tests, watch_first_batch_for_tests};
+    let mut r = Rdy::open(project).unwrap();
+    watch_first_batch_for_tests(r.root(), true);
+    add(&mut r, 90, "After the new store.");
+    let rep = first_batch_for_tests(r.root()).unwrap_or_else(|| panic!("{case}: no batch"));
+    let (mut logged, mut full) = (rep.logged, rep.full.expect("the shadow reconcile"));
+    (logged.at_ms, full.at_ms) = (0, 0);
+    assert_eq!(
+        logged, full,
+        "{case}: the batch logged other moves than the full reconcile"
+    );
+    assert_eq!(r.fsck().unwrap().unlogged_moves, 0, "{case}: unlogged");
+    r.close().unwrap();
+    rep.path
+}
+
+/// r6904: a load, a clone and a failed load into a directory whose `.rdy/run` stands
+/// with a record that names the loaded store's last batch (a person removed the store and loads
+/// its dump again) empty that record, or remove its file, under the start lock before the new
+/// store stands, and make no name there. The first batch after it reconciles in full and logs
+/// what the full reconcile gives. That the record named the loaded store: put back after a
+/// load, it is reused (a clone's own origin batch follows the loaded log, so only the load
+/// shows it).
+#[test]
+fn r6904_store_replacement_discards_matching_old_baseline() {
+    use rdy_engine::clone::{CloneSource, clone};
+    use rdy_engine::transition_cache::{
+        FirstBatchPath, record_bytes_for_tests, set_record_bytes_for_tests,
+    };
+    let base = tempfile::tempdir().unwrap();
+    let source = base.path().join("source");
+    let mut r = Rdy::init(&source, "rdy-standard").unwrap();
+    add(&mut r, 0, "First.");
+    // the run state a daemon's start leaves: its start lock and the record's empty file
+    let start = StartGuard::try_take(&source.join(".rdy"))
+        .unwrap()
+        .expect("the start lock");
+    start.make_record_file().unwrap();
+    drop(start);
+    add(&mut r, 1, "Stamped.");
+    let dump = base.path().join("source.rdydump");
+    r.read().dump(&dump).unwrap();
+    r.close().unwrap();
+    let record = record_bytes_for_tests(&source)
+        .filter(|b| !b.is_empty())
+        .expect("the batch replaced the record");
+
+    // the source's run state, its store gone
+    let leftover = |name: &str| -> PathBuf {
+        let to = base.path().join(name);
+        let run = to.join(".rdy").join(RUN_DIR);
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(run.join(START_LOCK_FILE), b"").unwrap();
+        set_record_bytes_for_tests(&to, Some(&record)).unwrap();
+        to
+    };
+    let emptied = |to: &Path, before: &[String], case: &str| {
+        let left = record_bytes_for_tests(to);
+        assert!(
+            left.as_deref().is_none_or(<[u8]>::is_empty),
+            "{case}: the old record stands: {:?}",
+            left.as_deref().map(String::from_utf8_lossy)
+        );
+        let mut after = run_names(to).expect("the run directory");
+        after.retain(|n| n != "transition-baseline.json");
+        let mut want = before.to_vec();
+        want.retain(|n| n != "transition-baseline.json");
+        assert_eq!(
+            after, want,
+            "{case}: a name was made or removed in .rdy/run"
+        );
+    };
+
+    for via in ["load", "clone"] {
+        let to = leftover(via);
+        let before = run_names(&to).unwrap();
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let log = Rc::clone(&seen);
+        let at = to.clone();
+        let hook = move |step: PlaceStep| {
+            log.borrow_mut().push((step, record_bytes_for_tests(&at)));
+            Ok(())
+        };
+        with_placement_hook_for_tests(hook, || match via {
+            "load" => load(&dump, &to).map(drop),
+            _ => clone(CloneSource::File(&dump), &to, false).map(drop),
+        })
+        .unwrap_or_else(|e| panic!("{via}: {e:?}"));
+        let seen = seen.borrow();
+        assert_eq!(seen.first().map(|s| s.0), Some(PlaceStep::Closed), "{via}");
+        for (step, bytes) in seen.iter() {
+            assert!(
+                bytes.as_deref().is_none_or(<[u8]>::is_empty),
+                "{via}: the old record stands at {step:?}"
+            );
+        }
+        emptied(&to, &before, via);
+        assert_eq!(
+            first_batch_path(&to, via),
+            FirstBatchPath::Full("no_record"),
+            "{via}"
+        );
+    }
+
+    // the control: the record names the loaded store's last batch
+    let to = leftover("control");
+    load(&dump, &to).unwrap();
+    set_record_bytes_for_tests(&to, Some(&record)).unwrap();
+    assert_eq!(
+        first_batch_path(&to, "control"),
+        FirstBatchPath::Reused,
+        "the old record did not name the loaded store"
+    );
+
+    // a load that fails after the record was emptied takes back its store and leaves the run
+    // state that stood, the record still emptied
+    let to = leftover("failed");
+    let before = run_names(&to).unwrap();
+    fail_next_placement_for_tests(Some(PlaceFault::Rename));
+    let e = load(&dump, &to).unwrap_err();
+    assert!(e.message.contains("injected"), "{e:?}");
+    assert!(
+        !to.join(".rdy/store").exists(),
+        "the failed load left a store"
+    );
+    emptied(&to, &before, "failed");
+}

@@ -121,6 +121,10 @@ impl Rdy {
         // the project's start lock from here to the first open, which borrows it: no start or
         // load takes the project between the store and its config
         let entry = enter(project)?;
+        // a transition baseline record left in a run directory that stood before is emptied
+        // under the start lock before the new store stands, so it never names the new store.
+        // A run directory where no start lock can be made has no start to race.
+        crate::transition_cache::discard_record(&dot).map_err(io)?;
         // the store first: a directory there that is not empty and not a current-format store is
         // refused before the config makes this a project (fmt3)
         layout::create_project_store(&dot)?.close()?;

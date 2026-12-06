@@ -742,3 +742,86 @@ fn r6209_short_socket_cleanup_precedes_join() {
         "the daemon was joined by its guard"
     );
 }
+
+/// r6904: the record's file a daemon's start made stays after the daemon stops, and
+/// direct processes keep the record in it, in place. While the daemon serves, a direct open is
+/// refused and makes no name; after it stops, the second direct process's first batch reuses
+/// the open-move tables, and each first batch logs what the full reconcile gives. No process
+/// makes a name in `.rdy/run`.
+#[test]
+fn r6904_direct_batches_keep_a_valid_baseline() {
+    use rdy_engine::transition_cache::{
+        FirstBatchPath, first_batch_for_tests, record_bytes_for_tests, watch_first_batch_for_tests,
+    };
+    use rdy_engine::{Session, WriteRequest};
+    let base = short_tempdir();
+    let project = long_project(base.path());
+    let run_dir = project.join(".rdy/run");
+    let names = || -> Vec<String> {
+        let mut n: Vec<String> = std::fs::read_dir(&run_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        n.sort();
+        n
+    };
+    let run = rdy_daemon::start(rdy_daemon::ServeOptions {
+        project: project.clone(),
+        version: "t".into(),
+        detach: false,
+        idle_timeout: None,
+        human_actor: None,
+        site_lan_override: None,
+    })
+    .unwrap();
+    let serving = names();
+    let e = Rdy::open(&project)
+        .err()
+        .expect("a direct open while the daemon serves");
+    assert_eq!(e.code, rdy_engine::E_LOCKED, "{e:?}");
+    assert_eq!(names(), serving, "the refused open made a name");
+    run.handle().stop();
+    run.wait().unwrap();
+    let record = run_dir.join("transition-baseline.json");
+    assert!(record.is_file(), "the record's file went with the daemon");
+    let before = names();
+    #[cfg(unix)]
+    let ino = || {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(&record).unwrap().ino()
+    };
+    #[cfg(unix)]
+    let file = ino();
+    for process in ["first", "second"] {
+        let mut r = Rdy::open(&project).unwrap();
+        watch_first_batch_for_tests(r.root(), true);
+        r.write(
+            &Session::human("human:w".into(), rdy_model::Role::Writer).unwrap(),
+            WriteRequest {
+                view: "w".into(),
+                ops: serde_json::from_value(serde_json::json!([
+                    {"op": "create", "type": "doc", "fields": {"title": process, "doc_type": "page"}}
+                ]))
+                .unwrap(),
+                justification: None,
+                message: String::new(),
+            },
+        )
+        .unwrap();
+        let rep = first_batch_for_tests(r.root()).expect("the first batch");
+        r.close().unwrap();
+        let (mut logged, mut full) = (rep.logged, rep.full.expect("the shadow reconcile"));
+        (logged.at_ms, full.at_ms) = (0, 0);
+        assert_eq!(logged, full, "{process}: {:?}", rep.path);
+        if process == "second" {
+            assert_eq!(rep.path, FirstBatchPath::Reused, "{process}");
+        }
+        assert_eq!(names(), before, "{process}: a name was made");
+        assert!(
+            record_bytes_for_tests(&project).is_some_and(|b| !b.is_empty()),
+            "{process}: no record kept"
+        );
+        #[cfg(unix)]
+        assert_eq!(ino(), file, "{process}: the record is another file");
+    }
+}

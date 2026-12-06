@@ -201,3 +201,104 @@ fn wx8c_cancelled_entry_point_releases_its_guard() {
     Rdy::open_holder(&holder).unwrap().close().unwrap();
     drop(FollowerCore::open(&follower).unwrap());
 }
+
+/// The names in the `.rdy/run` of the project at `root` and the record's bytes.
+fn run_state(root: &Path) -> (Option<Vec<String>>, Option<Vec<u8>>) {
+    let names = std::fs::read_dir(root.join(".rdy/run")).ok().map(|d| {
+        let mut n: Vec<String> = d
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        n.sort();
+        n
+    });
+    (
+        names,
+        rdy_engine::transition_cache::record_bytes_for_tests(root),
+    )
+}
+
+/// r6904: entry points refused while a daemon's start holds the start lock, and entry points
+/// refused after they took it themselves, leave the run state that stood: the start lock's
+/// file, the record's bytes, no new name. The daemon's guard still guards.
+#[test]
+fn r6904_failed_entry_preserves_another_entrys_lock_and_record() {
+    let base = tempfile::tempdir().unwrap();
+    let dump = dumped(base.path());
+    let project = base.path().join("p");
+    // the run state a daemon's start leaves, and a record a direct batch replaced
+    let start = StartGuard::try_take(&project.join(".rdy"))
+        .unwrap()
+        .unwrap();
+    start.make_record_file().unwrap();
+    drop(start);
+    let mut r = Rdy::open(&project).unwrap();
+    let ops =
+        json!([{"op": "create", "type": "doc", "fields": {"title": "U", "doc_type": "page"}}]);
+    r.write(
+        &session(Role::Writer),
+        WriteRequest {
+            view: "work".into(),
+            ops: serde_json::from_value(ops).unwrap(),
+            justification: None,
+            message: String::new(),
+        },
+    )
+    .unwrap();
+    r.close().unwrap();
+    let before = run_state(&project);
+    assert!(
+        before.1.as_ref().is_some_and(|b| !b.is_empty()),
+        "the batch replaced the record: {before:?}"
+    );
+
+    // a daemon's start holds the lock
+    let daemon = StartGuard::try_take(&project.join(".rdy"))
+        .unwrap()
+        .unwrap();
+    let e = refused("open", Rdy::open(&project));
+    assert_eq!(e.code, E_LOCKED, "{e:?}");
+    let cases: Vec<(&str, RdyError)> = vec![
+        ("holder open", refused("holder", Rdy::open_holder(&project))),
+        (
+            "follower open",
+            refused("follower", FollowerCore::open(&project)),
+        ),
+        ("init", refused("init", Rdy::init(&project, "rdy-standard"))),
+        ("load", refused("load", load(&dump, &project))),
+    ];
+    for (what, _) in &cases {
+        assert_eq!(
+            run_state(&project),
+            before,
+            "{what}, while a start holds the lock"
+        );
+    }
+    assert!(
+        daemon.guards(&project.join(".rdy")),
+        "the start's guard was lost"
+    );
+    drop(daemon);
+
+    // refused after the entry took the lock itself
+    let cases: Vec<(&str, RdyError)> = vec![
+        ("holder open", refused("holder", Rdy::open_holder(&project))),
+        (
+            "follower open",
+            refused("follower", FollowerCore::open(&project)),
+        ),
+        (
+            "holder create",
+            refused("create", Rdy::create_holder(&project, RepoId([7; 16]))),
+        ),
+        ("init", refused("init", Rdy::init(&project, "rdy-standard"))),
+        ("load", refused("load", load(&dump, &project))),
+    ];
+    for (what, e) in &cases {
+        assert_ne!(
+            e.code, E_LOCKED,
+            "{what}: refused for the wrong reason: {e:?}"
+        );
+        assert_eq!(run_state(&project), before, "{what}");
+    }
+    assert!(!start_held(&project), "a refused entry kept the lock");
+}

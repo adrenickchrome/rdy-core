@@ -23,8 +23,11 @@
 //! (`rdy_store::start_lock::StartGuard::make_record_file`), and a write replaces that file's bytes
 //! in place, and only while the file stands. So a person's recursive delete of the project never
 //! meets a name made after it listed `.rdy/run` (D-122E5 with df3). An empty or torn file reads as
-//! no record (a proper prefix of a record is never JSON). An open, a load or a host that embeds
-//! rdy makes no run state and no record file, and there the first batch reconciles in full.
+//! no record (a proper prefix of a record is never JSON). The file stays when the daemon stops,
+//! so a later process with no daemon keeps the record in it too. An open, a load, an
+//! init or a host that embeds rdy makes no record file; with none, the first batch reconciles in
+//! full. A step that puts a new store in place (a load, a clone, a follower's seed, an init)
+//! empties the record under the start lock before that store stands ([`discard_record`]).
 
 use crate::read_state::ReadState;
 use crate::tensions::set::{CarryStep, TensionSet};
@@ -101,10 +104,12 @@ fn read_record(root: &Path) -> Option<Record> {
 fn write_record(root: &Path, record: &Record) -> io::Result<()> {
     let path = record_path(root);
     let bytes = serde_json::to_vec(record)?;
-    hold_before_write(root);
+    hold_before_write(root, RecordWritePoint::BeforeCheck);
     if !project_stands(root) || !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
         return Ok(());
     }
+    hold_before_write(root, RecordWritePoint::BeforeOpen);
+    injected_fault(root)?;
     let mut file = match pio::open_no_follow(OpenOptions::new().write(true).truncate(true), &path) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -129,8 +134,20 @@ fn project_stands(root: &Path) -> bool {
         && is(&run.join(rdy_store::layout::START_LOCK_FILE), false)
 }
 
-/// Test hook: a pause before the record's write, by project root (see [`hold_record_write`]).
-static HOLDS: Mutex<BTreeMap<PathBuf, RecordHold>> = Mutex::new(BTreeMap::new());
+/// A point of a record write where a test may hold it ([`hold_record_write_at`]).
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RecordWritePoint {
+    /// Before the write checks the project and its record file.
+    BeforeCheck,
+    /// After that check passed, before the write opens the file.
+    BeforeOpen,
+}
+
+/// Test hook: a pause in the record's write, by project root and point (see
+/// [`hold_record_write_at`]).
+static HOLDS: Mutex<BTreeMap<(PathBuf, RecordWritePoint), RecordHold>> =
+    Mutex::new(BTreeMap::new());
 
 /// One held write: `reached` gets a message when the write reaches the pause, which lasts until
 /// `release` gets one (or its sender is dropped).
@@ -140,16 +157,25 @@ struct RecordHold {
 }
 
 /// Test hook: the next record write of the project at `root` stops before it checks the
-/// project and makes its file. The first channel hears when it stops; a send on (or a drop of)
-/// the second lets it go on.
+/// project and its file. The first channel hears when it stops; a send on (or a drop of) the
+/// second lets it go on.
 #[doc(hidden)]
 pub fn hold_record_write(
     root: &Path,
 ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    hold_record_write_at(root, RecordWritePoint::BeforeCheck)
+}
+
+/// Test hook: as [`hold_record_write`], at `point` of the next record write that reaches it.
+#[doc(hidden)]
+pub fn hold_record_write_at(
+    root: &Path,
+    point: RecordWritePoint,
+) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
     let (reached_tx, reached) = std::sync::mpsc::channel();
     let (release, release_rx) = std::sync::mpsc::channel();
     HOLDS.lock().unwrap_or_else(|e| e.into_inner()).insert(
-        hold_key(root),
+        (hold_key(root), point),
         RecordHold {
             reached: reached_tx,
             release: release_rx,
@@ -158,22 +184,81 @@ pub fn hold_record_write(
     (reached, release)
 }
 
-/// A project's key in [`HOLDS`]: its canonical root, so a test names it by any path.
+/// A project's key in [`HOLDS`] and [`FAULTS`]: its canonical root, so a test names it by any
+/// path.
 fn hold_key(root: &Path) -> PathBuf {
     std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
 }
 
-fn hold_before_write(root: &Path) {
+fn hold_before_write(root: &Path, point: RecordWritePoint) {
     let hold = {
         let mut holds = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
         if holds.is_empty() {
             return;
         }
-        holds.remove(&hold_key(root))
+        holds.remove(&(hold_key(root), point))
     };
     if let Some(h) = hold {
         let _ = h.reached.send(());
         let _ = h.release.recv();
+    }
+}
+
+/// Test hook: the projects whose next record write fails ([`fail_next_record_write_for_tests`]).
+static FAULTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Test hook: the next record write of the project at `root` that passes its check fails with an
+/// injected i/o error before it opens the file, as a write the system refuses does.
+#[doc(hidden)]
+pub fn fail_next_record_write_for_tests(root: &Path) {
+    FAULTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(hold_key(root));
+}
+
+/// The injected failure of this record write, if one is armed for `root` (it disarms).
+fn injected_fault(root: &Path) -> io::Result<()> {
+    let mut faults = FAULTS.lock().unwrap_or_else(|e| e.into_inner());
+    if faults.is_empty() {
+        return Ok(());
+    }
+    let key = hold_key(root);
+    match faults.iter().position(|k| *k == key) {
+        Some(i) => {
+            faults.swap_remove(i);
+            Err(io::Error::other("injected record write failure"))
+        }
+        None => Ok(()),
+    }
+}
+
+/// Empties the record of the project whose `.rdy` directory is `rdy_dir` before a new store takes
+/// its place there (a load, a clone, a follower's seed, an init): a record left from the store
+/// that stood before may name an end and a last frame that the new store's last batch has too
+/// (the same dump loaded again), and it says nothing about how the new store folds. The caller
+/// holds the project's start lock, so no start makes the file meanwhile, and calls this before
+/// the new store stands, so no batch of the new store reads the old record.
+///
+/// The file's bytes are truncated in place; a file that cannot be truncated is removed. Neither
+/// makes a name. No file, or a name that is not a regular file (never read as a record), is
+/// nothing to empty. An error (other than the file going meanwhile) is returned: the caller
+/// fails rather than place a store beside a record that could name it.
+pub(crate) fn discard_record(rdy_dir: &Path) -> io::Result<()> {
+    let path = rdy_dir.join(RECORD_DIR).join(RECORD_FILE);
+    match std::fs::symlink_metadata(&path) {
+        Ok(m) if m.is_file() => {}
+        Ok(_) => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    }
+    match pio::open_no_follow(OpenOptions::new().write(true).truncate(true), &path) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(_) => match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        },
     }
 }
 
@@ -936,5 +1021,253 @@ mod tests {
             Some(whole),
             "the start kept the record"
         );
+    }
+
+    /// A test hang guard: far past the work it waits for.
+    const HANG: std::time::Duration = std::time::Duration::from_secs(120);
+
+    /// The names in the project's `.rdy/run`, sorted; None when the directory does not stand.
+    fn run_names(dir: &Path) -> Option<Vec<String>> {
+        let entries = std::fs::read_dir(dir.join(".rdy").join(RECORD_DIR)).ok()?;
+        let mut n: Vec<String> = entries
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        n.sort();
+        Some(n)
+    }
+
+    /// A doc of its own in view `v`: a batch that logs its moves.
+    fn new_doc(r: &mut Rdy, title: &str) -> WriteResult {
+        put(
+            r,
+            "v",
+            json!([{"op": "create", "type": "doc", "id": "$d",
+                    "fields": {"title": title, "doc_type": "page"}}]),
+        )
+    }
+
+    /// A project at `dir` as init leaves it, with one batch: no run state.
+    fn fresh(dir: &Path) {
+        let mut r = Rdy::init(dir, "rdy-standard").unwrap();
+        new_doc(&mut r, "First");
+        r.close().unwrap();
+    }
+
+    /// [`fresh`], then the run state a daemon's start leaves (its start lock and the record's
+    /// empty file, made as the start makes it), then a direct batch that replaced the record.
+    fn daemon_made(dir: &Path) {
+        fresh(dir);
+        let start = rdy_store::start_lock::StartGuard::try_take(&dir.join(".rdy"))
+            .unwrap()
+            .expect("the start lock");
+        start.make_record_file().unwrap();
+        drop(start);
+        let mut r = Rdy::open(dir).unwrap();
+        new_doc(&mut r, "Stamped");
+        r.close().unwrap();
+        assert!(read_record(dir).is_some(), "the batch replaced the record");
+    }
+
+    /// Whether the record of the closed project at `dir` names its store's last sealed batch.
+    fn names_the_store(dir: &Path) -> bool {
+        let r = Rdy::open(dir).unwrap();
+        let (end, frame) = r.store().last_sealed_frame().unwrap().expect("a batch");
+        r.close().unwrap();
+        read_record(dir).is_some_and(|rec| {
+            (rec.end_segment, rec.end_offset, rec.frame)
+                == (end.segment, end.offset, frame.to_string())
+        })
+    }
+
+    /// r6904: with no daemon and no record file a daemon made, each direct process's first
+    /// batch reconciles in full, logs exactly what the full reconcile gives, and leaves no
+    /// baseline name: with no run directory (as init leaves a project) and with one that a
+    /// start left without the record's file.
+    #[test]
+    fn r6904_no_daemon_fallback_equals_full() {
+        for run_stands in [false, true] {
+            let d = tempfile::tempdir().unwrap();
+            let dir = d.path();
+            fresh(dir);
+            if run_stands {
+                let start = rdy_store::start_lock::StartGuard::try_take(&dir.join(".rdy"))
+                    .unwrap()
+                    .expect("the start lock");
+                drop(start);
+            }
+            let before = run_names(dir);
+            assert_eq!(before.is_some(), run_stands, "{before:?}");
+            for process in ["first", "second"] {
+                let case = format!("{process} process, run directory {run_stands}");
+                let mut r = reopen(dir);
+                new_doc(&mut r, &case);
+                full(&r, &case, "no_record");
+                r.close().unwrap();
+                assert_eq!(run_names(dir), before, "{case}: a baseline name");
+                assert!(record_bytes_for_tests(dir).is_none(), "{case}: a record");
+            }
+        }
+    }
+
+    /// r6904: a record write with no record file makes no name in `.rdy/run`: the names listed
+    /// while the write is held (a test barrier) are the names after it, and the process leaves
+    /// what stood before. With no run directory and with one a start left.
+    #[test]
+    fn r6904_missing_record_write_makes_no_names() {
+        for run_stands in [false, true] {
+            let d = tempfile::tempdir().unwrap();
+            let dir = d.path();
+            fresh(dir);
+            if run_stands {
+                let start = rdy_store::start_lock::StartGuard::try_take(&dir.join(".rdy"))
+                    .unwrap()
+                    .expect("the start lock");
+                drop(start);
+            }
+            let before = run_names(dir);
+            let (reached, release) = hold_record_write(dir);
+            let mut r = Rdy::open(dir).unwrap();
+            std::thread::scope(|s| {
+                let w = s.spawn(|| new_doc(&mut r, "Held"));
+                reached
+                    .recv_timeout(HANG)
+                    .expect("the batch writes its record");
+                let held = run_names(dir);
+                release.send(()).unwrap();
+                w.join().unwrap();
+                assert_eq!(run_names(dir), held, "{run_stands}: the write made a name");
+            });
+            assert!(record_bytes_for_tests(dir).is_none(), "{run_stands}");
+            r.close().unwrap();
+            assert_eq!(run_names(dir), before, "{run_stands}: run state left");
+        }
+    }
+
+    /// r6904: a record whose file, run directory or project goes while its write is held,
+    /// before the write checks the project or after the check and before it opens the file, is
+    /// never made again: no record, no temporary name, no run directory, no project.
+    #[test]
+    fn r6904_deleted_record_is_not_recreated() {
+        #[derive(Clone, Copy, Debug)]
+        enum Gone {
+            File,
+            Run,
+            Project,
+        }
+        for point in [RecordWritePoint::BeforeCheck, RecordWritePoint::BeforeOpen] {
+            for gone in [Gone::File, Gone::Run, Gone::Project] {
+                let case = format!("{point:?}, {gone:?}");
+                let base = tempfile::tempdir().unwrap();
+                let dir = base.path().join("p");
+                daemon_made(&dir);
+                let before = run_names(&dir).expect("the run directory");
+                let (reached, release) = hold_record_write_at(&dir, point);
+                let mut r = Rdy::open(&dir).unwrap();
+                std::thread::scope(|s| {
+                    let w = s.spawn(|| new_doc(&mut r, "Held"));
+                    reached
+                        .recv_timeout(HANG)
+                        .unwrap_or_else(|e| panic!("{case}: the write was not held: {e}"));
+                    match gone {
+                        Gone::File => set_record_bytes_for_tests(&dir, None).unwrap(),
+                        Gone::Run => {
+                            std::fs::remove_dir_all(dir.join(".rdy").join(RECORD_DIR)).unwrap()
+                        }
+                        Gone::Project => std::fs::remove_dir_all(&dir).unwrap(),
+                    }
+                    release.send(()).unwrap();
+                    w.join().unwrap();
+                });
+                let check = |when: &str| match gone {
+                    Gone::File => {
+                        let mut left = before.clone();
+                        left.retain(|n| n != RECORD_FILE);
+                        assert_eq!(run_names(&dir), Some(left), "{case}, {when}");
+                    }
+                    Gone::Run => assert_eq!(run_names(&dir), None, "{case}, {when}"),
+                    Gone::Project => assert!(
+                        std::fs::symlink_metadata(&dir).is_err(),
+                        "{case}, {when}: the project came back"
+                    ),
+                };
+                check("after the write");
+                // a removed project's store cannot checkpoint; nothing else is asked of it
+                let _ = r.close();
+                check("after the process");
+            }
+        }
+    }
+
+    /// r6904: a record write that fails neither fails nor undoes the batch it follows: the
+    /// write is acknowledged, a new process reads it, the old record stays (it no longer names
+    /// the store's last batch, so the next first batch reconciles in full and equals it), and
+    /// that batch's record holds again.
+    #[test]
+    fn r6904_cache_failure_preserves_the_sealed_batch() {
+        let base = tempfile::tempdir().unwrap();
+        let dir = base.path().join("p");
+        daemon_made(&dir);
+        let kept = record_bytes_for_tests(&dir).expect("the record");
+        let names = run_names(&dir);
+        fail_next_record_write_for_tests(&dir);
+        let mut r = Rdy::open(&dir).unwrap();
+        let before = r.store().log_end();
+        new_doc(&mut r, "Acknowledged");
+        let end = r.store().log_end();
+        assert!(end > before, "the batch was sealed");
+        let included = r.read().included("v");
+        r.close().unwrap();
+        assert_eq!(
+            record_bytes_for_tests(&dir),
+            Some(kept),
+            "the record was replaced"
+        );
+        assert_eq!(run_names(&dir), names, "a name was made");
+
+        let mut r = reopen(&dir);
+        assert_eq!(r.store().log_end(), end, "the batch is in the log");
+        assert_eq!(r.read().included("v"), included, "the batch reads back");
+        new_doc(&mut r, "After the failure");
+        full(&r, "stale record", "end");
+        r.close().unwrap();
+        assert!(names_the_store(&dir), "the record holds again");
+        assert_eq!(run_names(&dir), names, "a name was made");
+    }
+
+    /// r6904: init into a directory whose `.rdy/run` stands from an earlier project (its start
+    /// lock and a record that named that project's store) empties the record before the new
+    /// store stands and makes no name: init's own first batch reconciles in full for want of a
+    /// record (not for the old record's other end), and what record it keeps names the new
+    /// store. The next process's first batch logs what the full reconcile gives.
+    #[test]
+    fn r6904_init_with_leftover_run_state_starts_full() {
+        let base = tempfile::tempdir().unwrap();
+        let dir = base.path().join("p");
+        daemon_made(&dir);
+        let old = record_bytes_for_tests(&dir).expect("the old record");
+        std::fs::remove_dir_all(dir.join(".rdy").join(rdy_store::layout::STORE_DIR)).unwrap();
+        std::fs::remove_file(dir.join(".rdy.yaml")).unwrap();
+        let before = run_names(&dir).expect("the leftover run directory");
+        watch_first_batch_for_tests(&dir, true);
+        let r = Rdy::init(&dir, "rdy-standard").unwrap();
+        full(&r, "init", "no_record");
+        r.close().unwrap();
+        let left = record_bytes_for_tests(&dir);
+        assert_ne!(left.as_ref(), Some(&old), "the old record stands");
+        assert!(
+            left.as_deref().is_none_or(<[u8]>::is_empty) || names_the_store(&dir),
+            "the record names another store: {:?}",
+            left.as_deref().map(String::from_utf8_lossy)
+        );
+        let mut after = run_names(&dir).expect("the run directory");
+        after.retain(|n| n != RECORD_FILE);
+        let mut want = before.clone();
+        want.retain(|n| n != RECORD_FILE);
+        assert_eq!(after, want, "init made a name");
+
+        let mut r = reopen(&dir);
+        new_doc(&mut r, "New project");
+        checked(&r, "after init");
+        r.close().unwrap();
     }
 }

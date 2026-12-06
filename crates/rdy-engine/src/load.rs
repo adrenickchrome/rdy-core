@@ -76,7 +76,9 @@ use rdy_store::format::FORMAT_FILE;
 use rdy_store::fsutil::{create_dir_durable, sync_dir};
 use rdy_store::ingest::Ingest;
 use rdy_store::kinds;
-use rdy_store::layout::{LOADING_DIR, RUN_DIR, START_LOCK_FILE, STORE_DIR, install_loading_store};
+use rdy_store::layout::{
+    LOADING_DIR, RUN_DIR, START_LOCK_FILE, STORE_DIR, TRANSITION_RECORD_FILE, install_loading_store,
+};
 use rdy_store::segment::Location;
 use rdy_store::start_lock::StartGuard;
 use rdy_store::{StoreError, StoreLock};
@@ -470,6 +472,10 @@ pub(crate) fn place(
             .map_err(|e| target_error(&loading, e))?;
     }
     let start = made.start.as_ref().ok_or_else(no_start)?;
+    // the transition baseline record of a store that stood here before is emptied under the
+    // start lock before this store stands: it could name this store's last batch
+    crate::transition_cache::discard_record(&dot)
+        .map_err(|e| io_at(&dot.join(RUN_DIR).join(TRANSITION_RECORD_FILE), e))?;
     install_loading_store(&dot, start, lock, || {
         place_point(PlaceStep::Closed).and_then(|()| place_fault(PlaceFault::Rename))
     })
