@@ -105,13 +105,13 @@ pub struct Suspect {
 
 /// The edges, content hashes and decision statuses of one state. Its maps are persistent, so a clone is
 /// O(1).
-/// Relink work is linear in E_old + E_new + U for the whole call, plus one stable sort per changed key. The persistent maps copy each touched leaf once per call, with every list in that leaf; this copy is not counted here.
+/// Relink work is linear in E_old + E_new + U for the whole call, plus one stable sort per changed key. The persistent maps copy each touched leaf once per call; a leaf holds each list behind an `Arc`, so that copy copies pointers, and only a list the call changes is rebuilt (a new `Arc`). Both copies are not counted here.
 /// Every edge list is ordered by (generator id, index within the generator's edges), where an
 /// edge's generator is the block whose own content makes it (see `Graph::edges_of`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Graph {
-    out: OrdMap<BlockId, Vec<Edge>>,
-    inc: OrdMap<BlockId, Vec<Edge>>,
+    out: OrdMap<BlockId, Arc<Vec<Edge>>>,
+    inc: OrdMap<BlockId, Arc<Vec<Edge>>>,
     decision_status: OrdMap<BlockId, DecisionStatus>,
     /// lpin1: each block's [`Block::content_hash_with`] the graph's tracking fields, which a pin
     /// is checked against. A removed block's stub is never here: its tracking hash cannot be
@@ -342,24 +342,30 @@ fn generator(e: &Edge) -> &BlockId {
 /// Removes from each list in `keys` every edge an `old` block generates, in one stable pass per
 /// list, and drops a list once it is empty.
 fn drop_generated(
-    map: &mut OrdMap<BlockId, Vec<Edge>>,
+    map: &mut OrdMap<BlockId, Arc<Vec<Edge>>>,
     keys: &BTreeSet<BlockId>,
     old: &BTreeSet<BlockId>,
 ) {
     for key in keys {
         charge(1);
-        let Some(list) = map.get_mut(key) else {
+        let Some(list) = map.get(key) else {
             continue;
         };
-        list.retain(|e| {
-            // the slot visited and the set lookup
-            charge(2);
-            !old.contains(generator(e))
-        });
+        let kept: Vec<Edge> = list
+            .iter()
+            .filter(|e| {
+                // the slot visited and the set lookup
+                charge(2);
+                !old.contains(generator(e))
+            })
+            .cloned()
+            .collect();
         // each kept slot is moved at most once
-        charge(list.len());
-        if list.is_empty() {
+        charge(kept.len());
+        if kept.is_empty() {
             map.remove(key);
+        } else if kept.len() != list.len() {
+            map.insert(key.clone(), Arc::new(kept));
         }
     }
 }
@@ -367,31 +373,33 @@ fn drop_generated(
 /// Merges each group of new edges into its list in one pass. A group is stably sorted by
 /// generator first, so a generator's edges keep their own order; at equal generators every
 /// existing edge comes before a new one. Edges are never deduplicated.
-fn merge_generated(map: &mut OrdMap<BlockId, Vec<Edge>>, groups: BTreeMap<BlockId, Vec<Edge>>) {
+fn merge_generated(
+    map: &mut OrdMap<BlockId, Arc<Vec<Edge>>>,
+    groups: BTreeMap<BlockId, Vec<Edge>>,
+) {
     for (key, mut add) in groups {
         add.sort_by(|a, b| {
             charge(1);
             generator(a).cmp(generator(b))
         });
         charge(1);
-        let list = map.entry(key).or_default();
-        let kept = std::mem::take(list);
+        let kept: &[Edge] = map.get(&key).map_or(EMPTY, |l| l.as_slice());
         let mut merged = Vec::with_capacity(kept.len() + add.len());
         let mut add = add.into_iter().peekable();
         for e in kept {
             while let Some(n) = add.next_if(|n| {
                 charge(1);
-                generator(n) < generator(&e)
+                generator(n) < generator(e)
             }) {
                 charge(1);
                 merged.push(n);
             }
             charge(1);
-            merged.push(e);
+            merged.push(e.clone());
         }
         charge(add.len());
         merged.extend(add);
-        *list = merged;
+        map.insert(key, Arc::new(merged));
     }
 }
 
@@ -468,8 +476,8 @@ impl Graph {
             g.add_content(b);
             g.add_status(b);
             for e in Graph::edges_of(b) {
-                g.inc.entry(e.to.clone()).or_default().push(e.clone());
-                g.out.entry(e.from.clone()).or_default().push(e);
+                Arc::make_mut(g.inc.entry(e.to.clone()).or_default()).push(e.clone());
+                Arc::make_mut(g.out.entry(e.from.clone()).or_default()).push(e);
             }
         }
         g
@@ -575,18 +583,21 @@ impl Graph {
     /// pins) can never reach a block outside `keep`.
     pub fn induced(&self, keep: &BTreeSet<BlockId>) -> Graph {
         fn edges(
-            map: &OrdMap<BlockId, Vec<Edge>>,
+            map: &OrdMap<BlockId, Arc<Vec<Edge>>>,
             keep: &BTreeSet<BlockId>,
-        ) -> OrdMap<BlockId, Vec<Edge>> {
+        ) -> OrdMap<BlockId, Arc<Vec<Edge>>> {
             keep.iter()
                 .filter_map(|id| {
-                    let list: Vec<Edge> = map
-                        .get(id)?
+                    let all = map.get(id)?;
+                    let list: Vec<Edge> = all
                         .iter()
                         .filter(|e| keep.contains(&e.from) && keep.contains(&e.to))
                         .cloned()
                         .collect();
-                    (!list.is_empty()).then(|| (id.clone(), list))
+                    if list.len() == all.len() {
+                        return Some((id.clone(), all.clone()));
+                    }
+                    (!list.is_empty()).then(|| (id.clone(), Arc::new(list)))
                 })
                 .collect()
         }
@@ -629,11 +640,11 @@ impl Graph {
     }
 
     pub fn outgoing(&self, id: &BlockId) -> &[Edge] {
-        self.out.get(id).map(Vec::as_slice).unwrap_or(EMPTY)
+        self.out.get(id).map_or(EMPTY, |l| l.as_slice())
     }
 
     pub fn incoming(&self, id: &BlockId) -> &[Edge] {
-        self.inc.get(id).map(Vec::as_slice).unwrap_or(EMPTY)
+        self.inc.get(id).map_or(EMPTY, |l| l.as_slice())
     }
 
     fn accepted(&self, id: &BlockId) -> bool {
@@ -918,7 +929,7 @@ impl Graph {
         unique(
             self.out
                 .values()
-                .flatten()
+                .flat_map(|list| list.iter())
                 .filter_map(|e| self.edge_suspect(e)),
         )
     }

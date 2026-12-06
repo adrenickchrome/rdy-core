@@ -414,3 +414,175 @@ fn plz4_relink_matches_rebuild_for_mixed_changes() {
     let (empty, _) = carry(&next, &[], &[]);
     assert!(empty == expected, "an empty batch changes nothing");
 }
+
+/// One state for the edge-list sharing pins: two sections, eight targets under the second one,
+/// and eight claims under the first, each linking (and pinning) its own target.
+struct Shared {
+    tracking: Arc<Tracking>,
+    sections: [BlockId; 2],
+    targets: Vec<Block>,
+    claims: Vec<Block>,
+}
+
+fn shared_state() -> Shared {
+    let tracking = Arc::<Tracking>::default();
+    let sections = [id("s-AAAAA"), id("s-BBBBB")];
+    let targets: Vec<Block> = (1..=8)
+        .map(|n| {
+            let mut t = blk(nid("t", n), "claim", Some(&sections[1]));
+            t.body = format!("target {n}");
+            t
+        })
+        .collect();
+    let claims = (1..=8)
+        .map(|n| {
+            let t = &targets[n - 1];
+            let mut c = blk(nid("c", n), "claim", Some(&sections[0]));
+            link(&mut c, "depends_on", &t.id, None);
+            c.pins.insert(t.id.clone(), t.content_hash_with(&tracking));
+            c
+        })
+        .collect();
+    Shared {
+        tracking,
+        sections,
+        targets,
+        claims,
+    }
+}
+
+impl Shared {
+    fn blocks(&self) -> BTreeMap<BlockId, Block> {
+        by_id(
+            self.sections
+                .iter()
+                .map(|s| blk(s.clone(), "section", None))
+                .chain(self.targets.iter().cloned())
+                .chain(self.claims.iter().cloned()),
+        )
+    }
+}
+
+/// The batches the sharing pins carry across: `(name, old versions, new versions)`.
+fn shared_batches(s: &Shared) -> Vec<(&'static str, Vec<Block>, Vec<Block>)> {
+    let mut retarget = s.claims[0].clone();
+    retarget.links.clear();
+    link(&mut retarget, "depends_on", &s.targets[1].id, None);
+
+    let mut reparent = s.claims[1].clone();
+    reparent.parent = Some(s.sections[1].clone());
+
+    let mut twice = s.claims[2].clone();
+    link(&mut twice, "depends_on", &s.targets[2].id, None);
+
+    let mut edited_target = s.targets[4].clone();
+    edited_target.body = "target 5, edited".into();
+
+    vec![
+        ("retarget", vec![s.claims[0].clone()], vec![retarget]),
+        ("reparent", vec![s.claims[1].clone()], vec![reparent]),
+        ("duplicate", vec![s.claims[2].clone()], vec![twice]),
+        ("delete", vec![s.claims[3].clone()], vec![]),
+        (
+            "edited target",
+            vec![s.targets[4].clone()],
+            vec![edited_target],
+        ),
+    ]
+}
+
+/// The state after a batch: the old versions out, the new versions in.
+fn apply(
+    state: &BTreeMap<BlockId, Block>,
+    old: &[Block],
+    new: &[Block],
+) -> BTreeMap<BlockId, Block> {
+    let mut next = state.clone();
+    for b in old {
+        next.remove(&b.id);
+    }
+    for b in new {
+        next.insert(b.id.clone(), b.clone());
+    }
+    next
+}
+
+/// The address of the buffer behind `id`'s list: equal exactly when the two graphs share the list.
+fn out_list(g: &Graph, id: &BlockId) -> *const Edge {
+    g.outgoing(id).as_ptr()
+}
+
+fn in_list(g: &Graph, id: &BlockId) -> *const Edge {
+    g.incoming(id).as_ptr()
+}
+
+#[test]
+fn r6807_an_unchanged_edge_list_is_shared() {
+    let s = shared_state();
+    let before = s.blocks();
+    let g = rebuild(&before, &s.tracking);
+    for (name, old, new) in shared_batches(&s) {
+        let next = g.with_changes(old.iter(), new.iter());
+        // the endpoints the batch's generated edges, old and new, name: the lists it may change
+        let edges: Vec<Edge> = old.iter().chain(&new).flat_map(Graph::edges_of).collect();
+        let outs: BTreeSet<&BlockId> = edges.iter().map(|e| &e.from).collect();
+        let incs: BTreeSet<&BlockId> = edges.iter().map(|e| &e.to).collect();
+        let mut outside = 0;
+        for key in g.out.keys().filter(|k| !outs.contains(k)) {
+            outside += 1;
+            assert!(
+                std::ptr::eq(out_list(&g, key), out_list(&next, key)),
+                "{name}: outgoing list of {key} was copied"
+            );
+        }
+        for key in g.inc.keys().filter(|k| !incs.contains(k)) {
+            outside += 1;
+            assert!(
+                std::ptr::eq(in_list(&g, key), in_list(&next, key)),
+                "{name}: incoming list of {key} was copied"
+            );
+        }
+        assert!(outside > 8, "{name}: the control set is too small");
+    }
+}
+
+#[test]
+fn r6807_graphs_equal_the_vec_form() {
+    let s = shared_state();
+    let before = s.blocks();
+    let g = rebuild(&before, &s.tracking);
+    for (name, old, new) in shared_batches(&s) {
+        let after = apply(&before, &old, &new);
+        let (next, _) = carry(
+            &g,
+            &old.iter().collect::<Vec<_>>(),
+            &new.iter().collect::<Vec<_>>(),
+        );
+        let expected = rebuild(&after, &s.tracking);
+        for key in before.keys().chain(after.keys()) {
+            assert_eq!(
+                next.outgoing(key),
+                expected.outgoing(key),
+                "{name}: out {key}"
+            );
+            assert_eq!(
+                next.incoming(key),
+                expected.incoming(key),
+                "{name}: in {key}"
+            );
+        }
+        assert!(next == expected, "{name}: carried != rebuild");
+        assert_eq!(next.suspects(), expected.suspects(), "{name}: suspects");
+        assert_eq!(
+            next.suspect_candidates(&g),
+            expected.suspect_candidates(&g),
+            "{name}: candidates"
+        );
+        if name == "edited target" {
+            assert!(
+                !expected.suspects().is_empty(),
+                "the edit must suspect its claim"
+            );
+        }
+    }
+}
