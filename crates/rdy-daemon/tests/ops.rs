@@ -2749,14 +2749,9 @@ mod r6904 {
         let whole = record_bytes_for_tests(dir)
             .filter(|b| !b.is_empty())
             .expect("the reconcile replaced the record");
-        #[cfg(unix)]
-        let ino = {
-            use std::os::unix::fs::MetadataExt;
-            let at = dir.join(".rdy/run/transition-baseline.json");
-            move || std::fs::metadata(&at).unwrap().ino()
-        };
-        #[cfg(unix)]
-        let file = ino();
+        let at = dir.join(".rdy/run/transition-baseline.json");
+        let id = || rdy_store::fileid::FileId::lstat(&at).unwrap();
+        let file = id();
         for len in [0, 1, whole.len() / 2, whole.len() - 1] {
             set_record_bytes_for_tests(dir, Some(&whole[..len])).unwrap();
             assert_eq!(
@@ -2770,8 +2765,7 @@ mod r6904 {
                 Some(&whole),
                 "{len} bytes"
             );
-            #[cfg(unix)]
-            assert_eq!(ino(), file, "{len} bytes: the record is another file");
+            assert_eq!(id(), file, "{len} bytes: the record is another file");
         }
         assert_eq!(reconcile(dir), FirstBatchPath::Reused);
         assert_eq!(names(dir), before);

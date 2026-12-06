@@ -785,13 +785,8 @@ fn r6904_direct_batches_keep_a_valid_baseline() {
     let record = run_dir.join("transition-baseline.json");
     assert!(record.is_file(), "the record's file went with the daemon");
     let before = names();
-    #[cfg(unix)]
-    let ino = || {
-        use std::os::unix::fs::MetadataExt;
-        std::fs::metadata(&record).unwrap().ino()
-    };
-    #[cfg(unix)]
-    let file = ino();
+    let id = || rdy_store::fileid::FileId::lstat(&record).unwrap();
+    let file = id();
     for process in ["first", "second"] {
         let mut r = Rdy::open(&project).unwrap();
         watch_first_batch_for_tests(r.root(), true);
@@ -821,7 +816,6 @@ fn r6904_direct_batches_keep_a_valid_baseline() {
             record_bytes_for_tests(&project).is_some_and(|b| !b.is_empty()),
             "{process}: no record kept"
         );
-        #[cfg(unix)]
-        assert_eq!(ino(), file, "{process}: the record is another file");
+        assert_eq!(id(), file, "{process}: the record is another file");
     }
 }
