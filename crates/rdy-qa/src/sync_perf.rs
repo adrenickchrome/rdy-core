@@ -59,11 +59,15 @@ pub const COHORT_PAIRS: usize = 8;
 pub const COHORT_LANDINGS: u64 = 5;
 /// Words in each source passage and each restater.
 pub const COHORT_WORDS: usize = 64;
-/// How many times the release input repeats the cohort. Provisional: it is a fixed count, to be
-/// set from the production counts of canon versions, eligible texts, edited-source history steps
-/// and candidate checks once they are measured with the drift counters; until then it claims no
-/// representativeness.
-pub const RELEASE_COHORTS: u64 = 8;
+/// How many times the release input repeats the cohort. The count matches the production
+/// candidate checks, not their ratio to canon versions. The production census (commit 278c48e6,
+/// dump rdyhub-design-20261206T043506Z, sha256 04befc13…d97a) measured V 43,751 canon versions,
+/// E 28,136 eligible texts, H 25,970 edited-source history steps and C 17,455 candidate checks.
+/// One cohort adds about 53 versions, 24 history steps and 13.9 checks, so 17,455 / 13.875 is
+/// 1,258 cohorts. C/V cannot be matched by cohort count: it is about 0.20 here against 0.399 in
+/// production, because the generated input carries more versions per check, and no count
+/// reaches it (the limit is about 0.26).
+pub const RELEASE_COHORTS: u64 = 1_258;
 /// The largest dump file a measurement reads.
 pub const DUMP_FILE_MAX: u64 = 2_147_483_648;
 /// Cold repetitions of each row.
