@@ -27,6 +27,7 @@
 //!   `E_HUB_NOT_FOUND`.
 use crate::error::{E_BAD_INPUT, E_UPSTREAM_UNCERTAIN, RdyError, actor_unbound, upstream_protocol};
 use crate::formats::formats;
+use crate::hub_cursor::wire_cursor_ok;
 use crate::hub_http::{HttpHubTransport, ReplyEncoding};
 use crate::hub_publish_stream::PreparedObjectBody;
 use crate::hub_publish_wire::{
@@ -366,6 +367,10 @@ pub fn decode_settings(body: &[u8], bearer: &Secret) -> Result<SettingsBundle, R
 pub struct KnownPull {
     pub after: Option<ObjectKey>,
     pub base: Option<ObjectKey>,
+    /// The cursor of this remote's last complete canon pull (D-F1GAV), sent unchanged on each
+    /// page of a pull; omitted when the client keeps none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
     pub purpose: StreamPurpose,
     pub root: ObjectKey,
 }
@@ -377,6 +382,9 @@ pub struct KnownPage {
     pub keys: Vec<ObjectKey>,
     pub next: Option<ObjectKey>,
     pub bytes: BTreeMap<ObjectKey, u64>,
+    /// The hub's pull cursor of the snapshot its pages come from (D-F1GAV): base64url with no
+    /// padding, at most 1,024 characters. None when the reply omits it or gives null.
+    pub cursor: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -385,11 +393,14 @@ struct KnownPageDto {
     keys: Vec<KeyWire>,
     #[serde(deserialize_with = "nullable")]
     next: Option<KeyWire>,
+    #[serde(default)]
+    cursor: Option<String>,
 }
 
 /// The known pull reply `body`: at most 100,000 distinct keys, each with its record bytes when
-/// the hub names them, and `next` null or the last key. The caller holds the batch's byte cap
-/// and checks the bytes against it.
+/// the hub names them, `next` null or the last key, and the hub's pull cursor when it gives
+/// one. A cursor that is not a wire cursor ([`wire_cursor_ok`]) is the hub's protocol error.
+/// The caller holds the batch's byte cap and checks the bytes against it.
 pub fn decode_known_page(body: &[u8], bearer: &Secret) -> Result<KnownPage, RdyError> {
     // Per key, one element and two members: 3 values, with headroom for `bytes` and for added
     // members.
@@ -415,15 +426,25 @@ pub fn decode_known_page(body: &[u8], bearer: &Secret) -> Result<KnownPage, RdyE
     let next = dto.next.map(ObjectKey::from);
     let distinct = keys.iter().collect::<BTreeSet<_>>().len() == keys.len();
     let next_ok = next.is_none_or(|n| keys.last() == Some(&n));
-    if !distinct || !next_ok {
+    let cursor_ok = dto.cursor.as_deref().is_none_or(wire_cursor_ok);
+    if !distinct || !next_ok || !cursor_ok {
         return Err(upstream_protocol());
     }
-    Ok(KnownPage { keys, next, bytes })
+    Ok(KnownPage {
+        keys,
+        next,
+        bytes,
+        cursor: dto.cursor,
+    })
 }
 
 /// The get step's request: the keys of one batch of a history of `purpose` rooted at `root`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct GetRequest {
+    /// The cursor that this pull's known pages carried, sent unchanged (D-F1GAV); omitted when
+    /// they carried none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
     pub keys: Vec<ObjectKey>,
     pub purpose: StreamPurpose,
     pub root: ObjectKey,

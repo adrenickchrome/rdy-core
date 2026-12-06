@@ -315,6 +315,7 @@ fn seeded(dir: &Path) -> Hub {
 
 fn known(hub: &Hub, root: Hash, base: Option<Hash>, after: Option<ObjectKey>) -> Called {
     let body = serde_json::to_value(KnownPull {
+        cursor: None,
         after,
         base: base.map(landing),
         purpose: CANON,
@@ -345,6 +346,7 @@ fn all_known(hub: &Hub, root: Hash, base: Option<Hash>) -> Vec<ObjectKey> {
 
 fn get(hub: &Hub, root: Hash, keys: &[ObjectKey], zstd: bool) -> Called {
     let body = serde_json::to_value(GetRequest {
+        cursor: None,
         keys: keys.to_vec(),
         purpose: CANON,
         root: landing(root),

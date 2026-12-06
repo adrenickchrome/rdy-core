@@ -4,6 +4,7 @@
 #![allow(dead_code)]
 
 use rdy_engine::hub_config::{Credential, CredentialFile, ReadyCredential, encode_credentials};
+use rdy_engine::hub_cursor;
 use rdy_engine::hub_remotes::{RemoteLevel, RemoteService};
 use rdy_engine::hub_types::{
     HubCall, HubClock, HubFailure, HubOperation, HubReply, HubTransport, Origin, Secret,
@@ -358,6 +359,8 @@ pub struct Hub {
     pub puts: Mutex<Vec<(String, Vec<ObjectKey>)>>,
     /// Each put's batch root and prerequisites, in order.
     pub roots: Mutex<Vec<(Hash, Vec<ObjectKey>)>>,
+    /// Each put's batch bytes, in order, kept once [`Hub::keep_put_bodies`] says so.
+    pub put_bodies: Mutex<Option<Vec<Vec<u8>>>>,
     /// Each push id's batch root.
     pub heads: Mutex<BTreeMap<String, Hash>>,
     pub states: Mutex<Vec<SyncStateRequest>>,
@@ -393,6 +396,42 @@ pub struct Hub {
     pub dump_ids: Mutex<Vec<String>>,
     /// The canon state the hub serves (stream format 5), prepared once for its root.
     pub canon_state: Mutex<Option<Arc<rdy_engine::canon_state_export::PreparedCanonState>>>,
+    /// When set, the hub gives its pull cursor as a real hub does (rdyhub-design D-F1GAV): each
+    /// known page of a history carries the cursor of the snapshot its pages come from, and a
+    /// pull whose known pages carry the client's cursor is prepared once with it; its pages and
+    /// gets read that one selection. Unset, the hub is an older one that gives none.
+    pub cursors: Mutex<bool>,
+    /// The reply cursor of the n-th known pull (from 1) in place of the hub's own: `None` omits
+    /// it.
+    pub page_cursors: Mutex<BTreeMap<usize, Option<String>>>,
+    /// When set, a known pull or get that carries a cursor is refused with `E_HUB_BAD_INPUT`, as
+    /// a hub that does not know the member refuses it.
+    pub refuse_cursor: Mutex<bool>,
+    /// The pull the hub prepared for a client's pages and gets: its purpose, root, base and the
+    /// client's cursor.
+    pub prepared: Mutex<Option<PreparedHubPull>>,
+    /// The history walks of the hub's known steps that took the client's cursor.
+    pub cursor_walks: Mutex<u64>,
+}
+
+/// A pull a cursor-giving hub prepared: its purpose, root, base, the client's cursor, and the
+/// selection.
+pub type PreparedHubPull = (
+    StreamPurpose,
+    Hash,
+    Option<Hash>,
+    Option<String>,
+    Arc<stream_export::PreparedPull>,
+);
+
+/// The hub's refusal of a cursor member it does not take: `E_HUB_BAD_INPUT`, the bad-member
+/// code (rdyhub-design D-F1GAV).
+pub fn bad_cursor() -> RdyError {
+    RdyError::new(
+        "E_HUB_BAD_INPUT",
+        "the cursor is not valid",
+        "send base64url with no padding, at most 1024 characters",
+    )
 }
 
 pub fn base_state() -> PublishState {
@@ -440,6 +479,7 @@ impl Hub {
             calls: Mutex::default(),
             puts: Mutex::default(),
             roots: Mutex::default(),
+            put_bodies: Mutex::default(),
             heads: Mutex::default(),
             states: Mutex::default(),
             writes: Mutex::default(),
@@ -457,7 +497,90 @@ impl Hub {
             get_bytes: Mutex::default(),
             dumps: Mutex::default(),
             dump_ids: Mutex::default(),
+            cursors: Mutex::default(),
+            page_cursors: Mutex::default(),
+            refuse_cursor: Mutex::default(),
+            prepared: Mutex::default(),
+            cursor_walks: Mutex::default(),
         }
+    }
+
+    /// Keeps each put's batch bytes from now on ([`Hub::put_bodies`]).
+    pub fn keep_put_bodies(&self) {
+        *self.put_bodies.lock().unwrap() = Some(Vec::new());
+    }
+
+    /// Makes the hub give and take the pull cursor ([`Hub::cursors`]).
+    pub fn give_cursors(&self) {
+        *self.cursors.lock().unwrap() = true;
+    }
+
+    /// The cursor each known pull carried, in order.
+    pub fn sent_cursors(&self) -> Vec<Option<String>> {
+        self.pulls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|p| p.cursor.clone())
+            .collect()
+    }
+
+    /// The hub's refusal of a request carrying `cursor`: a hub that does not take the member,
+    /// or a cursor that is not a wire cursor.
+    fn check_cursor(&self, cursor: Option<&str>) -> Result<(), RdyError> {
+        match cursor {
+            Some(c) if *self.refuse_cursor.lock().unwrap() || !hub_cursor::wire_cursor_ok(c) => {
+                Err(bad_cursor())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The pull of `request` that a cursor-giving hub serves: prepared with the client's cursor
+    /// on the pull's first page, from the store as it stands, and read again by its later pages
+    /// and its gets.
+    fn prepared_pull(
+        &self,
+        read: &Arc<ReadState>,
+        request: &KnownPull,
+        base: Option<Hash>,
+    ) -> Result<Arc<stream_export::PreparedPull>, RdyError> {
+        let mut slot = self.prepared.lock().unwrap();
+        if request.after.is_some()
+            && let Some((p, r, b, c, pull)) = slot.as_ref()
+            && (*p, *r, *b, c.as_deref())
+                == (
+                    request.purpose,
+                    request.root.hash,
+                    base,
+                    request.cursor.as_deref(),
+                )
+        {
+            return Ok(Arc::clone(pull));
+        }
+        let bytes = request
+            .cursor
+            .as_deref()
+            .and_then(hub_cursor::decode_cursor);
+        let (pull, walks) = rdy_store::closure::count_cursor_walks_for_tests(|| {
+            stream_export::PreparedPull::with_cursor(
+                Arc::clone(read),
+                request.purpose,
+                request.root.hash,
+                base,
+                bytes.as_deref(),
+            )
+        });
+        *self.cursor_walks.lock().unwrap() += walks;
+        let pull = Arc::new(pull?);
+        *slot = Some((
+            request.purpose,
+            request.root.hash,
+            base,
+            request.cursor.clone(),
+            Arc::clone(&pull),
+        ));
+        Ok(pull)
     }
 
     pub fn with_state(self, f: impl FnOnce(&mut PublishState)) -> Hub {
@@ -771,6 +894,9 @@ impl SyncWire for Hub {
             .lock()
             .unwrap()
             .push((push.to_string(), report.keys.clone()));
+        if let Some(kept) = self.put_bodies.lock().unwrap().as_mut() {
+            kept.push(bytes.clone());
+        }
         let mut q = self.quarantine.lock().unwrap();
         let mine = q.entry(push.to_string()).or_default();
         mine.extend(report.keys.iter().copied());
@@ -795,6 +921,7 @@ impl SyncWire for Hub {
                 keys: p.keys,
                 next: p.next,
                 bytes: BTreeMap::new(),
+                cursor: None,
             });
         }
         let read = self.store.lock().unwrap().clone().expect("a hub store");
@@ -810,6 +937,37 @@ impl SyncWire for Hub {
             .base
             .filter(|b| reader.has_kind(b.kind, &b.hash).unwrap())
             .map(|b| b.hash);
+        self.check_cursor(request.cursor.as_deref())?;
+        let n = self
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.step == "known_pull")
+            .count();
+        let size = *self.page.lock().unwrap();
+        if *self.cursors.lock().unwrap() {
+            let pull = self.prepared_pull(&read, request, base)?;
+            let page = pull.page(request.after, size.min(rdy_engine::history_facts::MAX_KEYS))?;
+            let bytes = match *self.row_bytes.lock().unwrap() {
+                None => BTreeMap::new(),
+                Some(f) => {
+                    let all = record_bytes(&read, request.purpose, request.root.hash, base);
+                    page.keys.iter().map(|k| (*k, f(all[k]))).collect()
+                }
+            };
+            let own = Some(hub_cursor::encode_cursor(&pull.cursor()?));
+            let cursor = match self.page_cursors.lock().unwrap().remove(&n) {
+                Some(c) => c,
+                None => own,
+            };
+            return Ok(KnownPage {
+                keys: page.keys,
+                next: page.next,
+                bytes,
+                cursor,
+            });
+        }
         let all = self.history(request.purpose, request.root.hash, base);
         let start = match request.after {
             None => 0,
@@ -818,7 +976,6 @@ impl SyncWire for Hub {
                 .position(|k| *k == a)
                 .map_or(all.len(), |p| p + 1),
         };
-        let size = *self.page.lock().unwrap();
         let keys: Vec<ObjectKey> = all[start..].iter().take(size).copied().collect();
         let next = (start + keys.len() < all.len()).then(|| *keys.last().unwrap());
         let bytes = match *self.row_bytes.lock().unwrap() {
@@ -828,7 +985,13 @@ impl SyncWire for Hub {
                 keys.iter().map(|k| (*k, f(all[k]))).collect()
             }
         };
-        Ok(KnownPage { keys, next, bytes })
+        let cursor = self.page_cursors.lock().unwrap().remove(&n).flatten();
+        Ok(KnownPage {
+            keys,
+            next,
+            bytes,
+            cursor,
+        })
     }
 
     fn dump(
@@ -857,8 +1020,31 @@ impl SyncWire for Hub {
     ) -> Result<u64, RdyError> {
         self.enter("get", cx, None, None)?;
         self.gets.lock().unwrap().push(request.clone());
+        self.check_cursor(request.cursor.as_deref())?;
+        // the get of a pull a cursor-giving hub prepared, with the cursor its pages carried,
+        // reads that pull's selection
+        let prepared = self
+            .prepared
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(p, r, _, c, _)| {
+                *self.cursors.lock().unwrap()
+                    && (*p, *r, c.as_deref())
+                        == (
+                            request.purpose,
+                            request.root.hash,
+                            request.cursor.as_deref(),
+                        )
+            })
+            .map(|(.., pull)| Arc::clone(pull));
         let mut bytes = match self.get_bytes.lock().unwrap().take() {
             Some(b) => b,
+            None if prepared.is_some() => {
+                let mut out = Vec::new();
+                prepared.unwrap().write_keys(&request.keys, &mut out)?;
+                out
+            }
             None if request.purpose == StreamPurpose::CanonState => {
                 let mut out = Vec::new();
                 self.prepared_state(request.root.hash)?

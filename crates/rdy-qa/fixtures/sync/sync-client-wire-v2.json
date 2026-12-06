@@ -175,7 +175,7 @@
           "profile": null,
           "published_tags": [],
           "quarantine_seconds": 86400,
-          "rdy": "0.65.0",
+          "rdy": "0.67.0",
           "repo_id": "397fd4b98bae3dfed53504ef0e4f9d91",
           "stream_read": [
             2,
@@ -194,7 +194,7 @@
       "request": {
         "body": {
           "actor": "agent:ana/claude",
-          "rdy": "0.65.0",
+          "rdy": "0.67.0",
           "run": "run-ana",
           "site": null,
           "stream_read": [
@@ -223,10 +223,10 @@
         "body": {
           "args": {
             "client": "0.1.0",
-            "version": "0.65.0"
+            "version": "0.67.0"
           },
           "code": "E_HUB_RDY_TOO_OLD",
-          "fix": "install rdy 0.65.0 from rdy's official download",
+          "fix": "install rdy 0.67.0 from rdy's official download",
           "issues": [],
           "key": "publish-rdy-is-older-than-this-install",
           "message": "rdy 0.1.0 is older than this install takes",
@@ -281,7 +281,7 @@
       "request": {
         "body": {
           "actor": "agent:ana/claude",
-          "rdy": "0.65.0",
+          "rdy": "0.67.0",
           "run": "run-ana",
           "site": null,
           "stream_read": [
@@ -1897,7 +1897,7 @@
               "tensions": {},
               "version": "0.1.0"
             },
-            "rdy": "0.65.0",
+            "rdy": "0.67.0",
             "theme": "rdy-standard",
             "title": "Publish"
           },
@@ -3256,7 +3256,7 @@
               "tensions": {},
               "version": "0.1.0"
             },
-            "rdy": "0.65.0",
+            "rdy": "0.67.0",
             "theme": "rdy-standard",
             "title": "Publish"
           },
@@ -3322,7 +3322,7 @@
           "pack": null,
           "pack_reason": "mismatch",
           "propose": null,
-          "rdy": "0.65.0",
+          "rdy": "0.67.0",
           "render_source": {
             "hash": "1e10876e20cd6f1e3d57c20bbd2e73ab0ecff4c58c2f7654ff27ca7f2a2a6618",
             "kind": 4
@@ -3382,7 +3382,7 @@
           "profile": null,
           "published_tags": [],
           "quarantine_seconds": 86400,
-          "rdy": "0.65.0",
+          "rdy": "0.67.0",
           "repo_id": "397fd4b98bae3dfed53504ef0e4f9d91",
           "stream_read": [
             2,
@@ -3412,7 +3412,7 @@
       "request": {
         "body": {
           "actor": "agent:ana/claude",
-          "rdy": "0.65.0",
+          "rdy": "0.67.0",
           "run": "run-ana",
           "site": null,
           "stream_read": [
@@ -3443,6 +3443,7 @@
       "case": "pull form: the first page of hub canon's history, with no base",
       "reply": {
         "body": {
+          "cursor": "ATl_1LmLrj3-1TUE7w5PnZHO7LktcFhko94m1jL38DQ9SFdeHx1u-7JIvKDzd4BYtQAAAAClEgAAAAAAACDtHrMGJ88wBoM8hsNp1CXd27KJWcgAnYGIHmf7J7q-",
           "keys": [
             {
               "hash": "1d69d935c5cb2198d1a09a737374e2cf902f7457acf56dd1b4d78fcf3b1ce085",
@@ -4947,7 +4948,7 @@
               "tensions": {},
               "version": "0.1.0"
             },
-            "rdy": "0.65.0",
+            "rdy": "0.67.0",
             "theme": "rdy-standard",
             "title": "Publish"
           },
@@ -6225,7 +6226,7 @@
           },
           "pack_reason": null,
           "propose": null,
-          "rdy": "0.65.0",
+          "rdy": "0.67.0",
           "render_source": {
             "hash": "278632dc52b499f6d94b5bf3e95129bdc0aad4d37f7fdec525e8659f611a98be",
             "kind": 4
@@ -7527,7 +7528,7 @@
               "tensions": {},
               "version": "0.1.0"
             },
-            "rdy": "0.65.0",
+            "rdy": "0.67.0",
             "theme": "rdy-standard",
             "title": "Publish"
           },
@@ -9010,7 +9011,7 @@
               "tensions": {},
               "version": "0.1.0"
             },
-            "rdy": "0.65.0",
+            "rdy": "0.67.0",
             "theme": "rdy-standard",
             "title": "Publish"
           },
@@ -10432,7 +10433,7 @@
               "tensions": {},
               "version": "0.1.0"
             },
-            "rdy": "0.65.0",
+            "rdy": "0.67.0",
             "theme": "rdy-standard",
             "title": "Publish"
           },
@@ -11764,7 +11765,7 @@
               "tensions": {},
               "version": "0.1.0"
             },
-            "rdy": "0.65.0",
+            "rdy": "0.67.0",
             "theme": "rdy-standard",
             "title": "Publish"
           },
@@ -13070,7 +13071,7 @@
               "tensions": {},
               "version": "0.1.0"
             },
-            "rdy": "0.65.0",
+            "rdy": "0.67.0",
             "theme": "rdy-standard",
             "title": "Publish"
           },
@@ -14379,7 +14380,7 @@
               "tensions": {},
               "version": "0.1.0"
             },
-            "rdy": "0.65.0",
+            "rdy": "0.67.0",
             "theme": "rdy-standard",
             "title": "Publish"
           },
@@ -15673,7 +15674,7 @@
               "tensions": {},
               "version": "0.1.0"
             },
-            "rdy": "0.65.0",
+            "rdy": "0.67.0",
             "theme": "rdy-standard",
             "title": "Publish"
           },

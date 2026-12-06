@@ -6,6 +6,7 @@
     "The hub repo is acme/docs, owned by ana, on a test install with Share on and its default sync settings. It holds no upload and no store before the first push.",
     "Each batch is made by rdyhub-core's view producer with rdy core's own export: a project whose canon has two landings, and whose view draft, based on the first landing, has two writes, then a close, then an undo of the close. A copy of the project holds a second view draft on another root.",
     "The producer's repo id is new on each run, and each batch's header holds it. So the test compares neither the repo id nor the sha256 of a batch that holds it: a binary body gives its length, and its sha256 as <batch-with-repo-id>. Every tip, head, root and key is the same on each run.",
+    "A known page of the pull form gives rdy core's pull cursor, in base64url with no padding. The cursor holds the repo id, so the file gives it as <cursor-with-repo-id>.",
     "The canon push seeds hub canon with the history of canon's tip. Each view push puts one batch of the view's history, less what the hub's head of the view holds, then writes it with the head that it expects.",
     "Each write sends the render inputs of rdyhub-core's file tests/fixtures/publish-render-inputs.json. That file holds an older rdy's pack under the version string it names; a later capture at the next rdy pin sends the real pack.",
     "The list headers names the request headers that the hub reads on these steps. The hub refuses no header that the list leaves out.",
@@ -1360,7 +1361,7 @@
               "tensions": {},
               "version": "0.1.0"
             },
-            "rdy": "0.66.0",
+            "rdy": "0.67.0",
             "theme": "rdy-standard",
             "title": "Publish"
           },
@@ -2674,7 +2675,7 @@
               "tensions": {},
               "version": "0.1.0"
             },
-            "rdy": "0.66.0",
+            "rdy": "0.67.0",
             "theme": "rdy-standard",
             "title": "Publish"
           },
@@ -3965,7 +3966,7 @@
               "tensions": {},
               "version": "0.1.0"
             },
-            "rdy": "0.66.0",
+            "rdy": "0.67.0",
             "theme": "rdy-standard",
             "title": "Publish"
           },
@@ -5256,7 +5257,7 @@
               "tensions": {},
               "version": "0.1.0"
             },
-            "rdy": "0.66.0",
+            "rdy": "0.67.0",
             "theme": "rdy-standard",
             "title": "Publish"
           },
@@ -6547,7 +6548,7 @@
               "tensions": {},
               "version": "0.1.0"
             },
-            "rdy": "0.66.0",
+            "rdy": "0.67.0",
             "theme": "rdy-standard",
             "title": "Publish"
           },
@@ -7841,7 +7842,7 @@
               "tensions": {},
               "version": "0.1.0"
             },
-            "rdy": "0.66.0",
+            "rdy": "0.67.0",
             "theme": "rdy-standard",
             "title": "Publish"
           },
@@ -9136,7 +9137,7 @@
               "tensions": {},
               "version": "0.1.0"
             },
-            "rdy": "0.66.0",
+            "rdy": "0.67.0",
             "theme": "rdy-standard",
             "title": "Publish"
           },
@@ -10433,7 +10434,7 @@
               "tensions": {},
               "version": "0.1.0"
             },
-            "rdy": "0.66.0",
+            "rdy": "0.67.0",
             "theme": "rdy-standard",
             "title": "Publish"
           },
@@ -10551,7 +10552,7 @@
           "profile": null,
           "published_tags": [],
           "quarantine_seconds": 86400,
-          "rdy": "0.66.0",
+          "rdy": "0.67.0",
           "repo_id": "<repo-id>",
           "stream_read": [
             2,
@@ -10587,7 +10588,7 @@
       "request": {
         "body": {
           "actor": "agent:ana/claude",
-          "rdy": "0.66.0",
+          "rdy": "0.67.0",
           "run": "run-ana",
           "site": null,
           "stream_read": [
@@ -10618,6 +10619,7 @@
       "case": "pull form: the first page of the view's history at the hub's head of the view, with no base",
       "reply": {
         "body": {
+          "cursor": "<cursor-with-repo-id>",
           "keys": [
             {
               "hash": "b3e604f1c0cf9464fbfed4aab4add6a70ac9311bd7d784f4b40288c11259d527",

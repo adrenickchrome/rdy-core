@@ -51,6 +51,7 @@ fn state_request() -> Value {
 
 fn known_request(purpose: StreamPurpose, after: Option<ObjectKey>) -> Value {
     serde_json::to_value(KnownPull {
+        cursor: None,
         after,
         base: None,
         purpose,
@@ -61,6 +62,7 @@ fn known_request(purpose: StreamPurpose, after: Option<ObjectKey>) -> Value {
 
 fn get_request(purpose: StreamPurpose, keys: &[ObjectKey]) -> Value {
     serde_json::to_value(GetRequest {
+        cursor: None,
         keys: keys.to_vec(),
         purpose,
         root: root(),

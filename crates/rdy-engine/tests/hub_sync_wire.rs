@@ -45,15 +45,16 @@ use std::sync::{Arc, OnceLock};
 
 const ACCESS: &str = "rdyh_a_0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcd2F6gYf";
 const FIXTURE: &[u8] = include_bytes!("../../rdy-qa/fixtures/sync/sync-client-wire-v1.json");
-const FIXTURE_SHA256: &str = "0b16f74caf251045dbb01d6c453cb1d8c88e7454fba38793a009d58ccc74a23f";
+const FIXTURE_SHA256: &str = "528c089621be86f2e6ff5705366b18f0e8a803a7f562556385e6743b167a3cbd";
 const FIXTURE_V2: &[u8] = include_bytes!("../../rdy-qa/fixtures/sync/sync-client-wire-v2.json");
-const FIXTURE_V2_SHA256: &str = "80e7eefb69a9b2510d2af1b896a2ed5152fb1d457e6918a56411ddeb7f5d4906";
-/// rdyhub's fixture v3a (972e7867): the held write reply and the held outcomes.
+const FIXTURE_V2_SHA256: &str = "e21e2ade45014cccb5727579ff40c17f16c567dc61d14dc33055aa82d8169147";
+/// rdyhub's fixture v3a (d6c1bded): the held write reply and the held outcomes.
 const FIXTURE_V3A: &[u8] = include_bytes!("../../rdy-qa/fixtures/sync/sync-client-wire-v3a.json");
-const FIXTURE_V3A_SHA256: &str = "19ba4be503601c1c2545689999ed050a5045e6cbdad00af357e9bcfaed66bbe4";
-/// rdyhub's fixture v4 (7976dd4c): the view write's cases.
+const FIXTURE_V3A_SHA256: &str = "1c9411835e338c95fab56d51f6df9cafe7616a00a0eb296396ca15006e615b7b";
+/// rdyhub's fixture v4 (d6c1bded): the view write's cases; its known pull reply gives the
+/// pull cursor as `<cursor-with-repo-id>`.
 const FIXTURE_V4: &[u8] = include_bytes!("../../rdy-qa/fixtures/sync/sync-client-wire-v4.json");
-const FIXTURE_V4_SHA256: &str = "5423c2e4d6de788bf4514b3f517165b2ad075d77a1b1439d178cc07fc7babf01";
+const FIXTURE_V4_SHA256: &str = "d8dad2c73da96c1672e2b2b8053a4ada0139b2e469f158c8a58050e39d51efa6";
 const FIXTURE_V5: &[u8] = include_bytes!("../../rdy-qa/fixtures/sync/sync-client-wire-v5.json");
 const FIXTURE_V5_SHA256: &str = "cddf08298930e2cb3479ff3d51834ba5b85462145fbad7aa76e844854ce361ac";
 const PUSH: &str = "0123456789abcdefghjkmnpqrs";
@@ -520,6 +521,7 @@ fn fixture_v2_steps() {
 
     // known, pull form (14, 15): the request is the fixture's; the page keeps the hub's order
     let pull_of = |b: &Value| KnownPull {
+        cursor: None,
         after: (!b["after"].is_null()).then(|| key_of(&b["after"])),
         base: (!b["base"].is_null()).then(|| key_of(&b["base"])),
         purpose: StreamPurpose::CanonHistory,
@@ -543,6 +545,9 @@ fn fixture_v2_steps() {
     let mut sorted = order.clone();
     sorted.sort();
     assert_ne!(order, sorted, "the fixture's page is in export order");
+    // the page gives the hub's pull cursor as it came (D-F1GAV)
+    let cursor = k["reply"]["body"]["cursor"].as_str().unwrap();
+    assert_eq!(page.cursor.as_deref(), Some(cursor));
     assert_eq!((page.keys, page.next), (order.clone(), None));
     let (r, _) = served(&mut s, reply_of(&st[15]), || {
         hub.wire
@@ -554,6 +559,7 @@ fn fixture_v2_steps() {
     let g = &st[16];
     let b = &g["request"]["body"];
     let get_of = |b: &Value| GetRequest {
+        cursor: None,
         keys: b["keys"].as_array().unwrap().iter().map(key_of).collect(),
         purpose: StreamPurpose::CanonHistory,
         root: key_of(&b["root"]),
@@ -1024,12 +1030,14 @@ fn scc8_discovery_fence_precedes_every_request() {
     // v2: the pull form, get, write and outcome too
     let root = key(kinds::LANDING, 1);
     let pull = KnownPull {
+        cursor: None,
         after: None,
         base: None,
         purpose: StreamPurpose::CanonHistory,
         root,
     };
     let get = GetRequest {
+        cursor: None,
         keys: vec![key(1, 1)],
         purpose: StreamPurpose::CanonHistory,
         root,
@@ -1149,6 +1157,7 @@ fn scc8_additive_replies_scan_hidden_tokens() {
     // v2: the pull form's page, the write reply and the outcome reply
     let root = key(kinds::LANDING, 1);
     let pull = KnownPull {
+        cursor: None,
         after: None,
         base: None,
         purpose: StreamPurpose::CanonHistory,
@@ -1423,6 +1432,7 @@ fn scc8_wire_bounds_and_redirects_fail_closed() {
     // 16,777,216 bytes never leaves; write and outcome replies over 1,048,576 bytes
     let root = key(kinds::LANDING, 1);
     let pull = KnownPull {
+        cursor: None,
         after: None,
         base: None,
         purpose: StreamPurpose::CanonHistory,
@@ -1450,6 +1460,7 @@ fn scc8_wire_bounds_and_redirects_fail_closed() {
         assert_eq!(err(r).code, E_UPSTREAM_PROTOCOL);
     }
     let get = GetRequest {
+        cursor: None,
         keys: vec![key(1, 1)],
         purpose: StreamPurpose::CanonHistory,
         root,
@@ -1492,6 +1503,7 @@ fn scc8_wire_bounds_and_redirects_fail_closed() {
     );
     // a get of no key or of more than 100,000 keys never leaves
     let none = GetRequest {
+        cursor: None,
         keys: vec![],
         ..get.clone()
     };
@@ -2682,12 +2694,20 @@ fn r67017_wire_fixture_v4_view_writes() {
     let b = &k["request"]["body"];
     assert!(b["after"].is_null() && b["base"].is_null(), "{b}");
     let pull = KnownPull {
+        cursor: None,
         after: None,
         base: None,
         purpose: StreamPurpose::ViewHistory,
         root: key_of(&b["root"]),
     };
     assert_eq!(pull.root.hash, head);
+    // the file normalizes the reply's cursor, which holds the repo id: a cursor of this length
+    // stands in for it
+    assert_eq!(k["reply"]["body"]["cursor"], "<cursor-with-repo-id>");
+    let cursor = rdy_engine::hub_cursor::encode_cursor(&[7u8; 93]);
+    let mut k = k.clone();
+    k["reply"]["body"]["cursor"] = json!(cursor);
+    let k = &k;
     let (r, req) = served(&mut s, reply_of(k), || hub.wire.known_pull(&cx, &pull));
     matches_request(&req, k);
     assert_eq!(serde_json::from_slice::<Value>(&req.body).unwrap(), *b);
@@ -2698,12 +2718,14 @@ fn r67017_wire_fixture_v4_view_writes() {
         .map(key_of)
         .collect();
     let page = r.unwrap();
+    assert_eq!(page.cursor.as_deref(), Some(cursor.as_str()));
     assert_eq!((page.keys, page.next), (order.clone(), None));
 
     // 14: the get of that page's keys; the reply streams to the sink
     let g = &st[14];
     let b = &g["request"]["body"];
     let get = GetRequest {
+        cursor: None,
         keys: b["keys"].as_array().unwrap().iter().map(key_of).collect(),
         purpose: StreamPurpose::ViewHistory,
         root: key_of(&b["root"]),
@@ -3163,6 +3185,7 @@ fn r59013_get_requests_zstd_and_accepts_identity() {
     let cx = hub.cx();
     let root = key(kinds::LANDING, 1);
     let get = GetRequest {
+        cursor: None,
         keys: vec![key(1, 1), key(1, 2)],
         purpose: StreamPurpose::CanonHistory,
         root,
@@ -3255,6 +3278,7 @@ fn r59013_get_requests_zstd_and_accepts_identity() {
             hub.wire.known_pull(
                 &cx,
                 &KnownPull {
+                    cursor: None,
                     after: None,
                     base: None,
                     purpose: StreamPurpose::CanonHistory,
@@ -3298,6 +3322,7 @@ fn r59013_wire_refusals_are_the_protocol_error() {
     let hub = Hub::new(&s, &[], &[]);
     let cx = hub.cx();
     let get = GetRequest {
+        cursor: None,
         keys: vec![key(1, 1)],
         purpose: StreamPurpose::CanonHistory,
         root: key(kinds::LANDING, 1),
@@ -3592,6 +3617,7 @@ fn r59013_error_token_and_deadline_guards_remain() {
     let hub = Hub::new(&s, &[], &[]);
     let cx = hub.cx();
     let get = GetRequest {
+        cursor: None,
         keys: vec![key(1, 1)],
         purpose: StreamPurpose::CanonHistory,
         root: key(kinds::LANDING, 1),
@@ -3679,6 +3705,7 @@ fn r59023_wire_reads_the_cap_marker_from_args() {
     let hub = Hub::new(&s, &[], &[]);
     let cx = hub.cx();
     let get = GetRequest {
+        cursor: None,
         keys: vec![key(1, 1)],
         purpose: StreamPurpose::CanonHistory,
         root: key(kinds::LANDING, 1),
@@ -3832,4 +3859,301 @@ fn r59016_retry_metadata_keeps_wire_guards() {
         assert_eq!(e.upstream_retry_after, None, "{name}");
     }
     assert_eq!(s.finish(), 0);
+}
+
+// ---------------------------------------------------------------------------------------------
+// r6805: the pull cursor (D-5Y276, rdyhub-design D-F1GAV)
+// ---------------------------------------------------------------------------------------------
+
+/// The cursor record of remote `shared` in `e`'s project, as the file holds it.
+fn kept_cursor(e: &sync_env::Env) -> Option<String> {
+    let rdy = e.project.join(".rdy");
+    rdy_engine::hub_cursor::read(&rdy, "shared", &e.url, sync_env::repo_of(e))
+}
+
+/// A served hub that gives cursors, over a copy of `e`'s project with one more landing, and
+/// known pages of `page` keys.
+fn cursor_hub(
+    e: &sync_env::Env,
+    page: usize,
+) -> (tempfile::TempDir, rdy_engine::Local, sync_env::Hub) {
+    let (dir, store) = sync_env::copy_project(e);
+    let later = sync_env::land_in(&store, "later");
+    let fake = sync_env::Hub::new();
+    fake.give_cursors();
+    fake.serve(store.read());
+    fake.state.lock().unwrap().canon = Some(later);
+    *fake.page.lock().unwrap() = page;
+    (dir, store, fake)
+}
+
+/// Lands one more doc on the hub's store and serves it as hub canon.
+fn hub_lands(store: &rdy_engine::Local, fake: &sync_env::Hub, name: &str) -> Hash {
+    let tip = sync_env::land_in(store, name);
+    fake.serve(store.read());
+    fake.state.lock().unwrap().canon = Some(tip);
+    tip
+}
+
+/// r6805 (D-F1GAV): the cursor members of the known pull form and the get, as the wire sends
+/// and reads them.
+///
+/// The requests are the fixture's with `cursor` added between `base` and `purpose` (and first in
+/// a get), and without it when the client keeps none. The known reply's cursor is base64url with
+/// no padding: core's 93 bytes are 124 characters. Omitted or null, the page carries none; a
+/// padded, malformed, empty or oversized one is the hub's protocol error. Through the exchange:
+/// a hub that gives none (an older one) never gets one; a kept cursor goes unchanged on every
+/// page and get of the canon pull; pages that disagree on the cursor refuse the exchange and keep
+/// the old cache; a well-encoded cursor the hub does not trust gives the full walk with no error;
+/// and a hub that refuses the member (`E_HUB_BAD_INPUT`, a rollback) makes the client drop it and
+/// pull once more in full.
+#[test]
+fn r6805_wire_cursor_contract() {
+    use rdy_engine::hub_cursor::{MAX_CURSOR_CHARS, decode_cursor, encode_cursor};
+    // the fixture's cursor: 124 characters, core's 93 bytes, cursor version 1
+    let f = fixture_v2();
+    let st = f["steps"].as_array().unwrap().clone();
+    let k = &st[14];
+    let fixture_cursor = k["reply"]["body"]["cursor"].as_str().unwrap().to_string();
+    assert_eq!(fixture_cursor.len(), 124);
+    let raw = decode_cursor(&fixture_cursor).unwrap();
+    assert_eq!((raw.len(), raw[0]), (93, 1));
+    assert_eq!(encode_cursor(&raw), fixture_cursor);
+
+    // the request without and with the cursor, exactly
+    let b = &k["request"]["body"];
+    let root = key_of(&b["root"]);
+    let mut pull = KnownPull {
+        after: None,
+        base: None,
+        cursor: None,
+        purpose: StreamPurpose::CanonHistory,
+        root,
+    };
+    // the client's own spelling of a key: kind, then hash
+    let root_json = serde_json::to_string(&root).unwrap();
+    assert_eq!(
+        serde_json::to_string(&pull).unwrap(),
+        format!(r#"{{"after":null,"base":null,"purpose":"canon_history","root":{root_json}}}"#)
+    );
+    assert_eq!(serde_json::to_value(&pull).unwrap(), *b);
+    pull.cursor = Some(fixture_cursor.clone());
+    assert_eq!(
+        serde_json::to_string(&pull).unwrap(),
+        format!(
+            r#"{{"after":null,"base":null,"cursor":"{fixture_cursor}","purpose":"canon_history","root":{root_json}}}"#
+        )
+    );
+    let get = GetRequest {
+        cursor: Some(fixture_cursor.clone()),
+        keys: vec![root],
+        purpose: StreamPurpose::CanonHistory,
+        root,
+    };
+    assert_eq!(
+        serde_json::to_string(&get).unwrap(),
+        format!(
+            r#"{{"cursor":"{fixture_cursor}","keys":[{root_json}],"purpose":"canon_history","root":{root_json}}}"#
+        )
+    );
+    let none = GetRequest {
+        cursor: None,
+        ..get.clone()
+    };
+    assert!(!serde_json::to_string(&none).unwrap().contains("cursor"));
+
+    // over the wire: the request bodies as sent, and the reply members as read
+    let mut s = Server::start();
+    let hub = Hub::new(&s, &[], &[]);
+    let cx = hub.cx();
+    let (r, req) = served(&mut s, reply_of(k), || hub.wire.known_pull(&cx, &pull));
+    matches_request(&req, k);
+    let mut want = b.clone();
+    want["cursor"] = json!(fixture_cursor);
+    assert_eq!(serde_json::from_slice::<Value>(&req.body).unwrap(), want);
+    assert_eq!(r.unwrap().cursor.as_deref(), Some(fixture_cursor.as_str()));
+    let (r, req) = served(&mut s, binary(&[7]), || {
+        hub.wire.get(&cx, &get, &mut Vec::new(), 1 << 20)
+    });
+    assert_eq!(r.unwrap(), 1);
+    let mut want = serde_json::to_value(&none).unwrap();
+    want["cursor"] = json!(fixture_cursor);
+    assert_eq!(serde_json::from_slice::<Value>(&req.body).unwrap(), want);
+    let page_with = |cursor: Option<Value>| {
+        let mut body = k["reply"]["body"].clone();
+        match cursor {
+            Some(c) => body["cursor"] = c,
+            None => {
+                body.as_object_mut().unwrap().remove("cursor");
+            }
+        }
+        Reply::json(200, &body.to_string())
+    };
+    let longest = "A".repeat(MAX_CURSOR_CHARS);
+    for (case, cursor, want) in [
+        ("omitted", None, Ok(None)),
+        ("null", Some(Value::Null), Ok(None)),
+        (
+            "1024 characters",
+            Some(json!(longest)),
+            Ok(Some(longest.clone())),
+        ),
+        ("padded", Some(json!("AAE=")), Err(())),
+        ("padding alone", Some(json!("AA==")), Err(())),
+        ("not base64url", Some(json!("AA+/")), Err(())),
+        ("a space", Some(json!("AA A")), Err(())),
+        ("empty", Some(json!("")), Err(())),
+        ("no bytes encode to it", Some(json!("AAAAA")), Err(())),
+        (
+            "1025 characters",
+            Some(json!("A".repeat(MAX_CURSOR_CHARS + 1))),
+            Err(()),
+        ),
+        ("a number", Some(json!(5)), Err(())),
+    ] {
+        let (r, _) = served(&mut s, page_with(cursor), || {
+            hub.wire.known_pull(&cx, &pull)
+        });
+        match (r, want) {
+            (Ok(page), Ok(c)) => assert_eq!(page.cursor, c, "{case}"),
+            (Err(e), Err(())) => assert_eq!(e.code, E_UPSTREAM_PROTOCOL, "{case}"),
+            (r, _) => panic!("{case}: {r:?}"),
+        }
+    }
+    assert_eq!(s.finish(), 0);
+
+    // an older hub gives no cursor: no request ever carries one, and nothing is kept
+    let e = fake_env(2);
+    let (_d, store, fake) = cursor_hub(&e, 2);
+    *fake.cursors.lock().unwrap() = false;
+    let sync = sync_env::Sync::new(&e, &fake);
+    sync.pull(PullRequest::default()).unwrap();
+    hub_lands(&store, &fake, "older");
+    sync.pull(PullRequest::default()).unwrap();
+    assert!(fake.sent_cursors().iter().all(Option::is_none));
+    assert!(fake.gets.lock().unwrap().iter().all(|g| g.cursor.is_none()));
+    assert_eq!(kept_cursor(&e), None);
+
+    // a hub that gives one: the first pull sends none and keeps the hub's
+    let e = fake_env(2);
+    let (_d, store, fake) = cursor_hub(&e, 2);
+    let sync = sync_env::Sync::new(&e, &fake);
+    sync.pull(PullRequest::default()).unwrap();
+    assert!(fake.sent_cursors().iter().all(Option::is_none));
+    let first = kept_cursor(&e).expect("the complete pull kept the hub's cursor");
+    assert_eq!(first.len(), 124);
+    // the next pull pages: every page and get carries the kept cursor, unchanged
+    hub_lands(&store, &fake, "next-a");
+    hub_lands(&store, &fake, "next-b");
+    fake.pulls.lock().unwrap().clear();
+    fake.gets.lock().unwrap().clear();
+    sync.pull(PullRequest::default()).unwrap();
+    let sent = fake.sent_cursors();
+    assert!(sent.len() > 1, "the pull pages: {sent:?}");
+    assert!(sent.iter().all(|c| c.as_deref() == Some(first.as_str())));
+    let gets = fake.gets.lock().unwrap().clone();
+    assert!(!gets.is_empty());
+    assert!(
+        gets.iter()
+            .all(|g| g.cursor.as_deref() == Some(first.as_str()))
+    );
+    let second = kept_cursor(&e).unwrap();
+    assert_ne!(
+        second, first,
+        "the complete pull keeps the new snapshot's cursor"
+    );
+
+    // pages that disagree on the cursor, or on its presence, refuse the exchange; the old
+    // cache stays
+    for (n, other) in [(2, Some(encode_cursor(&[9u8; 93]))), (2, None)] {
+        hub_lands(&store, &fake, &format!("disagree-{}", other.is_some()));
+        let at = fake.steps().iter().filter(|s| **s == "known_pull").count();
+        fake.page_cursors
+            .lock()
+            .unwrap()
+            .insert(at + n, other.clone());
+        let x = err(sync.pull(PullRequest::default()));
+        assert_eq!(x.code, E_UPSTREAM_PROTOCOL, "{other:?}");
+        assert_eq!(kept_cursor(&e).as_deref(), Some(second.as_str()));
+        fake.page_cursors.lock().unwrap().clear();
+    }
+    let at = fake.steps().iter().filter(|s| **s == "known_pull").count();
+    fake.page_cursors.lock().unwrap().insert(at + 1, None);
+    let x = err(sync.pull(PullRequest::default()));
+    assert_eq!(x.code, E_UPSTREAM_PROTOCOL, "absent, then present");
+    assert_eq!(kept_cursor(&e).as_deref(), Some(second.as_str()));
+
+    // a well-encoded cursor the hub does not trust: the full walk, with no error
+    let untrusted = encode_cursor(&[3u8; 93]);
+    let rdy = e.project.join(".rdy");
+    rdy_engine::hub_cursor::record(&rdy, "shared", &e.url, sync_env::repo_of(&e), &untrusted)
+        .unwrap();
+    *fake.cursor_walks.lock().unwrap() = 0;
+    fake.pulls.lock().unwrap().clear();
+    sync.pull(PullRequest::default()).unwrap();
+    assert_eq!(fake.sent_cursors()[0].as_deref(), Some(untrusted.as_str()));
+    assert_eq!(
+        *fake.cursor_walks.lock().unwrap(),
+        0,
+        "the hub walked in full"
+    );
+    let third = kept_cursor(&e).unwrap();
+    assert_ne!(third, untrusted);
+
+    // a cursor record that holds no wire cursor is none: the request omits the member
+    std::fs::write(
+        rdy_engine::hub_cursor::cursor_path(&rdy, "shared").unwrap(),
+        serde_json::to_vec(&json!({
+            "url": e.url, "repo": sync_env::repo_of(&e).to_string(), "cursor": "AAE=",
+            "at": "2026-12-06T00:00:00Z"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(kept_cursor(&e), None);
+    hub_lands(&store, &fake, "malformed-kept");
+    fake.pulls.lock().unwrap().clear();
+    sync.pull(PullRequest::default()).unwrap();
+    assert_eq!(fake.sent_cursors()[0], None);
+
+    // a rollback: the hub refuses the member with E_HUB_BAD_INPUT. The client drops its cursor
+    // and pulls once more in full; the hub now gives none, so none is kept
+    let kept = kept_cursor(&e).unwrap();
+    *fake.refuse_cursor.lock().unwrap() = true;
+    *fake.cursors.lock().unwrap() = false;
+    hub_lands(&store, &fake, "rolled-back");
+    fake.pulls.lock().unwrap().clear();
+    let out = sync.pull(PullRequest::default()).unwrap();
+    assert!(out.fetched.is_some());
+    let sent = fake.sent_cursors();
+    assert_eq!(sent[0].as_deref(), Some(kept.as_str()));
+    assert!(sent[1..].iter().all(Option::is_none), "{sent:?}");
+    assert_eq!(kept_cursor(&e), None);
+    assert_eq!(
+        e.engine.read().canon_head(),
+        fake.state.lock().unwrap().canon
+    );
+    // with nothing kept, the next pull sends none
+    fake.pulls.lock().unwrap().clear();
+    sync.pull(PullRequest::default()).unwrap();
+    assert!(fake.sent_cursors().iter().all(Option::is_none));
+
+    // the repeat is once: a refusal of the full pull is the pull's error
+    *fake.cursors.lock().unwrap() = true;
+    *fake.refuse_cursor.lock().unwrap() = false;
+    hub_lands(&store, &fake, "again");
+    sync.pull(PullRequest::default()).unwrap();
+    let kept = kept_cursor(&e).unwrap();
+    *fake.refuse_cursor.lock().unwrap() = true;
+    hub_lands(&store, &fake, "twice");
+    let at = fake.steps().iter().filter(|s| **s == "known_pull").count();
+    fake.fail_at("known_pull", at + 2, sync_env::bad_cursor());
+    fake.pulls.lock().unwrap().clear();
+    let x = err(sync.pull(PullRequest::default()));
+    assert_eq!(x.code, "E_HUB_BAD_INPUT");
+    let asked = fake.steps().iter().filter(|s| **s == "known_pull").count() - at;
+    assert_eq!(asked, 2, "the cursor's pull and one repeat");
+    // the repeat's request was refused before the hub read it; the first carried the cursor
+    assert_eq!(fake.sent_cursors(), [Some(kept)]);
+    assert_eq!(kept_cursor(&e), None, "the refused cursor is dropped");
 }

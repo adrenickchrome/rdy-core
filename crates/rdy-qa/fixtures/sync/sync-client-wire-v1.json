@@ -126,7 +126,7 @@
           "profile": null,
           "published_tags": [],
           "quarantine_seconds": 86400,
-          "rdy": "0.65.0",
+          "rdy": "0.67.0",
           "repo_id": null,
           "stream_read": [
             2
@@ -142,7 +142,7 @@
       "request": {
         "body": {
           "actor": "agent:ana/claude",
-          "rdy": "0.65.0",
+          "rdy": "0.67.0",
           "run": "run-ana",
           "site": null,
           "stream_read": [
@@ -169,10 +169,10 @@
         "body": {
           "args": {
             "client": "0.1.0",
-            "version": "0.65.0"
+            "version": "0.67.0"
           },
           "code": "E_HUB_RDY_TOO_OLD",
-          "fix": "install rdy 0.65.0 from rdy's official download",
+          "fix": "install rdy 0.67.0 from rdy's official download",
           "issues": [],
           "key": "publish-rdy-is-older-than-this-install",
           "message": "rdy 0.1.0 is older than this install takes",

@@ -62,6 +62,7 @@ use crate::error::{
 use crate::formats::formats;
 use crate::hub_config::{BAD_REMOTE_NAME_FIX, BAD_REMOTE_NAME_MESSAGE, HubConfig, RemoteMode};
 use crate::hub_credentials::HubCredentials;
+use crate::hub_cursor;
 use crate::hub_http::UPLOAD_BUFFER_BYTES;
 use crate::hub_publish::{PublishRenderer, not_share_remote, repo_mismatch};
 use crate::hub_publish_stream::{
@@ -989,13 +990,15 @@ impl<'a> SyncService<'a> {
         state: &SyncState,
     ) -> Result<(Option<FetchOutcome>, sync_replay::PullOutcome), RdyError> {
         let tip = state.canon.ok_or_else(upstream_protocol)?;
-        let fetched = self.fetch_history(
+        // a clone keeps no cursor: its first pull walks in full
+        let (fetched, _) = self.fetch_history(
             engine,
             t,
             base_url,
             state,
             StreamPurpose::CanonHistory,
             tip,
+            None,
             None,
         )?;
         let req = sync_replay::PullRequest {
@@ -1263,7 +1266,17 @@ impl<'a> SyncService<'a> {
             } else {
                 StreamPurpose::CanonHistory
             };
-            self.fetch_history(engine, t, base_url, state, purpose, tip, view.as_deref())?;
+            // an outcome's reconciliation sends no cursor and keeps none (D-5Y276)
+            self.fetch_history(
+                engine,
+                t,
+                base_url,
+                state,
+                purpose,
+                tip,
+                view.as_deref(),
+                None,
+            )?;
         }
         let read = engine.read();
         let reader = read.reader();
@@ -1911,16 +1924,38 @@ impl<'a> SyncService<'a> {
         if let HeldLookup::Refused(w) = &held {
             out.warnings.push(w.clone());
         }
+        // the cursor of this remote's last complete canon pull, read once (D-5Y276, D-F1GAV)
+        let rdy_dir = self.project.join(".rdy");
+        let kept = state
+            .repo_id
+            .and_then(|repo| hub_cursor::read(&rdy_dir, &t.name, &t.url, repo));
+        // the cursor this pull's canon pages gave, kept only once the whole pull succeeded
+        let mut pending = None;
         if let Some(tip) = state.canon {
-            out.fetched = self.fetch_history(
-                engine,
-                t,
-                &base_url,
-                &state,
-                StreamPurpose::CanonHistory,
-                tip,
-                None,
-            )?;
+            let canon = |cursor: Option<&str>| {
+                self.fetch_history(
+                    engine,
+                    t,
+                    &base_url,
+                    &state,
+                    StreamPurpose::CanonHistory,
+                    tip,
+                    None,
+                    cursor,
+                )
+            };
+            let (fetched, cursor) = match canon(kept.as_deref()) {
+                // a hub that does not take the member refuses it with its bad-member code (the
+                // hub-code table in hub_http; rdyhub-design D-F1GAV): the cursor goes, and the
+                // pull runs once more in full
+                Err(e) if kept.is_some() && e.code == "E_HUB_BAD_INPUT" => {
+                    let _ = hub_cursor::clear(&rdy_dir, &t.name);
+                    canon(None)?
+                }
+                r => r?,
+            };
+            out.fetched = fetched;
+            pending = Some(cursor);
             let req = sync_replay::PullRequest {
                 remote: t.name.clone(),
                 hub,
@@ -1946,7 +1981,9 @@ impl<'a> SyncService<'a> {
                 let head = state
                     .view_head(name)
                     .ok_or_else(|| view_missing(name, &t.name))?;
-                if let Some(f) = self.fetch_history(
+                // a view's fetch sends no cursor and keeps none: its snapshot may be later than
+                // the canon pull's
+                if let (Some(f), _) = self.fetch_history(
                     engine,
                     t,
                     &base_url,
@@ -1954,6 +1991,7 @@ impl<'a> SyncService<'a> {
                     StreamPurpose::ViewHistory,
                     head,
                     Some(name),
+                    None,
                 )? {
                     out.views_fetched.push((name.clone(), f));
                 }
@@ -1967,6 +2005,11 @@ impl<'a> SyncService<'a> {
             };
             let s = session.clone();
             out.views = with_writer_result(engine, move |rdy| pull_views(rdy, &s, &req))?;
+        }
+        // every step succeeded: the canon pull's cursor is kept, or a hub that gave none
+        // leaves none (D-5Y276). No canon root moves nothing.
+        if let (Some(cursor), Some(repo)) = (pending, state.repo_id) {
+            keep_cursor(&rdy_dir, t, repo, cursor.as_deref());
         }
         Ok(out)
     }
@@ -2060,7 +2103,9 @@ impl<'a> SyncService<'a> {
     /// The fetch batch of one history (D-KE83X): the known pull pages of `root` from this
     /// store's fetched tip or head (when it holds it), the keys it lacks fetched in batches
     /// within the hub's limits, each streamed to a scratch file and checked, then Plan A's
-    /// fetch. None when the store already fetched `root` and lacks no key of it.
+    /// fetch. None when the store already fetched `root` and lacks no key of it. With it, the
+    /// cursor the known pages gave (D-F1GAV), for the caller to keep once its whole pull
+    /// succeeds; `cursor`, the kept one, goes unchanged with every page and get.
     #[allow(clippy::too_many_arguments)]
     fn fetch_history(
         &self,
@@ -2071,7 +2116,8 @@ impl<'a> SyncService<'a> {
         purpose: StreamPurpose,
         root: Hash,
         view: Option<&str>,
-    ) -> Result<Option<FetchOutcome>, RdyError> {
+        cursor: Option<&str>,
+    ) -> Result<(Option<FetchOutcome>, Option<String>), RdyError> {
         let read = engine.read();
         let reader = read.reader();
         let repo_id = read.repo_id()?;
@@ -2093,8 +2139,8 @@ impl<'a> SyncService<'a> {
         let root_key = ObjectKey { kind, hash: root };
         // the known pages, in the hub's order; the keys this store holds stay home
         let mut want = Vec::new();
-        let (listed, bytes) = phase::time("known", || {
-            self.known_listing(&read, t, base_url, state, purpose, root_key, base)
+        let (listed, bytes, given) = phase::time("known", || {
+            self.known_listing_at(&read, t, base_url, state, purpose, root_key, base, cursor)
         })?;
         let has = phase::enter("has_kind");
         for k in listed {
@@ -2105,7 +2151,7 @@ impl<'a> SyncService<'a> {
         drop(has);
         if want.is_empty() {
             if fetched == Some(root) {
-                return Ok(None);
+                return Ok((None, given));
             }
             // the store holds the whole history: record the fetched tip or head with no get
             let Some(hub_repo) = state.repo_id else {
@@ -2147,10 +2193,10 @@ impl<'a> SyncService<'a> {
             };
             drop(read);
             write_steps(engine, &t.name, vec![step])?;
-            return Ok(None);
+            return Ok((None, given));
         }
         let files = self.get_all(
-            &read, t, base_url, state, purpose, root_key, &want, bytes, repo_id,
+            &read, t, base_url, state, purpose, root_key, &want, bytes, repo_id, cursor,
         )?;
         let target = FetchTarget {
             remote: t.name.clone(),
@@ -2161,12 +2207,12 @@ impl<'a> SyncService<'a> {
         };
         drop(read);
         let _commit = phase::enter("fetch_commit");
-        with_writer_result(engine, move |rdy| {
+        let fetched = with_writer_result(engine, move |rdy| {
             phase::time("fetch_checked", || {
                 crate::sync_fetch::fetch_checked(rdy, &files, &target)
             })
-        })
-        .map(Some)
+        })?;
+        Ok((Some(fetched), given))
     }
 
     /// Every key of the known pull pages of `root` (purpose `purpose`, above `base`), in the
@@ -2183,10 +2229,31 @@ impl<'a> SyncService<'a> {
         root: ObjectKey,
         base: Option<ObjectKey>,
     ) -> Result<(Vec<ObjectKey>, RecordBytes), RdyError> {
+        let (keys, bytes, _) =
+            self.known_listing_at(read, t, base_url, state, purpose, root, base, None)?;
+        Ok((keys, bytes))
+    }
+
+    /// [`Self::known_listing`] with `cursor` on every page, and the cursor the pages gave
+    /// (D-F1GAV). Every page gives the same cursor of the hub's one snapshot, or none: pages
+    /// that differ (in value or in presence) are the hub's protocol error.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn known_listing_at(
+        &self,
+        read: &ReadState,
+        t: &Target,
+        base_url: &str,
+        state: &SyncState,
+        purpose: StreamPurpose,
+        root: ObjectKey,
+        base: Option<ObjectKey>,
+        cursor: Option<&str>,
+    ) -> Result<(Vec<ObjectKey>, RecordBytes, Option<String>), RdyError> {
         let mut out = Vec::new();
         let mut bytes = RecordBytes::new();
         let mut seen = BTreeSet::new();
         let mut after = None;
+        let mut given: Option<Option<String>> = None;
         loop {
             let cx = self.context(t, read, Some(base_url))?;
             let page = self.wire.known_pull(
@@ -2194,10 +2261,16 @@ impl<'a> SyncService<'a> {
                 &KnownPull {
                     after,
                     base,
+                    cursor: cursor.map(str::to_string),
                     purpose,
                     root,
                 },
             )?;
+            match &given {
+                None => given = Some(page.cursor.clone()),
+                Some(c) if *c != page.cursor => return Err(upstream_protocol()),
+                Some(_) => {}
+            }
             for k in page.keys {
                 if !seen.insert(k) {
                     return Err(upstream_protocol());
@@ -2213,7 +2286,7 @@ impl<'a> SyncService<'a> {
             }
         }
         known_listing_done();
-        Ok((out, bytes))
+        Ok((out, bytes, given.flatten()))
     }
 
     /// Gets the keys `want` of `root` (purpose `purpose`) in groups within the hub's limits,
@@ -2230,6 +2303,7 @@ impl<'a> SyncService<'a> {
         want: &[ObjectKey],
         bytes: RecordBytes,
         repo_id: rdy_model::RepoId,
+        cursor: Option<&str>,
     ) -> Result<Vec<crate::stream_check::CheckedBatchFile>, RdyError> {
         self.get_all_with(
             read,
@@ -2240,12 +2314,14 @@ impl<'a> SyncService<'a> {
             root,
             want,
             bytes,
+            cursor,
             &mut |file, written, sizer| check_got(file, repo_id, purpose, root, sizer, written),
         )
     }
 
     /// [`Self::get_all`] with each reply's file and bytes passed to `got`, which checks it (and
-    /// teaches the sizer its records) or keeps it for a check of the files together.
+    /// teaches the sizer its records) or keeps it for a check of the files together. Each get
+    /// carries `cursor`, the one its pull's known pages carried.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn get_all_with<T>(
         &self,
@@ -2257,6 +2333,7 @@ impl<'a> SyncService<'a> {
         root: ObjectKey,
         want: &[ObjectKey],
         bytes: RecordBytes,
+        cursor: Option<&str>,
         got: &mut dyn FnMut(std::fs::File, u64, &mut GroupSizer) -> Result<T, RdyError>,
     ) -> Result<Vec<T>, RdyError> {
         // the groups to get (TASK-3869): each new group is sized from the record bytes the
@@ -2281,7 +2358,9 @@ impl<'a> SyncService<'a> {
             };
             let mut file = tempfile::tempfile().map_err(|_| scratch_error())?;
             let end = phase::time("get", || {
-                self.get_one(read, t, base_url, state, purpose, root, keys, &mut file)
+                self.get_one_at(
+                    read, t, base_url, state, purpose, root, keys, &mut file, cursor,
+                )
             })?;
             match end {
                 GetEnd::Split => {
@@ -2313,8 +2392,26 @@ impl<'a> SyncService<'a> {
         keys: &[ObjectKey],
         file: &mut std::fs::File,
     ) -> Result<GetEnd, RdyError> {
+        self.get_one_at(read, t, base_url, state, purpose, root, keys, file, None)
+    }
+
+    /// [`Self::get_one`] carrying `cursor`, the one its pull's known pages carried (D-F1GAV).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn get_one_at(
+        &self,
+        read: &ReadState,
+        t: &Target,
+        base_url: &str,
+        state: &SyncState,
+        purpose: StreamPurpose,
+        root: ObjectKey,
+        keys: &[ObjectKey],
+        file: &mut std::fs::File,
+        cursor: Option<&str>,
+    ) -> Result<GetEnd, RdyError> {
         let cx = self.context(t, read, Some(base_url))?;
         let request = GetRequest {
+            cursor: cursor.map(str::to_string),
             keys: keys.to_vec(),
             purpose,
             root,
@@ -2397,6 +2494,7 @@ impl<'a> SyncService<'a> {
             root,
             &want,
             bytes,
+            None,
             &mut |file, _, _| Ok(file),
         )?;
         let mut readers = Vec::with_capacity(files.len());
@@ -2443,6 +2541,20 @@ impl<'a> SyncService<'a> {
         with_writer_result(engine, move |rdy| {
             crate::sync_fetch::take_state(rdy, &files, &target, &history)
         })
+    }
+}
+
+/// Keeps `cursor`, the cursor of a canon pull of remote `t` (hub repo `repo`) that completed, in
+/// the remote's cursor record under `rdy_dir`; none removes the record, as a hub that gave none
+/// asks. The record is a cache: a failed replacement removes the old one, so no newer usable
+/// cursor stays, and the pull it follows stands.
+fn keep_cursor(rdy_dir: &Path, t: &Target, repo: rdy_model::RepoId, cursor: Option<&str>) {
+    let kept = match cursor {
+        Some(c) => hub_cursor::record(rdy_dir, &t.name, &t.url, repo, c),
+        None => hub_cursor::clear(rdy_dir, &t.name),
+    };
+    if kept.is_err() {
+        let _ = hub_cursor::clear(rdy_dir, &t.name);
     }
 }
 

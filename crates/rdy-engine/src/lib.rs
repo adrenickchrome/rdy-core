@@ -62,6 +62,7 @@ mod holder;
 pub mod hooks;
 pub mod hub_config;
 pub mod hub_credentials;
+pub mod hub_cursor;
 pub mod hub_floor;
 pub mod hub_http;
 pub mod hub_keys;

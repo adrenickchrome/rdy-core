@@ -548,12 +548,14 @@ fn scc8_hub_refusals_use_publish_mapping() {
     };
     let root = landing(Hash::of(b"root"));
     let pull = KnownPull {
+        cursor: None,
         after: None,
         base: None,
         purpose: StreamPurpose::CanonHistory,
         root,
     };
     let get = GetRequest {
+        cursor: None,
         keys: keys.to_vec(),
         purpose: StreamPurpose::CanonHistory,
         root,
@@ -6157,4 +6159,914 @@ fn r66011_a_write_above_the_floor_warns() {
         Ok(())
     })
     .unwrap();
+}
+
+// ---------------------------------------------------------------------------------------------
+// r6805: the pull cursor, kept by the client (D-5Y276, D-FAPGJ, D-EJ93S; rdyhub-design D-F1GAV)
+// ---------------------------------------------------------------------------------------------
+
+use rdy_engine::hub_cursor;
+use rdy_engine::hub_sync::PullOutcome;
+use rdy_model::{Provenance, Role};
+
+/// The cursor kept for remote `shared` of `e`.
+fn kept(e: &Env) -> Option<String> {
+    hub_cursor::read(&e.project.join(".rdy"), "shared", &e.url, repo_of(e))
+}
+
+/// A client `e` with two landings and a hub that gives cursors, over a copy of its project.
+struct CursorWorld {
+    e: Env,
+    _dir: tempfile::TempDir,
+    store: Arc<Local>,
+    hub: Arc<Hub>,
+}
+
+impl CursorWorld {
+    fn new(page: usize) -> CursorWorld {
+        let e = env(2);
+        let (dir, store) = copy_project(&e);
+        let hub = Hub::new();
+        hub.give_cursors();
+        *hub.page.lock().unwrap() = page;
+        let w = CursorWorld {
+            e,
+            _dir: dir,
+            store: Arc::new(store),
+            hub: Arc::new(hub),
+        };
+        w.lands("w-first");
+        w
+    }
+
+    fn pull(&self) -> Result<PullOutcome, RdyError> {
+        Sync::new(&self.e, &self.hub).pull(PullRequest::default())
+    }
+
+    fn serve(&self) {
+        self.hub.serve(self.store.read());
+    }
+
+    /// One more landing on the hub, served as hub canon.
+    fn lands(&self, name: &str) -> Hash {
+        let tip = land_in(&self.store, name);
+        self.serve();
+        self.hub.state.lock().unwrap().canon = Some(tip);
+        tip
+    }
+
+    /// Runs `f` on the hub's project, seals what it wrote, and serves the result.
+    fn on_hub<T: Send + 'static>(&self, f: impl FnOnce(&mut Rdy) -> T + Send + 'static) -> T {
+        let out = rdy_engine::engine::with_writer_result(&*self.store, move |r| {
+            let v = f(r);
+            r.seal_open()?;
+            r.invalidate();
+            Ok(v)
+        })
+        .unwrap();
+        self.serve();
+        out
+    }
+
+    fn calls_of(&self, step: &str) -> usize {
+        self.hub.steps().iter().filter(|s| **s == step).count()
+    }
+
+    /// The hub's cursor of what it serves now.
+    fn hub_cursor(&self) -> String {
+        let read = self.hub.store.lock().unwrap().clone().unwrap();
+        hub_cursor::encode_cursor(&stream_export::pull_cursor(&read).unwrap())
+    }
+
+    /// The full walk's batch of the next canon pull: the hub's history of its canon above the
+    /// base the client sends, less what the client holds.
+    fn full_batch(&self) -> BTreeSet<ObjectKey> {
+        let tip = self.hub.state.lock().unwrap().canon.unwrap();
+        let read = self.e.engine.read();
+        let reader = read.reader();
+        let hub_read = self.hub.store.lock().unwrap().clone().unwrap();
+        let base = canon_of(&self.e, "shared")
+            .and_then(|c| c.fetched)
+            .filter(|f| reader.has_kind(kinds::LANDING, f).unwrap())
+            .filter(|f| hub_read.reader().has_kind(kinds::LANDING, f).unwrap());
+        self.hub
+            .history(StreamPurpose::CanonHistory, tip, base)
+            .into_iter()
+            .filter(|k| !reader.has_kind(k.kind, &k.hash).unwrap())
+            .collect()
+    }
+
+    /// The keys the canon gets asked for since the hub's get log was cleared.
+    fn got(&self) -> BTreeSet<ObjectKey> {
+        self.hub
+            .gets
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|g| g.purpose == StreamPurpose::CanonHistory)
+            .flat_map(|g| g.keys.clone())
+            .collect()
+    }
+
+    fn clear_logs(&self) {
+        self.hub.pulls.lock().unwrap().clear();
+        self.hub.gets.lock().unwrap().clear();
+    }
+
+    fn walks(&self) -> u64 {
+        *self.hub.cursor_walks.lock().unwrap()
+    }
+
+    fn holds(&self, k: ObjectKey) -> bool {
+        self.e
+            .engine
+            .read()
+            .reader()
+            .has_kind(k.kind, &k.hash)
+            .unwrap()
+    }
+}
+
+/// r6805 (D-5Y276): the cursor advances only at the successful end of the whole pull. An
+/// interrupted get, a batch that is not taken, a replay that fails, and a canon success followed
+/// by a view failure each leave the old cache; a complete pull, and a no-change pull, keep the
+/// hub's cursor of that pull's snapshot. A cache that cannot be replaced leaves no newer usable
+/// cursor and does not undo the taken batch.
+#[test]
+fn r6805_cursor_kept_only_after_a_complete_pull() {
+    let w = CursorWorld::new(2);
+    w.pull().unwrap();
+    let c1 = kept(&w.e).expect("the complete pull kept a cursor");
+    assert_eq!(c1, w.hub_cursor());
+    // a no-change pull completes: the cursor of the same snapshot
+    w.pull().unwrap();
+    assert_eq!(kept(&w.e), Some(c1.clone()));
+
+    // an interrupted get
+    w.lands("w-a");
+    let n = w.calls_of("get");
+    w.hub.fail_at(
+        "get",
+        n + 1,
+        RdyError::new("E_HUB_INTERNAL", "the get was cut", "pull again"),
+    );
+    err(w.pull());
+    assert_eq!(kept(&w.e).as_deref(), Some(c1.as_str()), "interrupted get");
+
+    // a batch that is not taken
+    *w.hub.get_bytes.lock().unwrap() = Some(b"not a batch".to_vec());
+    err(w.pull());
+    assert_eq!(kept(&w.e).as_deref(), Some(c1.as_str()), "batch not taken");
+
+    // canon succeeds, then a requested view fails
+    w.hub.views.lock().unwrap().insert(
+        "w-gone".into(),
+        (Hash::of(b"no such root"), Hash::of(b"no such op")),
+    );
+    let x = Sync::new(&w.e, &w.hub)
+        .pull(PullRequest {
+            views: names(&["w-gone"]),
+            ..PullRequest::default()
+        })
+        .unwrap_err();
+    assert_eq!(x.code, "E_HUB_NOT_FOUND", "{x:?}");
+    assert_eq!(
+        canon_of(&w.e, "shared").unwrap().applied,
+        w.hub.state.lock().unwrap().canon,
+        "the canon part completed"
+    );
+    assert_eq!(kept(&w.e).as_deref(), Some(c1.as_str()), "view failure");
+    w.hub.views.lock().unwrap().clear();
+
+    // the complete pull keeps the cursor of its snapshot, once
+    w.pull().unwrap();
+    let c2 = kept(&w.e).unwrap();
+    assert_ne!(c2, c1);
+    assert_eq!(c2, w.hub_cursor());
+    w.pull().unwrap();
+    assert_eq!(kept(&w.e), Some(c2.clone()), "no change: the same snapshot");
+
+    // a cache that cannot be replaced: the pull's batch stays taken, and no cursor is usable
+    let path = hub_cursor::cursor_path(&w.e.project.join(".rdy"), "shared").unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let tip = w.lands("w-b");
+    w.pull().unwrap();
+    assert_eq!(canon_of(&w.e, "shared").unwrap().applied, Some(tip));
+    assert!(w.holds(landing(tip)));
+    assert_eq!(kept(&w.e), None);
+    std::fs::remove_dir(&path).unwrap();
+    w.clear_logs();
+    w.lands("w-c");
+    w.pull().unwrap();
+    assert_eq!(w.hub.sent_cursors()[0], None);
+    let c3 = kept(&w.e).unwrap();
+    assert_eq!(c3, w.hub_cursor());
+
+    // a replay that fails after the batch was taken (last: the injected failure leaves the
+    // client's store to reopen)
+    w.lands("w-d");
+    land_in(&w.e.engine, "w-mine");
+    rdy_engine::sync_replay::fail_pull_after_for_tests(Some(1));
+    let failed = w.pull();
+    rdy_engine::sync_replay::fail_pull_after_for_tests(None);
+    err(failed);
+    assert_eq!(kept(&w.e), Some(c3), "replay failure");
+}
+
+/// r6805 (D-5Y276): the fetch of a push's outcome reconciliation sends no cursor and keeps
+/// none; nor does the lookup's fetch at the start of a pull, whose canon pages alone carry it.
+#[test]
+fn r6805_push_reconciliation_keeps_cursor() {
+    let w = CursorWorld::new(usize::MAX);
+    w.pull().unwrap();
+    let c1 = kept(&w.e).unwrap();
+    let head = w.e.engine.read().canon_head().unwrap();
+
+    // a push whose lookup learns the hub took the write at a later tip: it fetches that tip
+    seed_pending(&w.e, P1, head, T0);
+    let later = w.lands("w-later");
+    w.hub.answer(
+        P1,
+        LookupOutcome::Taken {
+            tip: landing(later),
+        },
+    );
+    *w.hub.held.lock().unwrap() = closure(&w.e, head, None);
+    w.clear_logs();
+    let _ = Sync::new(&w.e, &w.hub).push(PushRequest::default());
+    assert!(
+        !w.hub.pulls.lock().unwrap().is_empty(),
+        "the lookup fetched"
+    );
+    assert!(w.hub.sent_cursors().iter().all(Option::is_none));
+    assert!(
+        w.hub
+            .gets
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|g| g.cursor.is_none())
+    );
+    assert!(w.holds(landing(later)));
+    assert_eq!(kept(&w.e).as_deref(), Some(c1.as_str()), "the push kept it");
+
+    // in a pull, the lookup's fetch sends none; the canon pages send the kept one
+    let head = w.e.engine.read().canon_head().unwrap();
+    seed_pending(&w.e, P2, head, T0);
+    let tip = w.lands("w-tip");
+    w.hub.answer(P2, LookupOutcome::Taken { tip: landing(tip) });
+    w.clear_logs();
+    w.pull().unwrap();
+    let pulls = w.hub.pulls.lock().unwrap().clone();
+    assert!(pulls.len() >= 2, "{pulls:?}");
+    assert_eq!(pulls[0].cursor, None, "the lookup's fetch");
+    assert_eq!(pulls.last().unwrap().cursor.as_deref(), Some(c1.as_str()));
+    assert_eq!(kept(&w.e), Some(w.hub_cursor()));
+}
+
+/// r6805 (D-5Y276): a view's fetch never replaces the canon cursor with its later snapshot. A
+/// canon attachment that reaches the hub during the view's fetch is after the kept cursor, so
+/// the next canon pull carries it.
+#[test]
+fn r6805_views_do_not_advance_canon_cursor() {
+    let w = CursorWorld::new(usize::MAX);
+    w.pull().unwrap();
+    write_in(&w.store, "w-v", "a");
+    w.serve();
+    let read = w.store.read();
+    let head = read.view_head("w-v").unwrap().head;
+    w.hub
+        .views
+        .lock()
+        .unwrap()
+        .insert("w-v".into(), (view_root(&read, head), head));
+    drop(read);
+    w.lands("w-more");
+    let canon_cursor = w.hub_cursor();
+    let tag: Arc<Mutex<Option<ObjectKey>>> = Arc::default();
+    {
+        // at the canon's get, arm a hook for the view's known pull: a tag on the first landing
+        // reaches the hub there
+        let (hub, store, tag) = (w.hub.clone(), w.store.clone(), tag.clone());
+        let first = w.e.landings[0].to_string();
+        *w.hub.hook.lock().unwrap() = Some((
+            "get",
+            Box::new(move |_| {
+                let (hub2, store2, tag2, first) =
+                    (hub.clone(), store.clone(), tag.clone(), first.clone());
+                *hub.hook.lock().unwrap() = Some((
+                    "known_pull",
+                    Box::new(move |_| {
+                        let t: Hash = rdy_engine::engine::with_writer_result(&*store2, {
+                            let first = first.clone();
+                            move |r| {
+                                let v = r.tag(&founder(), "v9.1.0", Some(&first), None)?;
+                                Ok(v.tag.parse().unwrap())
+                            }
+                        })
+                        .unwrap();
+                        hub2.serve(store2.read());
+                        *tag2.lock().unwrap() = Some(ObjectKey {
+                            kind: kinds::TAG,
+                            hash: t,
+                        });
+                    }),
+                ));
+            }),
+        ));
+    }
+    let out = Sync::new(&w.e, &w.hub)
+        .pull(PullRequest {
+            views: names(&["w-v"]),
+            ..PullRequest::default()
+        })
+        .unwrap();
+    assert_eq!(out.views_fetched.len(), 1);
+    let tag = tag
+        .lock()
+        .unwrap()
+        .expect("the tag reached the hub during the view");
+    assert!(!w.holds(tag));
+    assert_eq!(
+        kept(&w.e),
+        Some(canon_cursor.clone()),
+        "the canon pull's cursor"
+    );
+    assert_ne!(w.hub_cursor(), canon_cursor);
+
+    // the next canon pull carries the cursor of the canon pull, and the tag
+    w.clear_logs();
+    let full = w.full_batch();
+    assert!(full.contains(&tag));
+    w.pull().unwrap();
+    assert!(
+        w.hub
+            .sent_cursors()
+            .iter()
+            .all(|c| c.as_deref() == Some(canon_cursor.as_str()))
+    );
+    assert_eq!(w.got(), full);
+    assert!(w.holds(tag));
+}
+
+fn person(role: Role) -> Provenance {
+    Provenance {
+        actor: "human:founder".into(),
+        run: None,
+        role,
+        at_ms: 1,
+    }
+}
+
+/// The attachments of the first landing (`l1`) that a pull carries before the rounds, so their
+/// store features are in use before the cursor: the first use of a feature after it changes the
+/// FORMAT digest, which no source trusts.
+fn warm(r: &mut Rdy, l1: Hash) {
+    use rdy_model::check_request::{CheckMode, CheckRequest, CheckSubject};
+    use rdy_model::dispute::{Dispute, DisputeOutcome, DisputeResolution};
+    let s = r.store_mut();
+    let change = s.landing(&l1).unwrap().changes[0];
+    let d = s
+        .put(
+            kinds::DISPUTE,
+            &Dispute {
+                landing: l1,
+                opened_by: person(Role::Approver),
+                reason: "early".into(),
+                at_ms: 2,
+            },
+        )
+        .unwrap();
+    s.put(
+        kinds::DISPUTE_RESOLUTION,
+        &DisputeResolution {
+            dispute: d,
+            outcome: DisputeOutcome::Withdrawn,
+            by: person(Role::Approver),
+            correction: None,
+        },
+    )
+    .unwrap();
+    let q = s
+        .put(
+            kinds::CHECK_REQUEST,
+            &CheckRequest {
+                check: "early".into(),
+                subject: CheckSubject {
+                    blocks: vec![],
+                    change: Some(change),
+                    version: None,
+                    code: None,
+                },
+                scope: "s".into(),
+                case_hash: Hash([74; 32]),
+                mode: CheckMode::Author,
+                reason: None,
+                requested_by: person(Role::Writer),
+                relayed_by: None,
+                relay: None,
+            },
+        )
+        .unwrap();
+    s.put(kinds::REVIEW, &review(q)).unwrap();
+    s.put_answer(&answer(l1, "item-early@1")).unwrap();
+    s.put_signature(&signature(l1, 0)).unwrap();
+}
+
+fn review(request: Hash) -> rdy_model::Review {
+    rdy_model::Review {
+        subject: rdy_model::ReviewSubject::Check { request },
+        case_hash: Some(Hash([74; 32])),
+        verdict: rdy_model::Verdict::Pass,
+        reason: String::new(),
+        citations: vec![],
+        provenance: person(Role::Writer),
+    }
+}
+
+fn answer(target: Hash, item: &str) -> rdy_model::Answer {
+    rdy_model::Answer {
+        item: item.into(),
+        act: rdy_model::AnswerAct::Confirm,
+        option: None,
+        label: None,
+        options: vec![],
+        card_hash: None,
+        targets: vec![target],
+        person: person(Role::Approver),
+        relayed_by: None,
+        relay_evidence: None,
+        evidence_kind: None,
+        note: None,
+    }
+}
+
+fn signature(subject: Hash, n: u8) -> rdy_model::signature::Signature {
+    rdy_model::signature::Signature {
+        subject,
+        namespace: "rdy-approval-v1".into(),
+        statement: format!("statement {n}").into_bytes(),
+        sig: vec![n],
+        signed_by: person(Role::Approver),
+    }
+}
+
+/// Writes the sealed plan of `landing`, whose version is `version`, as the plan writers do.
+fn seal_plan(r: &mut Rdy, landing: Hash, version: Hash) -> Hash {
+    use rdy_model::plan::{Plan, PlanSeal};
+    let p = Plan {
+        stable: None,
+        prev: None,
+        view: "w-late-plan".into(),
+        proposal: Some(version),
+        answers: vec![],
+        heads: vec![],
+        provenance: person(Role::Writer),
+        seal: Some(PlanSeal {
+            landing,
+            version,
+            decisions: vec![],
+            items: vec![],
+        }),
+        read_identity: None,
+    };
+    let frames = vec![
+        rdy_store::codec::item_new(kinds::PLAN, &p),
+        (
+            kinds::REF_UPDATE,
+            postcard::to_allocvec(&kinds::RefUpdate {
+                name: format!("plan/{}", p.view),
+                value: p.id().0.to_vec(),
+                at: rdy_store::segment::Location {
+                    segment: 0,
+                    offset: 0,
+                },
+            })
+            .unwrap(),
+        ),
+    ];
+    r.store_mut().write_guarded_for_tests(frames).unwrap();
+    p.id()
+}
+
+/// Lands an approved removal of the prose block `block` on `r`; returns its landing.
+fn remove_block(r: &mut Rdy, block: &str) -> Hash {
+    let s = writer();
+    r.redact_in(
+        &s,
+        "w-redact",
+        rdy_engine::redaction::RedactInput {
+            targets: vec![block.to_string()],
+            reason_class: "secret".into(),
+            reason: "a leaked code".into(),
+            dry_run: false,
+        },
+    )
+    .unwrap();
+    let p = r
+        .propose(&s, "w-redact", "Remove the code", Some("test summary"))
+        .unwrap();
+    let version: Hash = p.id.parse().unwrap();
+    r.seal_open().unwrap();
+    r.store_mut().set_held(false).unwrap();
+    r.store_mut()
+        .land_atomic(rdy_store::LandRequest {
+            proposal: version,
+            accept: None,
+            approver: person(Role::Approver),
+            alt: None,
+            relay: None,
+            evidence: None,
+            assessment: None,
+        })
+        .unwrap();
+    r.store_mut().set_held(true).unwrap();
+    r.invalidate();
+    r.store().reader().canon_head().unwrap().unwrap()
+}
+
+/// Writes a doc with one prose block in view `view` of `r` (`work` lands with the next
+/// [`land_in`]); returns the block's id.
+fn prose_doc(r: &mut Rdy, view: &str, body: &str) -> String {
+    let w = r
+        .write(
+            &writer(),
+            WriteRequest {
+                view: view.into(),
+                ops: serde_json::from_value(serde_json::json!([
+                    {"op": "create", "type": "doc", "id": "$d", "fields": {"title": "Secret", "doc_type": "page"}},
+                    {"op": "create", "type": "prose", "id": "$p", "parent": "$d", "body": body}
+                ]))
+                .unwrap(),
+                justification: None,
+                message: "r6805".into(),
+            },
+        )
+        .unwrap();
+    w.created["$p"].clone()
+}
+
+/// One round of the cursor pins: what the hub gained runs `add`; the next pull with the kept
+/// cursor gets exactly the full walk's batch, carries each of `carried`, and walks with the
+/// cursor when `trusted` says so (unchecked when None).
+fn round(w: &CursorWorld, what: &str, carried: &[ObjectKey], trusted: Option<bool>) {
+    let before = kept(&w.e);
+    let full = w.full_batch();
+    for k in carried {
+        assert!(full.contains(k), "{what}: the full walk carries {k:?}");
+    }
+    let walks = w.walks();
+    w.clear_logs();
+    w.pull().unwrap_or_else(|e| panic!("{what}: {e:?}"));
+    let sent = w.hub.sent_cursors();
+    assert!(!sent.is_empty(), "{what}");
+    assert!(sent.iter().all(|c| *c == before), "{what}: {sent:?}");
+    assert_eq!(
+        w.got(),
+        full,
+        "{what}: the cursor's batch is the full walk's"
+    );
+    for k in carried {
+        assert!(w.holds(*k), "{what}: {k:?} arrived");
+    }
+    if let Some(trusted) = trusted {
+        assert_eq!(
+            w.walks() - walks,
+            u64::from(trusted && before.is_some()),
+            "{what}: the hub's cursor walks"
+        );
+    }
+    assert_eq!(kept(&w.e), Some(w.hub_cursor()), "{what}");
+}
+
+/// [`round`] with no attachment, whether or not the hub trusts the cursor.
+fn round_any(w: &CursorWorld, what: &str) {
+    let before = kept(&w.e);
+    let full = w.full_batch();
+    w.clear_logs();
+    w.pull().unwrap_or_else(|e| panic!("{what}: {e:?}"));
+    assert!(w.hub.sent_cursors().iter().all(|c| *c == before), "{what}");
+    assert_eq!(
+        w.got(),
+        full,
+        "{what}: the cursor's batch is the full walk's"
+    );
+    assert_eq!(kept(&w.e), Some(w.hub_cursor()), "{what}");
+}
+
+/// r6805 (D-5Y276): through the client, a pull with the kept cursor gets the full walk's batch.
+/// After a complete pull, each attachment kind (answer, signature, sealed plan, dispute and its
+/// resolution, check request and its review, tag, removal apply and proof) on a held record
+/// reaches the hub, and the next pull carries it; an attachment the client pushed itself, and
+/// the hub took after the cursor, stays home.
+#[test]
+fn r6805_cursor_exchange_equals_full_walk() {
+    let w = CursorWorld::new(3);
+    let l1 = w.e.landings[0];
+    let (block, version, change) = w.on_hub(move |r| {
+        warm(r, l1);
+        let block = prose_doc(r, "work", "The code is ZEBRA-7731.");
+        let landing = r.store().landing(&l1).unwrap();
+        (block, landing.proposal, landing.changes[0])
+    });
+    let _ = change;
+    w.lands("w-secret");
+    w.pull().unwrap();
+    assert!(kept(&w.e).is_some());
+
+    // each kind on its own, with a landing after it on two of them
+    let key = |kind, hash| ObjectKey { kind, hash };
+    let a = w.on_hub(move |r| {
+        r.store_mut()
+            .put_answer(&answer(l1, "item-late@1"))
+            .unwrap()
+    });
+    round(&w, "answer", &[key(kinds::ANSWER, a)], Some(true));
+    let s = w.on_hub(move |r| r.store_mut().put_signature(&signature(l1, 9)).unwrap());
+    w.lands("w-after-signature");
+    round(&w, "signature", &[key(kinds::SIGNATURE, s)], Some(true));
+    let p = w.on_hub(move |r| seal_plan(r, l1, version));
+    round(&w, "sealed plan", &[key(kinds::PLAN, p)], Some(true));
+    let (d, dr) = w.on_hub(move |r| {
+        use rdy_model::dispute::{Dispute, DisputeOutcome, DisputeResolution};
+        let s = r.store_mut();
+        let d = s
+            .put(
+                kinds::DISPUTE,
+                &Dispute {
+                    landing: l1,
+                    opened_by: person(Role::Approver),
+                    reason: "late".into(),
+                    at_ms: 3,
+                },
+            )
+            .unwrap();
+        let dr = s
+            .put(
+                kinds::DISPUTE_RESOLUTION,
+                &DisputeResolution {
+                    dispute: d,
+                    outcome: DisputeOutcome::Withdrawn,
+                    by: person(Role::Approver),
+                    correction: None,
+                },
+            )
+            .unwrap();
+        (d, dr)
+    });
+    round(
+        &w,
+        "dispute and resolution",
+        &[key(kinds::DISPUTE, d), key(kinds::DISPUTE_RESOLUTION, dr)],
+        Some(true),
+    );
+    let (q, v) = w.on_hub(move |r| {
+        use rdy_model::check_request::{CheckMode, CheckRequest, CheckSubject};
+        let s = r.store_mut();
+        let change = s.landing(&l1).unwrap().changes[0];
+        let q = s
+            .put(
+                kinds::CHECK_REQUEST,
+                &CheckRequest {
+                    check: "late".into(),
+                    subject: CheckSubject {
+                        blocks: vec![],
+                        change: Some(change),
+                        version: None,
+                        code: None,
+                    },
+                    scope: "s".into(),
+                    case_hash: Hash([74; 32]),
+                    mode: CheckMode::Author,
+                    reason: None,
+                    requested_by: person(Role::Writer),
+                    relayed_by: None,
+                    relay: None,
+                },
+            )
+            .unwrap();
+        let v = s.put(kinds::REVIEW, &review(q)).unwrap();
+        (q, v)
+    });
+    w.lands("w-after-check");
+    round(
+        &w,
+        "check request and review",
+        &[key(kinds::CHECK_REQUEST, q), key(kinds::REVIEW, v)],
+        Some(true),
+    );
+    let first = l1.to_string();
+    let t: Hash = w.on_hub(move |r| {
+        r.tag(&founder(), "v9.2.0", Some(&first), None)
+            .unwrap()
+            .tag
+            .parse()
+            .unwrap()
+    });
+    round(&w, "tag", &[key(kinds::TAG, t)], Some(true));
+
+    // attachment, push, pull: the client's own tag reaches the hub after the cursor
+    w.hub.keep_put_bodies();
+    *w.hub.held.lock().unwrap() = closure(&w.e, w.e.engine.read().canon_head().unwrap(), None);
+    let first = l1.to_string();
+    let mine: Hash = rdy_engine::engine::with_writer_result(&w.e.engine, move |r| {
+        Ok(r.tag(&founder(), "v9.3.0", Some(&first), None)?
+            .tag
+            .parse()
+            .unwrap())
+    })
+    .unwrap();
+    let pushed = Sync::new(&w.e, &w.hub)
+        .push(PushRequest::default())
+        .unwrap();
+    let _ = pushed;
+    let bodies = w.hub.put_bodies.lock().unwrap().clone().unwrap();
+    assert!(!bodies.is_empty(), "the tag was pushed");
+    let tip = w.hub.state.lock().unwrap().canon.unwrap();
+    w.on_hub(move |r| {
+        for (i, b) in bodies.iter().enumerate() {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join(format!("{i}.rdysync"));
+            std::fs::write(&file, b).unwrap();
+            r.seal_open().unwrap();
+            r.store_mut().set_held(false).unwrap();
+            r.store_mut()
+                .take_fetched::<std::convert::Infallible>(
+                    &[std::fs::File::open(&file).unwrap()],
+                    &rdy_store::take_batch::FetchTarget {
+                        remote: "alice".into(),
+                        url: "https://127.0.0.1/acme/docs".into(),
+                        purpose: StreamPurpose::CanonHistory,
+                        root: tip,
+                        view: None,
+                    },
+                    |_, _| Ok(()),
+                )
+                .unwrap();
+            r.store_mut().set_held(true).unwrap();
+        }
+    });
+    assert!(
+        w.hub
+            .store
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap()
+            .reader()
+            .has_kind(kinds::TAG, &mine)
+            .unwrap()
+    );
+    w.lands("w-after-push");
+    // the client holds what it pushed: the batch is the full walk's (whether the hub, which took
+    // the push after the cursor, still trusts it is the source's rule, r6704)
+    round_any(&w, "attachment, push, pull");
+    assert!(w.holds(key(kinds::TAG, mine)));
+
+    // the removal: its apply and proof reach the hub; the cursor is not trusted past an apply,
+    // so the pull walks in full, and its batch is the same
+    let removal = w.on_hub(move |r| remove_block(r, &block));
+    let (applies, proofs) = {
+        let read = w.store.read();
+        let reader = read.reader();
+        let mut applies = vec![];
+        let mut proofs = vec![];
+        reader
+            .for_each_object_of(kinds::REDACTION_APPLY, |h| {
+                applies.push(key(kinds::REDACTION_APPLY, h));
+                Ok(())
+            })
+            .unwrap();
+        reader
+            .for_each_object_of(kinds::REDACTION, |h| {
+                proofs.push(key(kinds::REDACTION, h));
+                Ok(())
+            })
+            .unwrap();
+        (applies, proofs)
+    };
+    assert_eq!(applies.len(), 1);
+    assert!(!proofs.is_empty());
+    let mut carried = applies.clone();
+    carried.extend(proofs.iter().copied());
+    carried.push(landing(removal));
+    round(&w, "removal apply and proof", &carried, Some(false));
+    // past the removal, the next attachment travels too
+    let a = w.on_hub(move |r| {
+        r.store_mut()
+            .put_answer(&answer(l1, "item-last@1"))
+            .unwrap()
+    });
+    round(
+        &w,
+        "answer after the removal",
+        &[key(kinds::ANSWER, a)],
+        None,
+    );
+}
+
+/// r6805 (D-5Y276, D-FAPGJ): every case the hub cannot trust the kept cursor in gives the full
+/// walk's batch, with no error: another log of the same repo, a store feature first used after
+/// the cursor (an upgrade of the store's manifest), a history removal; a load of the hub's dump
+/// and a compaction keep the batch too. On the client: an interrupted pull keeps the older
+/// cursor, whose pull is still the full walk's batch; an absent cache sends none; a record of
+/// another URL or hub repo is none.
+#[test]
+fn r6805_cursor_fallbacks_equal_full_walk() {
+    let w = CursorWorld::new(3);
+    let l1 = w.e.landings[0];
+    let block = w.on_hub(|r| prose_doc(r, "work", "The code is ZEBRA-7731."));
+    w.lands("w-secret");
+    w.pull().unwrap();
+
+    // a feature first used after the cursor: the manifest moved, the full walk
+    let d = w.on_hub(move |r| {
+        r.store_mut()
+            .put(
+                kinds::DISPUTE,
+                &rdy_model::dispute::Dispute {
+                    landing: l1,
+                    opened_by: person(Role::Approver),
+                    reason: "first".into(),
+                    at_ms: 4,
+                },
+            )
+            .unwrap()
+    });
+    round(
+        &w,
+        "a feature first used",
+        &[ObjectKey {
+            kind: kinds::DISPUTE,
+            hash: d,
+        }],
+        Some(false),
+    );
+
+    // an interrupted pull: the older cursor stays and still gives the full walk's batch
+    let older = kept(&w.e).unwrap();
+    w.lands("w-cut");
+    let n = w.calls_of("get");
+    w.hub.fail_at(
+        "get",
+        n + 1,
+        RdyError::new("E_HUB_INTERNAL", "the get was cut", "pull again"),
+    );
+    err(w.pull());
+    assert_eq!(kept(&w.e), Some(older));
+    w.lands("w-cut-2");
+    round(&w, "after an interrupted pull", &[], Some(true));
+
+    // another log: the hub's project loaded from its dump, the same repo
+    let dump_dir = tempfile::tempdir().unwrap();
+    let dump = dump_dir.path().join("hub.rdydump");
+    w.store.read().dump(&dump).unwrap();
+    let loaded_dir = dump_dir.path().join("loaded");
+    rdy_engine::load::load(&dump, &loaded_dir).unwrap();
+    let loaded = Local::new(Rdy::open(&loaded_dir).unwrap());
+    w.hub.serve(loaded.read());
+    // a load writes the dump's batches again: the batch is the full walk's, whether the source
+    // trusts the cursor or not
+    round_any(&w, "a load of the hub's dump");
+    // another log of the same repo: the client's own project, served as the hub's
+    let (_other_dir, other) = copy_project(&w.e);
+    w.hub.serve(other.read());
+    round(&w, "another log", &[], Some(false));
+    w.serve();
+    // the hub's own log again: the cursor of the other log is not trusted here
+    w.lands("w-back");
+    round(&w, "back to the hub's log", &[], Some(false));
+
+    // a history removal
+    w.on_hub(move |r| remove_block(r, &block));
+    round(&w, "a history removal", &[], Some(false));
+    // a compaction punches the removed payloads and keeps the batch
+    w.on_hub(|r| {
+        r.compact(false).unwrap();
+    });
+    w.lands("w-compacted");
+    round_any(&w, "a compaction");
+
+    // an absent cache sends none
+    hub_cursor::clear(&w.e.project.join(".rdy"), "shared").unwrap();
+    w.lands("w-absent");
+    round(&w, "an absent cache", &[], Some(false));
+
+    // a record of another URL or another hub repo is none: the pull sends none
+    let rdy = w.e.project.join(".rdy");
+    let c = kept(&w.e).unwrap();
+    hub_cursor::record(
+        &rdy,
+        "shared",
+        &format!("{}-other", w.e.url),
+        repo_of(&w.e),
+        &c,
+    )
+    .unwrap();
+    assert_eq!(kept(&w.e), None);
+    hub_cursor::record(&rdy, "shared", &w.e.url, rdy_model::RepoId([5; 16]), &c).unwrap();
+    assert_eq!(kept(&w.e), None);
+    w.lands("w-other");
+    round(&w, "another URL or repo", &[], Some(false));
 }
