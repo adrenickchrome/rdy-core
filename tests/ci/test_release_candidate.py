@@ -678,9 +678,10 @@ class rsig4_Candidate(Fixture):
                 self.assertIn('ref: ${{ needs.check.outputs.commit }}\n', job)
                 self.assertIn('persist-credentials: false', job)
                 self.assertIn('rustup toolchain install 1.99.0 --profile minimal\n', job)
-                self.assertIn('run: cargo build --locked --release -p rdy-qa --bin qa-release-install\n', job)
+                # the gate profile since r690g (its own pin below): the checker sets no signed byte
+                self.assertIn('run: cargo build --locked --profile gate -p rdy-qa --bin qa-release-install\n', job)
                 self.assertIn('name: rdy-checker-' + target + '-a${{ github.run_attempt }}\n', job)
-                self.assertIn('path: target/release/' + binary + '\n', job)
+                self.assertIn('path: target/gate/' + binary + '\n', job)
                 self.assertIn('if-no-files-found: error', job)
                 self.assertIn('retention-days: 90', job)
                 self.assertEqual(job.count('id: checker\n'), 1)
@@ -720,6 +721,53 @@ class rsig4_Candidate(Fixture):
                 self.assertEqual(job.count('digest-mismatch: error'), 3)
                 self.assertIn('artifact-ids: ${{ needs.assemble.outputs.artifact_id }}', job)
                 self.assertIn('artifact-ids: ${{ needs.sign.outputs.signature_artifact_id }}', job)
+
+    def test_r690g_checker_profile_keeps_all_install_checks(self):
+        # The unsigned install checker builds in the gate profile: the release profile with less optimisation
+        # and debug assertions and overflow checks on. It sets no byte of the signed archives, it is still
+        # built from S on the target's own runner, and the install jobs run every check as before.
+        jobs = workflow_jobs(WORKFLOW)
+        for name, binary in (('checker-mac', 'qa-release-install'), ('checker-linux', 'qa-release-install'),
+                             ('checker-windows', 'qa-release-install.exe')):
+            with self.subTest(job=name):
+                job = jobs[name]
+                builds = [line for line in job.splitlines() if 'cargo build' in line]
+                self.assertEqual(builds, ['        run: cargo build --locked --profile gate -p rdy-qa '
+                                          '--bin qa-release-install'])
+                self.assertEqual(re.findall(r'path: (\S+)', job), ['target/gate/' + binary])
+                for word in ('--release', 'target/release', 'actions/cache', 'sccache', 'RUSTC_WRAPPER',
+                             'CARGO_TARGET_DIR', 'download-artifact'):
+                    self.assertNotIn(word, job, word)
+                self.assertIn('ref: ${{ needs.check.outputs.commit }}\n', job)
+        # the gate profile is the release profile with every check the tests run under
+        self.assertIsNotNone(tomllib, 'reading the manifest needs Python 3.11 or later')
+        profile = tomllib.loads((ROOT / 'Cargo.toml').read_text())['profile']['gate']
+        self.assertEqual(profile, {'inherits': 'release', 'opt-level': 1, 'codegen-units': 256, 'debug': False,
+                                   'incremental': False, 'debug-assertions': True, 'overflow-checks': True})
+        # the signed archives keep the release profile: no native candidate job builds in the gate profile
+        for name in ('build-mac', 'build-linux', 'build-windows'):
+            self.assertNotIn('profile gate', jobs[name])
+        # each install still runs the downloaded checker natively, with every flag, on the signed archive
+        for name, target in (('install-mac', MAC), ('install-linux', LINUX)):
+            with self.subTest(job=name):
+                job = jobs[name]
+                self.assertIn('chmod 700 "$RUNNER_TEMP/checker/qa-release-install"\n', job)
+                self.assertIn('"$RUNNER_TEMP/checker/qa-release-install" --download "$work/download" '
+                              '--signer-line "$line" \\\n'
+                              '            --version "$VERSION" --commit "$COMMIT" --target ' + target + ' \\\n'
+                              '            --unpack "$work/unpack" --prefix "$work/rdy-$VERSION"\n', job)
+                self.assertNotIn('continue-on-error', job)
+                self.assertNotIn('|| true', job)
+        windows = jobs['install-windows']
+        self.assertIn("& ./scripts/release/install-windows.ps1 -Download $download -Checker (Join-Path "
+                      "$env:RUNNER_TEMP 'checker\\qa-release-install.exe') `\n"
+                      "            -Version $env:VERSION -Commit $env:COMMIT -Work $work\n"
+                      "          if ($LASTEXITCODE -ne 0) { exit 1 }\n", windows)
+        self.assertNotIn('continue-on-error', windows)
+        for name, checker in (('install-mac', 'checker-mac'), ('install-linux', 'checker-linux'),
+                              ('install-windows', 'checker-windows')):
+            self.assertIn('    needs: [check, ' + checker + ', assemble, sign]\n', jobs[name])
+            self.assertIn("    if: ${{ !cancelled() && needs.sign.result == 'success' }}\n", jobs[name])
 
     def test_r6506_candidate_and_proof_share_the_install_script(self):
         # The candidate's Windows install step and the hosted install proof run one script: the candidate puts
@@ -1288,6 +1336,208 @@ class agi6_Candidate(Fixture):
         self.assertEqual(len(modules), len(re.findall(r'\bmod \w+', library)))
         self.assertEqual(sorted(name for gate, name in modules if not gate), REDUCED_MODULES)
         self.assertGreater(len(modules), len(REDUCED_MODULES))
+
+    # R690G: every selected native candidate starts clean at S. No compiled output, fingerprint, build-script
+    # output or compiler cache from anywhere but the job's own new target enters the signed archive's build.
+    CACHE_ENV = ('RUSTC_WRAPPER', 'RUSTC_WORKSPACE_WRAPPER', 'CARGO_BUILD_RUSTC_WRAPPER',
+                 'CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER', 'CARGO_BUILD_TARGET_DIR', 'SCCACHE_DIR', 'RUSTFLAGS')
+    DEMO = ('crates/demo/src/lib.rs', 'crates/demo/build.rs', 'release/agent-guide.json')
+
+    def observing_cargo(self, bin_dir):
+        """The toolchain's cargo, which also records what each call saw before it ran: its directory, its
+        target and that target's entries (None: no target yet), the build-cache environment, the encoded
+        flags and the source it would compile (the bytes and modification time of each DEMO file)."""
+        stub = bin_dir / 'cargo'
+        body = stub.read_text().split('\n', 1)[1]
+        guide_tests.write_executable(stub, (
+            '#!/usr/bin/env python3\n'
+            'import hashlib, json, os\n'
+            'target = os.environ.get("CARGO_TARGET_DIR", "")\n'
+            'source = {}\n'
+            'for name in %r:\n'
+            '    path = os.path.join(os.getcwd(), name)\n'
+            '    if os.path.isfile(path):\n'
+            '        source[name] = [hashlib.sha256(open(path, "rb").read()).hexdigest(), int(os.stat(path).st_mtime)]\n'
+            'open(%r, "a").write(json.dumps({\n'
+            '    "cwd": os.getcwd(), "target": target,\n'
+            '    "entries": sorted(os.listdir(target)) if os.path.isdir(target) else None,\n'
+            '    "env": {name: os.environ.get(name) for name in %r},\n'
+            '    "incremental": os.environ.get("CARGO_INCREMENTAL"), "offline": os.environ.get("CARGO_NET_OFFLINE"),\n'
+            '    "flags": os.environ.get("CARGO_ENCODED_RUSTFLAGS", "").split("\\x1f"), "source": source}) + "\\n")\n'
+            % (self.DEMO, str(self.tmp / 'cargo-seen.jsonl'), self.CACHE_ENV)) + body)
+
+    def seen(self):
+        path = self.tmp / 'cargo-seen.jsonl'
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def clean_build(self, repo, commit, bin_dir, gate):
+        """`build` as the hosted runner calls it, in an environment with no compiler cache or wrapper."""
+        home = self.tmp / 'build-home'
+        home.mkdir(exist_ok=True)
+        env = {k: v for k, v in os.environ.items() if k not in self.CACHE_ENV and not k.startswith('SCCACHE_')}
+        env.update(PATH=str(bin_dir) + os.pathsep + os.environ['PATH'], HOME=str(home),
+                   CARGO_HOME=str(home / 'cargo'), RUSTUP_HOME=str(home / 'rustup'),
+                   RELEASE_BASELINE_SYSROOT=str(self.baseline_sysroot()))
+        return CANDIDATE.build(repo, commit, V, LINUX, self.tmp / 'work', self.tmp / 'out', gate, RUN_ID, ATTEMPT,
+                               env=env)
+
+    def demo_commit(self, repo, lib, script, when, bundle=None):
+        """A commit of `repo` with the demo crate's source and build script, committed (and so archived) at
+        `when`; with `bundle`, a new agent guide and its sidecar too."""
+        (repo / 'crates/demo/src').mkdir(parents=True, exist_ok=True)
+        (repo / 'crates/demo/src/lib.rs').write_bytes(lib)
+        (repo / 'crates/demo/build.rs').write_bytes(script)
+        if bundle is not None:
+            (repo / 'release/agent-guide.json').write_bytes(bundle)
+            (repo / 'release/agent-guide.sha256').write_bytes(sha(bundle).encode() + b'\n')
+        git(repo, 'add', '-A')
+        env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1', GIT_AUTHOR_NAME='t',
+                   GIT_AUTHOR_EMAIL='t@example.invalid', GIT_COMMITTER_NAME='t',
+                   GIT_COMMITTER_EMAIL='t@example.invalid', GIT_AUTHOR_DATE=when, GIT_COMMITTER_DATE=when)
+        subprocess.run(['git', '-C', str(repo), 'commit', '-q', '-m', 'demo at ' + when], check=True, env=env,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        return git(repo, 'rev-parse', 'HEAD')
+
+    def test_r690g_candidate_starts_without_compiled_outputs(self):
+        raw = guide_tests.valid_bundle(V)
+        reply = guide_tests.reply_of(json.loads(raw))
+        repo, commit = self.source_commit(raw)
+        bin_dir, gate, log = self.toolchain(reply, reply)
+        self.observing_cargo(bin_dir)
+        work, out = self.tmp / 'work', self.tmp / 'out'
+
+        def refused(reason):
+            with self.assertRaises(ControllerError) as caught:
+                self.clean_build(repo, commit, bin_dir, gate)
+            self.assertEqual(str(caught.exception), reason)
+            self.assertEqual(self.seen(), [], 'a refused build runs no cargo')
+
+        # a work folder that holds a target (a restored or earlier build) is refused before any step, untouched
+        stale = work / 'target' / 'release'
+        stale.mkdir(parents=True)
+        (stale / 'rdy').write_bytes(b'an earlier build')
+        refused('the output directory already exists')
+        self.assertEqual((stale / 'rdy').read_bytes(), b'an earlier build')
+        self.assertFalse(out.exists())
+        shutil.rmtree(str(work))
+        # so is an output folder that already exists
+        out.mkdir()
+        refused('the output directory already exists')
+        self.assertFalse(work.exists())
+        out.rmdir()
+
+        receipt = self.clean_build(repo, commit, bin_dir, gate)
+        seen = self.seen()
+        calls = [json.loads(line) for line in (self.tmp / 'cargo-calls.jsonl').read_text().splitlines()]
+        # the same locked commands and release profile as before: no new step, flag, profile or feature
+        self.assertEqual(calls, [['fetch', '--locked']] + REDUCED_BUILD)
+        self.assertEqual(len(seen), 3)
+        source, target = str(work / 'src'), str(work / 'target')
+        home = str(self.tmp / 'build-home')
+        flags = CANDIDATE.remap_flags(home, home + '/cargo', home + '/rustup', source, target)
+        for n, call in enumerate(seen):
+            with self.subTest(call=calls[n]):
+                # every call builds the fresh `git archive S` in the job's own new target
+                self.assertEqual((call['cwd'], call['target']), (source, target))
+                self.assertEqual(call['env'], dict.fromkeys(self.CACHE_ENV))
+                self.assertEqual(call['flags'], flags)
+                self.assertEqual(call['incremental'], '0')
+                self.assertEqual(call['offline'], None if n == 0 else 'true')
+        # the target did not exist before the locked fetch: nothing was restored into it
+        self.assertIsNone(seen[0]['entries'])
+        # the second call reuses only what the first made inside this job
+        self.assertEqual(seen[2]['entries'], ['release'])
+        self.assertEqual(receipt['commit'], commit)
+        self.assertEqual(log.read_text(), 'package\n')
+
+        # The candidate path has no compiled-output restore or compiler cache: no cache action, wrapper or
+        # outside target in the workflow, and no wrapper or target directory in the Cargo config of S.
+        jobs = workflow_jobs(WORKFLOW)
+        for word in ('actions/cache', 'sccache', 'RUSTC_WRAPPER', 'rustc-wrapper', 'CARGO_TARGET_DIR',
+                     'CARGO_BUILD_TARGET_DIR', 'target-dir', 'restore-keys'):
+            self.assertNotIn(word, WORKFLOW, word)
+        for name in ('build-mac', 'build-linux', 'build-windows'):
+            with self.subTest(job=name):
+                job = jobs[name]
+                # one download only: the fast-gate counts of the gate run at S, never a build output
+                self.assertEqual(job.count('download-artifact@'), 1)
+                self.assertIn('name: fast-gate-', job)
+                self.assertEqual(job.count('candidate.py build '), 1)
+                self.assertIn('--work "' if name != 'build-windows' else '--work "$env:', job)
+                for word in ('--profile gate', '--release', 'cargo build', 'cargo test', 'cargo qa', 'gate-target'):
+                    self.assertNotIn(word, job, word)
+        self.assertIsNotNone(tomllib, 'reading the Cargo config needs Python 3.11 or later')
+        config = tomllib.loads((ROOT / '.cargo/config.toml').read_text())
+        self.assertNotIn('build', config)
+        self.assertNotIn('release', tomllib.loads((ROOT / 'Cargo.toml').read_text()).get('profile', {}))
+
+    def test_r690g_clean_candidate_uses_current_source(self):
+        root = self.tmp
+        # build A, in its own work folder
+        self.tmp = root / 'a'
+        self.tmp.mkdir()
+        raw_a = guide_tests.valid_bundle(V)
+        reply_a = guide_tests.reply_of(json.loads(raw_a))
+        repo, _ = self.source_commit(raw_a)
+        lib_a, script_a = b'pub const X: u8 = 1;\n', b'fn main() {}\n'
+        commit_a = self.demo_commit(repo, lib_a, script_a, '2026-06-01T12:00:00Z')
+        bin_dir, gate, _ = self.toolchain(reply_a, reply_a)
+        self.observing_cargo(bin_dir)
+        receipt_a = self.clean_build(repo, commit_a, bin_dir, gate)
+        seen_a = self.seen()
+        self.assertEqual(seen_a[1]['source']['crates/demo/src/lib.rs'][0], sha(lib_a))
+        self.assertTrue((self.tmp / 'work' / 'target' / 'release' / 'rdy').is_file())
+        work_a = str(self.tmp / 'work')
+
+        # S moves on: a same-length Rust change, a changed build script and guide, and a commit time older
+        # than A's, so every archived file of S is older than A's outputs
+        lib_s, script_s = b'pub const X: u8 = 2;\n', b'fn main() { println!("cargo::rerun-if-changed=build.rs"); }\n'
+        self.assertEqual(len(lib_s), len(lib_a))
+        value = json.loads(raw_a)
+        value['rulesets'][-1]['rows'][0]['text'] += 'Changed at S.\n'
+        raw_s = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode() + b'\n'
+        self.assertNotEqual(guide_tests.reply_of(value), reply_a)
+        older = '2001-01-01T00:00:00Z'
+        commit_s = self.demo_commit(repo, lib_s, script_s, older, raw_s)
+
+        # a binary that still answers A's guide (an output kept from A) never gets a receipt at S
+        self.tmp = root / 'stale'
+        self.tmp.mkdir()
+        bin_dir, gate, _ = self.toolchain(reply_a, reply_a)
+        with self.assertRaises(ControllerError) as caught:
+            self.clean_build(repo, commit_s, bin_dir, gate)
+        self.assertEqual(str(caught.exception), guide_tests.Agi6Binary.DIFFERS[:-1])
+        self.assertFalse((self.tmp / 'out').exists())
+
+        # the build at S, at a relocated path: a new target, S's bytes and S's paths only
+        self.tmp = root / 's'
+        self.tmp.mkdir()
+        reply_s = guide_tests.reply_of(json.loads(raw_s))
+        bin_dir, gate, _ = self.toolchain(reply_s, reply_s)
+        self.observing_cargo(bin_dir)
+        receipt_s = self.clean_build(repo, commit_s, bin_dir, gate)
+        seen_s = self.seen()
+        self.assertIsNone(seen_s[0]['entries'])
+        when = int(subprocess.run(['git', '-C', str(repo), 'show', '-s', '--format=%ct', commit_s], check=True,
+                                  stdout=subprocess.PIPE).stdout.decode())
+        for call in seen_s:
+            self.assertEqual(call['cwd'], str(self.tmp / 'work' / 'src'))
+            self.assertEqual(call['target'], str(self.tmp / 'work' / 'target'))
+            self.assertEqual(call['source'], {'crates/demo/src/lib.rs': [sha(lib_s), when],
+                                              'crates/demo/build.rs': [sha(script_s), when],
+                                              'release/agent-guide.json': [sha(raw_s), when]})
+            # no path of A's build reaches S's flags or calls
+            self.assertFalse(any(work_a in flag for flag in call['flags']), call['flags'])
+            self.assertNotIn(work_a, call['cwd'] + call['target'])
+        self.assertLess(when, int(seen_a[1]['source']['crates/demo/src/lib.rs'][1]))
+        self.assertEqual(receipt_s['commit'], commit_s)
+        self.assertNotEqual(receipt_s['commit'], receipt_a['commit'])
+        # A's outputs are still there, and S's build is refused in A's folder rather than reusing them
+        self.assertTrue(Path(work_a, 'target', 'release', 'rdy').is_file())
+        with self.assertRaises(ControllerError) as caught:
+            CANDIDATE.build(repo, commit_s, V, LINUX, Path(work_a), self.tmp / 'out-again', gate, RUN_ID, ATTEMPT,
+                            env=dict(os.environ, PATH=str(bin_dir) + os.pathsep + os.environ['PATH']))
+        self.assertEqual(str(caught.exception), 'the output directory already exists')
 
     def test_agi6_the_guide_at_the_commit_must_stand_on_its_own(self):
         raw = guide_tests.valid_bundle(V)

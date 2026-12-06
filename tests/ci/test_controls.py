@@ -1759,6 +1759,40 @@ class GateWorkflowPolicy(unittest.TestCase):
             removal = step_named({'jobs': {name: self.jobs[name]}}, step)
             self.assertTrue(removal['if'].startswith('always()'), name)
 
+    def test_r690g_release_test_inventory_is_unchanged(self):
+        # The gate repair cuts build work only: the gate selects the same tests in the same profile, with the
+        # same tiers, prerequisites, retry and kept target, and the candidate runs none of them.
+        self.assertIsNotNone(tomllib, 'reading the manifest needs Python 3.11 or later')
+        config = tomllib.loads((ROOT / '.cargo/config.toml').read_text())
+        self.assertEqual(config['alias'], {'qa': 'run -p rdy-qa --features gate-graph --profile gate --bin qa-gate --'})
+        self.assertEqual(tomllib.loads((ROOT / 'Cargo.toml').read_text())['profile']['gate'], {
+            'inherits': 'release', 'opt-level': 1, 'codegen-units': 256, 'debug': False, 'incremental': False,
+            'debug-assertions': True, 'overflow-checks': True})
+        steps = (ROOT / 'crates/rdy-qa/src/gate_steps.rs').read_text()
+        self.assertIn('pub const BUILD_STEP: &str = "cargo test --workspace --profile gate --no-run";', steps)
+        for name, job in self.jobs.items():
+            with self.subTest(job=name):
+                lines = [line.strip() for run in self.runs(name) for line in run.splitlines() if 'cargo qa' in line]
+                self.assertEqual(len(lines), 2, lines)
+                for line in lines:
+                    self.assertEqual('--platform-tier windows' in line, name == 'windows', line)
+                    for word in ('--exclude', '--skip', '--ignored', '--include-ignored', '--tier nightly',
+                                 '--tier fast', '--no-fail-fast'):
+                        self.assertNotIn(word, line)
+                self.assertEqual(job['env']['CARGO_INCREMENTAL'], '0')
+                home = step_named({'jobs': {name: job}}, 'Scratch home and kept target')
+                self.assertIn('gate-target', home['run'])
+                self.assertEqual([s['run'] for s in job['steps'] if s.get('name') == 'Locked dependencies'],
+                                 ['cargo fetch --locked'])
+        gate = (WORKFLOWS / 'gate.yml').read_text()
+        candidate = (WORKFLOWS / 'release-candidate.yml').read_text()
+        for word in ('actions/cache', 'sccache', 'RUSTC_WRAPPER', 'rustc-wrapper'):
+            self.assertNotIn(word, gate, word)
+            self.assertNotIn(word, candidate, word)
+        # no test moved into the candidate: it reads the gate's counts and runs no test of its own
+        for word in ('cargo test', 'cargo qa', 'nextest', '--no-run'):
+            self.assertNotIn(word, candidate, word)
+
     def test_clean_checkout_scratch_home_and_kept_target(self):
         for name, job in self.jobs.items():
             with self.subTest(job=name):

@@ -1114,6 +1114,118 @@ class GateTime(unittest.TestCase):
         self.assertEqual(record['gate_seconds'], 30 * 60)
 
 
+# The job records of release 0.68.0 at S 590465c6 as GitHub keeps them: gate run 47667774369, its security run
+# and candidate run 47669594554, attempt 1 each. Each job is (name, queued, started, ended, conclusion, runner).
+V68, S68 = '0.68.0', '590465c6cd8b13d4486f8953ecf173bef6370a93'
+GATE68, SECURITY68, CANDIDATE68 = 47667774369, 47667774294, 47669594554
+
+
+def at68(clock):
+    return '2026-12-06T' + clock + 'Z'
+
+
+GATE68_JOBS = [
+    ('Release gate (x86_64-unknown-linux-gnu)', '15:34:43', '15:34:44', '15:46:00', 'success', 26),
+    ('Release gate (aarch64-apple-darwin)', '15:34:43', '15:34:44', '15:46:53', 'success', 23),
+    ('Release gate (x86_64-pc-windows-msvc)', '15:34:43', '15:34:44', '15:49:22', 'success', 25),
+]
+SECURITY68_JOBS = [
+    ('CodeQL (actions)', '15:34:43', '15:34:44', '15:35:21', 'success', 1000002542),
+    ('Dependency, secret and workflow policy', '15:34:43', '15:34:45', '15:35:10', 'success', 1000002543),
+    ('CodeQL (rust)', '15:34:43', '15:34:45', '15:45:55', 'success', 1000002544),
+    ('Pull request dependency delta', '15:34:43', '15:34:43', '15:34:42', 'skipped', None),
+    ('Core security', '15:45:55', '15:45:58', '15:46:01', 'success', 1000002545),
+]
+CANDIDATE68_JOBS = [
+    ('Candidate source and version', '15:52:45', '15:52:48', '15:53:02', 'success', 1000002552),
+    ('Native candidate (aarch64-apple-darwin)', '15:53:03', '15:53:05', '16:07:02', 'success', 1000002554),
+    ('Native candidate (x86_64-unknown-linux-gnu)', '15:53:03', '15:53:04', '16:02:42', 'success', 1000002555),
+    ('Install checker (x86_64-unknown-linux-gnu)', '15:53:03', '15:53:04', '16:04:19', 'success', 1000002556),
+    ('Install checker (aarch64-apple-darwin)', '15:53:03', '15:53:05', '16:01:15', 'success', 1000002558),
+    ('Install checker (x86_64-pc-windows-msvc)', '15:53:03', '15:53:04', '16:04:36', 'success', 1000002557),
+    ('Native candidate (x86_64-pc-windows-msvc)', '15:53:03', '15:53:05', '16:11:03', 'success', 1000002553),
+    ('Candidate manifest', '16:11:03', '16:11:06', '16:11:22', 'success', 1000002565),
+    ('Release gate budget', '16:11:22', '16:11:24', '16:11:37', 'success', 1000002566),
+    ('Sign SHA256SUMS', '16:11:37', '16:11:41', '16:12:12', 'success', 1000002567),
+    ('Native install (x86_64-unknown-linux-gnu)', '16:12:12', '16:12:14', '16:12:24', 'success', 1000002568),
+    ('Native install (x86_64-pc-windows-msvc)', '16:12:12', '16:12:14', '16:12:45', 'success', 1000002569),
+    ('Native install (aarch64-apple-darwin)', '16:12:12', '16:12:15', '16:12:43', 'success', 1000002570),
+]
+
+
+def replay68(candidate_jobs):
+    """A client that answers with the 0.68.0 records; `candidate_jobs` are the candidate attempt's tuples."""
+    def rows(jobs):
+        return [('completed', conclusion, at68(queued), at68(started), at68(ended), runner, name)
+                for name, queued, started, ended, conclusion, runner in jobs]
+
+    runs = {'gate.yml': [listed(GATE68, sha=S68, branch='rel/' + V68)],
+            'security.yml': [listed(SECURITY68, sha=S68, branch='rel/' + V68, workflow='security.yml')],
+            'release-candidate.yml': [listed(CANDIDATE68, sha=S68, branch='candidate/v' + V68,
+                                             workflow='release-candidate.yml')]}
+    return TimedClient(runs, {(GATE68, 1): rows(GATE68_JOBS), (SECURITY68, 1): rows(SECURITY68_JOBS),
+                              (CANDIDATE68, 1): candidate_jobs})
+
+
+class R690gReplay(unittest.TestCase):
+    """The accounting replayed on the 0.68.0 receipts: the published estimate (2,232 s with the 240 s sign and
+    install allowance) and the final table, from GitHub's job times alone. Nothing here times anything."""
+
+    def check(self, client, now, final=False):
+        return BUDGET.check(client, V68, S68, budget_file(),
+                            (RELEASE_GATE_TARGET_SECONDS, RELEASE_GATE_CEILING_SECONDS), '1800', '2700',
+                            BUDGET.utc_seconds(at68(now)), candidate=(CANDIDATE68, 1), final=final)
+
+    @staticmethod
+    def lines(record):
+        return {line['line']: line['selected_seconds'] for line in record['lines']}
+
+    def test_r690g_budget_lines_keep_the_same_accounting(self):
+        # The same seven lines, targets, allowances and selection as before this repair.
+        self.assertEqual(BUDGET.LINES, ('gate', 'candidate_check', 'candidate_build', 'manifest', 'budget', 'sign',
+                                        'install_check'))
+        self.assertEqual(budget_file(), {'schema': 1, 'target_seconds': 1800, 'ceiling_seconds': 2700, 'lines': {
+            'gate': 660, 'candidate_check': 60, 'candidate_build': 720, 'manifest': 60, 'budget': 60, 'sign': 60,
+            'install_check': 180}})
+        for name in ('Native candidate (x86_64-pc-windows-msvc)', 'Install checker (x86_64-pc-windows-msvc)'):
+            self.assertEqual(BUDGET.line_of('release-candidate.yml', name), 'candidate_build')
+
+        # The estimate the budget job wrote at 16:11:29, while it ran: the nine jobs listed then, sign and
+        # install as their 240 s allowance.
+        running = [('in_progress', None, at68('16:11:22'), at68('16:11:24'), None, 1000002566, 'Release gate budget')]
+        jobs = [('completed', c, at68(q), at68(s), at68(e), r, n) for n, q, s, e, c, r in CANDIDATE68_JOBS[:8]] + running
+        estimate = self.check(replay68(jobs), '16:11:29')
+        self.assertEqual((estimate['measurement'], estimate['total_seconds'], estimate['following_seconds']),
+                         ('estimate', 2232, 240))
+        self.assertEqual((estimate['state'], estimate['pass'], estimate['timing_complete']), ('over_target', True, True))
+        self.assertEqual(self.lines(estimate), {'gate': 878, 'candidate_check': 14, 'candidate_build': 1079,
+                                                'manifest': 16, 'budget': 5, 'sign': None, 'install_check': None})
+        # the waste telemetry: every run at S, the security run among them, as one union
+        self.assertEqual(estimate['retry_seconds'], 1992)
+        self.assertEqual(estimate['gate_run'], {'run_id': GATE68, 'attempt': 1})
+
+        # The union, not the sum: six candidate_build jobs ran 4,350 job-seconds in 1,079 s of wall time, and
+        # the Windows native build alone spans 1,078 s of it.
+        build_jobs = [j for j in estimate['selected_jobs'] if BUDGET.line_of(j['workflow'], j['name']) == 'candidate_build']
+        self.assertEqual(sum(j['seconds'] for j in build_jobs), 4350)
+        self.assertEqual({j['name']: j['seconds'] for j in build_jobs if j['name'].startswith('Native candidate')},
+                         {'Native candidate (aarch64-apple-darwin)': 837,
+                          'Native candidate (x86_64-unknown-linux-gnu)': 578,
+                          'Native candidate (x86_64-pc-windows-msvc)': 1078})
+        # a cut to the checkers alone leaves the line where it was: Windows is the long pole
+        without = [row for row in jobs if not row[6].startswith('Install checker (')]
+        self.assertEqual(self.lines(self.check(replay68(without), '16:11:29'))['candidate_build'], 1079)
+
+        # The final table, from the sign job and the three installs that ran.
+        final = self.check(replay68([('completed', c, at68(q), at68(s), at68(e), r, n)
+                                     for n, q, s, e, c, r in CANDIDATE68_JOBS]), '16:13:00', final=True)
+        self.assertEqual((final['measurement'], final['following_seconds'], final['total_seconds']),
+                         ('final', 0, 2062))
+        self.assertEqual(self.lines(final), {'gate': 878, 'candidate_check': 14, 'candidate_build': 1079,
+                                             'manifest': 16, 'budget': 13, 'sign': 31, 'install_check': 31})
+        self.assertEqual((final['state'], final['missing_evidence']), ('over_target', []))
+
+
 class CheckCommand(unittest.TestCase):
     def run_check(self, client, target='1800', ceiling='2700', extra=()):
         folder = Path(tempfile.mkdtemp())
