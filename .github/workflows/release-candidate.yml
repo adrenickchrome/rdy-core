@@ -298,12 +298,14 @@ jobs:
         run: cargo fetch --locked
       - name: Build the install checker
         # The install job runs it on the signed archive. It is its own artifact, never part of the candidate.
-        run: cargo build --locked --release -p rdy-qa --bin qa-release-install
+        # It sets no byte of the signed archives, so it builds in the gate profile: the release profile with less
+        # optimisation and with debug assertions and overflow checks on. The candidate builds keep the release profile.
+        run: cargo build --locked --profile gate -p rdy-qa --bin qa-release-install
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: checker
         with:
           name: rdy-checker-aarch64-apple-darwin-a${{ github.run_attempt }}
-          path: target/release/qa-release-install
+          path: target/gate/qa-release-install
           if-no-files-found: error
           retention-days: 90
   checker-linux:
@@ -338,12 +340,14 @@ jobs:
         run: cargo fetch --locked
       - name: Build the install checker
         # The install job runs it on the signed archive. It is its own artifact, never part of the candidate.
-        run: cargo build --locked --release -p rdy-qa --bin qa-release-install
+        # It sets no byte of the signed archives, so it builds in the gate profile: the release profile with less
+        # optimisation and with debug assertions and overflow checks on. The candidate builds keep the release profile.
+        run: cargo build --locked --profile gate -p rdy-qa --bin qa-release-install
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: checker
         with:
           name: rdy-checker-x86_64-unknown-linux-gnu-a${{ github.run_attempt }}
-          path: target/release/qa-release-install
+          path: target/gate/qa-release-install
           if-no-files-found: error
           retention-days: 90
   checker-windows:
@@ -374,13 +378,15 @@ jobs:
         run: rustup default 1.99.0
       - name: Build the install checker
         # The install job runs it on the signed archive. It is its own artifact, never part of the candidate.
+        # It sets no byte of the signed archives, so it builds in the gate profile: the release profile with less
+        # optimisation and with debug assertions and overflow checks on. The candidate builds keep the release profile.
         shell: pwsh
-        run: cargo build --locked --release -p rdy-qa --bin qa-release-install
+        run: cargo build --locked --profile gate -p rdy-qa --bin qa-release-install
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: checker
         with:
           name: rdy-checker-x86_64-pc-windows-msvc-a${{ github.run_attempt }}
-          path: target/release/qa-release-install.exe
+          path: target/gate/qa-release-install.exe
           if-no-files-found: error
           retention-days: 90
   assemble:
