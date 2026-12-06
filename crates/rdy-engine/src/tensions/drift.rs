@@ -2229,6 +2229,7 @@ mod tests {
             use rdy_store::sync_state::SyncHistory;
             use rdy_store::sync_stream::StreamPurpose;
             use rdy_store::take_batch::FetchTarget;
+            // test-hygiene: allow port the fetch target records this URL; nothing connects to it
             const URL: &str = "https://127.0.0.1:9/r/drift";
             let st = src.read();
             let root = st.canon_head.expect("a landed canon");
