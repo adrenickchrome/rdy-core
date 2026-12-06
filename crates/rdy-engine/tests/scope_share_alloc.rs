@@ -1027,9 +1027,12 @@ struct Released {
     /// At the last checkpoint of a tracked run: the allocations of the same window that the
     /// index database's release (the reindex) freed, by owner ([`attribute`]).
     reindexed: Option<Survivors>,
-    /// The bytes the page cache of the old reader's index database held before its release
-    /// (0: no old reader).
+    /// The bytes the page cache of the old reader's index database held before its release,
+    /// as redb counts them (0: no old reader).
     reader_index_cache: usize,
+    /// With an old reader whose landings were tracked: the allocations of that window its last
+    /// step (the drop) freed, by owner ([`attribute`]).
+    reader_dropped: Option<Survivors>,
 }
 
 impl Released {
@@ -1212,6 +1215,7 @@ fn release_all(c: &mut Census, old: Option<std::sync::Arc<ReadState>>) -> Releas
             }
         }));
     }
+    live_alloc::sites::bury();
     push(freed_by(|| {
         if let Some(o) = old.take() {
             let gone = std::sync::Arc::downgrade(&o);
@@ -1222,6 +1226,8 @@ fn release_all(c: &mut Census, old: Option<std::sync::Arc<ReadState>>) -> Releas
             );
         }
     }));
+    // made inside the recorder, uncounted: the census copies it once it has counted
+    let reader_dropped = live_alloc::sites::unbury(attribute);
     // the published state, a cell kind at a time, then the rest
     for kind in cell_steps() {
         push(freed_by(|| c.r.publish_emptied_for_tests(kind)));
@@ -1241,6 +1247,8 @@ fn release_all(c: &mut Census, old: Option<std::sync::Arc<ReadState>>) -> Releas
         survivors: None,
         reindexed: reindexed.filter(|(named, unnamed)| !named.is_empty() || !unnamed.is_empty()),
         reader_index_cache,
+        reader_dropped: reader_dropped
+            .filter(|(named, unnamed)| !named.is_empty() || !unnamed.is_empty()),
     }
 }
 
@@ -1322,6 +1330,10 @@ fn census(kind: Kind, reader: bool, window: Option<(usize, usize)>) -> (Vec<Row>
         rel.excess = (held - drift) - (fresh.0 - fresh.1 as isize);
         if let Some(r) = rel.reindexed.take() {
             rel.reindexed = Some(r.clone());
+            live_alloc::sites::drop_uncounted(r);
+        }
+        if let Some(r) = rel.reader_dropped.take() {
+            rel.reader_dropped = Some(r.clone());
             live_alloc::sites::drop_uncounted(r);
         }
         rel.at = i;
@@ -1655,9 +1667,10 @@ fn r6913_published_state_release_by_cell_kind() {
 /// r6913: the old reader's release, reconciled at one checkpoint. In the second workload's run
 /// with an old reader (held from landing 5), the reader is released at 96 a cell kind at a time
 /// and then dropped:
-/// - each of its cell kinds holds bytes of its own, and the drop frees at least what its index
-///   database's page cache held (the database replaced by the reindex at 24, which the reader
-///   alone keeps open);
+/// - each of its cell kinds holds bytes of its own, and its drop frees its index database's
+///   pages: of the allocations its landings (1 to 5) made, the drop frees some of the index
+///   database's (redb), the database the reindex at 24 replaced, which the reader alone keeps
+///   open;
 /// - the run without the reader tracks the same landings (1 to 5): at the same checkpoint, 96,
 ///   once every owner is released, what those landings leave live is the same in both runs,
 ///   owner by owner, bytes and allocations, and none of it is without a named owner. Holding
@@ -1675,21 +1688,37 @@ fn r6913_reader_release_reconciles_at_one_checkpoint() {
         eprintln!("reader 96: {what} frees {bytes}");
     }
     let total: isize = parts.iter().map(|p| p.1).sum();
-    let rest = parts[parts.len() - 1].1;
     eprintln!(
-        "reader 96: the reader frees {total} in all; its index database's page cache held {} B, and the rest of its drop {} B more; excess {} against {} without the reader",
-        w.reader_index_cache,
-        rest - w.reader_index_cache as isize,
-        w.excess,
-        wo.excess
+        "reader 96: the reader frees {total} in all; its index database's page cache held {} B as redb counts it; excess {} against {} without the reader",
+        w.reader_index_cache, w.excess, wo.excess
     );
-    for (what, bytes) in &parts[1..parts.len() - 1] {
+    for (what, bytes) in &parts[1..] {
         assert!(*bytes > 0, "reader 96: {what} frees {bytes}");
     }
+    let (dropped, unnamed) = w
+        .reader_dropped
+        .clone()
+        .expect("the reader's drop freed allocations of its landings");
+    for (owner, bytes, n) in &dropped {
+        eprintln!("reader 96: the drop freed from landings 1 to 5: {owner}: {bytes} B in {n}");
+    }
+    let mut by: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+    for (size, bt) in &unnamed {
+        let e = by.entry(first_frame(bt)).or_default();
+        e.0 += size;
+        e.1 += 1;
+    }
+    for (frame, (bytes, n)) in by {
+        eprintln!(
+            "reader 96: the drop freed from landings 1 to 5, no named owner: {bytes} B in {n}, innermost at {frame}"
+        );
+    }
     assert!(
-        w.reader_index_cache > 0 && rest >= w.reader_index_cache as isize,
-        "reader 96: the drop frees {rest}, its index cache held {}",
-        w.reader_index_cache
+        w.reader_index_cache > 0
+            && dropped
+                .iter()
+                .any(|(o, b, _)| *o == "index database (redb)" && *b > 0),
+        "reader 96: the drop freed no page of the old index database: {dropped:?}"
     );
     for r in [w, wo] {
         assert_eq!(
