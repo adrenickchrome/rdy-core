@@ -592,6 +592,11 @@ fn push_capped(lru: &mut VecDeque<(Hash, Arc<Entry>)>, h: Hash, entry: &Arc<Entr
 }
 
 impl AsOfCache {
+    /// How many entries both lists hold.
+    pub(crate) fn held(&self) -> usize {
+        lock_lru(&self.lru).len() + lock_lru(&self.proposals).len()
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<(Hash, Arc<Entry>)>> {
         lock_lru(&self.lru)
     }

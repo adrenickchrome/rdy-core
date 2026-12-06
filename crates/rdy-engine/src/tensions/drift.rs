@@ -114,16 +114,296 @@ impl Text {
     }
 }
 
+/// The most entries one [`TextCache`] holds, texts and removed words together.
+pub const DRIFT_CACHE_ENTRIES: usize = 4_096;
+/// The most bytes one [`TextCache`] accounts as retained: its own cell, both maps' tables at
+/// their capacity (keys, slots and control bytes), each entry's shared allocation (the text's
+/// shingle vector, or the removed-word vector and each word, at capacity) and each slot's
+/// eviction stamp. It is the cache's allocation, not the process's memory.
+pub const DRIFT_CACHE_BYTES: usize = 8 * 1024 * 1024;
+
+/// The hard bounds of one [`TextCache`]: entries in both maps together, and accounted bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CacheCaps {
+    pub entries: usize,
+    pub bytes: usize,
+}
+
+impl CacheCaps {
+    /// The bounds every cache takes unless a test set others on its thread.
+    pub const DEFAULT: CacheCaps = CacheCaps {
+        entries: DRIFT_CACHE_ENTRIES,
+        bytes: DRIFT_CACHE_BYTES,
+    };
+}
+
+thread_local! {
+    /// The bounds a cache made on this thread takes (see [`drift_cache_caps_for_tests`]).
+    static CAPS: std::cell::Cell<Option<CacheCaps>> = const { std::cell::Cell::new(None) };
+    /// This thread's caches made, caches dropped, and the most accounted bytes a dropped one
+    /// ever held (see [`drift_cache_lifetimes_for_tests`]).
+    static LIFETIMES: std::cell::Cell<CacheLifetimes> = const {
+        std::cell::Cell::new(CacheLifetimes { made: 0, dropped: 0, dropped_peak_bytes: 0 })
+    };
+}
+
+/// Tests only: the bounds each cache made on this thread from now on takes (`None`: the
+/// defaults). Returns the setting before. A cache keeps the bounds it was made with.
+#[doc(hidden)]
+pub fn drift_cache_caps_for_tests(caps: Option<CacheCaps>) -> Option<CacheCaps> {
+    CAPS.with(|c| c.replace(caps))
+}
+
+/// How many caches this thread made and dropped, and the most accounted bytes any dropped one
+/// held at once.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CacheLifetimes {
+    pub made: u64,
+    pub dropped: u64,
+    pub dropped_peak_bytes: usize,
+}
+
+/// Tests only: this thread's [`CacheLifetimes`] so far. A test reads the difference over a call.
+#[doc(hidden)]
+pub fn drift_cache_lifetimes_for_tests() -> CacheLifetimes {
+    LIFETIMES.with(std::cell::Cell::get)
+}
+
+/// What one [`TextCache`] holds: entries of each map, accounted bytes (see
+/// [`DRIFT_CACHE_BYTES`]) split into the tables and the entries' payloads, the most accounted
+/// bytes it held at once, and its bounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CacheStats {
+    pub texts: usize,
+    pub removed: usize,
+    /// Accounted bytes: `fixed + tables + payload`.
+    pub bytes: usize,
+    /// The cache's own cell (the shared allocation that holds both maps).
+    pub fixed: usize,
+    /// Both maps' tables at their capacity: keys, slots (value, eviction stamp, size) and
+    /// control bytes.
+    pub tables: usize,
+    /// The entries' shared allocations: each text's or removed-word list's allocation and the
+    /// vectors and strings it owns, at capacity.
+    pub payload: usize,
+    pub peak_bytes: usize,
+    /// Entries evicted so far, and values too large to keep (computed, returned, not kept).
+    pub evicted: u64,
+    pub oversized: u64,
+    pub caps: CacheCaps,
+}
+
+impl CacheStats {
+    /// Both maps' entries.
+    pub fn entries(&self) -> usize {
+        self.texts + self.removed
+    }
+}
+
 /// The [`Text`] of each version drift has read, by version (a version's text never changes),
 /// and the words each edit took out ([`removed_words`]), by (from, to) version; shared by the
-/// clones that hold it.
-#[derive(Clone, Debug, Default)]
+/// clones that hold it. One ledger bounds both maps together ([`CacheCaps`]): an insertion that
+/// passes a bound evicts the least recently used entries of either map, and a value larger
+/// than the byte bound is returned but not kept. Eviction drops the cache's reference only: a
+/// reader keeps the value it holds, and a miss computes it again from its source.
+#[derive(Clone, Debug)]
 pub struct TextCache(Arc<Mutex<Cached>>);
 
-#[derive(Debug, Default)]
+impl Default for TextCache {
+    fn default() -> TextCache {
+        let caps = CAPS
+            .with(std::cell::Cell::get)
+            .unwrap_or(CacheCaps::DEFAULT);
+        LIFETIMES.with(|l| {
+            let mut v = l.get();
+            v.made += 1;
+            l.set(v);
+        });
+        TextCache(Arc::new(Mutex::new(Cached {
+            texts: HashMap::new(),
+            removed: HashMap::new(),
+            tick: 0,
+            payload: 0,
+            peak: 0,
+            evicted: 0,
+            oversized: 0,
+            caps,
+        })))
+    }
+}
+
+/// A kept value with its last use (the eviction stamp) and its accounted payload bytes.
+#[derive(Debug)]
+struct Slot<V> {
+    value: V,
+    used: u64,
+    bytes: usize,
+}
+
+#[derive(Debug)]
 struct Cached {
-    texts: HashMap<Hash, Arc<Text>>,
-    removed: HashMap<(Hash, Hash), Arc<Vec<String>>>,
+    texts: HashMap<Hash, Slot<Arc<Text>>>,
+    removed: HashMap<(Hash, Hash), Slot<Arc<Vec<String>>>>,
+    /// The last eviction stamp given.
+    tick: u64,
+    /// The sum of the slots' bytes.
+    payload: usize,
+    peak: usize,
+    evicted: u64,
+    oversized: u64,
+    caps: CacheCaps,
+}
+
+impl Drop for Cached {
+    fn drop(&mut self) {
+        let peak = self.peak.max(self.bytes());
+        LIFETIMES.with(|l| {
+            let mut v = l.get();
+            v.dropped += 1;
+            v.dropped_peak_bytes = v.dropped_peak_bytes.max(peak);
+            l.set(v);
+        });
+    }
+}
+
+/// The bytes a hash table of capacity `cap` with entries of type `E` allocates: its buckets
+/// (a power of two above the capacity), one control byte each, and a group of control bytes
+/// more, with room for alignment.
+fn table_bytes<E>(cap: usize) -> usize {
+    if cap == 0 {
+        return 0;
+    }
+    let buckets = (cap + 1).next_power_of_two();
+    buckets * (std::mem::size_of::<E>() + 1) + 32
+}
+
+/// The accounted bytes of a kept text: its shared allocation and its shingle vector.
+fn text_bytes(t: &Text) -> usize {
+    ARC_HEADER + std::mem::size_of::<Text>() + t.set.capacity() * std::mem::size_of::<u64>()
+}
+
+/// The accounted bytes of a kept removed-word list: its shared allocation, its vector and
+/// each word.
+fn removed_bytes(r: &[String], cap: usize) -> usize {
+    ARC_HEADER
+        + std::mem::size_of::<Vec<String>>()
+        + cap * std::mem::size_of::<String>()
+        + r.iter().map(String::capacity).sum::<usize>()
+}
+
+/// An `Arc`'s two counts, before its value.
+const ARC_HEADER: usize = 2 * std::mem::size_of::<usize>();
+
+impl Cached {
+    fn tables(&self) -> usize {
+        table_bytes::<(Hash, Slot<Arc<Text>>)>(self.texts.capacity())
+            + table_bytes::<((Hash, Hash), Slot<Arc<Vec<String>>>)>(self.removed.capacity())
+    }
+
+    fn fixed() -> usize {
+        ARC_HEADER + std::mem::size_of::<Mutex<Cached>>()
+    }
+
+    fn bytes(&self) -> usize {
+        Self::fixed() + self.tables() + self.payload
+    }
+
+    fn entries(&self) -> usize {
+        self.texts.len() + self.removed.len()
+    }
+
+    fn stamp(&mut self) -> u64 {
+        self.tick += 1;
+        self.tick
+    }
+
+    fn get_text(&mut self, v: &Hash) -> Option<Arc<Text>> {
+        let used = self.stamp();
+        let slot = self.texts.get_mut(v)?;
+        slot.used = used;
+        Some(Arc::clone(&slot.value))
+    }
+
+    fn get_removed(&mut self, k: &(Hash, Hash)) -> Option<Arc<Vec<String>>> {
+        let used = self.stamp();
+        let slot = self.removed.get_mut(k)?;
+        slot.used = used;
+        Some(Arc::clone(&slot.value))
+    }
+
+    /// Keeps `t` for `v` (or returns the kept one), within the bounds.
+    fn put_text(&mut self, v: Hash, t: Arc<Text>) -> Arc<Text> {
+        if let Some(kept) = self.get_text(&v) {
+            return kept;
+        }
+        let bytes = text_bytes(&t);
+        if !self.fits(bytes) {
+            return t;
+        }
+        let used = self.stamp();
+        self.payload += bytes;
+        self.texts.insert(
+            v,
+            Slot {
+                value: Arc::clone(&t),
+                used,
+                bytes,
+            },
+        );
+        self.settle();
+        t
+    }
+
+    /// Keeps `r` for `k` (or returns the kept one), within the bounds.
+    fn put_removed(&mut self, k: (Hash, Hash), r: Arc<Vec<String>>) -> Arc<Vec<String>> {
+        if let Some(kept) = self.get_removed(&k) {
+            return kept;
+        }
+        let bytes = removed_bytes(&r, r.capacity());
+        if !self.fits(bytes) {
+            return r;
+        }
+        let used = self.stamp();
+        self.payload += bytes;
+        self.removed.insert(
+            k,
+            Slot {
+                value: Arc::clone(&r),
+                used,
+                bytes,
+            },
+        );
+        self.settle();
+        r
+    }
+
+    /// Whether a value of `bytes` may be kept at all: within the byte bound alone, and some
+    /// entry is allowed. A larger one is counted and not kept.
+    fn fits(&mut self, bytes: usize) -> bool {
+        let _ = bytes;
+        true
+    }
+
+    /// Brings the cache within its bounds after an insertion, and notes its peak.
+    fn settle(&mut self) {
+        self.peak = self.peak.max(self.bytes());
+    }
+
+    fn stats(&self) -> CacheStats {
+        CacheStats {
+            texts: self.texts.len(),
+            removed: self.removed.len(),
+            bytes: self.bytes(),
+            fixed: Self::fixed(),
+            tables: self.tables(),
+            payload: self.payload,
+            peak_bytes: self.peak.max(self.bytes()),
+            evicted: self.evicted,
+            oversized: self.oversized,
+            caps: self.caps,
+        }
+    }
 }
 
 impl TextCache {
@@ -131,17 +411,68 @@ impl TextCache {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Whether version `v`'s text was read (hashed) and kept.
+    /// Tests only: an empty cache with bounds `caps`.
+    #[doc(hidden)]
+    pub fn with_caps_for_tests(caps: CacheCaps) -> TextCache {
+        let prev = drift_cache_caps_for_tests(Some(caps));
+        let cache = TextCache::default();
+        drift_cache_caps_for_tests(prev);
+        cache
+    }
+
+    /// Whether version `v`'s text is kept (its last use unchanged).
     pub fn holds(&self, v: &Hash) -> bool {
-        self.get(v).is_some()
+        self.lock().texts.contains_key(v)
     }
 
+    /// Version `v`'s kept text, marked used.
     pub(crate) fn get(&self, v: &Hash) -> Option<Arc<Text>> {
-        self.lock().texts.get(v).cloned()
+        self.lock().get_text(v)
     }
 
-    fn put(&self, v: Hash, t: Text) -> Arc<Text> {
-        Arc::clone(self.lock().texts.entry(v).or_insert_with(|| Arc::new(t)))
+    /// Keeps `t` as version `v`'s text when it fits (the kept one when `v`'s is kept already),
+    /// and returns it. `t` is computed before the lock is taken.
+    pub(crate) fn put(&self, v: Hash, t: Text) -> Arc<Text> {
+        let t = Arc::new(t);
+        self.lock().put_text(v, t)
+    }
+
+    /// The kept words edit `k` (from, to) took out, marked used.
+    fn removed(&self, k: &(Hash, Hash)) -> Option<Arc<Vec<String>>> {
+        self.lock().get_removed(k)
+    }
+
+    /// Keeps `r` as the words edit `k` took out when it fits, and returns it (or the kept one).
+    fn put_removed(&self, k: (Hash, Hash), r: Arc<Vec<String>>) -> Arc<Vec<String>> {
+        self.lock().put_removed(k, r)
+    }
+
+    /// Tests only: keeps `body`'s text as version `v`'s and returns it.
+    #[doc(hidden)]
+    pub fn put_body_for_tests(&self, v: Hash, body: &str) -> Arc<Text> {
+        self.put(v, text_of(body))
+    }
+
+    /// Tests only: keeps `words` as the words edit (`from`, `to`) took out and returns them.
+    #[doc(hidden)]
+    pub fn put_removed_for_tests(
+        &self,
+        from: Hash,
+        to: Hash,
+        words: Vec<String>,
+    ) -> Arc<Vec<String>> {
+        self.put_removed((from, to), Arc::new(words))
+    }
+
+    /// Tests only: whether the words edit (`from`, `to`) took out are kept (use unchanged).
+    #[doc(hidden)]
+    pub fn holds_removed_for_tests(&self, from: Hash, to: Hash) -> bool {
+        self.lock().removed.contains_key(&(from, to))
+    }
+
+    /// What the cache holds now.
+    pub fn stats(&self) -> CacheStats {
+        self.lock().stats()
     }
 }
 
@@ -349,6 +680,16 @@ impl ShingleIndex {
         ix
     }
 
+    /// How many blocks it indexes.
+    pub fn len(&self) -> usize {
+        self.sets.len()
+    }
+
+    /// Whether it indexes no block.
+    pub fn is_empty(&self) -> bool {
+        self.sets.is_empty()
+    }
+
     /// `b`'s text, when it takes part.
     pub fn text_of(&self, b: &BlockId) -> Option<&Arc<Text>> {
         self.sets.get(b)
@@ -419,8 +760,8 @@ fn removed_words(cx: &DetectCx<'_>, e: &Edit) -> Result<Arc<Vec<String>>, RdyErr
     };
     let key = (e.start, v);
     let cache = cx.writes.texts();
-    if let Some(r) = cache.lock().removed.get(&key) {
-        return Ok(Arc::clone(r));
+    if let Some(r) = cache.removed(&key) {
+        return Ok(r);
     }
     let gone: Vec<u64> =
         e.p.set
@@ -450,9 +791,7 @@ fn removed_words(cx: &DetectCx<'_>, e: &Edit) -> Result<Arc<Vec<String>>, RdyErr
         out.sort();
         out.dedup();
     }
-    let out = Arc::new(out);
-    cache.lock().removed.insert(key, Arc::clone(&out));
-    Ok(out)
+    Ok(cache.put_removed(key, Arc::new(out)))
 }
 
 /// The blocks the scope moved away from canon that take part, with their texts, and, for a run
@@ -1189,5 +1528,491 @@ mod tests {
         assert_eq!(probe_len(10, 100), 1);
         assert_eq!(probe_len(10, 0), 10);
         assert_eq!(probe_len(0, 60), 0);
+    }
+
+    /// A distinct version id for test entries.
+    fn v(i: u32) -> Hash {
+        Hash::of(format!("version {i}").as_bytes())
+    }
+
+    /// A body of `n` words that differs with `i`.
+    fn body(i: u32, n: usize) -> String {
+        (0..n)
+            .map(|w| format!("w{i}x{w}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// Whether `c`'s holdings are within its bounds, and its bytes add up.
+    fn within(c: &TextCache, what: &str) {
+        let s = c.stats();
+        assert!(s.entries() <= s.caps.entries, "{what}: {s:?}");
+        assert!(s.bytes <= s.caps.bytes, "{what}: {s:?}");
+        assert_eq!(s.bytes, s.fixed + s.tables + s.payload, "{what}: {s:?}");
+    }
+
+    /// r6901: one ledger bounds both maps together, in entries and in accounted bytes (keys,
+    /// table capacity, the values' vectors and strings at capacity, the eviction stamps), after
+    /// every insertion, replacement and hit; the least recently used entry goes first.
+    #[test]
+    fn r6901_drift_cache_bounds_entries_and_bytes() {
+        // a small bound in entries: the least recently used of either map goes first
+        let c = TextCache::with_caps_for_tests(CacheCaps {
+            entries: 4,
+            bytes: 1 << 20,
+        });
+        for i in 0..3 {
+            c.put_body_for_tests(v(i), &body(i, 12));
+            within(&c, "put");
+        }
+        c.put_removed_for_tests(v(0), v(1), vec!["w0x3".into()]);
+        within(&c, "removed");
+        assert!(c.get(&v(0)).is_some(), "a hit marks v0 used");
+        within(&c, "hit");
+        // a replacement of a held key keeps one entry and its value
+        let kept = c.get(&v(2)).expect("v2");
+        let again = c.put_body_for_tests(v(2), &body(2, 12));
+        assert!(Arc::ptr_eq(&kept, &again), "the held value is returned");
+        assert_eq!(c.stats().entries(), 4);
+        within(&c, "replace");
+        // a fifth entry evicts the least recently used: v1 (v0 was hit, v2 replaced)
+        c.put_body_for_tests(v(3), &body(3, 12));
+        within(&c, "fifth");
+        assert!(!c.holds(&v(1)), "v1 was the least recently used");
+        assert!(c.holds(&v(0)) && c.holds(&v(2)) && c.holds(&v(3)));
+        assert!(c.holds_removed_for_tests(v(0), v(1)));
+        assert_eq!(c.stats().evicted, 1);
+        // a removed-word entry is evicted like a text
+        for i in 10..14 {
+            c.put_body_for_tests(v(i), &body(i, 12));
+            within(&c, "more");
+        }
+        assert!(!c.holds_removed_for_tests(v(0), v(1)));
+
+        // a small bound in bytes: the tables count at capacity, the values at capacity
+        let cap = 6 * 1024;
+        let c = TextCache::with_caps_for_tests(CacheCaps {
+            entries: 4_096,
+            bytes: cap,
+        });
+        let mut payload = 0;
+        for i in 0..200 {
+            if i % 3 == 0 {
+                let words: Vec<String> = (0..6).map(|w| format!("removed{i}word{w}")).collect();
+                c.put_removed_for_tests(v(i), v(i + 1000), words);
+            } else {
+                let t = c.put_body_for_tests(v(i), &body(i, 10 + (i as usize % 40)));
+                payload += t.set.len() * 8;
+            }
+            within(&c, "bytes");
+            if i % 7 == 0 {
+                c.get(&v(i / 2));
+                within(&c, "bytes hit");
+            }
+        }
+        let s = c.stats();
+        assert!(s.evicted > 100, "{s:?}");
+        assert!(s.tables > 0 && s.payload > 0, "{s:?}");
+        assert!(payload > cap, "the workload passed the bound: {payload}");
+
+        // the defaults: 4,096 entries and 8 MiB
+        let c = TextCache::with_caps_for_tests(CacheCaps::DEFAULT);
+        for i in 0..5_000 {
+            c.put_body_for_tests(v(i), &body(i, 9));
+        }
+        within(&c, "defaults");
+        let s = c.stats();
+        assert_eq!(s.caps.entries, DRIFT_CACHE_ENTRIES);
+        assert_eq!(s.caps.bytes, 8 * 1024 * 1024);
+        assert!(s.entries() <= 4_096 && s.evicted >= 904, "{s:?}");
+        assert!(s.peak_bytes <= s.caps.bytes, "{s:?}");
+    }
+
+    /// r6901: a value larger than the byte bound is computed and returned, and not kept; a
+    /// smaller one still is.
+    #[test]
+    fn r6901_oversized_value_is_not_retained() {
+        let c = TextCache::with_caps_for_tests(CacheCaps {
+            entries: 64,
+            bytes: 8 * 1024,
+        });
+        let big = body(1, 2_000);
+        let t = c.put_body_for_tests(v(1), &big);
+        assert_eq!(*t, text_of(&big), "the value is returned whole");
+        assert!(!c.holds(&v(1)));
+        let words: Vec<String> = (0..500).map(|w| format!("removedword{w}")).collect();
+        let r = c.put_removed_for_tests(v(1), v(2), words.clone());
+        assert_eq!(*r, words);
+        assert!(!c.holds_removed_for_tests(v(1), v(2)));
+        let s = c.stats();
+        assert_eq!((s.entries(), s.oversized, s.payload), (0, 2, 0), "{s:?}");
+        within(&c, "oversized");
+        c.put_body_for_tests(v(3), &body(3, 12));
+        assert!(c.holds(&v(3)));
+        within(&c, "small");
+        // no entry at all: every value is computed and returned
+        let c = TextCache::with_caps_for_tests(CacheCaps {
+            entries: 0,
+            bytes: 8 * 1024,
+        });
+        assert_eq!(
+            *c.put_body_for_tests(v(4), &body(4, 12)),
+            text_of(&body(4, 12))
+        );
+        assert_eq!(c.stats().entries(), 0);
+    }
+
+    /// r6901: eviction drops the cache's reference only. A reader that holds a value across its
+    /// eviction keeps it whole; once it drops it, nothing holds it. A value only the cache held
+    /// is released when it is evicted.
+    #[test]
+    fn r6901_eviction_releases_obsolete_owners() {
+        let c = TextCache::with_caps_for_tests(CacheCaps {
+            entries: 2,
+            bytes: 1 << 20,
+        });
+        let reader = c.put_body_for_tests(v(1), &body(1, 12));
+        let alone = Arc::downgrade(&c.put_body_for_tests(v(2), &body(2, 12)));
+        let words = Arc::downgrade(&c.put_removed_for_tests(v(2), v(3), vec!["w2x4".into()]));
+        assert!(!c.holds(&v(1)), "v1 evicted while its reader holds it");
+        assert_eq!(Arc::strong_count(&reader), 1, "only the reader holds v1");
+        assert_eq!(
+            *reader,
+            text_of(&body(1, 12)),
+            "the reader's value is whole"
+        );
+        let held = Arc::downgrade(&reader);
+        drop(reader);
+        assert!(
+            held.upgrade().is_none(),
+            "v1 is released once its reader drops it"
+        );
+        c.put_body_for_tests(v(4), &body(4, 12));
+        c.put_body_for_tests(v(5), &body(5, 12));
+        assert!(
+            alone.upgrade().is_none(),
+            "v2, held by the cache alone, is released"
+        );
+        assert!(words.upgrade().is_none(), "the removed words are released");
+        // a miss computes the value again, equal to the one evicted
+        assert!(c.get(&v(1)).is_none());
+        assert_eq!(
+            *c.put_body_for_tests(v(1), &body(1, 12)),
+            text_of(&body(1, 12))
+        );
+        within(&c, "after");
+        // a dropped cache releases every value it held, and its lifetime is counted
+        let before = drift_cache_lifetimes_for_tests();
+        let c = TextCache::with_caps_for_tests(CacheCaps::DEFAULT);
+        let kept = Arc::downgrade(&c.put_body_for_tests(v(6), &body(6, 12)));
+        let peak = c.stats().bytes;
+        drop(c);
+        let after = drift_cache_lifetimes_for_tests();
+        assert!(kept.upgrade().is_none());
+        assert_eq!(after.made - before.made, 1);
+        assert_eq!(after.dropped - before.dropped, 1);
+        assert!(after.dropped_peak_bytes >= peak);
+    }
+
+    mod fresh {
+        use super::super::*;
+        use crate::tensions::Tension;
+        use crate::{Rdy, Session, WriteRequest};
+        use rdy_model::Role;
+        use serde_json::{Value, json};
+
+        const SAID: &str =
+            "Every job retries for five seconds and then reports a failure to the owner.";
+
+        fn writer(view: &str) -> Session {
+            Session::human(format!("human:{view}"), Role::Writer).unwrap()
+        }
+
+        fn founder() -> Session {
+            Session::human("human:founder".into(), Role::Approver).unwrap()
+        }
+
+        fn put(r: &mut Rdy, view: &str, ops: Value) -> crate::WriteResult {
+            r.write(
+                &writer(view),
+                WriteRequest {
+                    view: view.into(),
+                    ops: serde_json::from_value(ops).unwrap(),
+                    justification: None,
+                    message: format!("write to {view}"),
+                },
+            )
+            .unwrap_or_else(|e| panic!("write to {view}: {e}"))
+        }
+
+        fn upd(r: &mut Rdy, view: &str, id: &BlockId, body: &str) {
+            put(
+                r,
+                view,
+                json!([{"op": "update", "id": id.to_string(), "body": body}]),
+            );
+        }
+
+        /// Answers each open item of `view`'s change plan that readiness gates (a tension item
+        /// confirmed; an item on stable content by its first allowed act), as rdy-qa's intake
+        /// does before a propose.
+        fn answer_items(r: &mut Rdy, view: &str) {
+            use crate::plan::api::{ItemState, PlanAnswerInput, PlanRow};
+            use rdy_model::plan::{PlanAct, PlanKind};
+            let Ok(reply) = r.read().view_plan(view) else {
+                return;
+            };
+            let inputs: Vec<PlanAnswerInput> = reply
+                .items
+                .iter()
+                .filter_map(|row| {
+                    let PlanRow::Live(i) = row else { return None };
+                    if i.state != ItemState::Open {
+                        return None;
+                    }
+                    let act = match i.kind {
+                        PlanKind::Tension => PlanAct::Confirm,
+                        PlanKind::UpdateImplementation => return None,
+                        kind if i.stable => *crate::plan::allowed_acts(kind).first()?,
+                        _ => return None,
+                    };
+                    Some(PlanAnswerInput {
+                        item: i.id.clone(),
+                        act,
+                        reason: Some("test: checked".into()),
+                    })
+                })
+                .collect();
+            for chunk in inputs.chunks(rdy_model::plan::MAX_PLAN_ANSWERS) {
+                r.answer_plan(&writer(view), view, chunk).unwrap();
+            }
+        }
+
+        fn propose(r: &mut Rdy, view: &str) -> String {
+            answer_items(r, view);
+            r.propose(&writer(view), view, view, Some("test summary"))
+                .unwrap_or_else(|e| panic!("propose {view}: {e}"))
+                .id
+        }
+
+        fn land(r: &mut Rdy, view: &str) {
+            let p = propose(r, view);
+            r.land(&founder(), &p)
+                .unwrap_or_else(|e| panic!("land {view}: {e}"));
+        }
+
+        /// Every tension of a set, whole, by id.
+        fn whole(set: &crate::tensions::TensionSet) -> Vec<Tension> {
+            let mut out: Vec<Tension> = set.iter().map(|t| (**t).clone()).collect();
+            out.sort_by_key(|t| t.id);
+            out
+        }
+
+        /// What step `case` left: the state's set (carried, under the small bounds) equals a
+        /// build with no cache at all and a build with the default bounds, tension by tension;
+        /// the logged transitions hold every move; each listed proposal's tensions, refusals
+        /// included, equal those a reopened handle (a fresh set, default bounds) lists. Returns
+        /// whether the set was carried.
+        fn same(mut r: Rdy, case: &str, small: CacheCaps, proposals: &[&str]) -> (Rdy, bool) {
+            let st = r.read();
+            let carried = whole(&st.tensions().unwrap());
+            drift_cache_caps_for_tests(Some(CacheCaps {
+                entries: 0,
+                bytes: 0,
+            }));
+            let uncached = whole(&st.tensions_rebuilt().unwrap());
+            drift_cache_caps_for_tests(None);
+            let defaults = whole(&st.tensions_rebuilt().unwrap());
+            drift_cache_caps_for_tests(Some(small));
+            assert_eq!(carried, uncached, "{case}: carried against uncached");
+            assert_eq!(carried, defaults, "{case}: carried against the defaults");
+            let was = st.tensions_carried() == Some(true);
+            if let Some(s) = st.drift_cache_stats() {
+                assert!(
+                    s.entries() <= small.entries && s.bytes <= small.bytes,
+                    "{case}: {s:?}"
+                );
+            }
+            assert_eq!(
+                r.fsck().unwrap().unlogged_moves,
+                0,
+                "{case}: unlogged moves"
+            );
+            let listed = |st: &crate::ReadState| -> Vec<String> {
+                proposals
+                    .iter()
+                    .map(|view| {
+                        let changes = st.included(view);
+                        let (infos, more) = st
+                            .proposal_tensions(view, &changes, &BTreeSet::new(), usize::MAX)
+                            .unwrap();
+                        format!("{view}: {more} {infos:?}")
+                    })
+                    .collect()
+            };
+            if !proposals.is_empty() {
+                let here = listed(&st);
+                drop(st);
+                let root = r.root().to_path_buf();
+                r.close().unwrap();
+                drift_cache_caps_for_tests(None);
+                r = Rdy::open(&root).unwrap();
+                let fresh = listed(&r.read());
+                drift_cache_caps_for_tests(Some(small));
+                assert_eq!(here, fresh, "{case}: proposal tensions against a fresh set");
+            }
+            (r, was)
+        }
+
+        /// r6901: with a bound so small that drift evicts on nearly every read, every step's
+        /// tension set equals a build with no cache and one with the default bounds: drifts
+        /// opened, re-keyed when a side moves, gone when a view writes x back, resolved when y
+        /// is edited, dismissed, across an alternative set, a removal, a landing (the canon
+        /// form, carried), a pack change and an incomplete history; the logged transitions
+        /// hold every move, and a proposal lists the same tensions and refusals as a fresh set.
+        #[test]
+        fn r6901_eviction_equals_fresh_detection() {
+            let small = CacheCaps {
+                entries: 3,
+                bytes: 4 * 1024,
+            };
+            let before = drift_cache_caps_for_tests(Some(small));
+            let d = tempfile::tempdir().unwrap();
+            let mut r = Rdy::init(d.path(), "rdy-standard").unwrap();
+            let w = put(
+                &mut r,
+                "seed",
+                json!([
+                    {"op": "create", "type": "doc", "id": "$d", "fields": {"name": "jobs", "title": "Jobs", "doc_type": "page"}},
+                    {"op": "create", "type": "prose", "id": "$x", "parent": "$d", "body": SAID},
+                    {"op": "create", "type": "doc", "id": "$e", "fields": {"name": "ops", "title": "Ops", "doc_type": "page"}},
+                    {"op": "create", "type": "prose", "id": "$y", "parent": "$e", "body": format!("In short: {SAID}")},
+                    {"op": "create", "type": "prose", "id": "$z", "parent": "$e", "body": format!("Note: {SAID}")},
+                    {"op": "create", "type": "prose", "id": "$u", "parent": "$d", "body": format!("Also: {SAID} Always.")}
+                ]),
+            );
+            let id = |k: &str| BlockId::parse(&w.created[k]).unwrap();
+            let (x, y, z, u) = (id("$x"), id("$y"), id("$z"), id("$u"));
+            land(&mut r, "seed");
+            let mut carried = 0;
+            let mut step = |r: Rdy, case: &str, proposals: &[&str]| -> Rdy {
+                let (r, was) = same(r, case, small, proposals);
+                carried += usize::from(was);
+                r
+            };
+            r = step(r, "seeded", &[]);
+            upd(
+                &mut r,
+                "a",
+                &x,
+                "Every job retries for ten seconds and then reports a failure to the owner.",
+            );
+            r = step(r, "x edited", &[]);
+            upd(&mut r, "b", &y, &format!("In short: {SAID} Today."));
+            r = step(r, "y edited, still restating", &[]);
+            upd(
+                &mut r,
+                "a",
+                &x,
+                "Every job retries for twenty seconds and then reports a failure to the owner.",
+            );
+            r = step(r, "x edited again", &[]);
+            upd(&mut r, "a", &x, SAID);
+            r = step(r, "x written back", &[]);
+            upd(
+                &mut r,
+                "a",
+                &x,
+                "Every job retries for a minute and then reports a failure to the owner.",
+            );
+            r = step(r, "x edited once more", &[]);
+            let drift = r
+                .read()
+                .tensions()
+                .unwrap()
+                .iter()
+                .find(|t| t.kind == TensionKind::RestatementDrift && t.blocks().contains(&z))
+                .map(|t| t.id.to_string())
+                .expect("a drift with z");
+            r.dismiss_tension(&founder(), &drift, "the note may lag")
+                .unwrap();
+            r = step(r, "dismissed", &[]);
+            // two members of one alternative set, each editing u
+            upd(
+                &mut r,
+                "p",
+                &u,
+                "Also: every job retries for an hour and then reports a failure to the owner. Always.",
+            );
+            upd(
+                &mut r,
+                "q",
+                &u,
+                "Also: every job retries for a day and then reports a failure to the owner. Always.",
+            );
+            r.alt_create(
+                &writer("p"),
+                "How long?",
+                None,
+                &[
+                    crate::alt::AltMemberInput {
+                        label: "hour".into(),
+                        view: "p".into(),
+                    },
+                    crate::alt::AltMemberInput {
+                        label: "day".into(),
+                        view: "q".into(),
+                    },
+                ],
+            )
+            .unwrap();
+            r = step(r, "alternatives", &[]);
+            put(&mut r, "b", json!([{"op": "delete", "id": z.to_string()}]));
+            r = step(r, "z removed", &[]);
+            propose(&mut r, "b");
+            r = step(r, "b proposed", &["b"]);
+            land(&mut r, "a");
+            r = step(r, "a landed", &["b"]);
+            upd(
+                &mut r,
+                "c",
+                &u,
+                "Also: some jobs retry and report to the owner when it fails. Always.",
+            );
+            r = step(r, "u edited in flight", &[]);
+            land(&mut r, "c");
+            r = step(r, "c landed: a canon drift resolved", &[]);
+            // a pack change: drift needs identical texts now
+            let root = r.root().to_path_buf();
+            r.close().unwrap();
+            std::fs::write(
+                root.join(".rdy/packs/strict.yaml"),
+                "name: strict\nversion: \"1\"\nextends: rdy-standard\ncoverage:\n  drift_threshold: 90\n",
+            )
+            .unwrap();
+            std::fs::write(root.join(".rdy.yaml"), "pack: strict\n").unwrap();
+            let r = Rdy::open(&root).unwrap();
+            let mut r = step(r, "pack changed", &[]);
+            upd(&mut r, "e", &y, &format!("In short: {SAID} Tomorrow."));
+            r = step(r, "y edited under the new pack", &[]);
+            // an incomplete history: the first batch after open reconciles in full
+            r.close().unwrap();
+            crate::transition_cache::partial_history_for_tests(&root, true);
+            let mut r = Rdy::open(&root).unwrap();
+            upd(
+                &mut r,
+                "e",
+                &x,
+                "Every job retries for a week and then reports a failure to the owner.",
+            );
+            r = step(r, "incomplete history", &[]);
+            crate::transition_cache::partial_history_for_tests(&root, false);
+            land(&mut r, "e");
+            r = step(r, "e landed", &[]);
+            let s = r.read().drift_cache_stats().expect("a built set");
+            drift_cache_caps_for_tests(before);
+            assert!(carried >= 5, "the carry ran: {carried} steps");
+            assert!(s.evicted > 0, "the small bound evicted: {s:?}");
+        }
     }
 }

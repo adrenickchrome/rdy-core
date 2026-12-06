@@ -69,6 +69,11 @@ impl ReadMemo {
     /// publish moved no input of a landing detection ([`LandingInputs`]): `prev`'s landing
     /// entries, each under its whole key, in their order of use; every other memo empty, and an
     /// id of its own. Only `Ok` results are held, so no error is kept.
+    /// How many entries the memos hold together (each at most [`READ_MEMO_SLOTS`]).
+    pub(crate) fn held(&self) -> usize {
+        self.order.held() + self.prospective.held() + self.issues.held() + self.landing.held()
+    }
+
     pub(crate) fn keeping_landing(prev: &ReadMemo) -> ReadMemo {
         let next = ReadMemo::default();
         *next.landing.lock() = prev.landing.lock().clone();
@@ -177,6 +182,11 @@ impl<K, V> Default for Slots<K, V> {
 impl<K: PartialEq, V: Clone> Slots<K, V> {
     fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<(K, V)>> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// How many entries it holds.
+    pub(crate) fn held(&self) -> usize {
+        self.lock().len()
     }
 
     /// The value for `key`, marked most recently used.

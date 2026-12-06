@@ -1960,3 +1960,118 @@ impl ReadState {
             .map(|_| self.tensions.carried.get().copied().unwrap_or(false))
     }
 }
+
+/// Tests only: what a state retains, by owner, counted apart (task accounting of retained
+/// memory across landings). Views are counted by their ref's state (open or closed); bytes
+/// follow [`view_entry_bytes`] and [`plan_head_bytes`], each shared allocation once.
+#[doc(hidden)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RetainedOwners {
+    pub open_views: usize,
+    pub closed_views: usize,
+    /// Open and closed views whose entry holds a build.
+    pub built_open: usize,
+    pub built_closed: usize,
+    /// Change ids the open and closed entries include, each list once.
+    pub open_included: usize,
+    pub closed_included: usize,
+    /// Block ids the open and closed entries' touched memos hold.
+    pub open_touched: usize,
+    pub closed_touched: usize,
+    /// The metadata bytes the open and closed entries own beside their builds.
+    pub open_view_bytes: usize,
+    pub closed_view_bytes: usize,
+    pub plan_heads: usize,
+    pub plan_head_bytes: usize,
+    /// The entries of the state's landing-read memos (each at most `READ_MEMO_SLOTS`).
+    pub memo_entries: usize,
+    /// The as-of and proposal-version entries the states share (each at most
+    /// `AS_OF_CACHE_ENTRIES`).
+    pub as_of_entries: usize,
+    /// The drift text cache the state's tension set holds (built sets only).
+    pub drift: Option<super::drift::CacheStats>,
+    /// The blocks of canon's shingle index the set's canon part holds.
+    pub canon_shingle_blocks: Option<usize>,
+}
+
+/// The bytes a view entry named `name` owns beside its build, as the accounting models them:
+/// its share of the views map (twice the slot: a node at least half full), the map's key and
+/// the entry's name, the entry's shared allocation, its included list (when `included` is
+/// true: the first entry seen with that list) at capacity, and its touched memo (its share of
+/// the set's nodes and each id's text). Its build (shared with canon or dropped on close) is
+/// counted apart.
+pub(crate) fn view_entry_bytes(name: &str, e: &crate::read_state::Entry, included: bool) -> usize {
+    const ARC: usize = 2 * std::mem::size_of::<usize>();
+    let slot = std::mem::size_of::<(String, Arc<crate::read_state::Entry>)>();
+    let mut n = 2 * slot + name.len() + e.name.as_ref().map_or(0, String::capacity);
+    n += ARC + std::mem::size_of::<crate::read_state::Entry>();
+    if included {
+        n += ARC
+            + std::mem::size_of::<Vec<Hash>>()
+            + e.included.capacity() * std::mem::size_of::<Hash>();
+    }
+    if let Some(t) = e.touched.get() {
+        n += ARC + std::mem::size_of::<BTreeSet<BlockId>>();
+        n += t
+            .iter()
+            .map(|b| 2 * std::mem::size_of::<BlockId>() + b.as_str().len())
+            .sum::<usize>();
+    }
+    n
+}
+
+/// The bytes one `plan/` head owns: its share of the map (twice the slot) and its view name.
+#[doc(hidden)]
+pub fn plan_head_bytes(name: &str) -> usize {
+    2 * std::mem::size_of::<(String, Hash)>() + name.len()
+}
+
+impl ReadState {
+    /// Test hook: what this state retains, by owner. Never builds.
+    #[doc(hidden)]
+    pub fn retained_owners_for_tests(&self) -> RetainedOwners {
+        let mut out = RetainedOwners::default();
+        let mut lists: std::collections::HashSet<*const Vec<Hash>> =
+            std::collections::HashSet::new();
+        for (name, e) in self.views.iter() {
+            let closed = e.head.as_ref().is_some_and(|h| h.closed);
+            let first = lists.insert(Arc::as_ptr(&e.included));
+            let bytes = view_entry_bytes(name, e, first);
+            let included = if first { e.included.len() } else { 0 };
+            let touched = e.touched.get().map_or(0, |t| t.len());
+            let built = usize::from(e.built_ok().is_some());
+            if closed {
+                out.closed_views += 1;
+                out.built_closed += built;
+                out.closed_included += included;
+                out.closed_touched += touched;
+                out.closed_view_bytes += bytes;
+            } else {
+                out.open_views += 1;
+                out.built_open += built;
+                out.open_included += included;
+                out.open_touched += touched;
+                out.open_view_bytes += bytes;
+            }
+        }
+        out.plan_heads = self.plan_heads.len();
+        out.plan_head_bytes = self.plan_heads.keys().map(|k| plan_head_bytes(k)).sum();
+        out.memo_entries = self.memo.held();
+        out.as_of_entries = self.as_of.held();
+        if let Some(Ok(set)) = self.tensions.set.get() {
+            out.drift = Some(set.writes.texts().stats());
+            out.canon_shingle_blocks = set.canon.shingles.as_ref().map(|ix| ix.len());
+        }
+        out
+    }
+
+    /// Test hook: the drift text cache this state's tension set holds, when the set is built.
+    /// Never builds.
+    #[doc(hidden)]
+    pub fn drift_cache_stats(&self) -> Option<super::drift::CacheStats> {
+        match self.tensions.set.get() {
+            Some(Ok(set)) => Some(set.writes.texts().stats()),
+            _ => None,
+        }
+    }
+}

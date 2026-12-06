@@ -2,6 +2,11 @@
 //! carries canon's graph and lexicon across the blocks that differ, so it holds no private copy
 //! of the whole project. Each such scope must equal a build of it from the store alone: the same
 //! blocks, the same graph and the same lexicon.
+use rdy_engine::tensions::drift::{
+    CacheCaps, CacheStats, DRIFT_CACHE_BYTES, DRIFT_CACHE_ENTRIES, drift_cache_caps_for_tests,
+    drift_cache_lifetimes_for_tests,
+};
+use rdy_engine::tensions::set::RetainedOwners;
 use rdy_engine::testkit::rebuilt_scope_for_tests;
 use rdy_engine::*;
 use rdy_model::*;
@@ -182,4 +187,432 @@ fn a_closed_view_drops_its_build() {
         !r.read().lexicon_built(&scope),
         "a closed view keeps no build"
     );
+}
+
+// r6901: what a state retains across landings, by owner. Two fixed-content workloads land 96
+// times: one reuses a fixed set of view names, the other makes and closes a new view per
+// landing. Both write new text versions of the same blocks (restated elsewhere, so drift reads
+// their texts), keep canon and three review targets open, read old landings and proposal
+// versions past their caches' caps, and close views. At each checkpoint the drift cache stays
+// within its bounds, and the views, closed entries and plan heads are counted apart from it.
+
+/// r6901: answers each open item of `view`'s change plan that readiness gates (a tension item
+/// confirmed; an item on stable content by its first allowed act), as rdy-qa's intake does
+/// before a propose.
+fn answer_items(r: &mut Rdy, view: &str) {
+    use rdy_engine::plan::api::{ItemState, PlanAnswerInput, PlanRow};
+    use rdy_model::plan::{PlanAct, PlanKind};
+    let Ok(reply) = r.read().view_plan(view) else {
+        return;
+    };
+    let inputs: Vec<PlanAnswerInput> = reply
+        .items
+        .iter()
+        .filter_map(|row| {
+            let PlanRow::Live(i) = row else { return None };
+            if i.state != ItemState::Open {
+                return None;
+            }
+            let act = match i.kind {
+                PlanKind::Tension => PlanAct::Confirm,
+                PlanKind::UpdateImplementation => return None,
+                kind if i.stable => *rdy_engine::plan::allowed_acts(kind).first()?,
+                _ => return None,
+            };
+            Some(PlanAnswerInput {
+                item: i.id.clone(),
+                act,
+                reason: Some("test: checked".into()),
+            })
+        })
+        .collect();
+    for chunk in inputs.chunks(rdy_model::plan::MAX_PLAN_ANSWERS) {
+        r.answer_plan(&writer(), view, chunk).unwrap();
+    }
+}
+
+/// r6901: proposes `view` with its gating plan items answered; returns the version's scope text.
+fn propose_answered(r: &mut Rdy, view: &str) -> String {
+    answer_items(r, view);
+    format!(
+        "proposal:{}",
+        r.propose(&writer(), view, "t", Some(SUMMARY)).unwrap().id
+    )
+}
+
+/// r6901: proposes (answered) and lands `view`; returns the landing's scope text and the
+/// version's.
+fn land_answered(r: &mut Rdy, view: &str) -> (String, String) {
+    let version = propose_answered(r, view);
+    let id = version.trim_start_matches("proposal:").to_string();
+    let landing = r.land(&approver(), &id).unwrap();
+    (format!("landing:{landing}"), version)
+}
+
+/// The landings after which a workload counts what the state retains.
+const CHECKPOINTS: [usize; 4] = [0, 5, 24, 96];
+
+/// How many source blocks a landing rewrites, and how many review targets stay open.
+const REWRITTEN: usize = 5;
+const REVIEWS: usize = 3;
+
+/// The sentence source `k` holds at version `n`: the same length at every version.
+fn sentence(k: usize, n: usize) -> String {
+    format!(
+        "Every job of kind {k} retries for {:03} seconds and then reports a failure to the owner of queue {k}.",
+        n % 1000
+    )
+}
+
+/// The view names: reused (a fixed set), or a new one per landing, closed after it lands.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Names {
+    Reused,
+    NewClosed,
+}
+
+/// A workload's project and what it made.
+struct Workload {
+    _dir: tempfile::TempDir,
+    r: Rdy,
+    sources: Vec<String>,
+    landings: Vec<String>,
+    versions: Vec<String>,
+    names: Names,
+}
+
+impl Workload {
+    /// The seed (sources, each restated by another block), landed, and the review targets:
+    /// each edits one source in its own view and is proposed, and stays open.
+    fn new(names: Names) -> Workload {
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = Rdy::init(dir.path(), "rdy-standard").unwrap();
+        let n = REWRITTEN + REVIEWS;
+        let mut ops = vec![
+            json!({"op": "create", "type": "doc", "id": "$d", "fields": {"title": "Jobs", "doc_type": "page"}}),
+            json!({"op": "create", "type": "doc", "id": "$o", "fields": {"title": "Ops", "doc_type": "page"}}),
+        ];
+        for k in 0..n {
+            ops.push(json!({"op": "create", "type": "prose", "id": format!("$s{k}"), "parent": "$d", "body": sentence(k, 0)}));
+            ops.push(json!({"op": "create", "type": "prose", "id": format!("$r{k}"), "parent": "$o", "body": format!("In short: {}", sentence(k, 0))}));
+        }
+        let w = write(&mut r, "seed", json!(ops));
+        land_answered(&mut r, "seed");
+        let sources: Vec<String> = (0..n)
+            .map(|k| w.created[&format!("$s{k}")].clone())
+            .collect();
+        for i in 0..REVIEWS {
+            let k = REWRITTEN + i;
+            let view = format!("review-{i}");
+            write(
+                &mut r,
+                &view,
+                json!([{"op": "update", "id": sources[k], "body": sentence(k, 500 + i)}]),
+            );
+            propose_answered(&mut r, &view);
+        }
+        Workload {
+            _dir: dir,
+            r,
+            sources,
+            landings: vec![],
+            versions: vec![],
+            names,
+        }
+    }
+
+    /// Landing `i`: the rewritten sources' new texts, written, read, proposed and landed in
+    /// this workload's view; the view closed (a new name) or a side view closed (reused names);
+    /// an old landing and an old proposal version read; the tensions read before and after.
+    fn land_one(&mut self, i: usize) {
+        let view = match self.names {
+            Names::Reused => "work".to_string(),
+            Names::NewClosed => format!("land-{i:04}"),
+        };
+        let ops: Vec<Value> = (0..REWRITTEN)
+            .map(|k| json!({"op": "update", "id": self.sources[k], "body": sentence(k, i + 1)}))
+            .collect();
+        write(&mut self.r, &view, json!(ops));
+        self.r.read().tensions().unwrap();
+        let (landing, version) = land_answered(&mut self.r, &view);
+        self.landings.push(landing);
+        self.versions.push(version);
+        self.r.read().tensions().unwrap();
+        match self.names {
+            Names::NewClosed => {
+                if !self.r.read().view_head(&view).is_some_and(|h| h.closed) {
+                    self.r.view_close(&writer(), &[view], "").unwrap();
+                }
+            }
+            Names::Reused => {
+                // a side view, written and closed, reopened by undoing its close next time
+                if self.r.read().view_head("side").is_some_and(|h| h.closed) {
+                    self.r.undo(&writer(), "side", None, false).unwrap();
+                }
+                let k = REWRITTEN + REVIEWS - 1;
+                write(
+                    &mut self.r,
+                    "side",
+                    json!([{"op": "update", "id": self.sources[k], "body": sentence(k, 700 + i)}]),
+                );
+                self.r.read().tensions().unwrap();
+                self.r
+                    .view_close(&writer(), &["side".to_string()], "")
+                    .unwrap();
+            }
+        }
+        // an old landing and an old proposal version, rotating past the caches' caps
+        let back = 1 + (i * 7) % 24;
+        if let Some(at) = self.landings.len().checked_sub(back) {
+            let st = self.r.read();
+            for s in [&self.landings[at], &self.versions[at]] {
+                let scope = st.resolve_scope(s).unwrap();
+                st.materialized(&scope).unwrap();
+            }
+        }
+        let st = self.r.read();
+        st.tensions().unwrap();
+        for k in 0..REVIEWS {
+            st.materialized(&Scope::View(format!("review-{k}")))
+                .unwrap();
+        }
+    }
+
+    /// What the state retains now, its tensions read.
+    fn owners(&self) -> RetainedOwners {
+        let st = self.r.read();
+        st.tensions().unwrap();
+        st.retained_owners_for_tests()
+    }
+
+    /// Lands up to the last checkpoint, counting at each.
+    fn run(names: Names) -> (Workload, Vec<(usize, RetainedOwners)>) {
+        let mut w = Workload::new(names);
+        let mut out = vec![(0, w.owners())];
+        for i in 1..=CHECKPOINTS[3] {
+            w.land_one(i);
+            if CHECKPOINTS.contains(&i) {
+                out.push((i, w.owners()));
+            }
+        }
+        for (at, o) in &out {
+            eprintln!("{names:?} after {at} landings: {o:?}");
+        }
+        (w, out)
+    }
+}
+
+/// The drift cache a checkpoint's state holds.
+fn drift(o: &RetainedOwners) -> CacheStats {
+    o.drift.expect("the tension set is built")
+}
+
+/// The checks both name workloads share: the drift cache within its default bounds, no closed
+/// view holding a build, the memos within their caps.
+fn bounded(names: Names, table: &[(usize, RetainedOwners)]) {
+    for (at, o) in table {
+        let d = drift(o);
+        assert!(
+            d.entries() <= DRIFT_CACHE_ENTRIES && d.bytes <= DRIFT_CACHE_BYTES,
+            "{names:?} {at}: {d:?}"
+        );
+        assert!(d.peak_bytes <= DRIFT_CACHE_BYTES, "{names:?} {at}: {d:?}");
+        assert_eq!(
+            o.built_closed, 0,
+            "{names:?} {at}: a closed view keeps no build"
+        );
+        assert!(o.memo_entries <= 4 * 8, "{names:?} {at}: {o:?}");
+        assert!(
+            o.as_of_entries <= 2 * rdy_engine::AS_OF_CACHE_ENTRIES,
+            "{names:?} {at}: {o:?}"
+        );
+    }
+}
+
+/// r6901: views reused by name hold their refs fixed: after the first landings, the open and
+/// closed views and the plan heads stay where they were while new text versions land. Their
+/// metadata grows only with what a ref includes (the side view, written each landing and
+/// closed, includes one change more each time): one change id a change, nothing else. The
+/// drift cache stays within its bounds.
+#[test]
+fn r6901_reused_view_names_account_for_metadata() {
+    let (_w, table) = Workload::run(Names::Reused);
+    bounded(Names::Reused, &table);
+    let at = |n: usize| &table.iter().find(|(a, _)| *a == n).unwrap().1;
+    let base = at(5);
+    for n in [24, 96] {
+        let o = at(n);
+        assert_eq!(
+            (
+                o.open_views,
+                o.closed_views,
+                o.plan_heads,
+                o.plan_head_bytes
+            ),
+            (
+                base.open_views,
+                base.closed_views,
+                base.plan_heads,
+                base.plan_head_bytes
+            ),
+            "{n}: the refs are fixed"
+        );
+        assert_eq!(
+            (o.open_touched, o.closed_touched),
+            (base.open_touched, base.closed_touched),
+            "{n}: touched memos"
+        );
+        let bytes = |o: &RetainedOwners| o.open_view_bytes + o.closed_view_bytes;
+        let included = |o: &RetainedOwners| o.open_included + o.closed_included;
+        assert_eq!(
+            bytes(o) - bytes(base),
+            (included(o) - included(base)) * std::mem::size_of::<Hash>(),
+            "{n}: view metadata grows by one change id a change included"
+        );
+    }
+}
+
+/// r6901: a new view per landing, closed after it, adds one closed entry and one plan head per
+/// landing, each of a fixed size (its name, its included list and its touched memo, no build);
+/// that metadata is counted apart from the drift cache, which stays within its bounds.
+#[test]
+fn r6901_new_closed_views_account_for_metadata() {
+    let (_w, table) = Workload::run(Names::NewClosed);
+    bounded(Names::NewClosed, &table);
+    let at = |n: usize| &table.iter().find(|(a, _)| *a == n).unwrap().1;
+    let first = at(5);
+    for n in [24, 96] {
+        let o = at(n);
+        let added = n - 5;
+        assert_eq!(o.open_views, first.open_views, "{n}: open views are fixed");
+        assert_eq!(
+            o.closed_views - first.closed_views,
+            added,
+            "{n}: one closed ref a landing"
+        );
+        let per_ref = (o.closed_view_bytes - first.closed_view_bytes) / added;
+        let plan_per_ref =
+            (o.plan_head_bytes - first.plan_head_bytes) / (o.plan_heads - first.plan_heads).max(1);
+        eprintln!(
+            "{n}: {per_ref} closed-entry bytes and {plan_per_ref} plan-head bytes per added ref"
+        );
+        assert!(o.plan_heads - first.plan_heads <= added, "{n}: {o:?}");
+        assert!(per_ref <= 1024, "{n}: {per_ref} bytes per closed ref");
+        assert!(
+            plan_per_ref <= 256,
+            "{n}: {plan_per_ref} bytes per plan head"
+        );
+    }
+    // the bytes per added ref are the same over both spans: the metadata grows with the refs
+    let (a, b) = (at(24), at(96));
+    let early = (a.closed_view_bytes - first.closed_view_bytes) / 19;
+    let late = (b.closed_view_bytes - a.closed_view_bytes) / 72;
+    assert!(
+        early.abs_diff(late) <= 16,
+        "{early} and {late} bytes per closed ref"
+    );
+}
+
+/// r6901: across many landings the drift cache keeps only what its bounds allow: with a small
+/// bound it holds at most that from the first checkpoint on, evicting what it read before; the
+/// carried set holds one cache, and an old reader held across the evictions keeps its own
+/// state, released when it is dropped.
+#[test]
+fn r6901_many_landings_keep_only_bounded_cache_history() {
+    let caps = CacheCaps {
+        entries: 32,
+        bytes: 16 * 1024,
+    };
+    let before = drift_cache_caps_for_tests(Some(caps));
+    let mut w = Workload::new(Names::NewClosed);
+    let mut table = vec![(0, w.owners())];
+    let mut old = None;
+    let start = drift_cache_lifetimes_for_tests();
+    for i in 1..=CHECKPOINTS[3] {
+        w.land_one(i);
+        if i == 5 {
+            old = Some(w.r.read());
+        }
+        if CHECKPOINTS.contains(&i) {
+            table.push((i, w.owners()));
+        }
+    }
+    for (at, o) in &table {
+        let d = drift(o);
+        eprintln!("bounded after {at} landings: {d:?}");
+        assert!(
+            d.entries() <= caps.entries && d.bytes <= caps.bytes,
+            "{at}: {d:?}"
+        );
+        assert!(d.peak_bytes <= caps.bytes, "{at}: {d:?}");
+    }
+    let last = drift(&table[3].1);
+    assert!(last.evicted > 0, "the history passed the bound: {last:?}");
+    // every temporary cache a landing made is gone; what stays is the carried set's cache and
+    // the old reader's (when its set is not the carried one's)
+    let mid = drift_cache_lifetimes_for_tests();
+    let live = (mid.made - start.made) - (mid.dropped - start.dropped);
+    assert!(
+        live <= 1,
+        "{live} caches made in the run still live: {mid:?}"
+    );
+    let old_cache = old.as_ref().and_then(|s| s.drift_cache_stats());
+    drop(old);
+    let end = drift_cache_lifetimes_for_tests();
+    eprintln!("old reader's cache {old_cache:?}; lifetimes {start:?} {mid:?} {end:?}");
+    assert_eq!(
+        (end.made - mid.made, end.dropped >= mid.dropped),
+        (0, true),
+        "dropping the old reader makes no cache"
+    );
+    drift_cache_caps_for_tests(before);
+}
+
+/// r6901: a landing's canon part is carried with a cache of its own (canon's empty writes):
+/// it holds the older texts the canon form reads while the carry runs, and is dropped when the
+/// carry returns. The carried set's cache does not take it over: the landing leaves no cache
+/// live beyond the one the carried set shares with the state before.
+#[test]
+fn r6901_temporary_canon_cache_is_released() {
+    let mut w = Workload::new(Names::NewClosed);
+    for i in 1..=3 {
+        w.land_one(i);
+    }
+    let view = "land-temp";
+    let ops: Vec<Value> = (0..REWRITTEN)
+        .map(|k| json!({"op": "update", "id": w.sources[k], "body": sentence(k, 900)}))
+        .collect();
+    write(&mut w.r, view, json!(ops));
+    w.r.read().tensions().unwrap();
+    let version = propose_answered(&mut w.r, view);
+    w.r.read().tensions().unwrap();
+    let carried = w.r.read().drift_cache_stats().expect("built");
+    let before = drift_cache_lifetimes_for_tests();
+    w.r.land(&approver(), version.trim_start_matches("proposal:"))
+        .unwrap();
+    let st = w.r.read();
+    st.tensions().unwrap();
+    let after = drift_cache_lifetimes_for_tests();
+    assert_eq!(
+        st.tensions_carried(),
+        Some(true),
+        "the landing carried the set"
+    );
+    let made = after.made - before.made;
+    assert!(
+        made >= 1,
+        "the canon carry made a cache of its own: {before:?} {after:?}"
+    );
+    assert_eq!(
+        after.dropped - before.dropped,
+        made,
+        "each one is dropped: {before:?} {after:?}"
+    );
+    assert!(
+        after.dropped_peak_bytes > 0,
+        "the temporaries held texts while the carry ran: {after:?}"
+    );
+    let now = st.drift_cache_stats().expect("built");
+    eprintln!("carried cache {carried:?} -> {now:?}; temporaries {before:?} -> {after:?}");
+    assert!(now.entries() <= DRIFT_CACHE_ENTRIES && now.bytes <= DRIFT_CACHE_BYTES);
 }
