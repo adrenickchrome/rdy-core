@@ -21,8 +21,10 @@
 //!
 //! A [`CheckedStream`] holds no payload: it indexes each record's frame offset (or a dropped
 //! record's descriptor), at most [`MAX_RECORDS`] descriptors, and reads a record again, with its
-//! frame and hash checked, when a read needs it. A record that an approved removal covers reads
-//! as its dropped identity, never as its bytes.
+//! frame and hash checked, when a read needs it. While its checks run, the open keeps a bounded
+//! copy of the records its later checks read again (`RecordCache`), and drops it before the
+//! stream is handed out. A record that an approved removal covers reads as its dropped
+//! identity, never as its bytes.
 use crate::bounded;
 use crate::error::StoreError;
 use crate::format::StoreFeatures;
@@ -39,9 +41,212 @@ use crate::take_batch::UploadFacts;
 use rdy_model::redaction::{Redaction, RedactionApply, RedactionResidue};
 use rdy_model::signature::Signature;
 use rdy_model::{Answer, Block, BlockId, Hash, LandingRecord, StateSnapshot, Tag};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
+
+/// The most records the record cache of one open keeps (`RecordCache`).
+pub const OPEN_CACHE_ENTRIES: usize = 4096;
+
+/// The most accounted bytes the record cache of one open keeps (`RecordCache`): each kept
+/// record's payload and [`OPEN_CACHE_ENTRY_BYTES`].
+pub const OPEN_CACHE_BYTES: usize = 8 * 1024 * 1024;
+
+/// The bytes one kept record is accounted beyond its payload: its key, its slot and its
+/// buffer's header.
+pub const OPEN_CACHE_ENTRY_BYTES: usize = 96;
+
+/// The kinds whose records a later check of the same open reads again, so the record cache
+/// keeps them: the attachments, which the closure walk links and decodes and the delta,
+/// typed-context, apply and relay checks decode again, and the changes and landings, which the
+/// closure walk links and the take's step 7 and the typed context read again.
+const CACHED_KINDS: &[u8] = &[
+    kinds::TAG,
+    kinds::ANSWER,
+    kinds::SIGNATURE,
+    kinds::REDACTION,
+    kinds::REDACTION_APPLY,
+    kinds::REDACTION_RESIDUE,
+    kinds::PLAN,
+    kinds::DISPUTE,
+    kinds::DISPUTE_RESOLUTION,
+    kinds::CHECK_REQUEST,
+    kinds::REVIEW,
+    kinds::SNAPSHOT_DELTA,
+    kinds::CHANGE,
+    kinds::LANDING,
+];
+
+/// The checks of one open, in their order: what a record read is counted under
+/// ([`OpenCounts`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    Prerequisites,
+    Root,
+    Closure,
+    Deltas,
+    Context,
+    Applies,
+    Drops,
+    Relay,
+    Uncovered,
+    Mask,
+    /// Reads of an opened stream (its cache dropped).
+    Opened,
+}
+
+/// Tests only: the record reads of the opens on this thread, by check. `reads` are the frames
+/// read again from the input (each one sought, read and hashed), `hits` the reads the record
+/// cache of the open answered. `kept_entries` and `kept_bytes` are the most any one open's
+/// cache held.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OpenCounts {
+    pub prerequisite_reads: u64,
+    pub root_reads: u64,
+    pub closure_reads: u64,
+    pub delta_reads: u64,
+    pub context_reads: u64,
+    pub apply_reads: u64,
+    pub drop_reads: u64,
+    pub relay_reads: u64,
+    pub uncovered_reads: u64,
+    pub mask_reads: u64,
+    pub opened_reads: u64,
+    pub hits: u64,
+    pub kept_entries: u64,
+    pub kept_bytes: u64,
+}
+
+impl OpenCounts {
+    /// The frames read again while the stream was checked (every check of the open).
+    pub fn open_reads(&self) -> u64 {
+        self.prerequisite_reads
+            + self.root_reads
+            + self.closure_reads
+            + self.delta_reads
+            + self.context_reads
+            + self.apply_reads
+            + self.drop_reads
+            + self.relay_reads
+            + self.uncovered_reads
+            + self.mask_reads
+    }
+}
+
+thread_local! {
+    static PHASE: Cell<Phase> = const { Cell::new(Phase::Opened) };
+    static OPEN_COUNTS: Cell<OpenCounts> = Cell::new(OpenCounts::default());
+    static CACHE_CAPS: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+}
+
+/// Notes that the checks of an open move on to `p`.
+fn phase(p: Phase) {
+    PHASE.with(|c| c.set(p));
+}
+
+/// Counts with `f` on this thread's [`OpenCounts`].
+fn count(f: impl FnOnce(&mut OpenCounts)) {
+    OPEN_COUNTS.with(|c| {
+        let mut n = c.get();
+        f(&mut n);
+        c.set(n);
+    });
+}
+
+/// Counts one frame read again from the input, under the check reading it.
+fn count_read() {
+    let p = PHASE.with(Cell::get);
+    count(|n| {
+        let at = match p {
+            Phase::Prerequisites => &mut n.prerequisite_reads,
+            Phase::Root => &mut n.root_reads,
+            Phase::Closure => &mut n.closure_reads,
+            Phase::Deltas => &mut n.delta_reads,
+            Phase::Context => &mut n.context_reads,
+            Phase::Applies => &mut n.apply_reads,
+            Phase::Drops => &mut n.drop_reads,
+            Phase::Relay => &mut n.relay_reads,
+            Phase::Uncovered => &mut n.uncovered_reads,
+            Phase::Mask => &mut n.mask_reads,
+            Phase::Opened => &mut n.opened_reads,
+        };
+        *at += 1;
+    });
+}
+
+/// Tests only: this thread's [`OpenCounts`] since the last call, which starts them again.
+#[doc(hidden)]
+pub fn take_open_counts_for_tests() -> OpenCounts {
+    OPEN_COUNTS.with(|c| c.replace(OpenCounts::default()))
+}
+
+/// Tests only: the record cache of each open on this thread keeps at most `entries` records and
+/// `bytes` accounted bytes until the guard drops; `(0, 0)` keeps none, every read going to the
+/// input as it did before the cache.
+#[doc(hidden)]
+pub fn open_cache_caps_for_tests(entries: usize, bytes: usize) -> OpenCacheCaps {
+    OpenCacheCaps(CACHE_CAPS.with(|c| c.replace(Some((entries, bytes)))))
+}
+
+/// Restores the caps [`open_cache_caps_for_tests`] replaced when dropped.
+#[doc(hidden)]
+#[must_use = "the caps hold only while the guard lives"]
+pub struct OpenCacheCaps(Option<(usize, usize)>);
+
+impl std::ops::Drop for OpenCacheCaps {
+    fn drop(&mut self) {
+        CACHE_CAPS.with(|c| c.set(self.0));
+    }
+}
+
+/// The present records one open read and checked, kept for the later checks of the same open
+/// (the closure walk links each record; the delta, typed-context, apply, relay and step 7
+/// checks decode some of them again). Only the [`CACHED_KINDS`] are kept, at most
+/// [`OPEN_CACHE_ENTRIES`] records and [`OPEN_CACHE_BYTES`] accounted bytes; a record that
+/// does not fit is not kept, and nothing is evicted. A kept payload is the one the frame read
+/// gave, its hash checked, so a hit answers what a read again would; a miss reads the frame.
+/// The cache belongs to one [`Indexed`] for the checks of its open only, and is dropped
+/// before the stream is handed out: no read after the checks, and no other stream or source,
+/// is answered from it.
+struct RecordCache {
+    kept: HashMap<ObjectKey, (u16, Vec<u8>)>,
+    bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+impl RecordCache {
+    fn new() -> RecordCache {
+        let (max_entries, max_bytes) = CACHE_CAPS
+            .with(Cell::get)
+            .unwrap_or((OPEN_CACHE_ENTRIES, OPEN_CACHE_BYTES));
+        RecordCache {
+            kept: HashMap::new(),
+            bytes: 0,
+            max_entries,
+            max_bytes,
+        }
+    }
+
+    /// Keeps `payload` of `key` when its kind is kept and it fits.
+    fn keep(&mut self, key: ObjectKey, encoding: u16, payload: &[u8]) {
+        if !CACHED_KINDS.contains(&key.kind) || self.kept.contains_key(&key) {
+            return;
+        }
+        let size = payload.len().saturating_add(OPEN_CACHE_ENTRY_BYTES);
+        if self.kept.len() >= self.max_entries || size > self.max_bytes - self.bytes {
+            return;
+        }
+        self.kept.insert(key, (encoding, payload.to_vec()));
+        self.bytes += size;
+        let (entries, bytes) = (self.kept.len() as u64, self.bytes as u64);
+        count(|n| {
+            n.kept_entries = n.kept_entries.max(entries);
+            n.kept_bytes = n.kept_bytes.max(bytes);
+        });
+    }
+}
 
 /// The refusal of a prerequisite that neither the incoming records nor the receiver holds.
 pub(crate) fn missing(key: ObjectKey) -> StreamError {
@@ -1231,6 +1436,19 @@ fn complete(
     drops: &mut DropsOf<'_>,
     tag_root: bool,
 ) -> Result<Complete, StreamError> {
+    let done = complete_checks(rec, headers, input_keys, drops, tag_root);
+    phase(Phase::Opened);
+    done
+}
+
+/// The checks of [`complete`], in their order.
+fn complete_checks(
+    rec: &mut dyn Records,
+    headers: &[StreamHeader],
+    input_keys: &[ObjectKey],
+    drops: &mut DropsOf<'_>,
+    tag_root: bool,
+) -> Result<Complete, StreamError> {
     let Some(header) = headers.first() else {
         return Err(StreamError::bad_record(0, 0, Reason::NoBatchFiles));
     };
@@ -1253,18 +1471,24 @@ fn complete(
         .iter()
         .flat_map(|h| h.prerequisites.iter().copied())
         .collect();
+    phase(Phase::Prerequisites);
     check_prerequisites(rec, &prerequisites)?;
     // the root, and the closure: a TAG decodes; a landing root is a record of the closure
     let root_key = header.root();
+    phase(Phase::Root);
     let root = match tag_root {
         true => Some(root_tag(rec, root_key)?),
         false => None,
     };
+    phase(Phase::Closure);
     check_closure(rec, root_key, root.as_ref(), &keys)?;
+    phase(Phase::Deltas);
     check_snapshot_deltas(rec, &header.features, &keys)?;
     // the typed context of the plans and plan answers
+    phase(Phase::Context);
     check_typed_context(rec, None, &keys)?;
     // the approvals: every apply's proof
+    phase(Phase::Applies);
     let incoming = check_applies(
         rec,
         keys.iter()
@@ -1273,6 +1497,7 @@ fn complete(
     )?;
     let approved = approved_tuples([], &incoming);
     // every dropped record names a validated apply that approves its exact tuple
+    phase(Phase::Drops);
     let mut dropped: Vec<(ObjectKey, Vec<Drop>)> = Vec::new();
     for key in keys
         .iter()
@@ -1303,6 +1528,7 @@ fn complete(
     for (key, ds) in &dropped {
         one_tuple(&approved, key, ds)?;
     }
+    phase(Phase::Relay);
     let relay = relay_answers(rec, &keys)?;
     Ok(Complete {
         facts: RootedFacts {
@@ -1385,6 +1611,9 @@ struct Indexed<R> {
     deltas: RefCell<Option<BTreeMap<Hash, Hash>>>,
     /// The features the stream's header declares: its records' links follow them.
     features: StoreFeatures,
+    /// The records the checks of the open read, kept for its later checks ([`RecordCache`]);
+    /// None once the stream is opened.
+    cache: RefCell<Option<RecordCache>>,
 }
 
 impl<R: Read + Seek> Indexed<R> {
@@ -1416,7 +1645,21 @@ impl<R: Read + Seek> Indexed<R> {
                 len,
                 encoding,
             }) => {
+                if let Some(cache) = self.cache.borrow().as_ref()
+                    && let Some((encoding, payload)) = cache.kept.get(&key)
+                {
+                    count(|n| n.hits += 1);
+                    return Ok(Some(StreamRecord::Present {
+                        key,
+                        encoding: *encoding,
+                        payload: payload.clone(),
+                    }));
+                }
+                count_read();
                 let payload = self.frame(key, *encoding, *record, *offset, *len)?;
+                if let Some(cache) = self.cache.borrow_mut().as_mut() {
+                    cache.keep(key, *encoding, &payload);
+                }
                 Ok(Some(StreamRecord::Present {
                     key,
                     encoding: *encoding,
@@ -1679,6 +1922,7 @@ fn open_checked<R: Read + Seek, E: From<StreamError>>(
         removed: BTreeMap::new(),
         deltas: RefCell::new(None),
         features: report.header.features.clone(),
+        cache: RefCell::new(Some(RecordCache::new())),
     };
     // the index answers the dropped representations, with no read
     let dropped: BTreeMap<ObjectKey, Drop> = records
@@ -1699,9 +1943,17 @@ fn open_checked<R: Read + Seek, E: From<StreamError>>(
         tag_root,
     )?;
     // the take's step 7 over the incoming records; it reads no key an approval covers
-    let uncovered = uncovered_change(&mut records, &done.approved, &keys)?;
+    phase(Phase::Uncovered);
+    let uncovered = uncovered_change(&mut records, &done.approved, &keys);
+    phase(Phase::Opened);
+    let uncovered = uncovered?;
     drop(keys);
-    records.mask(&done)?;
+    phase(Phase::Mask);
+    let masked = records.mask(&done);
+    phase(Phase::Opened);
+    masked?;
+    // the checks are done: every later read goes to the input again
+    *records.cache.get_mut() = None;
     Ok(Opened {
         records,
         uncovered,

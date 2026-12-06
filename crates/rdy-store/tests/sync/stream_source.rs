@@ -517,3 +517,309 @@ fn hpb5_checked_stream_reads_each_record_again() {
     );
     assert_eq!(e.object, Some(last));
 }
+
+// ---------------------------------------------------------------------------------------------
+// r6903: the record cache of one open
+
+use rdy_store::closure::history_closure_before;
+use rdy_store::stream_source::{
+    OPEN_CACHE_BYTES, OPEN_CACHE_ENTRIES, OPEN_CACHE_ENTRY_BYTES, OpenCounts,
+    open_cache_caps_for_tests, take_open_counts_for_tests,
+};
+use rdy_store::sync_stream::StreamPurpose;
+
+/// The caps of the record cache: the default, none kept, and a few small ones.
+const CAPS: [Option<(usize, usize)>; 4] = [
+    None,
+    Some((0, 0)),
+    Some((1, 1 << 20)),
+    Some((4096, OPEN_CACHE_ENTRY_BYTES)),
+];
+
+/// `f` under the cache caps `caps` (None: the default), with the open counts it made.
+fn with_caps<T>(caps: Option<(usize, usize)>, f: impl FnOnce() -> T) -> (T, OpenCounts) {
+    let _guard = caps.map(|(e, b)| open_cache_caps_for_tests(e, b));
+    take_open_counts_for_tests();
+    let out = f();
+    (out, take_open_counts_for_tests())
+}
+
+/// A project of `n` landings on canon, each one creating a block and signed, as a canon
+/// history rooted at its head: the store directory guard, the head and the stream.
+fn canon_history(n: usize) -> (tempfile::TempDir, Hash, Vec<u8>) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("src");
+    let mut s = Store::create(&path).unwrap();
+    let mut head = None;
+    for i in 0..n {
+        let id = format!("b-{:05}", i + 1);
+        s.commit_to_view(
+            "work",
+            change(
+                "work",
+                vec![Op::Create {
+                    block: block(&id, &format!("body {i}")),
+                }],
+            ),
+        )
+        .unwrap();
+        let p = s
+            .propose("work", "next", prov("agent:w", Role::Writer))
+            .unwrap();
+        let l = s.land(&p, prov("human:alice", Role::Approver)).unwrap();
+        s.put_signature(&sig(l, "rdy-approval-v1", i as u8))
+            .unwrap();
+        head = Some(l);
+    }
+    let head = head.expect("a landing");
+    let r = s.reader();
+    let found = history_closure_before(
+        &r,
+        StreamPurpose::CanonHistory,
+        head,
+        &BTreeSet::new(),
+        None,
+        END_OF_LOG,
+    )
+    .unwrap();
+    let header = StreamHeader::canon_history(
+        found.features,
+        r.repo_id().unwrap().unwrap(),
+        head,
+        found.prerequisites,
+    );
+    let mut source = StoreSource {
+        reader: &r,
+        end: END_OF_LOG,
+    };
+    let bytes = write_batch(&mut source, &header, &found.records, Vec::new())
+        .unwrap()
+        .0;
+    drop(r);
+    drop(s);
+    (dir, head, bytes)
+}
+
+/// The rooted open of `bytes` at `landing`: its facts, or its refusal.
+fn rooted(bytes: &[u8], landing: Hash) -> Result<rdy_store::stream_source::RootedFacts, String> {
+    match CheckedStream::open_rooted(Cursor::new(bytes.to_vec()), landing) {
+        Ok(s) => Ok(s.facts().clone()),
+        Err(rdy_store::stream_source::RootedError::Root(k)) => Err(format!("root {k}")),
+        Err(rdy_store::stream_source::RootedError::Stream(e)) => Err(format!("{e:?}")),
+    }
+}
+
+/// A rooted open reads each record the checks need again from its frame once per open at most
+/// for the kinds the later checks decode again: the closure walk's read is kept for the delta,
+/// typed-context, apply, relay and step 7 checks. Every request is the one the open makes with
+/// no cache (the same records asked for, in the same order), the cache keeps at most its caps
+/// and nothing over them, and it is gone once the stream is opened: a read after the checks
+/// goes to the input again.
+#[test]
+fn r6903_rooted_checks_share_only_bounded_decodes() {
+    let (_dir, head, bytes) = canon_history(12);
+    let (plain, none) = with_caps(Some((0, 0)), || rooted(&bytes, head));
+    let facts = plain.unwrap();
+    assert_eq!((none.hits, none.kept_entries, none.kept_bytes), (0, 0, 0));
+    let (cached, kept) = with_caps(None, || rooted(&bytes, head));
+    assert_eq!(cached.unwrap(), facts);
+    eprintln!("r6903 open counts, no cache: {none:?}");
+    eprintln!("r6903 open counts, cache:    {kept:?}");
+    // the same requests, some answered by the cache
+    assert_eq!(kept.open_reads() + kept.hits, none.open_reads());
+    assert!(kept.hits > 0, "{kept:?}");
+    assert!(
+        kept.open_reads() < none.open_reads(),
+        "{kept:?} vs {none:?}"
+    );
+    // the checks before the closure walk read what they read before; the walk reads each
+    // record once (its attachments, decoded again, are kept), and the checks after it read
+    // only what was not kept
+    assert_eq!(
+        (kept.prerequisite_reads, kept.root_reads),
+        (none.prerequisite_reads, none.root_reads)
+    );
+    assert!(kept.closure_reads < none.closure_reads, "{kept:?}");
+    assert_eq!(kept.delta_reads + kept.context_reads, 0, "{kept:?}");
+    assert!(kept.kept_entries as usize <= OPEN_CACHE_ENTRIES);
+    assert!(kept.kept_bytes as usize <= OPEN_CACHE_BYTES);
+
+    // small caps keep within them; a record over the byte cap is never kept
+    let (small, n) = with_caps(Some((1, 1 << 20)), || rooted(&bytes, head));
+    assert_eq!(small.unwrap(), facts);
+    assert_eq!(n.kept_entries, 1, "{n:?}");
+    assert_eq!(n.open_reads() + n.hits, none.open_reads());
+    let (tiny, n) = with_caps(Some((4096, OPEN_CACHE_ENTRY_BYTES)), || {
+        rooted(&bytes, head)
+    });
+    assert_eq!(tiny.unwrap(), facts);
+    assert_eq!((n.hits, n.kept_entries, n.kept_bytes), (0, 0, 0), "{n:?}");
+
+    // the cache is the open's: a read of the opened stream goes to the input
+    let stream = CheckedStream::open_rooted(Cursor::new(bytes.clone()), head).unwrap();
+    take_open_counts_for_tests();
+    let landing = key(kinds::LANDING, head);
+    assert!(stream.read(landing).unwrap().is_some());
+    let after = take_open_counts_for_tests();
+    assert_eq!((after.opened_reads, after.hits), (1, 0), "{after:?}");
+    // and another open of the same bytes starts with nothing kept
+    let (_, again) = with_caps(None, || rooted(&bytes, head));
+    assert_eq!(again, kept);
+}
+
+/// Streams with several faults at once are refused with the same first error whatever the
+/// record cache keeps: the prerequisites, the root, the closure, the deltas, the typed
+/// context, the applies and the drops are checked in their order, and a kept record answers
+/// exactly what its frame would.
+#[test]
+fn r6903_rooted_error_precedence_is_unchanged() {
+    let src = source();
+    let (records, order) = src.records();
+    let good = src.batch();
+    let block_key = *order.iter().find(|k| k.kind == kinds::BLOCK).unwrap();
+    let frames: Vec<(u8, Vec<u8>)> = order
+        .iter()
+        .map(|k| match &records[k] {
+            StreamRecord::Present { payload, .. } => (k.kind, payload.clone()),
+            other => panic!("a present record: {other:?}"),
+        })
+        .collect();
+    let stray = (kinds::BLOB_CHUNK, b"stray chunk".to_vec());
+    // the kinds a later check decodes again, garbled with a valid hash
+    let garble = |kinds_: &[u8]| -> Vec<(u8, Vec<u8>)> {
+        frames
+            .iter()
+            .map(|(k, p)| match kinds_.contains(k) {
+                true => (*k, [p.as_slice(), b"\xff"].concat()),
+                false => (*k, p.clone()),
+            })
+            .collect()
+    };
+    let mut corpus: Vec<(&str, Vec<u8>)> = vec![("good", good.clone())];
+    // a missing prerequisite and an orphan: the prerequisite first
+    let mut missing_and_orphan = frames.clone();
+    missing_and_orphan.retain(|(k, _)| *k != kinds::BLOCK);
+    missing_and_orphan.push(stray.clone());
+    corpus.push((
+        "prerequisite + orphan",
+        raw(&src.repo, src.tag, &[block_key], &missing_and_orphan),
+    ));
+    // an orphan with garbled attachments: the closure walk's refusal or the decode's, whichever
+    // comes first, by every cache
+    let mut orphan_and_garbled = garble(&[kinds::ANSWER, kinds::SIGNATURE]);
+    orphan_and_garbled.push(stray.clone());
+    corpus.push((
+        "orphan + garbled",
+        raw(&src.repo, src.tag, &[], &orphan_and_garbled),
+    ));
+    corpus.push((
+        "garbled answer + signature",
+        raw(
+            &src.repo,
+            src.tag,
+            &[],
+            &garble(&[kinds::ANSWER, kinds::SIGNATURE]),
+        ),
+    ));
+    corpus.push((
+        "garbled signature",
+        raw(&src.repo, src.tag, &[], &garble(&[kinds::SIGNATURE])),
+    ));
+    corpus.push((
+        "garbled change + signature",
+        raw(
+            &src.repo,
+            src.tag,
+            &[],
+            &garble(&[kinds::CHANGE, kinds::SIGNATURE]),
+        ),
+    ));
+    corpus.push((
+        "garbled landing + change",
+        raw(
+            &src.repo,
+            src.tag,
+            &[],
+            &garble(&[kinds::LANDING, kinds::CHANGE]),
+        ),
+    ));
+    let mut doubled = frames.clone();
+    doubled.push(stray.clone());
+    doubled.push((kinds::BLOB_CHUNK, b"another stray".to_vec()));
+    corpus.push(("two orphans", raw(&src.repo, src.tag, &[], &doubled)));
+    for (name, bytes) in &corpus {
+        let results: Vec<_> = CAPS
+            .iter()
+            .map(|caps| with_caps(*caps, || open(bytes)).0)
+            .collect();
+        for r in &results[1..] {
+            assert_eq!(r, &results[0], "{name}");
+        }
+        assert_eq!(
+            results[0].is_ok(),
+            *name == "good",
+            "{name}: {:?}",
+            results[0]
+        );
+    }
+
+    // a canon history with its faults: a missing delta, a stray record, both
+    let (_dir, head, bytes) = canon_history(6);
+    let (header, recs) = {
+        let (mut r, header) = StreamReader::open(Cursor::new(bytes.clone())).unwrap();
+        let mut out = vec![];
+        while let Some(rec) = r.next().unwrap() {
+            out.push(rec);
+        }
+        (header, out)
+    };
+    let rebuild = |drop_kind: Option<u8>, extra: bool| -> Vec<u8> {
+        let mut kept: Vec<StreamRecord> = recs.clone();
+        if let Some(kind) = drop_kind
+            && let Some(i) = kept.iter().position(|r| r.key().kind == kind)
+        {
+            kept.remove(i);
+        }
+        if extra {
+            kept.push(StreamRecord::Present {
+                key: key(kinds::BLOB_CHUNK, Hash::of(b"stray chunk")),
+                encoding: 0,
+                payload: b"stray chunk".to_vec(),
+            });
+        }
+        let mut source: BTreeMap<ObjectKey, StreamRecord> =
+            kept.iter().map(|r| (r.key(), r.clone())).collect();
+        let order: Vec<ObjectKey> = kept.iter().map(StreamRecord::key).collect();
+        write_batch(&mut source, &header, &order, Vec::new())
+            .unwrap()
+            .0
+    };
+    let canon: Vec<(&str, Vec<u8>)> = vec![
+        ("canon good", bytes.clone()),
+        ("canon orphan", rebuild(None, true)),
+        (
+            "canon no delta",
+            rebuild(Some(kinds::SNAPSHOT_DELTA), false),
+        ),
+        (
+            "canon no delta + orphan",
+            rebuild(Some(kinds::SNAPSHOT_DELTA), true),
+        ),
+        (
+            "canon no signature + orphan",
+            rebuild(Some(kinds::SIGNATURE), true),
+        ),
+    ];
+    let mut refused = 0;
+    for (name, bytes) in &canon {
+        let results: Vec<_> = CAPS
+            .iter()
+            .map(|caps| with_caps(*caps, || rooted(bytes, head)).0)
+            .collect();
+        for r in &results[1..] {
+            assert_eq!(r, &results[0], "{name}");
+        }
+        refused += usize::from(results[0].is_err());
+    }
+    assert!(refused >= 2, "the faulted canon histories are refused");
+}

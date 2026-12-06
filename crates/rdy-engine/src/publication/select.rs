@@ -17,7 +17,7 @@ use rdy_schema::{Issue, Pack, Severity, TypeClass};
 use rdy_store::kinds::BlobManifest;
 use serde::Serialize;
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 /// The fixed bounds of one resolution and its asset load. Each is checked before the row,
@@ -1797,6 +1797,81 @@ impl BlockCharge {
     /// Whether this block has a reference occurrence over a row bound.
     pub(crate) fn long_rows(&self) -> bool {
         self.long_rows
+    }
+
+    // the relational steps of a snapshot moved by a few blocks: what a delta check reads of the
+    // structure the blocks' shapes describe
+
+    /// [`check_tree`] of the blocks `ids` of a snapshot that keeps every block it holds (`get`
+    /// reads them): each one's chain of parents reaches the top through blocks the snapshot holds,
+    /// with no loop, and each one is placed as its type allows. A snapshot whose other blocks kept
+    /// the tree, and whose changed blocks and the blocks they parent are among `ids`, keeps the tree
+    /// exactly when these do: a block's placement reads its type, its parent's presence and its
+    /// parent's type, and a new loop goes through a block whose parent changed. Each block of a
+    /// chain read is counted in `nodes`.
+    pub(crate) fn check_tree_at<'m, 'i>(
+        get: &dyn Fn(&BlockId) -> Option<&'m Block>,
+        ids: impl IntoIterator<Item = &'i BlockId>,
+        nodes: &mut u64,
+    ) -> Result<(), RdyError> {
+        for id in ids {
+            let Some(b) = get(id) else {
+                continue;
+            };
+            let mut chain: HashSet<&BlockId> = HashSet::new();
+            let mut cur = b;
+            loop {
+                *nodes += 1;
+                if !chain.insert(&cur.id) {
+                    return Err(invalid_tree());
+                }
+                match &cur.parent {
+                    // a parent the snapshot does not hold roots nothing (see `check_tree`)
+                    Some(p) => cur = get(p).ok_or_else(invalid_tree)?,
+                    None => break,
+                }
+            }
+            let parent = match &b.parent {
+                Some(p) => Some(get(p).ok_or_else(invalid_tree)?),
+                None => None,
+            };
+            let placed = if tree::is_tree_type(&b.block_type) {
+                parent.is_none_or(|p| p.block_type == tree::FOLDER)
+            } else if tree::may_sit_outside_a_doc(&b.block_type) {
+                true
+            } else {
+                parent.is_some_and(|p| p.block_type != tree::FOLDER)
+            };
+            if !placed {
+                return Err(invalid_tree());
+            }
+        }
+        Ok(())
+    }
+
+    /// The path bound of the docs and folders `ids`, read from `context`: their docs and folders,
+    /// each one's chain to the top, and every doc and folder under a parent of the chain whose
+    /// names are derived against each other (a parent with a doc or folder with no stored name).
+    /// A path reads only these, so it is the path [`check_paths`] gives over the whole snapshot.
+    /// Each block of `context` is counted in `nodes`.
+    pub(crate) fn check_paths_at(
+        context: BTreeMap<BlockId, Block>,
+        ids: &BTreeSet<BlockId>,
+        nodes: &mut u64,
+    ) -> Result<(), RdyError> {
+        let l = limits();
+        *nodes += context.len() as u64;
+        let sel = Materialized::build(StateSnapshot::default(), context);
+        for id in ids {
+            check_path(&sel.path_of(id).ok_or_else(invalid_tree)?, &l)?;
+        }
+        Ok(())
+    }
+
+    /// Whether `b`, a doc or a folder, has no stored name: its name is derived against its
+    /// siblings' (as `Materialized` derives it).
+    pub(crate) fn nameless(b: &Block) -> bool {
+        tree::is_tree_type(&b.block_type) && !b.is_redacted() && b.field_str("name").is_none()
     }
 
     /// Whether the blocks `added` give a snapshot the structure the blocks `removed` gave it:

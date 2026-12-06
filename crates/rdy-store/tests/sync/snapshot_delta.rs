@@ -1888,3 +1888,127 @@ fn sdl3_capacity_counts_match_holder_check_after_delta_upgrade() {
     );
     assert_eq!(hs[1].reader().holder_counts().unwrap(), (objects, edges));
 }
+
+// r6903: the rows of the chain walk
+
+use rdy_store::snapshot::{MapMove, check_snapshot_chain_rows};
+
+/// The chain checks of `ls` over `src` with rows: each visit's map, how many walks started
+/// whole, the restored and applied rows, and the result. Each visit's rows are checked to move
+/// the map visited before it to the map visited now.
+#[allow(clippy::type_complexity)]
+fn chain_rows(
+    src: &mut BTreeMap<ObjectKey, StreamRecord>,
+    ls: &[(Hash, LandingRecord)],
+) -> (
+    Vec<(Hash, BTreeMap<BlockId, Hash>)>,
+    (usize, usize, usize),
+    Result<(), StreamError>,
+) {
+    let refs: Vec<(Hash, &LandingRecord)> = ls.iter().map(|(h, r)| (*h, r)).collect();
+    let mut visited = vec![];
+    let mut mirror: BTreeMap<BlockId, Hash> = BTreeMap::new();
+    let (mut whole, mut restored_rows, mut applied_rows) = (0usize, 0usize, 0usize);
+    let mut s = RecordSnapshots::new(src);
+    let r = check_snapshot_chain_rows(
+        &mut s,
+        true,
+        &refs,
+        &mut |s: &mut RecordSnapshots<'_, '_>, v: &Hash| {
+            let key = ObjectKey {
+                kind: kinds::BLOCK,
+                hash: *v,
+            };
+            Ok(s.source()
+                .record(key)?
+                .and_then(|r| r.typed::<Block>())
+                .map(|b| b.unwrap().id))
+        },
+        &mut |_, l, _, m, moved| {
+            match moved {
+                MapMove::Whole => {
+                    whole += 1;
+                    mirror = m.clone();
+                }
+                MapMove::Rows { restored, applied } => {
+                    restored_rows += restored.len();
+                    applied_rows += applied.len();
+                    for row in restored.iter().chain(applied) {
+                        assert_eq!(mirror.get(&row.id).copied(), row.before, "{row:?}");
+                        assert_ne!(row.before, row.after, "{row:?}");
+                        match row.after {
+                            Some(v) => mirror.insert(row.id.clone(), v),
+                            None => mirror.remove(&row.id),
+                        };
+                    }
+                    assert_eq!(
+                        &mirror, m,
+                        "the rows move the map visited before to this one"
+                    );
+                }
+            }
+            visited.push((*l, m.clone()));
+            Ok(())
+        },
+    );
+    (visited, (whole, restored_rows, applied_rows), r)
+}
+
+/// A walk with forks hands each landing the rows that move the map visited before it to its
+/// own: a fork's undo restores the branch point's map first, then the landing's delta applies.
+/// It visits, reads and refuses exactly as the walk without rows does.
+#[test]
+fn r6903_chain_rows_restore_each_fork() {
+    let _legacy = format::legacy_writer_for_tests();
+    let maps = six_maps();
+    let mut m6 = maps[2].clone();
+    m6.remove(&id("C-00003"));
+    m6.insert(id("E-00005"), h(6));
+    // 0 → 1 → 2 → 3 → 4 (a same-state landing) → 5; 1 → 6 (a fork); 0 → 7 (a fork at the
+    // first landing); 2 → 8 (a fork at a fork's branch)
+    let spec: Vec<(Option<usize>, BTreeMap<BlockId, Hash>)> = vec![
+        (None, maps[0].clone()),
+        (Some(0), maps[1].clone()),
+        (Some(1), maps[2].clone()),
+        (Some(2), maps[3].clone()),
+        (Some(3), maps[4].clone()),
+        (Some(4), maps[5].clone()),
+        (Some(1), m6.clone()),
+        (Some(0), maps[5].clone()),
+        (Some(2), m6),
+    ];
+    let good = tree(&spec);
+    let mut src = good.src.clone();
+    let (visited, (whole, restored, applied), r) = chain_rows(&mut src, &good.ls);
+    r.unwrap();
+    let mut plain_src = good.src.clone();
+    let (plain, _, pr) = chains(&mut plain_src, &good.ls, true);
+    pr.unwrap();
+    assert_eq!(visited, plain, "the same visits, in the same order");
+    assert_eq!(whole, 1, "one walk, read whole once");
+    // each landing's delta is applied once, and only the forks restore
+    let delta_rows: usize = good.ds[1..]
+        .iter()
+        .map(|d| d.set.len() + d.drop.len())
+        .sum();
+    assert_eq!(applied, delta_rows);
+    assert!(restored > 0 && restored <= delta_rows, "{restored}");
+
+    // a bent delta on a branch: the same refusal, with nothing visited after it
+    for at in [3usize, 6, 8] {
+        let mut bent = good.src.clone();
+        let mut d = good.ds[at].clone();
+        d.set.push((id("Z-00031"), h(9)));
+        let key = ObjectKey {
+            kind: kinds::SNAPSHOT_DELTA,
+            hash: good.ds[at].id(),
+        };
+        bent.remove(&key);
+        put_rec(&mut bent, kinds::SNAPSHOT_DELTA, &d);
+        let mut rows_src = bent.clone();
+        let (seen, _, r) = chain_rows(&mut rows_src, &good.ls);
+        let (plain_seen, _, pr) = chains(&mut bent, &good.ls, true);
+        assert_eq!(seen, plain_seen, "{at}");
+        assert_eq!(refused(r), refused(pr), "{at}");
+    }
+}

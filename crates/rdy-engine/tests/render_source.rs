@@ -1659,3 +1659,291 @@ fn r6605_kept_blocks_are_not_charged_again() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// r6903: the delta check moves by the landings' rows
+
+use rdy_engine::render_source::{
+    LandingCheckCounts, take_landing_check_counts_for_tests, whole_walks_for_tests,
+};
+
+/// A project of folder `top` holding `folders` folders, each with three docs of three prose
+/// blocks, landed once: the project, its directory guard, the ids by placeholder (`$f{i}`,
+/// `$d{i}_{j}`, `$p{i}_{j}_{k}`) and its first landing's map size.
+struct Corpus {
+    _dir: tempfile::TempDir,
+    r: Rdy,
+    ids: BTreeMap<String, String>,
+    first: u64,
+}
+
+fn corpus(folders: usize) -> Corpus {
+    let dir = tempfile::tempdir().unwrap();
+    let mut r = Rdy::init(dir.path(), "rdy-standard").unwrap();
+    let mut ops =
+        vec![json!({"op": "create", "type": "folder", "id": "$top", "fields": {"name": "top"}})];
+    for i in 0..folders {
+        ops.push(json!({"op": "create", "type": "folder", "id": format!("$f{i}"), "parent": "$top", "fields": {"name": format!("f{i}")}}));
+        for j in 0..3 {
+            ops.push(json!({"op": "create", "type": "doc", "id": format!("$d{i}_{j}"), "parent": format!("$f{i}"),
+                "fields": {"name": format!("d{i}{j}"), "title": format!("Doc {i} {j}"), "doc_type": "page"}}));
+            for k in 0..3 {
+                ops.push(json!({"op": "create", "type": "prose", "id": format!("$p{i}_{j}_{k}"), "parent": format!("$d{i}_{j}"), "body": format!("Prose {i} {j} {k}.")}));
+            }
+        }
+    }
+    let w = write(&mut r, Value::Array(ops));
+    let ids: BTreeMap<String, String> = w.created.clone().into_iter().collect();
+    let l = land(&mut r);
+    let first = r.store().reader().snapshot_at(&l).unwrap().blocks.len() as u64;
+    Corpus {
+        _dir: dir,
+        r,
+        ids,
+        first,
+    }
+}
+
+impl Corpus {
+    /// Writes `ops` (ids by placeholder) and lands them.
+    fn land(&mut self, ops: Value) {
+        let mut text = ops.to_string();
+        // longest placeholders first, so `$p0_0_1` is not read as `$p0_0_1`'s prefix
+        let mut names: Vec<&String> = self.ids.keys().collect();
+        names.sort_by_key(|n| std::cmp::Reverse(n.len()));
+        for n in names {
+            text = text.replace(&format!("\"{n}\""), &format!("\"{}\"", self.ids[n]));
+        }
+        let w = write(&mut self.r, serde_json::from_str(&text).unwrap());
+        self.ids.extend(w.created.clone());
+        land(&mut self.r);
+    }
+
+    /// The tag history of canon's head, tagged `name`.
+    fn export(&mut self, name: &str) -> Vec<u8> {
+        let t = tag(&mut self.r, name);
+        export(&self.r, t)
+    }
+}
+
+/// The render of `bytes` with `inputs`, and the landing check's counts: by rows, by whole
+/// walks (the check before the row cut), and by the base check. Each result is its tagged state
+/// or its refusal.
+#[allow(clippy::type_complexity)]
+fn three_ways(
+    bytes: &[u8],
+    inputs: &RenderInputs,
+) -> [(Result<Vec<(BlockId, Hash)>, Value>, LandingCheckCounts); 3] {
+    let run = || {
+        take_landing_check_counts_for_tests();
+        let r = render(bytes, inputs.clone())
+            .map(|s| {
+                s.materialized()
+                    .iter()
+                    .map(|b| (b.id.clone(), s.materialized().version_of(&b.id).unwrap()))
+                    .collect()
+            })
+            .map_err(|e| serde_json::to_value(e).unwrap());
+        (r, take_landing_check_counts_for_tests())
+    };
+    let rows = run();
+    let whole = {
+        let _w = whole_walks_for_tests();
+        run()
+    };
+    let base = {
+        let _b = rdy_engine::render_source::base_landing_check_for_tests();
+        run()
+    };
+    [rows, whole, base]
+}
+
+/// A chain of body edits over an unchanged corpus: after the first landing, whose map is
+/// walked whole, no kept block is visited, moved, read or charged again, and each edit moves
+/// exactly its two versions (the old one out, the new one in) with no relational step. The
+/// counts are the same whatever the corpus size, and grow with the landings by the rows only.
+/// The result is the whole walk's and the base check's.
+#[test]
+fn r6903_body_edits_do_not_walk_kept_blocks() {
+    let mut after = vec![];
+    for (folders, edits) in [(1usize, 3u64), (4, 3), (1, 9)] {
+        let mut c = corpus(folders);
+        for i in 0..edits {
+            let p = format!("$p0_{}_{}", i % 3, (i / 3) % 3);
+            c.land(json!([{"op": "update", "id": p, "body": format!("Edit {i}.")}]));
+        }
+        let bytes = c.export("v1.0.0");
+        let inputs = inputs(&c.r);
+        let [rows, whole, base] = three_ways(&bytes, &inputs);
+        assert!(rows.0.is_ok(), "{:?}", rows.0);
+        assert_eq!(rows.0, whole.0);
+        assert_eq!(rows.0, base.0);
+        let n = c.first;
+        eprintln!(
+            "r6903 body edits ({folders} folders, {edits} edits): rows {:?}",
+            rows.1
+        );
+        eprintln!(
+            "r6903 body edits ({folders} folders, {edits} edits): whole {:?}",
+            whole.1
+        );
+        // the first landing is read whole; after it, nothing kept is walked or moved
+        assert_eq!(rows.1.map_entries, n);
+        assert_eq!(rows.1.kept_moves, 0);
+        assert_eq!(rows.1.row_moves, 2 * edits);
+        assert_eq!(rows.1.block_reads, n + edits);
+        assert_eq!((rows.1.whole_shapes, rows.1.shape_nodes), (1, n));
+        assert_eq!(rows.1.row_scans, 0);
+        // the whole walks visit every entry of every landing's map, and move every kept block
+        assert_eq!(whole.1.map_entries, n * (edits + 1));
+        assert_eq!(whole.1.kept_moves, (n - 1) * edits);
+        after.push((edits, rows.1));
+    }
+    // the corpus size changes only the first landing's whole read
+    let per = |(e, c): &(u64, LandingCheckCounts)| (c.row_moves / e, c.block_reads - c.map_entries);
+    assert_eq!(per(&after[0]), per(&after[1]));
+    assert_eq!(per(&after[0]).0, per(&after[2]).0);
+}
+
+/// Structural edits check the relations they change, not the corpus: a new block's chain, a
+/// removed block's children, a moved block's chain, a renamed doc's path, and a moved
+/// folder's path and every doc below it. The relational work after the first landing is the
+/// same whatever the number of unchanged folders, and the result is the base check's.
+#[test]
+fn r6903_shape_edits_check_the_affected_relations() {
+    let mut nodes = vec![];
+    for folders in [2usize, 5] {
+        let mut c = corpus(folders);
+        c.land(json!([{"op": "create", "type": "prose", "id": "$new", "parent": "$d0_0", "body": "New."}]));
+        c.land(json!([{"op": "delete", "id": "$p0_0_0"}]));
+        c.land(json!([{"op": "update", "id": "$d0_1", "fields": {"name": "renamed"}}]));
+        c.land(json!([{"op": "move", "id": "$f1", "parent": "$f0"}]));
+        c.land(json!([{"op": "move", "id": "$p0_0_1", "parent": "$d0_2"}]));
+        let bytes = c.export("v1.0.0");
+        let inputs = inputs(&c.r);
+        let [rows, whole, base] = three_ways(&bytes, &inputs);
+        assert!(rows.0.is_ok(), "{:?}", rows.0);
+        assert_eq!(rows.0, whole.0);
+        assert_eq!(rows.0, base.0);
+        eprintln!("r6903 shape edits ({folders} folders): rows {:?}", rows.1);
+        eprintln!("r6903 shape edits ({folders} folders): whole {:?}", whole.1);
+        assert_eq!(rows.1.kept_moves, 0);
+        assert_eq!(rows.1.map_entries, c.first);
+        assert_eq!(
+            rows.1.whole_shapes, 1,
+            "only the first landing's shape is whole"
+        );
+        // the whole walks check a whole shape at each structural landing
+        assert_eq!(whole.1.whole_shapes, 6);
+        nodes.push(rows.1.shape_nodes - c.first);
+    }
+    assert_eq!(
+        nodes[0], nodes[1],
+        "the relational work does not follow the corpus"
+    );
+    // a moved folder's docs are read for their paths: the work is more than the moves alone
+    assert!(nodes[0] >= 4, "{nodes:?}");
+}
+
+/// The check by rows refuses what the base check refuses, with its first error, and passes
+/// what it passes: limits tightened so landings after the first break one bound or several at
+/// once (the selection, the text, the graph, the reference count and the path; the moved
+/// folder's docs past the path bound), over two corpus sizes and two landing counts.
+#[test]
+fn r6903_delta_and_full_checks_have_the_same_first_error() {
+    use rdy_engine::publication::{limits, override_limits_for_tests};
+    let mut refused_later = 0;
+    let mut passed = 0;
+    for (folders, rounds) in [(2usize, 1usize), (4, 1), (2, 3)] {
+        let mut c = corpus(folders);
+        for round in 0..rounds {
+            c.land(json!([{"op": "create", "type": "prose", "id": format!("$n{round}"), "parent": "$d0_0", "body": "A longer new block of text."}]));
+            c.land(json!([{"op": "update", "id": "$p0_1_1", "body": format!("Edit {round}, longer than before.")}]));
+            c.land(json!([{"op": "update", "id": "$d0_2", "fields": {"name": format!("a-much-longer-doc-name-{round}")}}]));
+            c.land(json!([{"op": "move", "id": "$f0", "parent": "$top"}]));
+        }
+        c.land(json!([{"op": "move", "id": "$f1", "parent": "$f0"}]));
+        let bytes = c.export("v1.0.0");
+        let inputs = inputs(&c.r);
+        let first = c.first as usize;
+        let d = limits();
+        let mut cases: Vec<(String, rdy_engine::publication::Limits)> = vec![];
+        for s in [first, first + 1, first + 2] {
+            cases.push((
+                format!("selection {s}"),
+                rdy_engine::publication::Limits { selection: s, ..d },
+            ));
+        }
+        for p in [18usize, 22, 26, 30, 34] {
+            cases.push((
+                format!("path {p}"),
+                rdy_engine::publication::Limits { path: p, ..d },
+            ));
+        }
+        for t in [
+            8usize * first,
+            12 * first,
+            16 * first,
+            20 * first,
+            30 * first,
+        ] {
+            cases.push((
+                format!("text {t}"),
+                rdy_engine::publication::Limits { text: t, ..d },
+            ));
+        }
+        for g in [first, first + 1, first + 3] {
+            cases.push((
+                format!("graph {g}"),
+                rdy_engine::publication::Limits { graph: g, ..d },
+            ));
+        }
+        // several bounds at once: the first broken one wins by both checks
+        for (s, p) in [(first + 1, 22usize), (first + 2, 26), (first, 30)] {
+            cases.push((
+                format!("selection {s} + path {p}"),
+                rdy_engine::publication::Limits {
+                    selection: s,
+                    path: p,
+                    ..d
+                },
+            ));
+            cases.push((
+                format!("selection {s} + graph {s} + path {p}"),
+                rdy_engine::publication::Limits {
+                    selection: s,
+                    graph: s,
+                    path: p,
+                    ..d
+                },
+            ));
+            cases.push((
+                format!("text {} + path {p}", 16 * first),
+                rdy_engine::publication::Limits {
+                    text: 16 * first,
+                    path: p,
+                    ..d
+                },
+            ));
+        }
+        for (name, l) in cases {
+            let _l = override_limits_for_tests(l);
+            let rechecks = rdy_engine::render_source::landing_rechecks_for_tests();
+            let [rows, whole, base] = three_ways(&bytes, &inputs);
+            let rechecked = rdy_engine::render_source::landing_rechecks_for_tests() > rechecks;
+            assert_eq!(rows.0, base.0, "{folders}/{rounds}: {name}");
+            assert_eq!(whole.0, base.0, "{folders}/{rounds}: {name}");
+            match &rows.0 {
+                Ok(_) => passed += 1,
+                // a refusal after the first landing went through the rows, then the base check
+                Err(_) if rechecked && rows.1.row_moves > 0 => refused_later += 1,
+                Err(_) => {}
+            }
+        }
+    }
+    assert!(passed > 0, "some cases pass");
+    assert!(
+        refused_later > 5,
+        "{refused_later} refusals after the first landing"
+    );
+}

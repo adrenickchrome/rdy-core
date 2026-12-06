@@ -850,6 +850,37 @@ pub type VisitMap<'a, S, E> =
 /// One edit a fold made, to undo it at a fork: the block id and the version it held before.
 type Edit = (BlockId, Option<Hash>);
 
+/// One entry a chain check moved its running map by: block `id` held `before` and now holds
+/// `after` (None: no entry). A row of a landing's delta passed the six rules before a visit
+/// sees it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MapRow {
+    pub id: BlockId,
+    pub before: Option<Hash>,
+    pub after: Option<Hash>,
+}
+
+/// How the map a chain check hands a visit moved from the map it handed the visit before.
+#[derive(Clone, Copy, Debug)]
+pub enum MapMove<'a> {
+    /// The map was read whole: the first landing of a walk (a first landing, a landing whose
+    /// `prev` is outside the set, an incomplete history's frontier), or any landing without
+    /// the feature. Nothing relates it to the map visited before.
+    Whole,
+    /// The map visited before, moved by `restored` (a fork's undo: the edits of the branch
+    /// walked last, newest first, which give back the fork's map) and then by `applied` (the
+    /// landing's delta: its drops, then its sets, each in id order).
+    Rows {
+        restored: &'a [MapRow],
+        applied: &'a [MapRow],
+    },
+}
+
+/// What [`check_snapshot_chain_rows`] hands its caller for each landing it checked: the landing,
+/// its record, its full map, and how that map moved from the one visited before.
+pub type VisitRows<'a, S, E> =
+    dyn FnMut(&mut S, &Hash, &LandingRecord, &BlockMap, MapMove<'_>) -> Result<(), E> + 'a;
+
 /// Checks the snapshots of `landings`, read through `source`, and hands each landing's full map
 /// to `visit` once it passes. Every boundary that reads a landing shares it: a project's fsck,
 /// the holder check, a take and a load.
@@ -885,13 +916,58 @@ where
     S: SnapshotSource + ?Sized,
     E: From<S::Error>,
 {
+    chain_walk(
+        source,
+        deltas,
+        landings,
+        block_of,
+        &mut |s, l, rec, map, _| visit(s, l, rec, map),
+        false,
+    )
+}
+
+/// [`check_snapshot_chains`], with each visit told how its map moved from the map visited before
+/// it ([`MapMove`]): the same checks, reads, visits and errors, in the same order. A caller that
+/// keeps facts of the map visited last moves them by the rows instead of reading the whole map
+/// again. The rows are what the walk itself changed: a landing's delta once its six rules pass,
+/// and a fork's undo, so the rows between two visits are bounded by the deltas and branches
+/// walked between them. A walk's first landing is [`MapMove::Whole`].
+pub fn check_snapshot_chain_rows<S, E>(
+    source: &mut S,
+    deltas: bool,
+    landings: &[(Hash, &LandingRecord)],
+    block_of: &mut BlockOf<'_, S, E>,
+    visit: &mut VisitRows<'_, S, E>,
+) -> Result<(), E>
+where
+    S: SnapshotSource + ?Sized,
+    E: From<S::Error>,
+{
+    chain_walk(source, deltas, landings, block_of, visit, true)
+}
+
+/// The walk of [`check_snapshot_chains`]; with `rows`, the rows of each move are noted for the
+/// visit ([`check_snapshot_chain_rows`]), else every visit is told nothing ([`MapMove::Whole`]
+/// is passed and ignored).
+fn chain_walk<S, E>(
+    source: &mut S,
+    deltas: bool,
+    landings: &[(Hash, &LandingRecord)],
+    block_of: &mut BlockOf<'_, S, E>,
+    visit: &mut VisitRows<'_, S, E>,
+    rows: bool,
+) -> Result<(), E>
+where
+    S: SnapshotSource + ?Sized,
+    E: From<S::Error>,
+{
     let mut order: Vec<(Hash, &LandingRecord)> = landings.to_vec();
     order.sort_unstable_by_key(|(h, _)| *h);
     order.dedup_by_key(|(h, _)| *h);
     if !deltas {
         for (l, rec) in &order {
             let map = legacy_map(source, l, rec)?;
-            visit(source, l, rec, &map)?;
+            visit(source, l, rec, &map, MapMove::Whole)?;
         }
         return Ok(());
     }
@@ -934,13 +1010,16 @@ where
                     (m, source.delta_of(&p)?)
                 }
             };
-            let dh = check_landing(source, &l, rec, before, &mut map, None, block_of)?;
+            let dh = check_landing(source, &l, rec, before, &mut map, None, None, block_of)?;
             (map, dh)
         };
         let mut undo: Vec<Edit> = Vec::new();
+        // the rows since the last visit: a fork's undo, then the next landing's delta
+        let mut restored: Vec<MapRow> = Vec::new();
+        let mut applied: Vec<MapRow> = Vec::new();
         reached[r] = true;
         visited += 1;
-        visit(source, &l, rec, &map)?;
+        visit(source, &l, rec, &map, MapMove::Whole)?;
         // each frame: the landing, its delta, its next child and the undo mark of a fork
         let mut stack: Vec<(usize, Hash, usize, Option<usize>)> = vec![(r, dh, 0, None)];
         let mut marks = 0usize;
@@ -950,7 +1029,7 @@ where
                 stack.pop();
                 // back at a fork: its map again, from the branch's own edits
                 if let Some(&(_, _, _, Some(m))) = stack.last() {
-                    revert(&mut map, &mut undo, m);
+                    revert(&mut map, &mut undo, m, rows.then_some(&mut restored));
                 }
                 continue;
             };
@@ -970,10 +1049,26 @@ where
                 return Err(source.refused(FoldRefusal::TooDeep(cl)).into());
             }
             let edits = (marks > 0).then_some(&mut undo);
-            let cdh = check_landing(source, &cl, crec, Some(delta), &mut map, edits, block_of)?;
+            let noted = rows.then_some(&mut applied);
+            let cdh = check_landing(
+                source,
+                &cl,
+                crec,
+                Some(delta),
+                &mut map,
+                edits,
+                noted,
+                block_of,
+            )?;
             reached[c] = true;
             visited += 1;
-            visit(source, &cl, crec, &map)?;
+            let moved = MapMove::Rows {
+                restored: &restored,
+                applied: &applied,
+            };
+            visit(source, &cl, crec, &map, moved)?;
+            restored.clear();
+            applied.clear();
             stack.push((c, cdh, 0, None));
         }
     }
@@ -1019,20 +1114,37 @@ fn check_frontier<S: SnapshotSource + ?Sized>(
     Ok((map, dh))
 }
 
-/// Undoes the edits after `mark`, newest first.
-fn revert(map: &mut BlockMap, undo: &mut Vec<Edit>, mark: usize) {
+/// Undoes the edits after `mark`, newest first; with `rows`, each one is noted there.
+fn revert(
+    map: &mut BlockMap,
+    undo: &mut Vec<Edit>,
+    mark: usize,
+    mut rows: Option<&mut Vec<MapRow>>,
+) {
     while undo.len() > mark {
         let (id, old) = undo.pop().expect("an edit");
-        match old {
-            Some(v) => map.insert(id, v),
+        let before = match old {
+            Some(v) => map.insert(id.clone(), v),
             None => map.remove(&id),
         };
+        if let Some(rows) = rows.as_deref_mut() {
+            rows.push(MapRow {
+                id,
+                before,
+                after: old,
+            });
+        }
     }
 }
 
 /// The six rules of landing `landing` (record `rec`), whose previous landing's delta is
 /// `before`, on `map`, the previous landing's map, which it then folds to this landing's. With
-/// `edits`, the fold notes what it changes so a fork can undo it. Returns the landing's delta.
+/// `edits`, the fold notes what it changes so a fork can undo it; with `rows`, the rows it moved
+/// the map by, once every rule passes. Returns the landing's delta.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the fold's map, and what it notes for a fork and for the visit"
+)]
 fn check_landing<S, E>(
     source: &mut S,
     landing: &Hash,
@@ -1040,6 +1152,7 @@ fn check_landing<S, E>(
     before: Option<Hash>,
     map: &mut BlockMap,
     edits: Option<&mut Vec<Edit>>,
+    rows: Option<&mut Vec<MapRow>>,
     block_of: &mut BlockOf<'_, S, E>,
 ) -> Result<Hash, E>
 where
@@ -1074,20 +1187,32 @@ where
         return Err(source.refused(FoldRefusal::TooLarge(dh)).into());
     }
     // 4. canonical against the previous map; the fold checks the form before it changes a key
-    let olds: Vec<Edit> = match &edits {
-        Some(_) => delta
+    let olds: Vec<Edit> = match edits.is_some() || rows.is_some() {
+        true => delta
             .drop
             .iter()
             .chain(delta.set.iter().map(|(k, _)| k))
             .map(|k| (k.clone(), map.get(k).copied()))
             .collect(),
-        None => Vec::new(),
+        false => Vec::new(),
     };
     if let Err(error) = fold_snapshot_delta(map, &delta) {
         return Err(source
             .refused(FoldRefusal::NotCanonical { delta: dh, error })
             .into());
     }
+    // the rows, as the delta moved each entry (drops, then sets); noted once the rules pass
+    let moved: Vec<MapRow> = match rows.is_some() {
+        true => olds
+            .iter()
+            .map(|(id, before)| MapRow {
+                id: id.clone(),
+                before: *before,
+                after: map.get(id).copied(),
+            })
+            .collect(),
+        false => Vec::new(),
+    };
     if let Some(undo) = edits {
         undo.extend(olds);
     }
@@ -1108,6 +1233,9 @@ where
                 })
                 .into());
         }
+    }
+    if let Some(rows) = rows {
+        rows.extend(moved);
     }
     CHAIN_APPLIED.with(|c| {
         if let Some(v) = c.borrow_mut().as_mut() {
