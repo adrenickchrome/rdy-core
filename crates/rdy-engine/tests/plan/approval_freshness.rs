@@ -1366,6 +1366,10 @@ fn r6905_landing_bytes_by_kind() {
     }
 }
 
+/// One case's sizes: payload, scope blocks, issue rows, reach ids, issues bytes, scope bytes,
+/// card bytes, confidence bytes and plan payload.
+type Sizes = (usize, usize, usize, usize, usize, usize, usize, usize, u64);
+
 /// D-SDSV2: what the assessment holds, field by field, at several document sizes. The scope is
 /// each block of the changed document, the issues are each block's coverage issues, and the
 /// reach holds the blocks the change plan names, a neighbor confirm for every claim beside the
@@ -1374,10 +1378,9 @@ fn r6905_landing_bytes_by_kind() {
 /// tension row to the record.
 #[test]
 fn r6905_assessment_bytes_by_field_and_document_size() {
-    // per case: (payload, scope blocks, issue rows, reach ids, issues bytes, scope bytes,
-    // card bytes, confidence bytes, plan payload), taken from the second landing
+    // per case, taken from the second landing
     #[rustfmt::skip]
-    let want: [(usize, usize, usize, usize, usize, usize, usize, usize, u64); 12] = [
+    let want: [Sizes; 12] = [
         (1735, 6, 7, 4, 615, 49, 490, 200, 499),
         (2195, 10, 11, 8, 1011, 81, 490, 200, 979),
         (3117, 18, 19, 16, 1803, 145, 492, 200, 1939),
@@ -1711,12 +1714,11 @@ fn r6905_census_assessment_bytes_per_landing() {
     let mut attached_missing = 0u64;
     let mut rows: Vec<(Hash, &Account)> = Vec::new();
     for l in &landings {
-        match l.assessment {
-            Some(h) => match by_hash.get(&h) {
+        if let Some(h) = l.assessment {
+            match by_hash.get(&h) {
                 Some(o) => rows.push((l.hash, &o.2)),
                 None => attached_missing += 1,
-            },
-            None => {}
+            }
         }
     }
     let without_assessment = landings.iter().filter(|l| l.assessment.is_none()).count();
