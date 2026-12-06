@@ -543,6 +543,30 @@ const SLB1_CAP: u64 = 16 * 1024 * 1024;
 /// build holds about 8 MiB of figure bytes. Canon and tags are eager targets: each is one whole
 /// build.
 fn figures_host() -> Hosted {
+    let (dir, r) = figures_project();
+    host(dir, r)
+}
+
+/// [`figures_host`], returned once its reconcile after ready has ended. That reconcile publishes,
+/// and a publish wakes the site worker, which builds again each open target whose build the cap
+/// dropped: a test that counts builds must not meet it part way. The record write the reconcile
+/// ends with is held (a test hook, no sleep) until it is reached.
+fn figures_host_settled() -> Hosted {
+    let (dir, r) = figures_project();
+    drop(r);
+    let (reached, release) = rdy_engine::transition_cache::hold_record_write(dir.path());
+    let h = Hosted::start_in(dir);
+    reached
+        .recv_timeout(Duration::from_secs(120))
+        .expect("the reconcile after ready writes its record");
+    drop(release);
+    // the writer serves in order: this runs after the reconcile and its publish
+    on_writer(&shared(&h), |_| ());
+    h
+}
+
+/// The project of [`figures_host`].
+fn figures_project() -> (tempfile::TempDir, Rdy) {
     let (dir, mut r) = tiny();
     let mut ops = vec![
         json!({"op": "create", "type": "doc", "id": "$d", "fields": {"name": "figures", "title": "Figures", "doc_type": "page"}}),
@@ -571,7 +595,7 @@ fn figures_host() -> Hosted {
         r.tag(&approver(), &format!("v1.{v}.0"), None, None)
             .unwrap();
     }
-    host(dir, r)
+    (dir, r)
 }
 
 fn tag(v: usize) -> SiteTarget {
@@ -691,7 +715,7 @@ fn edit_figures_prose(r: &mut Rdy, body: &str) {
 /// every stream stays open.
 #[test]
 fn slb1_open_targets_builds_count_in_the_byte_cap() {
-    let h = figures_host();
+    let h = figures_host_settled();
     let sh = shared(&h);
     let one = sh.site.refresh(&sh, &C).unwrap();
     let size = counted(&one);
