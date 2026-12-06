@@ -5938,8 +5938,8 @@ impl StoreReader {
         self.shared.maps.stats().1
     }
 
-    /// The bytes the index database's page cache holds, as redb's counters measure them: at most
-    /// [`crate::index::INDEX_CACHE_BYTES`], and never less than its pages take
+    /// The bytes the index database's page cache holds, as redb's counters measure them: kept
+    /// within [`crate::index::INDEX_CACHE_BYTES`], and never less than its pages take
     /// (`Index::cache_bytes`).
     pub fn index_cache_bytes(&self) -> usize {
         self.index().cache_bytes()

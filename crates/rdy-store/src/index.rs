@@ -2121,10 +2121,10 @@ impl Index {
     }
 
     /// The bytes the database's page cache holds now, its read cache and its write buffer
-    /// together, as redb's own counters (`cache_metrics`) measure them: at most
-    /// [`INDEX_CACHE_BYTES`]. redb counts a page twice while both hold it (after a commit with no
-    /// durability), so the figure may exceed the bytes the cache's pages take, never fall short
-    /// of them.
+    /// together, as redb's own counters (`cache_metrics`) measure them. redb evicts read-cache
+    /// pages to keep it within [`INDEX_CACHE_BYTES`]. It counts a page twice while both hold it
+    /// (after a commit with no durability), so the figure may exceed the bytes the cache's pages
+    /// take, never fall short of them.
     pub fn cache_bytes(&self) -> usize {
         self.core.db.cache_stats().used_bytes()
     }
