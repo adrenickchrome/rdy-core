@@ -65,15 +65,15 @@ impl Default for ReadMemo {
 }
 
 impl ReadMemo {
-    /// The memos of a state a publish builds from the state whose memos are `prev`, when the
-    /// publish moved no input of a landing detection ([`LandingInputs`]): `prev`'s landing
-    /// entries, each under its whole key, in their order of use; every other memo empty, and an
-    /// id of its own. Only `Ok` results are held, so no error is kept.
     /// How many entries the memos hold together (each at most [`READ_MEMO_SLOTS`]).
     pub(crate) fn held(&self) -> usize {
         self.order.held() + self.prospective.held() + self.issues.held() + self.landing.held()
     }
 
+    /// The memos of a state a publish builds from the state whose memos are `prev`, when the
+    /// publish moved no input of a landing detection ([`LandingInputs`]): `prev`'s landing
+    /// entries, each under its whole key, in their order of use; every other memo empty, and an
+    /// id of its own. Only `Ok` results are held, so no error is kept.
     pub(crate) fn keeping_landing(prev: &ReadMemo) -> ReadMemo {
         let next = ReadMemo::default();
         *next.landing.lock() = prev.landing.lock().clone();

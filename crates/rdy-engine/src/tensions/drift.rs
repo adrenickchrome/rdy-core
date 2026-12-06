@@ -214,9 +214,12 @@ pub struct TextCache(Arc<Mutex<Cached>>);
 impl Default for TextCache {
     fn default() -> TextCache {
         let caps = CAPS
-            .with(std::cell::Cell::get)
+            .try_with(std::cell::Cell::get)
+            .ok()
+            .flatten()
             .unwrap_or(CacheCaps::DEFAULT);
-        LIFETIMES.with(|l| {
+        // (a cache made while its thread ends counts nothing)
+        let _ = LIFETIMES.try_with(|l| {
             let mut v = l.get();
             v.made += 1;
             l.set(v);
@@ -266,7 +269,8 @@ struct Cached {
 impl Drop for Cached {
     fn drop(&mut self) {
         let peak = self.peak.max(self.bytes());
-        LIFETIMES.with(|l| {
+        // (a cache dropped while its thread ends counts nothing)
+        let _ = LIFETIMES.try_with(|l| {
             let mut v = l.get();
             v.dropped += 1;
             v.dropped_peak_bytes = v.dropped_peak_bytes.max(peak);
