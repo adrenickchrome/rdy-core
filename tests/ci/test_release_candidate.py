@@ -1371,10 +1371,14 @@ class agi6_Candidate(Fixture):
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
     def clean_build(self, repo, commit, bin_dir, gate):
-        """`build` as the hosted runner calls it, in an environment with no compiler cache or wrapper."""
+        """`build` as the hosted runner calls it, in an environment with no compiler cache or wrapper. The
+        release gate runs these controls offline (CARGO_NET_OFFLINE=true); a hosted candidate job is not,
+        and `build` itself goes offline only after the locked fetch, so the fixture drops the parent's
+        setting."""
         home = self.tmp / 'build-home'
         home.mkdir(exist_ok=True)
-        env = {k: v for k, v in os.environ.items() if k not in self.CACHE_ENV and not k.startswith('SCCACHE_')}
+        env = {k: v for k, v in os.environ.items()
+               if k not in self.CACHE_ENV and k != 'CARGO_NET_OFFLINE' and not k.startswith('SCCACHE_')}
         env.update(PATH=str(bin_dir) + os.pathsep + os.environ['PATH'], HOME=str(home),
                    CARGO_HOME=str(home / 'cargo'), RUSTUP_HOME=str(home / 'rustup'),
                    RELEASE_BASELINE_SYSROOT=str(self.baseline_sysroot()))
@@ -1437,8 +1441,9 @@ class agi6_Candidate(Fixture):
         flags = CANDIDATE.remap_flags(home, home + '/cargo', home + '/rustup', source, target)
         for n, call in enumerate(seen):
             with self.subTest(call=calls[n]):
-                # every call builds the fresh `git archive S` in the job's own new target
-                self.assertEqual((call['cwd'], call['target']), (source, target))
+                # every call builds the fresh `git archive S` in the job's own new target (the working
+                # directory as the OS reports it, with symlinks in the temporary root resolved)
+                self.assertEqual((call['cwd'], call['target']), (os.path.realpath(source), target))
                 self.assertEqual(call['env'], dict.fromkeys(self.CACHE_ENV))
                 self.assertEqual(call['flags'], flags)
                 self.assertEqual(call['incremental'], '0')
@@ -1521,7 +1526,7 @@ class agi6_Candidate(Fixture):
         when = int(subprocess.run(['git', '-C', str(repo), 'show', '-s', '--format=%ct', commit_s], check=True,
                                   stdout=subprocess.PIPE).stdout.decode())
         for call in seen_s:
-            self.assertEqual(call['cwd'], str(self.tmp / 'work' / 'src'))
+            self.assertEqual(call['cwd'], os.path.realpath(str(self.tmp / 'work' / 'src')))
             self.assertEqual(call['target'], str(self.tmp / 'work' / 'target'))
             self.assertEqual(call['source'], {'crates/demo/src/lib.rs': [sha(lib_s), when],
                                               'crates/demo/build.rs': [sha(script_s), when],
@@ -1529,6 +1534,7 @@ class agi6_Candidate(Fixture):
             # no path of A's build reaches S's flags or calls
             self.assertFalse(any(work_a in flag for flag in call['flags']), call['flags'])
             self.assertNotIn(work_a, call['cwd'] + call['target'])
+            self.assertNotIn(os.path.realpath(work_a), call['cwd'] + call['target'])
         self.assertLess(when, int(seen_a[1]['source']['crates/demo/src/lib.rs'][1]))
         self.assertEqual(receipt_s['commit'], commit_s)
         self.assertNotEqual(receipt_s['commit'], receipt_a['commit'])
