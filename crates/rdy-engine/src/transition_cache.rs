@@ -18,7 +18,9 @@
 //! path logs exactly what the full reconcile gives.
 //!
 //! The record is a cache: it is never synced, and a lost or stale one only costs a full
-//! reconcile. Nothing is written into the store, so its format does not change.
+//! reconcile. Nothing is written into the store, so its format does not change. It is written
+//! only into a run directory that stands, as a daemon's start leaves it: an open, a load or a
+//! host that embeds rdy makes no run state, and there the first batch reconciles in full.
 
 use crate::read_state::ReadState;
 use crate::tensions::set::{CarryStep, TensionSet};
@@ -85,12 +87,14 @@ fn read_record(root: &Path) -> Option<Record> {
 }
 
 /// Replaces the record of the project at `root` whole: a private file beside it, renamed over
-/// it. Not synced: a record lost to a crash costs a full reconcile, never a wrong one.
+/// it. Not synced: a record lost to a crash costs a full reconcile, never a wrong one. Only into
+/// a run directory that stands (a daemon's start makes it): an open, a load or a host that embeds
+/// rdy writes no run state (`rdy_store::start_lock`), so without one there is no record and the
+/// first batch after open reconciles in full.
 fn write_record(root: &Path, record: &Record) -> io::Result<()> {
     let dir = root.join(".rdy").join(RECORD_DIR);
-    match pio::create_private_dir(&dir) {
-        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
-        _ => {}
+    if !std::fs::symlink_metadata(&dir)?.is_dir() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "no run directory"));
     }
     let bytes = serde_json::to_vec(record)?;
     let tmp = dir.join(format!("{RECORD_FILE}.{}.tmp", std::process::id()));
@@ -105,6 +109,14 @@ fn write_record(root: &Path, record: &Record) -> io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
     }
     written
+}
+
+/// Removes the record, and this process's temporary file beside it, from the run directory
+/// `run`: an entry point that made the run directory removes what a batch under it kept there
+/// (`handle::ProjectEntry`), so a direct open or init leaves no run state.
+pub(crate) fn remove_record_in(run: &Path) {
+    let _ = std::fs::remove_file(run.join(RECORD_FILE));
+    let _ = std::fs::remove_file(run.join(format!("{RECORD_FILE}.{}.tmp", std::process::id())));
 }
 
 /// Test hook: which path the first batch after open took.
@@ -397,6 +409,8 @@ mod tests {
     fn fixture(unrelated: usize) -> (tempfile::TempDir, Claims) {
         let d = tempfile::tempdir().unwrap();
         let mut r = Rdy::init(d.path(), "rdy-standard").unwrap();
+        // the run directory a daemon's start leaves: the record goes only there
+        pio::create_private_dir(&d.path().join(".rdy").join(RECORD_DIR)).unwrap();
         let w = put(
             &mut r,
             "base",
@@ -741,6 +755,20 @@ mod tests {
         );
         reused(&r, "valid again");
         r.close().unwrap();
+
+        // with no run directory, no record is kept and none is made: the batch reconciles in
+        // full
+        std::fs::remove_dir_all(dir.join(".rdy").join(RECORD_DIR)).unwrap();
+        let mut r = reopen(dir);
+        upd(
+            &mut r,
+            "z",
+            &c.support,
+            "Support answers in a day, by z, no run.",
+        );
+        full(&r, "no run directory", "no_record");
+        r.close().unwrap();
+        assert!(!dir.join(".rdy").join(RECORD_DIR).exists(), "no run state");
     }
 
     /// The work counters of this thread.

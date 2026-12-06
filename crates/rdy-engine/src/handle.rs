@@ -664,6 +664,8 @@ impl Drop for ProjectEntry {
             let _ = std::fs::remove_file(file);
         }
         if let Some(run) = &self.new_run {
+            // the transition baseline record a batch under this entry kept is run state too
+            crate::transition_cache::remove_record_in(run);
             let _ = std::fs::remove_dir(run);
         }
     }

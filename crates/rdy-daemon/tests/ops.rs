@@ -2429,6 +2429,8 @@ mod r68010 {
     fn fixture() -> (tempfile::TempDir, BlockId) {
         let d = tempfile::tempdir().unwrap();
         let mut r = Rdy::init(d.path(), "rdy-standard").unwrap();
+        // the run directory a daemon's start leaves: the record goes only there
+        std::fs::create_dir(d.path().join(".rdy/run")).unwrap();
         let w = put(
             &mut r,
             "base",
