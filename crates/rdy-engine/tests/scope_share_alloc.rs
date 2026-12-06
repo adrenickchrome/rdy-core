@@ -1031,10 +1031,12 @@ fn owner_of(bt: &str) -> Option<&'static str> {
         }
         if name.starts_with("rdy_store::store::StoreReader>::cache_set")
             || name.starts_with("rdy_store::store::StoreReader>::included_at")
+            || name.starts_with("rdy_store::store::StoreReader>::set_at")
         {
             // the included set the store's readers cache per view name (`ReaderShared::sets`),
             // each set shared with the state's view entry: a reindex clears it, and its table
-            // keeps its capacity
+            // keeps its capacity (an optimized build inlines the first two into `set_at`, which
+            // reads a set to cache it)
             return Some("store's included sets by view name");
         }
         if name.starts_with("redb::") {
