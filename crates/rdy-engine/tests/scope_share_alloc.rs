@@ -972,31 +972,39 @@ struct Released {
     survivors: Option<Survivors>,
 }
 
-/// The owner of an allocation that stays live after every release: the innermost frame in a
-/// file of a named owner, read from the innermost frame out (`None`: no named owner). A frame of
-/// this test is its own names only when no frame of rdy's code (but rdy-model's types) is
-/// inside it.
+/// The owner of an allocation that stays live after every release: the innermost frame of a
+/// named owner's code, read from the innermost frame out (`None`: no named owner). Frames are
+/// read by their function names, which every build profile keeps (the gate's has no line
+/// tables). A frame of this test is its own names only when no frame of rdy's code (but
+/// rdy-model's types) is inside it.
 fn owner_of(bt: &str) -> Option<&'static str> {
     let mut in_rdy = false;
-    for at in bt
-        .lines()
-        .map(str::trim)
-        .filter_map(|l| l.strip_prefix("at "))
-    {
-        if at.contains("rdy-store/src/snapshot.rs") {
+    for line in bt.lines().map(str::trim) {
+        let Some((n, name)) = line.split_once(": ") else {
+            continue;
+        };
+        if n.parse::<usize>().is_err() {
+            continue;
+        }
+        let name = name.trim_start_matches('<');
+        if name.starts_with("scope_share_alloc::live_alloc") {
+            // the recorder itself, innermost
+            continue;
+        }
+        if name.starts_with("rdy_store::snapshot::") {
             // `MapCache`'s tables: emptied, they keep their capacity, bounded by the most
             // entries its byte budget held at once
             return Some("store's landing snapshot maps (table capacity)");
         }
-        if at.contains("rdy-engine/src/brief.rs") {
+        if name.starts_with("rdy_engine::brief::") {
             // the records of created blocks each write registers (`Rdy::briefs`)
             return Some("brief registry");
         }
-        if at.contains("scope_share_alloc.rs") {
+        if name.starts_with("scope_share_alloc::") {
             // the landing and version names the test keeps ([`Census::own_bytes`])
             return (!in_rdy).then_some("the test's own names");
         }
-        if at.contains("crates/rdy-") && !at.contains("crates/rdy-model/") {
+        if name.starts_with("rdy_") && !name.starts_with("rdy_model::") {
             in_rdy = true;
         }
     }
@@ -1170,19 +1178,28 @@ fn census(kind: Kind, reader: bool, tracked: bool) -> (Vec<Row>, Vec<Released>) 
     (rows, released)
 }
 
+/// How far two runs of one workload may differ in their excess once every owner is released:
+/// their hash tables are seeded at random, so a table's capacity, and the bytes it allocates,
+/// differ between runs (the republish steps of one workload vary by up to 2,064 bytes between
+/// checkpoints). An old reader holds about 680 KB of its own; a part of it kept past its drop
+/// would pass this.
+const READER_JITTER: isize = 4 * 1024;
+
 /// r6901: the same-workload census, reconciled owner by owner. In each workload (reused
 /// names, a new view closed per landing, and real content added per landing) what the
 /// project's handle retains beyond a fresh open of the same project, less both drift caches,
-/// is counted at 0, 5, 24 and 96 landings. The views, closed entries and plan heads are copied
-/// and measured: within the metadata model at every checkpoint. No state published at one
-/// checkpoint is held at the next. At 24 and 96 every owner is released alone, in turn
-/// ([`RELEASES`]), and what each frees is reported: the drift cache frees no more than it
-/// accounts, and the index database's release is measured with every other owner already
-/// released (canon's steps emptied, the state republished on the same index). Between the
-/// two releases, where each allocation was made is kept while it lives: after the release at
-/// 96, every allocation of those 72 landings still live belongs to a named owner. An old
-/// reader held from landing 5 frees bytes of its own when it drops, and after it its
-/// workload's excess at 96 is the excess of the same workload, run without it, at 96.
+/// is counted at 0, 5, 24 and 96 landings, with the owners counted apart. The views, closed
+/// entries and plan heads are copied and measured: within the metadata model at every
+/// checkpoint. No state published at one checkpoint is held at the next. The brief registry
+/// and the store's snapshot maps stay within their caps. At 24 and 96 every owner is released
+/// alone, in turn ([`RELEASES`]), and what each frees is reported: the drift cache frees no
+/// more than it accounts, and the index database is released with every other owner already
+/// released (canon's steps emptied, the state republished on the same index). In the
+/// reused-name run and the content run, where each allocation made between the two releases
+/// was made is kept while it lives: after the release at 96, every allocation of those 72
+/// landings still live belongs to a named owner. An old reader held from landing 5 frees bytes
+/// of its own when it drops, and after it its workload's excess at 96 is the excess of the
+/// same workload, run without it, at 96, within [`READER_JITTER`].
 #[test]
 fn r6901_retained_bytes_census() {
     let _serial = serial();
@@ -1193,7 +1210,10 @@ fn r6901_retained_bytes_census() {
         (Kind::Content, false),
         (Kind::NewClosed, true),
     ] {
-        let (rows, released) = census(kind, reader, !reader);
+        // where each allocation is made is kept in the reused-name run and the run that adds
+        // content, which takes the path a new view closed per landing takes too
+        let tracked = matches!(kind, Kind::Reused | Kind::Content);
+        let (rows, released) = census(kind, reader, tracked);
         for r in &rows {
             eprintln!(
                 "{kind:?} {}: held {} fresh {} excess {} drift {} / {} model {} copied {}: {} open, {} closed views, {} plan heads, {} as-of, {} memo, {} coverage carried, store maps {} / {} B, briefs {} / {} entries",
@@ -1263,6 +1283,12 @@ fn r6901_retained_bytes_census() {
                 late.excess, base.excess
             );
             assert!(freed > 0, "{kind:?}: the old reader held bytes of its own");
+            assert!(
+                (late.excess - base.excess).abs() <= READER_JITTER,
+                "{kind:?}: once the old reader drops, the excess at 96 is {} against {} in the same workload run without it",
+                late.excess,
+                base.excess
+            );
             continue;
         }
         if kind == Kind::NewClosed {
@@ -1272,7 +1298,31 @@ fn r6901_retained_bytes_census() {
             "{kind:?}: once released, the excess grew {} bytes over 72 landings",
             late.excess - early.excess
         );
-        let (_, unnamed) = late.survivors.as_ref().expect("the run was tracked");
+        let last = rows.last().unwrap();
+        assert!(
+            last.briefs.0 <= rdy_engine::brief::BRIEF_REGISTRY_CAP
+                && last.briefs.1 <= rdy_engine::brief::BRIEF_REGISTRY_ENTRIES,
+            "{kind:?}: {:?}",
+            last.briefs
+        );
+        assert!(
+            last.owners.store_map_bytes <= rdy_store::snapshot::MAP_CACHE_BYTES,
+            "{kind:?}: {:?}",
+            last.owners
+        );
+        if !tracked {
+            continue;
+        }
+        let (named, unnamed) = late.survivors.as_ref().expect("the run was tracked");
+        let rdy_bytes: usize = named
+            .iter()
+            .filter(|(o, ..)| *o != "the test's own names")
+            .map(|(_, b, _)| b)
+            .sum();
+        eprintln!(
+            "{kind:?}: of the 72 landings' allocations, {rdy_bytes} bytes stay live with named owners of rdy's (the excess grew {})",
+            late.excess - early.excess
+        );
         assert!(
             unnamed.is_empty(),
             "{kind:?}: {} allocations of the 72 landings stay live after every release with no named owner",
