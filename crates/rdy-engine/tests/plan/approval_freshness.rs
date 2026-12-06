@@ -1042,6 +1042,17 @@ struct Account {
     issues: usize,
     tensions: usize,
     reach: usize,
+    /// The touched documents the record stores: its coverage pages.
+    pages: usize,
+    /// A stored list ran to the cap (`MAX_ROWS`): what it holds may be a first part of what the
+    /// version had.
+    capped: bool,
+}
+
+/// The block ids an assessment stores for its scope: the touched documents and the blocks.
+struct Members {
+    docs: Vec<BlockId>,
+    scope: Vec<BlockId>,
 }
 
 /// The fields that do not grow with the scope or its issues: identity, configuration and counts.
@@ -1061,6 +1072,11 @@ impl Account {
     /// The assessment `payload` of raw kind `raw_kind` and the version it assesses; None for a
     /// frame that does not decode (a redacted frame, for one).
     fn read(raw_kind: u8, payload: &[u8]) -> Option<(Hash, Account)> {
+        Account::read_members(raw_kind, payload).map(|(h, a, _)| (h, a))
+    }
+
+    /// [`Account::read`] with the ids of the touched documents and of the scope's blocks.
+    fn read_members(raw_kind: u8, payload: &[u8]) -> Option<(Hash, Account, Members)> {
         let o = codec::split(raw_kind, payload).ok()?;
         let a: AssessmentV2 = codec::decode_bounded_split(&o).ok()?;
         let mut fields: BTreeMap<&'static str, usize> = BTreeMap::new();
@@ -1094,8 +1110,20 @@ impl Account {
             issues: a.issues.len(),
             tensions: a.tensions.len(),
             reach: a.reach.len(),
+            pages: a.coverage.pages.len(),
+            capped: [
+                a.scope.blocks.len(),
+                a.issues.len(),
+                a.coverage.pages.len(),
+                a.reach.len(),
+            ]
+            .contains(&rdy_model::assessment::MAX_ROWS),
         };
-        Some((a.proposal, account))
+        let members = Members {
+            docs: a.coverage.pages.iter().map(|p| p.doc.clone()).collect(),
+            scope: a.scope.blocks.clone(),
+        };
+        Some((a.proposal, account, members))
     }
 
     /// The bytes of the fixed identity and configuration fields.
@@ -1622,6 +1650,238 @@ fn fit(points: &[(f64, f64)]) -> Option<(f64, f64)> {
     (n >= 2.0 && d != 0.0).then(|| ((sy * sxx - sx * sxy) / d, (n * sxy - sx * sy) / d))
 }
 
+/// A block version's parent and whether it is a document.
+type BlockMeta = (Option<BlockId>, bool);
+
+/// Every proposal version of a log: its id to its `stable` and `prev`.
+type Proposals = BTreeMap<Hash, (Option<Hash>, Option<Hash>)>;
+
+/// The first version of the proposal `version` belongs to: its `stable` when it names one, else
+/// the `prev` chain walked to its start. A version with no proposal frame is its own root.
+fn lineage_root(proposals: &Proposals, version: Hash) -> Hash {
+    let mut cur = version;
+    for _ in 0..=proposals.len() {
+        match proposals.get(&cur) {
+            Some((Some(stable), _)) => return *stable,
+            Some((None, Some(prev))) => cur = *prev,
+            _ => return cur,
+        }
+    }
+    cur
+}
+
+/// The size of the documents an assessment touched, measured in a recorded state.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct DocStats {
+    /// `measured`, `differs` (a document's size is not its scope count), `capped` (a stored
+    /// list ran to the cap) or `unavailable` (no state or no stored scope to measure against).
+    status: &'static str,
+    /// Touched documents found in the state.
+    measured_docs: usize,
+    /// Stored documents the state does not hold.
+    docs_missing: u64,
+    /// The blocks of the touched documents, summed, and of the largest.
+    total: u64,
+    largest: u64,
+    /// Scope blocks in a touched document, in no document, and not in the state.
+    scope_in_docs: u64,
+    scope_outside: u64,
+    scope_not_in_state: u64,
+    /// Touched documents whose measured size is not the scope blocks the record holds of it.
+    differing: u64,
+    /// Blocks whose version could not be read.
+    unreadable_blocks: u64,
+}
+
+impl DocStats {
+    fn unavailable() -> DocStats {
+        DocStats {
+            status: "unavailable",
+            ..DocStats::default()
+        }
+    }
+
+    fn json(&self) -> Value {
+        json!({
+            "status": self.status,
+            "touched_documents": self.measured_docs,
+            "documents_missing": self.docs_missing,
+            "document_blocks": self.total,
+            "largest_document_blocks": self.largest,
+            "scope_in_documents": self.scope_in_docs,
+            "scope_outside_documents": self.scope_outside,
+            "scope_not_in_state": self.scope_not_in_state,
+            "documents_differing_from_scope": self.differing,
+            "unreadable_blocks": self.unreadable_blocks,
+        })
+    }
+}
+
+/// The documents of `members` measured in `state` (block id to version): a document's size is
+/// the blocks under it, not crossing into a document under it (a page, as the assessment builds
+/// its scope), counted from `state` alone. `meta` gives a version's parent and whether it is a
+/// document; None for a version that cannot be read.
+fn doc_stats(
+    state: &BTreeMap<BlockId, Hash>,
+    meta: &mut dyn FnMut(&Hash) -> Option<BlockMeta>,
+    members: &Members,
+    capped: bool,
+) -> DocStats {
+    let mut s = DocStats::default();
+    let mut parent: BTreeMap<&BlockId, BlockMeta> = BTreeMap::new();
+    for (id, version) in state {
+        match meta(version) {
+            Some(m) => {
+                parent.insert(id, m);
+            }
+            None => s.unreadable_blocks += 1,
+        }
+    }
+    let mut children: BTreeMap<&BlockId, Vec<&BlockId>> = BTreeMap::new();
+    for (id, (p, is_doc)) in &parent {
+        if let (Some(p), false) = (p, is_doc)
+            && let Some((k, _)) = parent.get_key_value(p)
+        {
+            children.entry(k).or_default().push(id);
+        }
+    }
+    let mut size: BTreeMap<&BlockId, u64> = BTreeMap::new();
+    for d in &members.docs {
+        let Some((key, _)) = parent.get_key_value(d) else {
+            s.docs_missing += 1;
+            continue;
+        };
+        let (mut stack, mut n) = (vec![*key], 0u64);
+        while let Some(b) = stack.pop() {
+            n += 1;
+            stack.extend(children.get(b).into_iter().flatten().copied());
+            if n > parent.len() as u64 {
+                break;
+            }
+        }
+        size.insert(key, n);
+        s.measured_docs += 1;
+        s.total += n;
+        s.largest = s.largest.max(n);
+    }
+    let mut in_doc: BTreeMap<&BlockId, u64> = BTreeMap::new();
+    for b in &members.scope {
+        let Some((mut cur, _)) = parent.get_key_value(b) else {
+            s.scope_not_in_state += 1;
+            continue;
+        };
+        let mut doc = None;
+        for _ in 0..=parent.len() {
+            let (p, is_doc) = &parent[cur];
+            if *is_doc {
+                doc = Some(cur);
+                break;
+            }
+            match p.as_ref().and_then(|p| parent.get_key_value(p)) {
+                Some((next, _)) => cur = next,
+                None => break,
+            }
+        }
+        match doc {
+            Some(d) => {
+                s.scope_in_docs += 1;
+                *in_doc.entry(d).or_default() += 1;
+            }
+            None => s.scope_outside += 1,
+        }
+    }
+    s.differing = size
+        .iter()
+        .filter(|(d, n)| in_doc.get(*d).copied().unwrap_or(0) != **n)
+        .count() as u64;
+    s.status = if capped {
+        "capped"
+    } else if s.differing > 0 || s.docs_missing > 0 || s.scope_not_in_state > 0 {
+        "differs"
+    } else {
+        "measured"
+    };
+    s
+}
+
+#[test]
+fn r6905_census_lineage_roots_follow_stable_and_prev() {
+    let h = |n: u8| Hash::of(&[n]);
+    let mut p: Proposals = BTreeMap::new();
+    p.insert(h(1), (None, None));
+    p.insert(h(2), (Some(h(1)), Some(h(1))));
+    p.insert(h(3), (Some(h(1)), Some(h(2))));
+    // a version that names only its prev still reaches the first version
+    p.insert(h(4), (None, Some(h(3))));
+    p.insert(h(9), (None, None));
+    for v in [1, 2, 3, 4] {
+        assert_eq!(lineage_root(&p, h(v)), h(1));
+    }
+    assert_eq!(lineage_root(&p, h(9)), h(9));
+    // no proposal frame: its own root; a prev loop ends
+    assert_eq!(lineage_root(&p, h(77)), h(77));
+    p.insert(h(5), (None, Some(h(6))));
+    p.insert(h(6), (None, Some(h(5))));
+    let _ = lineage_root(&p, h(5));
+}
+
+#[test]
+fn r6905_census_document_size_is_measured_apart_from_the_scope() {
+    let bid = |s: &str| id(&format!("c-{:0>5}", s.to_uppercase()));
+    let v = |n: u8| Hash::of(&[n]);
+    // doc A: a1, a2, and a doc B under it with b1; doc C: c1; x is in no doc
+    let rows: [(&str, Option<&str>, bool); 9] = [
+        ("A", None, true),
+        ("a1", Some("A"), false),
+        ("a2", Some("A"), false),
+        ("B", Some("A"), true),
+        ("b1", Some("B"), false),
+        ("C", None, true),
+        ("c1", Some("C"), false),
+        ("x", None, false),
+        ("c2", Some("C"), false),
+    ];
+    let mut state = BTreeMap::new();
+    let mut by_version: BTreeMap<Hash, BlockMeta> = BTreeMap::new();
+    for (i, (name, parent, is_doc)) in rows.iter().enumerate() {
+        state.insert(bid(name), v(i as u8));
+        by_version.insert(v(i as u8), (parent.map(bid), *is_doc));
+    }
+    let mut meta = |h: &Hash| by_version.get(h).cloned();
+    // the scope the assessment keeps for A and C, and x: exactly the pages
+    let scope = |names: &[&str]| names.iter().map(|n| bid(n)).collect::<Vec<_>>();
+    let exact = Members {
+        docs: scope(&["A", "C"]),
+        scope: scope(&["A", "a1", "a2", "C", "c1", "c2", "x"]),
+    };
+    let s = doc_stats(&state, &mut meta, &exact, false);
+    // A holds A, a1, a2 (B is a page of its own); C holds C, c1, c2
+    assert_eq!((s.measured_docs, s.total, s.largest), (2, 6, 3));
+    assert_eq!(
+        (s.scope_in_docs, s.scope_outside, s.scope_not_in_state),
+        (6, 1, 0)
+    );
+    assert_eq!((s.differing, s.status), (0, "measured"));
+    // a scope short of a document (a block the record dropped) differs from the size
+    let short = Members {
+        docs: scope(&["A", "C"]),
+        scope: scope(&["A", "a1", "C", "c1", "c2", "gh05t"]),
+    };
+    let s = doc_stats(&state, &mut meta, &short, false);
+    assert_eq!((s.total, s.differing, s.scope_not_in_state), (6, 1, 1));
+    assert_eq!(s.status, "differs");
+    // a stored list at the cap says so, and a missing document is counted
+    let gone = Members {
+        docs: scope(&["A", "Z"]),
+        scope: scope(&["A", "a1", "a2"]),
+    };
+    let s = doc_stats(&state, &mut meta, &gone, false);
+    assert_eq!((s.measured_docs, s.docs_missing, s.differing), (1, 1, 0));
+    assert_eq!(s.status, "differs");
+    assert_eq!(doc_stats(&state, &mut meta, &gone, true).status, "capped");
+    assert_eq!(DocStats::unavailable().status, "unavailable");
+}
+
 /// D-SDSV2, bench evidence: the stored assessment bytes of each landing in a production dump,
 /// read-only. Run it where the dump is, and keep its output private:
 ///
@@ -1630,14 +1890,22 @@ fn fit(points: &[(f64, f64)]) -> Option<(f64, f64)> {
 ///
 /// It loads the chain into a copy in a temporary directory and opens that copy for reading;
 /// the dump, and any project, are never written, and no proposal is written to the copy. Every
-/// frame of the copy's log is counted by kind. Each ASSESSMENT frame is decoded with the
-/// store's codec and its fields are counted as the pins above count them. A landing is
-/// attributed its assessment through the record's own reference (`LandingRecord.assessment`,
-/// for the version it approved): those are the distinct reachable assessments. The frame
-/// occurrences are every ASSESSMENT frame in the log, and an occurrence no landing names is
-/// reported apart: one of a version that landed under another assessment, or one of a version
-/// that never landed. Nothing is generated and nothing stands in for a missing record; a frame
-/// that does not decode is counted and left out of the fields.
+/// frame of the copy's log is counted by kind, and each ASSESSMENT frame is decoded with the
+/// store's codec and its fields counted as the pins above count them.
+///
+/// Attribution runs through the proposal lineage: a landing owns the lineage (`Proposal.stable`,
+/// else the `prev` chain) of the version it landed and the version it approved, and every
+/// assessment frame of any version of it is that landing's, so a refreshed or revised proposal
+/// is counted whole. Three sides are kept apart: the landing's final record (the one its
+/// `LandingRecord` names, which product writers leave empty, else the last assessment of its
+/// approved version, else the last of its lineage), every frame of the lineage, and its
+/// distinct records. A lineage no landing owns is unlanded (and a version with no proposal frame
+/// is told apart from it). Document sizes are measured in the state each landing recorded, from
+/// the block tree alone, beside the stored scope counts and the touched-document count, with
+/// `differs`, `capped` and `unavailable` marks where the two cannot be matched. Nothing is
+/// generated and nothing stands in for a missing record; a frame that does not decode is
+/// counted and left out of the fields. The size pass reads every block of each landing's state
+/// (a block version once), so on a large log it is the slow step.
 #[test]
 #[ignore = "bench evidence, not a correctness pin: needs RDY_R6905_DUMP, the dump chain of a production census"]
 fn r6905_census_assessment_bytes_per_landing() {
@@ -1651,10 +1919,8 @@ fn r6905_census_assessment_bytes_per_landing() {
     std::fs::create_dir_all(&root).unwrap();
     let loaded = rdy_engine::load::load_chain(&chain, &root, None)
         .unwrap_or_else(|e| panic!("load the dump into the isolated copy: {e}"));
-    let end = {
-        let r = Rdy::open_source_read_only(&root).unwrap();
-        r.store().log_end()
-    };
+    let rdy = Rdy::open_source_read_only(&root).unwrap();
+    let end = rdy.store().log_end();
     let store_dir = root.join(".rdy").join("store").join("segments");
     let origin = Location {
         segment: 0,
@@ -1662,28 +1928,53 @@ fn r6905_census_assessment_bytes_per_landing() {
     };
 
     struct Landing {
+        seq: u64,
         hash: Hash,
         version: Hash,
         approved: Option<Hash>,
         assessment: Option<Hash>,
     }
+    struct Occurrence {
+        seq: u64,
+        hash: Hash,
+        version: Hash,
+        account: Account,
+    }
     let mut totals: BTreeMap<u8, KindBytes> = BTreeMap::new();
-    // every ASSESSMENT frame, in log order: its hash, the version it assesses, its account
-    let mut occurrences: Vec<(Hash, Hash, Account)> = Vec::new();
+    // every ASSESSMENT frame, in log order
+    let mut occurrences: Vec<Occurrence> = Vec::new();
     let mut undecodable_assessments = 0u64;
     let mut landings: Vec<Landing> = Vec::new();
     let mut undecodable_landings = 0u64;
+    // every proposal version: its id to (stable, prev), the lineage a revision keeps
+    let mut proposals: Proposals = BTreeMap::new();
+    let mut undecodable_proposals = 0u64;
+    let mut seq = 0u64;
     scan_frames(&store_dir, origin, end, |raw, payload| {
+        seq += 1;
         let kind = codec::logical_kind(raw);
         let k = totals.entry(kind).or_default();
         k.frames += 1;
         k.payload += payload.len() as u64;
         if kind == kinds::ASSESSMENT {
             match Account::read(raw, payload) {
-                Some((version, account)) => {
-                    occurrences.push((Hash::of(payload), version, account));
-                }
+                Some((version, account)) => occurrences.push(Occurrence {
+                    seq,
+                    hash: Hash::of(payload),
+                    version,
+                    account,
+                }),
                 None => undecodable_assessments += 1,
+            }
+        } else if kind == kinds::PROPOSAL {
+            let record = codec::split(raw, payload)
+                .ok()
+                .and_then(|o| codec::decode_bounded_split::<Proposal>(&o).ok());
+            match record {
+                Some(p) => {
+                    proposals.insert(Hash::of(payload), (p.stable, p.prev));
+                }
+                None => undecodable_proposals += 1,
             }
         } else if kind == kinds::LANDING {
             let record = codec::split(raw, payload)
@@ -1691,6 +1982,7 @@ fn r6905_census_assessment_bytes_per_landing() {
                 .and_then(|o| codec::decode_bounded_split::<LandingRecord>(&o).ok());
             match record {
                 Some(l) => landings.push(Landing {
+                    seq,
                     hash: Hash::of(payload),
                     version: l.proposal,
                     approved: l.approved_version,
@@ -1702,45 +1994,136 @@ fn r6905_census_assessment_bytes_per_landing() {
     });
     let log_bytes: u64 = totals.values().map(KindBytes::physical).sum();
 
-    // the distinct reachable assessments: those a landing names
-    let by_hash: BTreeMap<Hash, &(Hash, Hash, Account)> =
-        occurrences.iter().map(|o| (o.0, o)).collect();
-    let named: std::collections::BTreeSet<Hash> =
-        landings.iter().filter_map(|l| l.assessment).collect();
-    let landed: std::collections::BTreeSet<Hash> = landings
-        .iter()
-        .flat_map(|l| [Some(l.version), l.approved].into_iter().flatten())
-        .collect();
-    let mut attached_missing = 0u64;
-    let mut rows: Vec<(Hash, &Account)> = Vec::new();
-    for l in &landings {
-        if let Some(h) = l.assessment {
-            match by_hash.get(&h) {
-                Some(o) => rows.push((l.hash, &o.2)),
-                None => attached_missing += 1,
-            }
+    // attribution: a landing owns the proposal lineage of the version it landed and of the
+    // version it approved; every assessment of any version of that lineage is its own
+    let mut lineage_landings: BTreeMap<Hash, Vec<usize>> = BTreeMap::new();
+    for (i, l) in landings.iter().enumerate() {
+        let roots: std::collections::BTreeSet<Hash> = [Some(l.version), l.approved]
+            .into_iter()
+            .flatten()
+            .map(|v| lineage_root(&proposals, v))
+            .collect();
+        for r in roots {
+            lineage_landings.entry(r).or_default().push(i);
         }
     }
-    let without_assessment = landings.iter().filter(|l| l.assessment.is_none()).count();
-    // occurrences no landing names
-    let (mut other_version, mut never_landed) = (KindBytes::default(), KindBytes::default());
-    let mut named_occurrences = KindBytes::default();
-    for (hash, version, account) in &occurrences {
-        let bucket = if named.contains(hash) {
-            &mut named_occurrences
-        } else if landed.contains(version) {
-            &mut other_version
-        } else {
-            &mut never_landed
-        };
-        bucket.frames += 1;
-        bucket.payload += account.payload as u64;
+    let named: std::collections::BTreeSet<Hash> =
+        landings.iter().filter_map(|l| l.assessment).collect();
+    let mut attributed: Vec<Vec<usize>> = vec![Vec::new(); landings.len()];
+    // occurrences of a lineage no landing owns; a version with no proposal frame is told apart
+    let (mut unlanded, mut unlanded_no_proposal) = (Vec::new(), Vec::new());
+    let (mut after_landing, mut named_elsewhere) = (0u64, 0u64);
+    for (oi, o) in occurrences.iter().enumerate() {
+        match lineage_landings.get(&lineage_root(&proposals, o.version)) {
+            Some(owners) => {
+                // the first landing of the lineage written after the frame, else its last
+                let owner = owners
+                    .iter()
+                    .copied()
+                    .find(|&i| landings[i].seq > o.seq)
+                    .unwrap_or_else(|| {
+                        after_landing += 1;
+                        *owners.last().unwrap()
+                    });
+                if named.contains(&o.hash) && landings[owner].assessment != Some(o.hash) {
+                    named_elsewhere += 1;
+                }
+                attributed[owner].push(oi);
+            }
+            None if proposals.contains_key(&o.version) => unlanded.push(oi),
+            None => unlanded_no_proposal.push(oi),
+        }
     }
-    let distinct: std::collections::BTreeSet<Hash> = occurrences.iter().map(|o| o.0).collect();
+    let by_hash: BTreeMap<Hash, usize> = occurrences
+        .iter()
+        .enumerate()
+        .map(|(i, o)| (o.hash, i))
+        .collect();
+    // the final assessment of a landing: the record its LandingRecord names (every product
+    // writer leaves it empty), else the last one of the version it approved, else the last of
+    // the lineage
+    let mut attached_missing = 0u64;
+    let mut finals: Vec<Option<(usize, &'static str)>> = Vec::new();
+    for (i, l) in landings.iter().enumerate() {
+        let named_one = l.assessment.and_then(|h| {
+            let found = by_hash.get(&h).copied();
+            attached_missing += u64::from(found.is_none());
+            found
+        });
+        let of_version = attributed[i].iter().rev().copied().find(|&oi| {
+            [Some(l.version), l.approved]
+                .into_iter()
+                .flatten()
+                .any(|v| v == occurrences[oi].version)
+        });
+        finals.push(
+            named_one
+                .map(|oi| (oi, "record"))
+                .or(of_version.map(|oi| (oi, "approved_version")))
+                .or(attributed[i].last().map(|&oi| (oi, "lineage"))),
+        );
+    }
+
+    // pass 2, for the finals only: the touched documents and scope blocks each stores
+    let wanted: std::collections::BTreeSet<Hash> = finals
+        .iter()
+        .flatten()
+        .map(|(oi, _)| occurrences[*oi].hash)
+        .collect();
+    let mut members: BTreeMap<Hash, Members> = BTreeMap::new();
+    scan_frames(&store_dir, origin, end, |raw, payload| {
+        if codec::logical_kind(raw) == kinds::ASSESSMENT {
+            let h = Hash::of(payload);
+            if wanted.contains(&h)
+                && let Some((_, _, m)) = Account::read_members(raw, payload)
+            {
+                members.insert(h, m);
+            }
+        }
+    });
+    // document sizes, measured in the state each landing recorded: no assessment field is used
+    // for a size
+    let reader = rdy.store();
+    let mut metas: BTreeMap<Hash, Option<BlockMeta>> = BTreeMap::new();
+    let mut meta = |v: &Hash| -> Option<BlockMeta> {
+        metas
+            .entry(*v)
+            .or_insert_with(|| {
+                reader
+                    .get_block(v)
+                    .ok()
+                    .map(|b| (b.parent, b.block_type == rdy_model::tree::DOC))
+            })
+            .clone()
+    };
+    let mut docs: Vec<DocStats> = Vec::new();
+    for (i, l) in landings.iter().enumerate() {
+        let stats = match (finals[i], reader.snapshot_at(&l.hash)) {
+            (Some((oi, _)), Ok(state)) => members
+                .get(&occurrences[oi].hash)
+                .map(|m| doc_stats(&state.blocks, &mut meta, m, occurrences[oi].account.capped)),
+            _ => None,
+        };
+        docs.push(stats.unwrap_or_else(DocStats::unavailable));
+    }
+
+    let landed_occurrences: usize = attributed.iter().map(Vec::len).sum();
+    assert_eq!(
+        landed_occurrences + unlanded.len() + unlanded_no_proposal.len(),
+        occurrences.len(),
+        "every decoded assessment is attributed to a landing or reported unlanded"
+    );
+    let bytes_of = |ix: &[usize]| {
+        let mut k = KindBytes::default();
+        for &oi in ix {
+            k.frames += 1;
+            k.payload += occurrences[oi].account.payload as u64;
+        }
+        k
+    };
     let bytes =
         |k: &KindBytes| json!({"frames": k.frames, "payload": k.payload, "physical": k.physical()});
-    // per-field contributions, over the landings' assessments (one per landing) and over every
-    // decoded occurrence
+    // per-field contributions
     let field_totals = |accounts: &[&Account]| {
         let mut sum: BTreeMap<&str, u64> = BTreeMap::new();
         let mut payload = 0u64;
@@ -1766,28 +2149,99 @@ fn r6905_census_assessment_bytes_per_landing() {
             .collect();
         json!({"payload": payload, "bytes": sum, "share": share})
     };
-    let landing_accounts: Vec<&Account> = rows.iter().map(|r| r.1).collect();
-    let occurrence_accounts: Vec<&Account> = occurrences.iter().map(|o| &o.2).collect();
-    let points: Vec<(f64, f64)> = rows
+    let acct = |oi: &usize| &occurrences[*oi].account;
+    let distinct_of = |ix: &[usize]| -> Vec<usize> {
+        let mut seen = std::collections::BTreeSet::new();
+        ix.iter()
+            .copied()
+            .filter(|&oi| seen.insert(occurrences[oi].hash))
+            .collect()
+    };
+    // one measure per landing: the final record, every frame of the lineage, and its distinct
+    // records
+    struct Row {
+        landing: Hash,
+        final_ix: Option<usize>,
+        final_source: &'static str,
+        all: Vec<usize>,
+        distinct: Vec<usize>,
+        versions: usize,
+    }
+    let rows: Vec<Row> = landings
         .iter()
-        .map(|(_, a)| (a.scope_blocks as f64, a.payload as f64))
+        .enumerate()
+        .map(|(i, l)| Row {
+            landing: l.hash,
+            final_ix: finals[i].map(|f| f.0),
+            final_source: finals[i].map_or("none", |f| f.1),
+            all: attributed[i].clone(),
+            distinct: distinct_of(&attributed[i]),
+            versions: attributed[i]
+                .iter()
+                .map(|&oi| occurrences[oi].version)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+        })
         .collect();
-    let mut largest: Vec<&(Hash, &Account)> = rows.iter().collect();
-    largest.sort_by_key(|(_, a)| std::cmp::Reverse(a.payload));
+    let payload_of = |ix: &[usize]| ix.iter().map(|oi| acct(oi).payload as u64).sum::<u64>();
+    let frame_of = |ix: &[usize]| payload_of(ix) + ix.len() as u64 * FRAME_HEADER;
+    let accounts_of = |ix: &[usize]| ix.iter().map(acct).collect::<Vec<_>>();
+    let finals_ix: Vec<usize> = rows.iter().filter_map(|r| r.final_ix).collect();
+    let all_ix: Vec<usize> = rows.iter().flat_map(|r| r.all.iter().copied()).collect();
+    let distinct_ix: Vec<usize> = rows
+        .iter()
+        .flat_map(|r| r.distinct.iter().copied())
+        .collect();
+    let landing_side = |per_landing: Vec<(u64, u64)>, ix: &[usize]| {
+        json!({
+            "payload": distribution(per_landing.iter().map(|p| p.0).collect()),
+            "frame": distribution(per_landing.iter().map(|p| p.1).collect()),
+            "fields": field_totals(&accounts_of(ix)),
+        })
+    };
+    let measured = |d: &DocStats| d.status != "unavailable";
+    let fit_of = |x: &dyn Fn(usize) -> Option<f64>| {
+        let points: Vec<(f64, f64)> = rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| Some((x(i)?, payload_of(&r.all) as f64)))
+            .collect();
+        fit(&points).map(|(a, b)| json!({"intercept": a, "slope": b, "points": points.len()}))
+    };
+    let final_points: Vec<(f64, f64)> = rows
+        .iter()
+        .filter_map(|r| r.final_ix.map(|oi| acct(&oi)))
+        .map(|a| (a.scope_blocks as f64, a.payload as f64))
+        .collect();
+    let mut status_counts: BTreeMap<&str, u64> = BTreeMap::new();
+    for d in &docs {
+        *status_counts.entry(d.status).or_default() += 1;
+    }
+    let mut largest: Vec<usize> = (0..rows.len()).collect();
+    largest.sort_by_key(|&i| std::cmp::Reverse(payload_of(&rows[i].all)));
     let largest: Vec<Value> = largest
         .iter()
         .take(10)
-        .map(|(landing, a)| {
+        .map(|&i| {
+            let r = &rows[i];
             json!({
-                "landing": landing.to_string(),
-                "payload": a.payload,
-                "frame": a.payload as u64 + FRAME_HEADER,
-                "scope_blocks": a.scope_blocks,
-                "issues": a.issues,
-                "tensions": a.tensions,
-                "reach": a.reach,
-                "fields": a.fields,
-                "residual": a.residual,
+                "landing": r.landing.to_string(),
+                "lineage_payload": payload_of(&r.all),
+                "lineage_frame": frame_of(&r.all),
+                "lineage_frames": r.all.len(),
+                "lineage_distinct": r.distinct.len(),
+                "versions_assessed": r.versions,
+                "final": r.final_ix.map(|oi| json!({
+                    "source": r.final_source,
+                    "payload": acct(&oi).payload,
+                    "scope_blocks": acct(&oi).scope_blocks,
+                    "issues": acct(&oi).issues,
+                    "tensions": acct(&oi).tensions,
+                    "reach": acct(&oi).reach,
+                    "fields": acct(&oi).fields,
+                    "residual": acct(&oi).residual,
+                })),
+                "documents": docs[i].json(),
             })
         })
         .collect();
@@ -1796,8 +2250,15 @@ fn r6905_census_assessment_bytes_per_landing() {
         .map(|(k, b)| (kind_name(*k), json!({"frames": b.frames, "payload": b.payload, "framing": b.frames * FRAME_HEADER, "physical": b.physical()})))
         .collect();
     let assessment_frames = totals.get(&kinds::ASSESSMENT).copied().unwrap_or_default();
+    let final_sources: BTreeMap<&str, u64> = rows.iter().fold(BTreeMap::new(), |mut m, r| {
+        *m.entry(r.final_source).or_default() += 1;
+        m
+    });
+    let doc_stat = |f: &dyn Fn(&DocStats) -> u64| {
+        distribution(docs.iter().filter(|d| measured(d)).map(f).collect())
+    };
     let census = json!({
-        "attribution": "a landing's assessment is the record its LandingRecord names; an occurrence is any ASSESSMENT frame of the log; an occurrence no landing names is an assessment of a version that landed under another assessment, or of a version that never landed",
+        "attribution": "a landing owns the proposal lineage (Proposal.stable, else the prev chain) of the version it landed and the version it approved; every ASSESSMENT frame of any version of that lineage is attributed to the lineage's first landing written after the frame (else its last). A lineage with no landing is unlanded. The final record of a landing is the one its LandingRecord names, else the last assessment of its approved version, else the last of its lineage. Document sizes are measured in the landing's own recorded state, apart from every assessment field.",
         "loaded": {
             "dump_format": loaded.dump_format,
             "batches": loaded.batches,
@@ -1815,38 +2276,91 @@ fn r6905_census_assessment_bytes_per_landing() {
             "occurrences": bytes(&assessment_frames),
             "decoded": occurrences.len(),
             "undecodable": undecodable_assessments,
-            "distinct": distinct.len(),
-            "named_by_a_landing": bytes(&named_occurrences),
-            "landed_under_another": bytes(&other_version),
-            "never_landed": bytes(&never_landed),
+            "proposals_undecodable": undecodable_proposals,
+            "distinct": by_hash.len(),
+            "attributed_to_a_landing": bytes(&bytes_of(&all_ix)),
+            "attributed_after_the_landing": after_landing,
+            "named_by_a_landing_but_attributed_elsewhere": named_elsewhere,
+            "unlanded_never_landed": bytes(&bytes_of(&unlanded)),
+            "unlanded_version_has_no_proposal_frame": bytes(&bytes_of(&unlanded_no_proposal)),
             "share_of_log": assessment_frames.physical() as f64 / log_bytes.max(1) as f64,
+            "unlanded_fields": field_totals(&accounts_of(&unlanded)),
         },
         "landings": {
             "records": landings.len(),
             "undecodable": undecodable_landings,
-            "with_assessment": landings.len() - without_assessment,
-            "without_assessment": without_assessment,
-            "assessment_not_in_log": attached_missing,
-            "distinct_assessments": named.len(),
+            "with_assessment_named": landings.iter().filter(|l| l.assessment.is_some()).count(),
+            "assessment_named_not_in_log": attached_missing,
+            "final_source": final_sources,
+            "with_no_assessment_in_lineage": rows.iter().filter(|r| r.all.is_empty()).count(),
+            "several_landings_share_a_lineage": lineage_landings.values().filter(|v| v.len() > 1).count(),
         },
         "per_landing": {
-            "payload": distribution(rows.iter().map(|r| r.1.payload as u64).collect()),
-            "frame": distribution(rows.iter().map(|r| r.1.payload as u64 + FRAME_HEADER).collect()),
-            "document_scope_blocks": distribution(rows.iter().map(|r| r.1.scope_blocks as u64).collect()),
-            "issues": distribution(rows.iter().map(|r| r.1.issues as u64).collect()),
-            "tension_rows": distribution(rows.iter().map(|r| r.1.tensions as u64).collect()),
-            "reach": distribution(rows.iter().map(|r| r.1.reach as u64).collect()),
-            "payload_per_scope_block_fit": fit(&points).map(|(a, b)| json!({"intercept": a, "slope": b})),
-            "fields_over_landings": field_totals(&landing_accounts),
+            "final": landing_side(
+                rows.iter().filter_map(|r| r.final_ix).map(|oi| (acct(&oi).payload as u64, acct(&oi).payload as u64 + FRAME_HEADER)).collect(),
+                &finals_ix,
+            ),
+            "lineage_occurrences": landing_side(
+                rows.iter().map(|r| (payload_of(&r.all), frame_of(&r.all))).collect(),
+                &all_ix,
+            ),
+            "lineage_distinct": landing_side(
+                rows.iter().map(|r| (payload_of(&r.distinct), frame_of(&r.distinct))).collect(),
+                &distinct_ix,
+            ),
+            "frames_per_landing": distribution(rows.iter().map(|r| r.all.len() as u64).collect()),
+            "versions_assessed": distribution(rows.iter().map(|r| r.versions as u64).collect()),
+            "stored_counts_of_the_final": {
+                "scope_blocks": distribution(rows.iter().filter_map(|r| r.final_ix).map(|oi| acct(&oi).scope_blocks as u64).collect()),
+                "issues": distribution(rows.iter().filter_map(|r| r.final_ix).map(|oi| acct(&oi).issues as u64).collect()),
+                "tension_rows": distribution(rows.iter().filter_map(|r| r.final_ix).map(|oi| acct(&oi).tensions as u64).collect()),
+                "reach": distribution(rows.iter().filter_map(|r| r.final_ix).map(|oi| acct(&oi).reach as u64).collect()),
+                "touched_documents_stored": distribution(rows.iter().filter_map(|r| r.final_ix).map(|oi| acct(&oi).pages as u64).collect()),
+                "capped": rows.iter().filter_map(|r| r.final_ix).filter(|oi| acct(oi).capped).count(),
+            },
+            "document_size": {
+                "status": status_counts,
+                "touched_documents_measured": doc_stat(&|d| d.measured_docs as u64),
+                "documents_missing_from_the_state": doc_stat(&|d| d.docs_missing),
+                "total_document_blocks": doc_stat(&|d| d.total),
+                "largest_document_blocks": doc_stat(&|d| d.largest),
+                "scope_blocks_in_documents": doc_stat(&|d| d.scope_in_docs),
+                "scope_blocks_outside_documents": doc_stat(&|d| d.scope_outside),
+                "scope_blocks_not_in_the_state": doc_stat(&|d| d.scope_not_in_state),
+                "documents_whose_size_differs_from_their_scope": doc_stat(&|d| d.differing),
+                "unreadable_blocks": doc_stat(&|d| d.unreadable_blocks),
+            },
+            "final_payload_per_scope_block_fit": fit(&final_points).map(|(a, b)| json!({"intercept": a, "slope": b, "points": final_points.len()})),
+            "lineage_payload_per_scope_block_fit": fit_of(&|i| rows[i].final_ix.map(|oi| acct(&oi).scope_blocks as f64)),
+            "lineage_payload_per_document_block_fit": fit_of(&|i| measured(&docs[i]).then_some(docs[i].total as f64)),
         },
-        "fields_over_occurrences": field_totals(&occurrence_accounts),
+        "fields_over_occurrences": field_totals(&occurrences.iter().map(|o| &o.account).collect::<Vec<_>>()),
         "largest_landings": largest,
     });
     let text = serde_json::to_string_pretty(&census).unwrap();
     if let Some(out) = std::env::var_os("RDY_R6905_OUT") {
         let per_landing: Vec<Value> = rows
             .iter()
-            .map(|(l, a)| json!({"landing": l.to_string(), "payload": a.payload, "scope_blocks": a.scope_blocks, "issues": a.issues, "tensions": a.tensions, "reach": a.reach, "fields": a.fields}))
+            .enumerate()
+            .map(|(i, r)| {
+                json!({
+                    "landing": r.landing.to_string(),
+                    "final_source": r.final_source,
+                    "final_payload": r.final_ix.map(|oi| acct(&oi).payload),
+                    "final_scope_blocks": r.final_ix.map(|oi| acct(&oi).scope_blocks),
+                    "final_issues": r.final_ix.map(|oi| acct(&oi).issues),
+                    "final_tensions": r.final_ix.map(|oi| acct(&oi).tensions),
+                    "final_reach": r.final_ix.map(|oi| acct(&oi).reach),
+                    "final_fields": r.final_ix.map(|oi| acct(&oi).fields.clone()),
+                    "lineage_frames": r.all.len(),
+                    "lineage_distinct": r.distinct.len(),
+                    "versions_assessed": r.versions,
+                    "lineage_payload": payload_of(&r.all),
+                    "lineage_frame": frame_of(&r.all),
+                    "lineage_fields": field_totals(&accounts_of(&r.all)),
+                    "documents": docs[i].json(),
+                })
+            })
             .collect();
         let whole = json!({"census": census, "landings": per_landing});
         std::fs::write(out, serde_json::to_vec_pretty(&whole).unwrap()).unwrap();
