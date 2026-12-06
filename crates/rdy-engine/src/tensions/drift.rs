@@ -237,13 +237,6 @@ impl Default for TextCache {
     }
 }
 
-/// An entry of either map.
-#[derive(Clone, Copy, Debug)]
-enum Key {
-    Text(Hash),
-    Removed((Hash, Hash)),
-}
-
 /// A kept value with its last use (the eviction stamp) and its accounted payload bytes.
 #[derive(Debug)]
 struct Slot<V> {
@@ -288,6 +281,29 @@ fn table_bytes<E>(cap: usize) -> usize {
     }
     let buckets = (cap + 1).next_power_of_two();
     buckets * (std::mem::size_of::<E>() + 1) + 32
+}
+
+/// The capacity a hash table made for `n` entries has (`HashMap::with_capacity(n)`): its
+/// buckets, a power of two, less the share kept empty. It only chooses how many entries an
+/// eviction keeps; the bound is checked against the rebuilt tables' real capacity.
+fn fresh_capacity(n: usize) -> usize {
+    if n == 0 {
+        return 0;
+    }
+    let buckets = if n < 4 {
+        4
+    } else if n < 8 {
+        8
+    } else if n < 15 {
+        16
+    } else {
+        (n * 8 / 7).next_power_of_two()
+    };
+    if buckets <= 8 {
+        buckets - 1
+    } else {
+        buckets / 8 * 7
+    }
 }
 
 /// The accounted bytes of a kept text: its shared allocation and its shingle vector.
@@ -407,61 +423,88 @@ impl Cached {
 
     /// Brings the cache within its bounds after an insertion, and notes its peak. Past a bound
     /// it evicts the least recently used entries of either map down to an eighth under each
-    /// bound (so a full cache does not sort its stamps on every insertion), and shrinks a
-    /// table its entries no longer need before it evicts more for bytes. The sort runs under
-    /// the lock, over at most the entry bound's stamps; no value is computed here.
+    /// bound (so a full cache does not sort its stamps on every insertion). It evicts by
+    /// rebuilding both tables at the size the kept entries need, never by removing an entry in
+    /// place: a removal in place leaves a tombstone, which lowers a table's reported capacity
+    /// while its allocation stays, so the accounted table bytes would fall short of the
+    /// allocation. With no removal in place a table's capacity is always its allocation's. The
+    /// sort and the rebuild run under the lock, over at most the entry bound's entries; no value
+    /// is computed here.
     fn settle(&mut self) {
         let (entries, bytes) = (self.caps.entries, self.caps.bytes);
         if self.entries() > entries || self.bytes() > bytes {
             let low = |cap: usize| cap - cap / 8;
             let (low_entries, low_bytes) = (low(entries), low(bytes));
-            let mut order: Vec<(u64, Key)> = self
+            let mut order: Vec<(u64, bool, usize)> = self
                 .texts
-                .iter()
-                .map(|(k, s)| (s.used, Key::Text(*k)))
-                .chain(self.removed.iter().map(|(k, s)| (s.used, Key::Removed(*k))))
+                .values()
+                .map(|s| (s.used, true, s.bytes))
+                .chain(self.removed.values().map(|s| (s.used, false, s.bytes)))
                 .collect();
-            order.sort_unstable_by_key(|(used, _)| *used);
-            let mut shrunk = false;
-            for (_, key) in order {
-                if self.entries() <= low_entries {
-                    if self.bytes() <= low_bytes {
-                        break;
-                    }
-                    if !shrunk {
-                        shrunk = true;
-                        self.shrink();
-                        if self.bytes() <= low_bytes {
-                            break;
-                        }
-                    }
+            order.sort_unstable_by_key(|(used, _, _)| *used);
+            // the oldest entries go until what stays, in tables rebuilt to its size, is within
+            // the low marks
+            let (mut texts, mut removed, mut payload) =
+                (self.texts.len(), self.removed.len(), self.payload);
+            let mut cut = 0;
+            while cut < order.len() {
+                let tables = table_bytes::<(Hash, Slot<Arc<Text>>)>(fresh_capacity(texts))
+                    + table_bytes::<((Hash, Hash), Slot<Arc<Vec<String>>>)>(fresh_capacity(
+                        removed,
+                    ));
+                if texts + removed <= low_entries && Self::fixed() + tables + payload <= low_bytes {
+                    break;
                 }
-                self.evict(key);
+                let (_, text, b) = order[cut];
+                if text {
+                    texts -= 1;
+                } else {
+                    removed -= 1;
+                }
+                payload -= b;
+                cut += 1;
             }
-            if self.bytes() > bytes {
-                self.shrink();
+            self.keep_from(order.get(cut).map_or(u64::MAX, |o| o.0));
+            // (the tables' real capacity decides: should it pass a bound, the oldest go on)
+            while self.bytes() > bytes && cut < order.len() {
+                cut += 1;
+                self.keep_from(order.get(cut).map_or(u64::MAX, |o| o.0));
             }
         }
         self.peak = self.peak.max(self.bytes());
     }
 
-    /// Drops the entry for `key`: the cache's reference to its value, not the value a reader
-    /// holds.
-    fn evict(&mut self, key: Key) {
-        let bytes = match key {
-            Key::Text(k) => self.texts.remove(&k).map(|s| s.bytes),
-            Key::Removed(k) => self.removed.remove(&k).map(|s| s.bytes),
-        };
-        if let Some(b) = bytes {
-            self.payload -= b;
-            self.evicted += 1;
+    /// Keeps the entries last used at or after stamp `from`, in tables rebuilt at the size they
+    /// need; drops the cache's reference to every other value (not the value a reader holds).
+    fn keep_from(&mut self, from: u64) {
+        fn rebuild<K: std::hash::Hash + Eq, V>(
+            map: &mut HashMap<K, Slot<V>>,
+            from: u64,
+            payload: &mut usize,
+            evicted: &mut u64,
+        ) {
+            let kept = map.values().filter(|s| s.used >= from).count();
+            if kept == map.len() && map.capacity() == fresh_capacity(kept) {
+                return;
+            }
+            let mut out = HashMap::with_capacity(kept);
+            for (k, s) in map.drain() {
+                if s.used >= from {
+                    out.insert(k, s);
+                } else {
+                    *payload -= s.bytes;
+                    *evicted += 1;
+                }
+            }
+            *map = out;
         }
-    }
-
-    /// Shrinks both tables to what their entries need.
-    fn shrink(&mut self) {
-        self.texts.shrink_to_fit();
-        self.removed.shrink_to_fit();
+        rebuild(&mut self.texts, from, &mut self.payload, &mut self.evicted);
+        rebuild(
+            &mut self.removed,
+            from,
+            &mut self.payload,
+            &mut self.evicted,
+        );
     }
 
     fn stats(&self) -> CacheStats {
@@ -547,6 +590,15 @@ impl TextCache {
     /// What the cache holds now.
     pub fn stats(&self) -> CacheStats {
         self.lock().stats()
+    }
+
+    /// Tests only (`ReadState::release_cache_for_tests`): drops every entry and both tables.
+    /// A reader keeps the values it holds; a miss computes them again.
+    pub(crate) fn release(&self) {
+        let mut c = self.lock();
+        c.texts = HashMap::new();
+        c.removed = HashMap::new();
+        c.payload = 0;
     }
 }
 
@@ -1819,14 +1871,6 @@ mod tests {
             .unwrap_or_else(|e| panic!("write to {view}: {e}"))
         }
 
-        fn upd(r: &mut Rdy, view: &str, id: &BlockId, body: &str) {
-            put(
-                r,
-                view,
-                json!([{"op": "update", "id": id.to_string(), "body": body}]),
-            );
-        }
-
         /// Answers each open item of `view`'s change plan that readiness gates (a tension item
         /// confirmed; an item on stable content by its first allowed act), as rdy-qa's intake
         /// does before a propose.
@@ -1862,16 +1906,15 @@ mod tests {
             }
         }
 
-        fn propose(r: &mut Rdy, view: &str) -> String {
+        fn propose(r: &mut Rdy, view: &str) -> crate::ProposalInfo {
             answer_items(r, view);
             r.propose(&writer(view), view, view, Some("test summary"))
                 .unwrap_or_else(|e| panic!("propose {view}: {e}"))
-                .id
         }
 
         fn land(r: &mut Rdy, view: &str) {
             let p = propose(r, view);
-            r.land(&founder(), &p)
+            r.land(&founder(), &p.id)
                 .unwrap_or_else(|e| panic!("land {view}: {e}"));
         }
 
@@ -1882,78 +1925,174 @@ mod tests {
             out
         }
 
-        /// What step `case` left: the state's set (carried, under the small bounds) equals a
-        /// build with no cache at all and a build with the default bounds, tension by tension;
-        /// the logged transitions hold every move; each listed proposal's tensions, refusals
-        /// included, equal those a reopened handle (a fresh set, default bounds) lists. Returns
-        /// whether the set was carried.
-        fn same(mut r: Rdy, case: &str, small: CacheCaps, proposals: &[&str]) -> (Rdy, bool) {
-            let st = r.read();
-            let carried = whole(&st.tensions().unwrap());
-            drift_cache_caps_for_tests(Some(CacheCaps {
-                entries: 0,
-                bytes: 0,
-            }));
-            let uncached = whole(&st.tensions_rebuilt().unwrap());
-            drift_cache_caps_for_tests(None);
-            let defaults = whole(&st.tensions_rebuilt().unwrap());
-            drift_cache_caps_for_tests(Some(small));
-            assert_eq!(carried, uncached, "{case}: carried against uncached");
-            assert_eq!(carried, defaults, "{case}: carried against the defaults");
-            let was = st.tensions_carried() == Some(true);
-            if let Some(s) = st.drift_cache_stats() {
-                assert!(
-                    s.entries() <= small.entries && s.bytes <= small.bytes,
-                    "{case}: {s:?}"
-                );
-            }
-            assert_eq!(
-                r.fsck().unwrap().unlogged_moves,
-                0,
-                "{case}: unlogged moves"
-            );
-            let listed = |st: &crate::ReadState| -> Vec<String> {
-                proposals
-                    .iter()
-                    .map(|view| {
-                        let changes = st.included(view);
-                        let (infos, more) = st
-                            .proposal_tensions(view, &changes, &BTreeSet::new(), usize::MAX)
-                            .unwrap();
-                        format!("{view}: {more} {infos:?}")
-                    })
-                    .collect()
-            };
-            if !proposals.is_empty() {
-                let here = listed(&st);
-                drop(st);
-                let root = r.root().to_path_buf();
-                r.close().unwrap();
-                drift_cache_caps_for_tests(None);
-                r = Rdy::open(&root).unwrap();
-                let fresh = listed(&r.read());
-                drift_cache_caps_for_tests(Some(small));
-                assert_eq!(here, fresh, "{case}: proposal tensions against a fresh set");
-            }
-            (r, was)
+        /// One seeded run of a scenario under one drift bound: what it recorded, step by step
+        /// (every logged transition record, every propose reply, every land's result, each
+        /// listed proposal's readiness and tensions, each step's whole tension set), and how
+        /// many steps the set was carried.
+        struct Run {
+            caps: CacheCaps,
+            trace: Vec<String>,
+            /// Each view's latest proposal version.
+            proposed: BTreeMap<String, crate::ProposalInfo>,
+            carried: usize,
+            evicted: u64,
         }
 
-        /// r6901: with a bound so small that drift evicts on nearly every read, every step's
-        /// tension set equals a build with no cache and one with the default bounds: drifts
-        /// opened, re-keyed when a side moves, gone when a view writes x back, resolved when y
-        /// is edited, dismissed, across an alternative set, a removal, a landing (the canon
-        /// form, carried), a pack change and an incomplete history; the logged transitions
-        /// hold every move, and a proposal lists the same tensions and refusals as a fresh set.
-        #[test]
-        fn r6901_eviction_equals_fresh_detection() {
-            let small = CacheCaps {
-                entries: 3,
-                bytes: 4 * 1024,
-            };
-            let before = drift_cache_caps_for_tests(Some(small));
+        impl Run {
+            fn new(caps: CacheCaps) -> Run {
+                Run {
+                    caps,
+                    trace: vec![],
+                    proposed: BTreeMap::new(),
+                    carried: 0,
+                    evicted: 0,
+                }
+            }
+
+            /// Records the transition record the last batch ends with, if any: the moves that
+            /// batch logged, with their causes and re-keys.
+            fn logged(&mut self, r: &Rdy, what: &str) {
+                let rec = r
+                    .store()
+                    .last_batch()
+                    .last()
+                    .copied()
+                    .filter(|(k, _)| *k == rdy_store::kinds::TRANSITION)
+                    .map(|(_, h)| r.read().reader().transitions(&h).unwrap());
+                self.trace.push(format!("{what}: logged {rec:?}"));
+            }
+
+            fn put(&mut self, r: &mut Rdy, view: &str, ops: Value) -> crate::WriteResult {
+                let w = put(r, view, ops);
+                self.logged(r, &format!("write to {view}"));
+                w
+            }
+
+            fn upd(&mut self, r: &mut Rdy, view: &str, id: &BlockId, body: &str) {
+                self.put(
+                    r,
+                    view,
+                    json!([{"op": "update", "id": id.to_string(), "body": body}]),
+                );
+            }
+
+            /// Proposes `view` (its gating items answered); records the reply, whole.
+            fn propose(&mut self, r: &mut Rdy, view: &str) -> crate::ProposalInfo {
+                let p = propose(r, view);
+                self.trace.push(format!("propose {view}: {p:?}"));
+                self.proposed.insert(view.to_string(), p.clone());
+                self.logged(r, &format!("propose {view}"));
+                p
+            }
+
+            /// Lands `view`'s proposal; records the result, a refusal included.
+            fn land(&mut self, r: &mut Rdy, view: &str) {
+                let p = self.propose(r, view);
+                let landed = r.land(&founder(), &p.id);
+                self.trace.push(format!("land {view}: {landed:?}"));
+                landed.unwrap_or_else(|e| panic!("land {view}: {e}"));
+                self.logged(r, &format!("land {view}"));
+            }
+
+            /// What step `case` left: the state's set (carried, under this run's bound) equals
+            /// a build with no cache at all and a build with the default bounds, tension by
+            /// tension; the logged transitions hold every move; and the run records the whole
+            /// set and, for each listed proposal, its readiness (issues and refusals included)
+            /// and its tensions, which also equal those a reopened handle (a fresh set, default
+            /// bounds) lists. The handle returned is opened under this run's bound again, and
+            /// its cache keeps that bound.
+            fn same(&mut self, mut r: Rdy, case: &str, proposals: &[&str]) -> Rdy {
+                let small = self.caps;
+                let st = r.read();
+                let carried = whole(&st.tensions().unwrap());
+                if let Some(s) = st.drift_cache_stats() {
+                    assert_eq!(s.caps, small, "{case}: the run's set keeps its bound");
+                    // (a bound of no entry keeps none: only the cache's own cell is left)
+                    assert!(
+                        s.entries() <= small.entries
+                            && (s.entries() == 0 || s.bytes <= small.bytes),
+                        "{case}: {s:?}"
+                    );
+                    self.evicted = self.evicted.max(s.evicted);
+                }
+                drift_cache_caps_for_tests(Some(CacheCaps {
+                    entries: 0,
+                    bytes: 0,
+                }));
+                let uncached = whole(&st.tensions_rebuilt().unwrap());
+                drift_cache_caps_for_tests(None);
+                let defaults = whole(&st.tensions_rebuilt().unwrap());
+                drift_cache_caps_for_tests(Some(small));
+                assert_eq!(carried, uncached, "{case}: carried against uncached");
+                assert_eq!(carried, defaults, "{case}: carried against the defaults");
+                self.carried += usize::from(st.tensions_carried() == Some(true));
+                self.trace.push(format!("{case}: tensions {carried:?}"));
+                assert_eq!(
+                    r.fsck().unwrap().unlogged_moves,
+                    0,
+                    "{case}: unlogged moves"
+                );
+                let proposed = self.proposed.clone();
+                let listed = |r: &Rdy| -> Vec<String> {
+                    let st = r.read();
+                    proposals
+                        .iter()
+                        .map(|view| {
+                            let changes = st.included(view);
+                            let (infos, more) = st
+                                .proposal_tensions(view, &changes, &BTreeSet::new(), usize::MAX)
+                                .unwrap();
+                            let ready = proposed.get(*view).map(|p| {
+                                let pref = r.resolve_proposal(&p.r#ref).unwrap();
+                                let rec = st.reader().proposal(&pref.version).unwrap();
+                                let c =
+                                    crate::readiness::Candidate::stored(&st, pref, rec).unwrap();
+                                format!("{:?}", crate::readiness::readiness(&st, &c))
+                            });
+                            format!("{view}: {more} {infos:?} ready {ready:?}")
+                        })
+                        .collect()
+                };
+                if !proposals.is_empty() {
+                    let here = listed(&r);
+                    drop(st);
+                    let root = r.root().to_path_buf();
+                    r.close().unwrap();
+                    drift_cache_caps_for_tests(None);
+                    let fresh = Rdy::open(&root).unwrap();
+                    let there = listed(&fresh);
+                    fresh.close().unwrap();
+                    drift_cache_caps_for_tests(Some(small));
+                    assert_eq!(here, there, "{case}: proposals against a fresh set");
+                    self.trace.extend(here);
+                    // opened again under this run's bound: the next steps keep evicting
+                    r = Rdy::open(&root).unwrap();
+                }
+                r
+            }
+        }
+
+        /// Runs `f` on ids and a clock seeded the same for every run, under drift bound `caps`.
+        fn seeded(caps: CacheCaps, f: impl FnOnce(&mut Run)) -> Run {
+            rdy_model::seed_ids_for_tests(6901);
+            let clock = crate::pin_clock(1_765_000_000_000);
+            let before = drift_cache_caps_for_tests(Some(caps));
+            let mut run = Run::new(caps);
+            f(&mut run);
+            drift_cache_caps_for_tests(before);
+            drop(clock);
+            rdy_model::unseed_ids_for_tests();
+            run
+        }
+
+        /// The full-history scenario: drifts opened, re-keyed when a side moves, gone when a
+        /// view writes x back, resolved when y is edited, dismissed, across an alternative
+        /// set, a removal, landings (the canon form, carried), a pack change and an incomplete
+        /// transition history (the first batch after open reconciles in full).
+        fn full_history(run: &mut Run) {
             let d = tempfile::tempdir().unwrap();
             let mut r = Rdy::init(d.path(), "rdy-standard").unwrap();
-            let w = put(
+            let w = run.put(
                 &mut r,
                 "seed",
                 json!([
@@ -1967,39 +2106,33 @@ mod tests {
             );
             let id = |k: &str| BlockId::parse(&w.created[k]).unwrap();
             let (x, y, z, u) = (id("$x"), id("$y"), id("$z"), id("$u"));
-            land(&mut r, "seed");
-            let mut carried = 0;
-            let mut step = |r: Rdy, case: &str, proposals: &[&str]| -> Rdy {
-                let (r, was) = same(r, case, small, proposals);
-                carried += usize::from(was);
-                r
-            };
-            r = step(r, "seeded", &[]);
-            upd(
+            run.land(&mut r, "seed");
+            r = run.same(r, "seeded", &[]);
+            run.upd(
                 &mut r,
                 "a",
                 &x,
                 "Every job retries for ten seconds and then reports a failure to the owner.",
             );
-            r = step(r, "x edited", &[]);
-            upd(&mut r, "b", &y, &format!("In short: {SAID} Today."));
-            r = step(r, "y edited, still restating", &[]);
-            upd(
+            r = run.same(r, "x edited", &[]);
+            run.upd(&mut r, "b", &y, &format!("In short: {SAID} Today."));
+            r = run.same(r, "y edited, still restating", &[]);
+            run.upd(
                 &mut r,
                 "a",
                 &x,
                 "Every job retries for twenty seconds and then reports a failure to the owner.",
             );
-            r = step(r, "x edited again", &[]);
-            upd(&mut r, "a", &x, SAID);
-            r = step(r, "x written back", &[]);
-            upd(
+            r = run.same(r, "x edited again", &[]);
+            run.upd(&mut r, "a", &x, SAID);
+            r = run.same(r, "x written back", &[]);
+            run.upd(
                 &mut r,
                 "a",
                 &x,
                 "Every job retries for a minute and then reports a failure to the owner.",
             );
-            r = step(r, "x edited once more", &[]);
+            r = run.same(r, "x edited once more", &[]);
             let drift = r
                 .read()
                 .tensions()
@@ -2010,15 +2143,16 @@ mod tests {
                 .expect("a drift with z");
             r.dismiss_tension(&founder(), &drift, "the note may lag")
                 .unwrap();
-            r = step(r, "dismissed", &[]);
+            run.logged(&r, "dismiss");
+            r = run.same(r, "dismissed", &[]);
             // two members of one alternative set, each editing u
-            upd(
+            run.upd(
                 &mut r,
                 "p",
                 &u,
                 "Also: every job retries for an hour and then reports a failure to the owner. Always.",
             );
-            upd(
+            run.upd(
                 &mut r,
                 "q",
                 &u,
@@ -2040,22 +2174,23 @@ mod tests {
                 ],
             )
             .unwrap();
-            r = step(r, "alternatives", &[]);
-            put(&mut r, "b", json!([{"op": "delete", "id": z.to_string()}]));
-            r = step(r, "z removed", &[]);
-            propose(&mut r, "b");
-            r = step(r, "b proposed", &["b"]);
-            land(&mut r, "a");
-            r = step(r, "a landed", &["b"]);
-            upd(
+            run.logged(&r, "alternatives");
+            r = run.same(r, "alternatives", &[]);
+            run.put(&mut r, "b", json!([{"op": "delete", "id": z.to_string()}]));
+            r = run.same(r, "z removed", &[]);
+            run.propose(&mut r, "b");
+            r = run.same(r, "b proposed", &["b"]);
+            run.land(&mut r, "a");
+            r = run.same(r, "a landed", &["b"]);
+            run.upd(
                 &mut r,
                 "c",
                 &u,
                 "Also: some jobs retry and report to the owner when it fails. Always.",
             );
-            r = step(r, "u edited in flight", &[]);
-            land(&mut r, "c");
-            r = step(r, "c landed: a canon drift resolved", &[]);
+            r = run.same(r, "u edited in flight", &["b"]);
+            run.land(&mut r, "c");
+            r = run.same(r, "c landed: a canon drift resolved", &["b"]);
             // a pack change: drift needs identical texts now
             let root = r.root().to_path_buf();
             r.close().unwrap();
@@ -2067,26 +2202,271 @@ mod tests {
             std::fs::write(root.join(".rdy.yaml"), "pack: strict\n").unwrap();
             // (the moves the pack makes are logged by the first batch after open, the write)
             let mut r = Rdy::open(&root).unwrap();
-            upd(&mut r, "e", &y, &format!("In short: {SAID} Tomorrow."));
-            r = step(r, "y edited under the new pack", &[]);
-            // an incomplete history: the first batch after open reconciles in full
+            run.upd(&mut r, "e", &y, &format!("In short: {SAID} Tomorrow."));
+            r = run.same(r, "y edited under the new pack", &["b"]);
+            // an incomplete transition history: the first batch after open reconciles in full
             r.close().unwrap();
             crate::transition_cache::partial_history_for_tests(&root, true);
             let mut r = Rdy::open(&root).unwrap();
-            upd(
+            run.upd(
                 &mut r,
                 "e",
                 &x,
                 "Every job retries for a week and then reports a failure to the owner.",
             );
-            r = step(r, "incomplete history", &[]);
+            r = run.same(r, "incomplete transition history", &["b"]);
             crate::transition_cache::partial_history_for_tests(&root, false);
-            land(&mut r, "e");
-            r = step(r, "e landed", &[]);
-            let s = r.read().drift_cache_stats().expect("a built set");
+            run.land(&mut r, "e");
+            r = run.same(r, "e landed", &["b"]);
+            r.close().unwrap();
+        }
+
+        /// A project at `dest` that took canon's state at its head from `src` and is still
+        /// waiting for the history behind it, as a clone in progress leaves it: a fork store of
+        /// `src`'s repo with the state taken, and the history's checked key file written.
+        fn partial_clone(src: &Rdy, dir: &std::path::Path, dest: &std::path::Path) {
+            use crate::canon_state_export::PreparedCanonState;
+            use rdy_store::sync_state::SyncHistory;
+            use rdy_store::sync_stream::StreamPurpose;
+            use rdy_store::take_batch::FetchTarget;
+            const URL: &str = "https://127.0.0.1:9/r/drift";
+            let st = src.read();
+            let root = st.canon_head.expect("a landed canon");
+            let state = PreparedCanonState::new(Arc::clone(&st), root).unwrap();
+            let keys = state.keys().to_vec();
+            let state_path = dir.join("state.batch");
+            state
+                .write_keys(&keys, std::fs::File::create(&state_path).unwrap())
+                .unwrap();
+            let repo = src.store().repo_id().unwrap().unwrap();
+            let found = rdy_store::closure::history_closure_before(
+                &src.store().reader(),
+                StreamPurpose::CanonHistory,
+                root,
+                &Default::default(),
+                None,
+                rdy_store::closure::END_OF_LOG,
+            )
+            .unwrap();
+            std::fs::create_dir(dest).unwrap();
+            Rdy::init(dest, "rdy-standard").unwrap().close().unwrap();
+            let store_dir = dest.join(".rdy").join(rdy_store::layout::STORE_DIR);
+            std::fs::remove_dir_all(&store_dir).unwrap();
+            let mut s = rdy_store::Store::create_fork_project(&store_dir, repo).unwrap();
+            let history = SyncHistory {
+                repo_id: repo,
+                url: URL.into(),
+                frontier: root,
+                complete: false,
+                records: found.records.len() as u64,
+            };
+            let target = FetchTarget {
+                remote: "origin".into(),
+                url: URL.into(),
+                purpose: StreamPurpose::CanonState,
+                root,
+                view: None,
+            };
+            s.take_canon_state::<std::convert::Infallible>(
+                &[std::fs::File::open(&state_path).unwrap()],
+                &target,
+                &history,
+                |_, _| Ok(()),
+            )
+            .unwrap();
+            s.close().unwrap();
+            let path = crate::partial_history::key_file(dest, "origin");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let value = crate::partial_history::HistoryKeys {
+                repo_id: repo,
+                frontier: root,
+                keys: found.records.clone(),
+            };
+            std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        }
+
+        /// The partial-history scenario: a clone whose canon history is still arriving, where
+        /// drift's canon form runs in full (every canon block in its reach); x is edited in
+        /// flight, landed (the canon form carried), and y edited and landed after it.
+        fn partial_history(run: &mut Run) {
+            let d = tempfile::tempdir().unwrap();
+            let src_dir = d.path().join("src");
+            std::fs::create_dir(&src_dir).unwrap();
+            let mut src = Rdy::init(&src_dir, "rdy-standard").unwrap();
+            let w = run.put(
+                &mut src,
+                "seed",
+                json!([
+                    {"op": "create", "type": "doc", "id": "$d", "fields": {"name": "jobs", "title": "Jobs", "doc_type": "page"}},
+                    {"op": "create", "type": "prose", "id": "$x", "parent": "$d", "body": SAID},
+                    {"op": "create", "type": "doc", "id": "$e", "fields": {"name": "ops", "title": "Ops", "doc_type": "page"}},
+                    {"op": "create", "type": "prose", "id": "$y", "parent": "$e", "body": format!("In short: {SAID}")},
+                    {"op": "create", "type": "prose", "id": "$z", "parent": "$e", "body": format!("Note: {SAID}")},
+                    {"op": "create", "type": "prose", "id": "$v", "parent": "$e", "body": format!("Recall: {SAID}")},
+                    {"op": "create", "type": "prose", "id": "$t", "parent": "$e", "body": format!("Mind: {SAID} Always.")}
+                ]),
+            );
+            let id = |k: &str| BlockId::parse(&w.created[k]).unwrap();
+            let (x, y, t) = (id("$x"), id("$y"), id("$t"));
+            run.land(&mut src, "seed");
+            // (history behind the frontier: a landing more, of a block x does not restate)
+            run.upd(&mut src, "s", &t, "Mind: the queue drains each night.");
+            run.land(&mut src, "s");
+            let dest = d.path().join("dest");
+            partial_clone(&src, d.path(), &dest);
+            src.close().unwrap();
+            let mut r = Rdy::open(&dest).unwrap();
+            let partial = |r: &Rdy, case: &str| {
+                assert!(
+                    r.read().history_frontier().unwrap().is_some(),
+                    "{case}: the history is still arriving"
+                );
+            };
+            partial(&r, "opened");
+            r = run.same(r, "partial: opened", &[]);
+            run.upd(
+                &mut r,
+                "a",
+                &x,
+                "Every job retries for ten seconds and then reports a failure to the owner.",
+            );
+            r = run.same(r, "partial: x edited", &[]);
+            run.propose(&mut r, "a");
+            r = run.same(r, "partial: a proposed", &["a"]);
+            run.land(&mut r, "a");
+            partial(&r, "a landed");
+            r = run.same(r, "partial: a landed", &[]);
+            run.upd(
+                &mut r,
+                "b",
+                &x,
+                "Every job retries for an hour and then reports a failure to the owner.",
+            );
+            run.upd(&mut r, "c", &y, &format!("In short: {SAID} Later."));
+            r = run.same(r, "partial: x and y edited", &[]);
+            run.land(&mut r, "c");
+            partial(&r, "c landed");
+            r = run.same(r, "partial: c landed", &[]);
+            run.land(&mut r, "b");
+            r = run.same(r, "partial: b landed", &[]);
+            r.close().unwrap();
+        }
+
+        /// r6901: with a bound so small that drift evicts on nearly every read, every step of
+        /// both scenarios (a full history and a canon history still arriving) gives what a run
+        /// with no cache and a run with the default bounds give, from the same seeded ids and
+        /// clock: the same whole tension sets, the same logged transition records (causes,
+        /// re-keys, gone and resolved moves), the same propose replies and landings, and the
+        /// same readiness and proposal tensions, refusals included. Within each step the set
+        /// also equals a rebuild with no cache and one with the default bounds. The small run
+        /// keeps its bound throughout (each reopened handle too) and evicts.
+        #[test]
+        fn r6901_eviction_equals_fresh_detection() {
+            let none = CacheCaps {
+                entries: 0,
+                bytes: 0,
+            };
+            // (the partial scenario's set reads at most three texts at once: one entry evicts)
+            for (name, scenario, small) in [
+                (
+                    "full history",
+                    full_history as fn(&mut Run),
+                    CacheCaps {
+                        entries: 3,
+                        bytes: 4 * 1024,
+                    },
+                ),
+                (
+                    "partial history",
+                    partial_history as fn(&mut Run),
+                    CacheCaps {
+                        entries: 1,
+                        bytes: 4 * 1024,
+                    },
+                ),
+            ] {
+                let evicting = seeded(small, scenario);
+                let uncached = seeded(none, scenario);
+                let defaults = seeded(CacheCaps::DEFAULT, scenario);
+                assert!(
+                    evicting.carried >= 3,
+                    "{name}: the carry ran: {} steps",
+                    evicting.carried
+                );
+                assert!(evicting.evicted > 0, "{name}: the small bound evicted");
+                assert_eq!(uncached.evicted, 0, "{name}");
+                for other in [&uncached, &defaults] {
+                    assert_eq!(evicting.trace.len(), other.trace.len(), "{name}");
+                    for (a, b) in evicting.trace.iter().zip(&other.trace) {
+                        assert_eq!(
+                            a, b,
+                            "{name}: under {:?} against {:?}",
+                            evicting.caps, other.caps
+                        );
+                    }
+                }
+                assert!(
+                    evicting.trace.iter().any(|t| t.contains("logged Some(")),
+                    "{name}: transitions were logged"
+                );
+                assert!(
+                    evicting
+                        .trace
+                        .iter()
+                        .any(|t| t.contains("tensions [") && t.contains("RestatementDrift")),
+                    "{name}: a drift was found"
+                );
+            }
+        }
+
+        /// r6901: a cache miss reads its source again, and a source that does not read stays
+        /// an error: nothing empty is put in its place, and nothing is kept for it. A text
+        /// evicted and read again equals the one evicted.
+        #[test]
+        fn r6901_a_failed_source_read_stays_an_error() {
+            let d = tempfile::tempdir().unwrap();
+            let mut r = Rdy::init(d.path(), "rdy-standard").unwrap();
+            let w = put(
+                &mut r,
+                "seed",
+                json!([
+                    {"op": "create", "type": "doc", "id": "$d", "fields": {"name": "jobs", "title": "Jobs", "doc_type": "page"}},
+                    {"op": "create", "type": "prose", "id": "$x", "parent": "$d", "body": SAID},
+                    {"op": "create", "type": "prose", "id": "$y", "parent": "$d", "body": format!("In short: {SAID}")}
+                ]),
+            );
+            let x = BlockId::parse(&w.created["$x"]).unwrap();
+            let y = BlockId::parse(&w.created["$y"]).unwrap();
+            land(&mut r, "seed");
+            let before = drift_cache_caps_for_tests(Some(CacheCaps {
+                entries: 1,
+                bytes: 1 << 20,
+            }));
+            let writes = Writes::empty();
             drift_cache_caps_for_tests(before);
-            assert!(carried >= 5, "the carry ran: {carried} steps");
-            assert!(s.evicted > 0, "the small bound evicted: {s:?}");
+            let st = r.read();
+            let cx = DetectCx::new(
+                &st,
+                &writes,
+                crate::tensions::index::canon_index_of(&st).unwrap(),
+                DetectScope::Canon,
+            );
+            let m = cx.canon_m().unwrap();
+            let (vx, vy) = (m.version_of(&x).unwrap(), m.version_of(&y).unwrap());
+            let missing = Hash::of(b"r6901: a version the store does not hold");
+            let e = version_text(&cx, &x, &missing).unwrap_err();
+            assert!(!e.code.is_empty(), "{e:?}");
+            assert!(!writes.texts().holds(&missing), "nothing kept for it");
+            let tx = version_text(&cx, &x, &vx).unwrap();
+            let ty = version_text(&cx, &y, &vy).unwrap();
+            assert_eq!(*tx, text_of(SAID));
+            assert_eq!(*ty, text_of(&format!("In short: {SAID}")));
+            // a bound of one entry: reading y evicted x; x read again equals the first read
+            let s = writes.texts().stats();
+            assert!(s.entries() <= 1, "{s:?}");
+            assert_eq!(*version_text(&cx, &x, &vx).unwrap(), *tx);
+            let e2 = version_text(&cx, &x, &missing).unwrap_err();
+            assert_eq!(e.code, e2.code, "the miss fails the same way again");
         }
     }
 }

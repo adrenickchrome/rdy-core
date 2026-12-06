@@ -597,6 +597,12 @@ impl AsOfCache {
         lock_lru(&self.lru).len() + lock_lru(&self.proposals).len()
     }
 
+    /// Tests only (`ReadState::release_cache_for_tests`): empties both lists.
+    pub(crate) fn release(&self) {
+        *lock_lru(&self.lru) = VecDeque::new();
+        *lock_lru(&self.proposals) = VecDeque::new();
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<(Hash, Arc<Entry>)>> {
         lock_lru(&self.lru)
     }

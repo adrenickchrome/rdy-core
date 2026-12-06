@@ -109,6 +109,19 @@ impl CoverageMemo {
             local: Mutex::default(),
         }
     }
+
+    /// Tests only (`ReadState::release_cache_for_tests`): drops the entries this state worked
+    /// out (not those it may carry from, which the states before hold).
+    pub(crate) fn release(&self) {
+        *self.entries.lock().unwrap_or_else(|e| e.into_inner()) = VecDeque::new();
+        *self.local.lock().unwrap_or_else(|e| e.into_inner()) = BTreeMap::new();
+    }
+
+    /// How many labels the memo may carry from (each an older state's inputs; at most
+    /// [`MEMO_SCOPES`]).
+    pub(crate) fn carried(&self) -> usize {
+        self.prev.len()
+    }
 }
 
 /// One scope's memoised coverage: its issues, their rollup and summary once read, and what

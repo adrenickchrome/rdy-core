@@ -70,6 +70,14 @@ impl ReadMemo {
         self.order.held() + self.prospective.held() + self.issues.held() + self.landing.held()
     }
 
+    /// Tests only (`ReadState::release_cache_for_tests`): empties every memo.
+    pub(crate) fn release(&self) {
+        self.order.release();
+        self.prospective.release();
+        self.issues.release();
+        self.landing.release();
+    }
+
     /// The memos of a state a publish builds from the state whose memos are `prev`, when the
     /// publish moved no input of a landing detection ([`LandingInputs`]): `prev`'s landing
     /// entries, each under its whole key, in their order of use; every other memo empty, and an
@@ -187,6 +195,11 @@ impl<K: PartialEq, V: Clone> Slots<K, V> {
     /// How many entries it holds.
     pub(crate) fn held(&self) -> usize {
         self.lock().len()
+    }
+
+    /// Drops every entry and the list's room.
+    pub(crate) fn release(&self) {
+        *self.lock() = VecDeque::new();
     }
 
     /// The value for `key`, marked most recently used.

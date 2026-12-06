@@ -1962,8 +1962,11 @@ impl ReadState {
 }
 
 /// Tests only: what a state retains, by owner, counted apart (task accounting of retained
-/// memory across landings). Views are counted by their ref's state (open or closed); bytes
-/// follow [`view_entry_bytes`] and [`plan_head_bytes`], each shared allocation once.
+/// memory across landings). Views are counted by their ref's state (open or closed). Bytes are
+/// upper bounds on allocation from [`alloc_model`]: the views map's nodes apart from each
+/// entry's own payload ([`view_entry_bytes`]), and the plan heads' map with its keys
+/// ([`plan_heads_bytes`]); a shared allocation (an included list, a touched memo) is counted
+/// once, with the first entry that holds it.
 #[doc(hidden)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RetainedOwners {
@@ -1975,55 +1978,218 @@ pub struct RetainedOwners {
     /// Change ids the open and closed entries include, each list once.
     pub open_included: usize,
     pub closed_included: usize,
-    /// Block ids the open and closed entries' touched memos hold.
+    /// Block ids the open and closed entries' touched memos hold, each memo once.
     pub open_touched: usize,
     pub closed_touched: usize,
-    /// The metadata bytes the open and closed entries own beside their builds.
+    /// Entries whose build cell holds an error (its payload is in the entry's bytes).
+    pub error_cells: usize,
+    /// The payload bytes the open and closed entries own beside their builds and the map's
+    /// nodes: the map key, the entry's allocation, its name, its head's owner, its included
+    /// list, its touched memo and an error cell's payload.
     pub open_view_bytes: usize,
     pub closed_view_bytes: usize,
+    /// The views map's nodes ([`alloc_model::hash_map`] over every entry, open or closed).
+    pub views_map_bytes: usize,
     pub plan_heads: usize,
+    /// The plan heads' map: its nodes and its keys ([`plan_heads_bytes`]).
     pub plan_head_bytes: usize,
     /// The entries of the state's landing-read memos (each at most `READ_MEMO_SLOTS`).
     pub memo_entries: usize,
     /// The as-of and proposal-version entries the states share (each at most
     /// `AS_OF_CACHE_ENTRIES`).
     pub as_of_entries: usize,
+    /// The labels the state's coverage memo may carry from (each an older state's inputs,
+    /// at most `MEMO_SCOPES`).
+    pub coverage_carried: usize,
     /// The drift text cache the state's tension set holds (built sets only).
     pub drift: Option<super::drift::CacheStats>,
     /// The blocks of canon's shingle index the set's canon part holds.
     pub canon_shingle_blocks: Option<usize>,
 }
 
-/// The bytes a view entry named `name` owns beside its build, as the accounting models them:
-/// its share of the views map (twice the slot: a node at least half full), the map's key and
-/// the entry's name, the entry's shared allocation, its included list (when `included` is
-/// true: the first entry seen with that list) at capacity, and its touched memo (its share of
-/// the set's nodes and each id's text). Its build (shared with canon or dropped on close) is
-/// counted apart.
-pub(crate) fn view_entry_bytes(name: &str, e: &crate::read_state::Entry, included: bool) -> usize {
-    const ARC: usize = 2 * std::mem::size_of::<usize>();
-    let slot = std::mem::size_of::<(String, Arc<crate::read_state::Entry>)>();
-    let mut n = 2 * slot + name.len() + e.name.as_ref().map_or(0, String::capacity);
-    n += ARC + std::mem::size_of::<crate::read_state::Entry>();
-    if included {
-        n += ARC
-            + std::mem::size_of::<Vec<Hash>>()
-            + e.included.capacity() * std::mem::size_of::<Hash>();
+impl RetainedOwners {
+    /// The metadata bytes the model bounds: both kinds of entry, the views map and the plan
+    /// heads.
+    pub fn metadata_bytes(&self) -> usize {
+        self.open_view_bytes + self.closed_view_bytes + self.views_map_bytes + self.plan_head_bytes
     }
-    if let Some(t) = e.touched.get() {
-        n += ARC + std::mem::size_of::<BTreeSet<BlockId>>();
-        n += t
-            .iter()
-            .map(|b| 2 * std::mem::size_of::<BlockId>() + b.as_str().len())
-            .sum::<usize>();
+}
+
+/// Upper bounds on the bytes the collections of the retained-owner accounting allocate, from
+/// the structure each crate gives them. A collection's nodes are bounded here; what its
+/// entries own beyond their inline size is counted by the caller. `tests/scope_share_alloc.rs`
+/// checks each bound against the allocator at the sizes the workloads reach.
+#[doc(hidden)]
+pub mod alloc_model {
+    use std::mem::size_of;
+
+    const WORD: usize = size_of::<usize>();
+    /// An `Arc`'s two counts, before its value.
+    pub const ARC: usize = 2 * WORD;
+
+    /// imbl's `OrdMap`, a B+tree of nodes of 16: leaves hold the entries; branches hold copies
+    /// of up to 16 keys and up to 17 children; every node but the root holds at least 7. So
+    /// for `n` entries one leaf when `n <= 16`, else at most `ceil(n / 7)`, and at most
+    /// `1 + ceil(leaves / 7)` branches. `key` is `size_of::<K>()`, `entry` is
+    /// `size_of::<(K, V)>()` and `key_heap` the most heap one key owns (a branch's copies).
+    pub fn ord_map(n: usize, key: usize, entry: usize, key_heap: usize) -> usize {
+        if n == 0 {
+            return 0;
+        }
+        let leaf = ARC + 2 * WORD + 16 * entry;
+        let branch =
+            ARC + (2 * WORD + 16 * key) + (2 * WORD + 17 * WORD) + 2 * WORD + 16 * key_heap;
+        let leaves = if n <= 16 { 1 } else { n.div_ceil(7) };
+        let branches = if leaves == 1 {
+            0
+        } else {
+            1 + leaves.div_ceil(7)
+        };
+        leaves * leaf + branches * branch
+    }
+
+    /// imbl's `HashMap`, a hash trie of 32 slots a level over 32-bit hashes: the root, a node of
+    /// 32 slots; flat leaves of 16 or 32 entries, each made for a slot that holds two entries
+    /// or more (so at most `n / 2`, and at most `n / 17` of 32), and inner nodes of 32 slots,
+    /// each made when a leaf passes 32 entries (so at most `n / 33` on each of the 6 levels
+    /// below the root). `entry` is `size_of::<(K, V)>()`. The bound holds for a map that only
+    /// inserts and replaces, as the views map does (a view's ref is never deleted).
+    pub fn hash_map(n: usize, entry: usize) -> usize {
+        if n == 0 {
+            return 0;
+        }
+        // an entry with its 32-bit hash, aligned; a slot of the inner node is no larger
+        let slot = (entry + 8).next_multiple_of(8);
+        // (each node with room for its bitmap and control bytes, and 16 bytes of slack)
+        let big = ARC + 32 * slot + 32 + 16 + 16;
+        let small = ARC + 16 * slot + 16 + 16 + 16;
+        big + (n / 2) * small + (n / 17) * big + 6 * (n / 33) * big
+    }
+
+    /// std's `BTreeMap` (and `BTreeSet`, whose values take no room): nodes of at most 11
+    /// entries, every node but the root holding at least 5. Leaves: one when `n <= 11`, else
+    /// at most `ceil(n / 5)`; inner nodes (a leaf with 12 edges) at most `1 + ceil(leaves / 5)`.
+    pub fn btree_map(n: usize, key: usize, val: usize) -> usize {
+        if n == 0 {
+            return 0;
+        }
+        let leaf = (WORD + 4 + 11 * key + 11 * val).next_multiple_of(WORD);
+        let inner = leaf + 12 * WORD;
+        let leaves = if n <= 11 { 1 } else { n.div_ceil(5) };
+        let inners = if leaves == 1 {
+            0
+        } else {
+            1 + leaves.div_ceil(5)
+        };
+        leaves * leaf + inners * inner
+    }
+
+    /// The heap a JSON value owns: strings at capacity, arrays at capacity, objects as a
+    /// `BTreeMap` of their members (with room for an index of them), recursively.
+    pub fn json(v: &serde_json::Value) -> usize {
+        use serde_json::Value;
+        match v {
+            Value::String(s) => s.capacity(),
+            Value::Array(a) => {
+                a.capacity() * size_of::<Value>() + a.iter().map(json).sum::<usize>()
+            }
+            Value::Object(m) => {
+                btree_map(m.len(), size_of::<String>(), size_of::<Value>())
+                    + m.len() * 4 * WORD
+                    + m.iter().map(|(k, v)| k.capacity() + json(v)).sum::<usize>()
+            }
+            _ => 0,
+        }
+    }
+
+    /// The heap an error owns: its message and fix, its issues at capacity with theirs, and
+    /// its JSON payloads.
+    pub fn error(e: &crate::RdyError) -> usize {
+        let issues = e.issues.capacity() * size_of::<rdy_schema::Issue>()
+            + e.issues
+                .iter()
+                .map(|i| {
+                    i.message.capacity()
+                        + i.fix.capacity()
+                        + i.block.as_ref().map_or(0, |b| b.as_str().len())
+                })
+                .sum::<usize>();
+        let warnings = e.warnings.as_ref().map_or(0, |w| {
+            size_of::<Vec<serde_json::Value>>()
+                + w.capacity() * size_of::<serde_json::Value>()
+                + w.iter().map(json).sum::<usize>()
+        });
+        e.message.capacity()
+            + e.fix.capacity()
+            + issues
+            + e.corrected.as_ref().map_or(0, json)
+            + e.briefing.as_ref().map_or(0, json)
+            + warnings
+    }
+}
+
+/// The payload bytes view entry `e`, under map key `key`, owns beside its build and the views
+/// map's nodes: the key's heap, the entry's shared allocation, its name, its head's owner, its
+/// included list (when `included` is true: the first entry seen with that list) at capacity,
+/// its touched memo (when `touched` is true: the first entry seen with it; the set's nodes and
+/// each id's text) and an error its build cell holds. A built cell's build (shared with canon,
+/// or dropped on close) is counted apart.
+pub(crate) fn view_entry_bytes(
+    key: &String,
+    e: &crate::read_state::Entry,
+    included: bool,
+    touched: bool,
+) -> usize {
+    use alloc_model::{ARC, btree_map, error};
+    use std::mem::size_of;
+    let mut n = key.capacity() + ARC + size_of::<crate::read_state::Entry>();
+    n += e.name.as_ref().map_or(0, String::capacity);
+    if let Some(o) = e.head.as_ref().and_then(|h| h.owner.as_ref()) {
+        n += o.actor.capacity() + o.run.as_ref().map_or(0, String::capacity);
+    }
+    if included {
+        n += ARC + size_of::<Vec<Hash>>() + e.included.capacity() * size_of::<Hash>();
+    }
+    if touched && let Some(t) = e.touched.get() {
+        n += ARC + size_of::<BTreeSet<BlockId>>() + btree_map(t.len(), size_of::<BlockId>(), 0);
+        n += t.iter().map(|b| b.as_str().len()).sum::<usize>();
+    }
+    if let Some(Err(err)) = e.cell.get() {
+        n += error(err);
     }
     n
 }
 
-/// The bytes one `plan/` head owns: its share of the map (twice the slot) and its view name.
+/// The bytes the `plan/` heads' map owns: its nodes ([`alloc_model::ord_map`]) and each
+/// key's heap.
 #[doc(hidden)]
-pub fn plan_head_bytes(name: &str) -> usize {
-    2 * std::mem::size_of::<(String, Hash)>() + name.len()
+pub fn plan_heads_bytes(map: &OrdMap<String, Hash>) -> usize {
+    use std::mem::size_of;
+    let key_heap = map.keys().map(String::capacity).max().unwrap_or(0);
+    alloc_model::ord_map(
+        map.len(),
+        size_of::<String>(),
+        size_of::<(String, Hash)>(),
+        key_heap,
+    ) + map.keys().map(String::capacity).sum::<usize>()
+}
+
+/// Tests only: a cache a state holds, emptied by [`ReadState::release_cache_for_tests`].
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CacheOwner {
+    /// The as-of and proposal-version entries (old scopes) the states share.
+    AsOf,
+    /// The state's landing-read memos (orders, prospective canons and their issues).
+    Memo,
+    /// The drift text cache of the state's tension set.
+    Drift,
+    /// The version-position cache the states share.
+    Vpos,
+    /// The blocks each open proposal version writes, shared by the states.
+    ProposalTouched,
+    /// The state's coverage memo (the entries it worked out; not those carried from before).
+    Coverage,
 }
 
 impl ReadState {
@@ -2033,13 +2199,24 @@ impl ReadState {
         let mut out = RetainedOwners::default();
         let mut lists: std::collections::HashSet<*const Vec<Hash>> =
             std::collections::HashSet::new();
+        let mut memos: std::collections::HashSet<*const BTreeSet<BlockId>> =
+            std::collections::HashSet::new();
         for (name, e) in self.views.iter() {
             let closed = e.head.as_ref().is_some_and(|h| h.closed);
             let first = lists.insert(Arc::as_ptr(&e.included));
-            let bytes = view_entry_bytes(name, e, first);
+            let touched_first = e
+                .touched
+                .get()
+                .is_some_and(|t| memos.insert(Arc::as_ptr(t)));
+            let bytes = view_entry_bytes(name, e, first, touched_first);
             let included = if first { e.included.len() } else { 0 };
-            let touched = e.touched.get().map_or(0, |t| t.len());
+            let touched = if touched_first {
+                e.touched.get().map_or(0, |t| t.len())
+            } else {
+                0
+            };
             let built = usize::from(e.built_ok().is_some());
+            out.error_cells += usize::from(matches!(e.cell.get(), Some(Err(_))));
             if closed {
                 out.closed_views += 1;
                 out.built_closed += built;
@@ -2054,15 +2231,86 @@ impl ReadState {
                 out.open_view_bytes += bytes;
             }
         }
+        out.views_map_bytes = alloc_model::hash_map(
+            self.views.len(),
+            std::mem::size_of::<(String, Arc<crate::read_state::Entry>)>(),
+        );
         out.plan_heads = self.plan_heads.len();
-        out.plan_head_bytes = self.plan_heads.keys().map(|k| plan_head_bytes(k)).sum();
+        out.plan_head_bytes = plan_heads_bytes(&self.plan_heads);
         out.memo_entries = self.memo.held();
         out.as_of_entries = self.as_of.held();
+        out.coverage_carried = self.coverage_memo.carried();
         if let Some(Ok(set)) = self.tensions.set.get() {
             out.drift = Some(set.writes.texts().stats());
             out.canon_shingle_blocks = set.canon.shingles.as_ref().map(|ix| ix.len());
         }
         out
+    }
+
+    /// Test hook: a deep copy of what [`ReadState::retained_owners_for_tests`] counts as
+    /// metadata, built afresh: the views map with each entry's metadata (its name, head,
+    /// included list, touched memo and an error cell; no build) and the plan heads. A list or
+    /// memo two entries share is copied once and shared by both copies. A test measures the
+    /// copy's allocation against the model.
+    #[doc(hidden)]
+    pub fn metadata_copy_for_tests(&self) -> Box<dyn std::any::Any> {
+        use crate::read_state::Entry;
+        let mut lists: std::collections::HashMap<*const Vec<Hash>, Arc<Vec<Hash>>> =
+            std::collections::HashMap::new();
+        let mut memos: std::collections::HashMap<*const BTreeSet<BlockId>, Arc<BTreeSet<BlockId>>> =
+            std::collections::HashMap::new();
+        let mut views: imbl::HashMap<String, Arc<Entry>> = imbl::HashMap::new();
+        for (name, e) in self.views.iter() {
+            let included = Arc::clone(
+                lists
+                    .entry(Arc::as_ptr(&e.included))
+                    .or_insert_with(|| Arc::new(e.included.as_ref().clone())),
+            );
+            let copy = Entry::new(e.name.clone(), e.base, e.head.clone(), included);
+            if let Some(t) = e.touched.get() {
+                let t = memos
+                    .entry(Arc::as_ptr(t))
+                    .or_insert_with(|| Arc::new(t.as_ref().clone()));
+                let _ = copy.touched.set(Arc::clone(t));
+            }
+            if let Some(Err(err)) = e.cell.get() {
+                let _ = copy.cell.set(Err(err.clone()));
+            }
+            views.insert(name.clone(), Arc::new(copy));
+        }
+        let plan_heads: OrdMap<String, Hash> = self
+            .plan_heads
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        drop((lists, memos));
+        Box::new((views, plan_heads))
+    }
+
+    /// Test hook: empties cache `owner` this state holds (and the states that share it hold).
+    /// A test reads the bytes that frees as the bytes that cache alone retained. No result
+    /// changes: each cache computes again what it no longer holds.
+    #[doc(hidden)]
+    pub fn release_cache_for_tests(&self, owner: CacheOwner) {
+        match owner {
+            CacheOwner::AsOf => self.as_of.release(),
+            CacheOwner::Memo => self.memo.release(),
+            CacheOwner::Drift => {
+                if let Some(Ok(set)) = self.tensions.set.get() {
+                    set.writes.texts().release();
+                }
+            }
+            CacheOwner::Vpos => {
+                *self.vpos.lock().unwrap_or_else(|e| e.into_inner()) =
+                    crate::version::VposCache::default();
+            }
+            CacheOwner::ProposalTouched => self
+                .proposal_touched
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear(),
+            CacheOwner::Coverage => self.coverage_memo.release(),
+        }
     }
 
     /// Test hook: the drift text cache this state's tension set holds, when the set is built.
