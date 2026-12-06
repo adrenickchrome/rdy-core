@@ -16,12 +16,14 @@ use rdy_engine::foreign_delivery::take_delivery;
 use rdy_engine::pending::{CARD_MAX_TOKENS, Item, PendingQuery};
 use rdy_engine::redaction::RedactInput;
 use rdy_engine::*;
+use rdy_model::assessment::AssessmentV2;
 use rdy_model::foreign::{ForeignDerived, ForeignPublication, ForeignSource, ForeignVersion};
 use rdy_model::*;
 use rdy_store::codec;
 use rdy_store::format::baseline_features;
 use rdy_store::kinds;
 use rdy_store::object_refs::ObjectKey;
+use rdy_store::segment::{Location, seg_path};
 use rdy_store::sync_stream::{DeliveryRecord, StreamHeader, StreamRecord, StreamWriter};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -970,4 +972,882 @@ fn r6207_prescan_keeps_supplied_order() {
         );
         assert_eq!(r.read().seq(), end, "nothing was written");
     }
+}
+
+// ---- r6905: where the bytes of a landing go ----
+//
+// Product-side log growth of a landing, measured as the store writes it: every frame of the
+// write, propose, answer and land interval, read back from the segment files, and every
+// assessment frame of it taken apart field by field with the store's own codec. Nothing here
+// changes a product path; the pins record what today's code writes, at the verified base, and
+// promise no growth law past the small fixtures they measure.
+
+/// The header of one frame in a segment: payload length (4), kind (1), payload hash (32).
+const FRAME_HEADER: u64 = 4 + 1 + 32;
+
+/// Calls `f(raw kind, payload)` for each frame of the segments from `from` up to `to`, in log
+/// order, read from the files.
+fn scan_frames(store_dir: &Path, from: Location, to: Location, mut f: impl FnMut(u8, &[u8])) {
+    for seg in from.segment..=to.segment {
+        let bytes = std::fs::read(seg_path(store_dir, seg)).expect("a segment file");
+        let end = if seg == to.segment {
+            to.offset as usize
+        } else {
+            bytes.len()
+        };
+        let mut at = if seg == from.segment {
+            from.offset as usize
+        } else {
+            0
+        };
+        while at < end {
+            let len = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+            let body = at + FRAME_HEADER as usize;
+            f(bytes[at + 4], &bytes[body..body + len]);
+            at = body + len;
+        }
+        assert_eq!(at, end, "frames end on the boundary");
+    }
+}
+
+/// The frames and payload bytes of one logical kind.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct KindBytes {
+    frames: u64,
+    payload: u64,
+}
+
+impl KindBytes {
+    /// The bytes the kind takes in the log: payloads and frame headers.
+    fn physical(&self) -> u64 {
+        self.payload + self.frames * FRAME_HEADER
+    }
+}
+
+/// The postcard length of a value: the bytes a field of a stored record takes.
+fn enc<T: serde::Serialize>(v: &T) -> usize {
+    postcard::to_allocvec(v).expect("a record encodes").len()
+}
+
+/// An assessment frame taken apart: its whole stored payload, and the bytes each field of the
+/// record encodes to. The fields add up to the payload but for the version prefix the container
+/// adds, the `residual`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Account {
+    payload: usize,
+    version: u16,
+    fields: BTreeMap<&'static str, usize>,
+    residual: usize,
+    scope_blocks: usize,
+    issues: usize,
+    tensions: usize,
+    reach: usize,
+}
+
+/// The fields that do not grow with the scope or its issues: identity, configuration and counts.
+const FIXED_FIELDS: [&str; 9] = [
+    "proposal",
+    "base",
+    "method",
+    "pack",
+    "config",
+    "policy",
+    "tensions_omitted",
+    "suspects_omitted",
+    "scope.proposal",
+];
+
+impl Account {
+    /// The assessment `payload` of raw kind `raw_kind` and the version it assesses; None for a
+    /// frame that does not decode (a redacted frame, for one).
+    fn read(raw_kind: u8, payload: &[u8]) -> Option<(Hash, Account)> {
+        let o = codec::split(raw_kind, payload).ok()?;
+        let a: AssessmentV2 = codec::decode_bounded_split(&o).ok()?;
+        let mut fields: BTreeMap<&'static str, usize> = BTreeMap::new();
+        fields.insert("proposal", enc(&a.proposal));
+        fields.insert("base", enc(&a.base));
+        fields.insert("method", enc(&a.method));
+        fields.insert("pack", enc(&a.pack));
+        fields.insert("config", enc(&a.config));
+        fields.insert("policy", enc(&a.policy));
+        fields.insert("facts", enc(&a.facts));
+        fields.insert("tensions", enc(&a.tensions));
+        fields.insert("tensions_omitted", enc(&a.tensions_omitted));
+        fields.insert("suspects", enc(&a.suspects));
+        fields.insert("suspects_omitted", enc(&a.suspects_omitted));
+        fields.insert("coverage", enc(&a.coverage));
+        fields.insert("confidence", enc(&a.confidence));
+        fields.insert("reach", enc(&a.reach));
+        fields.insert("card", enc(&a.card));
+        fields.insert("scope.proposal", enc(&a.scope.proposal));
+        fields.insert("scope.blocks", enc(&a.scope.blocks));
+        fields.insert("issues", enc(&a.issues));
+        // the foreign part is in the body of encoding 2 only
+        fields.insert("foreign", if o.version == 1 { 0 } else { enc(&a.foreign) });
+        let sum: usize = fields.values().sum();
+        let account = Account {
+            payload: payload.len(),
+            version: o.version,
+            residual: payload.len().checked_sub(sum)?,
+            fields,
+            scope_blocks: a.scope.blocks.len(),
+            issues: a.issues.len(),
+            tensions: a.tensions.len(),
+            reach: a.reach.len(),
+        };
+        Some((a.proposal, account))
+    }
+
+    /// The bytes of the fixed identity and configuration fields.
+    fn fixed(&self) -> usize {
+        FIXED_FIELDS.iter().map(|k| self.fields[k]).sum()
+    }
+}
+
+/// What one landing's interval wrote: from the first frame of its write to the last of its
+/// approval.
+struct Measured {
+    /// The sealed log delta of the interval.
+    delta: u64,
+    /// Frames by logical kind; the batch markers are kind `BATCH_COMMIT`.
+    kinds: BTreeMap<u8, KindBytes>,
+    /// Every assessment frame of the interval, in log order.
+    assessments: Vec<Account>,
+    /// Which of the interval's assessments the landing's record names.
+    attached: Option<usize>,
+}
+
+impl Measured {
+    fn kind(&self, k: u8) -> KindBytes {
+        self.kinds.get(&k).copied().unwrap_or_default()
+    }
+
+    /// Every kind's physical bytes: together they are the delta.
+    fn physical(&self) -> u64 {
+        self.kinds.values().map(KindBytes::physical).sum()
+    }
+
+    /// The (kind, frames, payload bytes) rows, by kind.
+    fn table(&self) -> Vec<(u8, u64, u64)> {
+        self.kinds
+            .iter()
+            .map(|(k, b)| (*k, b.frames, b.payload))
+            .collect()
+    }
+
+    /// The only account of the interval: one assessment frame, the landing's.
+    fn assessment(&self) -> &Account {
+        assert_eq!(self.assessments.len(), 1, "one assessment in the interval");
+        assert_eq!(self.attached, Some(0), "the landing names it");
+        &self.assessments[0]
+    }
+}
+
+/// The text of claim `i` at revision `rev`: one length for every claim and revision.
+fn claim_text(i: usize, rev: usize) -> String {
+    format!("Claim number {i:05} holds in revision {rev}.")
+}
+
+/// The ops that create `n` claims in a section of a doc named `name` (five letters, so every
+/// text has one length); claims 0 and 1 of an `open_tension` doc say the same thing, so canon
+/// holds a standing duplicate-definition tension on them.
+fn doc_ops(name: &str, n: usize, open_tension: bool, suffix: &str) -> Vec<Value> {
+    let mut ops = vec![
+        json!({"op": "create", "type": "doc", "id": format!("$d{suffix}"), "fields": {"name": name, "title": name, "doc_type": "overview"}}),
+        json!({"op": "create", "type": "section", "id": format!("$s{suffix}"), "parent": format!("$d{suffix}"), "fields": {"title": "Ideas"}}),
+    ];
+    for i in 0..n {
+        let body = if open_tension && i < 2 {
+            "Every shared page opens for a guest reader.".to_string()
+        } else {
+            // each doc its own words, so no two claims of the project say the same
+            claim_text(i, 0).replacen("Claim", &name.to_uppercase(), 1)
+        };
+        ops.push(json!({"op": "create", "type": "claim", "id": format!("$c{i}{suffix}"), "parent": format!("$s{suffix}"), "body": body}));
+    }
+    ops
+}
+
+/// The shape of one measured case.
+#[derive(Clone, Copy, Debug)]
+struct Case {
+    /// Claims in the changed document.
+    n: usize,
+    /// Claims each landing changes, the last ones of the document.
+    changed: usize,
+    /// Claims in a second document no landing touches.
+    unrelated: usize,
+    /// Whether canon holds an open duplicate-definition tension in the changed document.
+    open_tension: bool,
+}
+
+/// Seeds `case`, then lands `repeats` times the same change shape (the last `case.changed`
+/// claims, a typo each) through the person's approval, and measures each landing's whole
+/// interval. A fresh project each call.
+fn measure_landings(case: Case, repeats: usize) -> Vec<Measured> {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("p");
+    let mut r = Rdy::init(&root, "rdy-standard").unwrap();
+    let store_dir = root.join(".rdy").join("store").join("segments");
+    let mut ops = doc_ops("notes", case.n, case.open_tension, "");
+    if case.unrelated > 0 {
+        ops.extend(doc_ops("other", case.unrelated, false, "x"));
+    }
+    let w = put(&mut r, "seed", Value::Array(ops), None);
+    if case.open_tension {
+        common::answer_open_items(&mut r, &writer(), "seed");
+    }
+    land(&mut r, "seed");
+    let claims: Vec<BlockId> = (0..case.n)
+        .map(|i| id(&w.created[&format!("$c{i}")]))
+        .collect();
+    let mut out = Vec::new();
+    for rep in 0..repeats {
+        let view = format!("a{rep}");
+        let from = r.store().log_end();
+        let edits: Vec<Value> = (case.n - case.changed..case.n)
+            .map(|i| {
+                json!({"op": "update", "id": claims[i].to_string(), "body": claim_text(i, rep + 1)})
+            })
+            .collect();
+        put(&mut r, &view, Value::Array(edits), typo());
+        let p = propose(&mut r, &view);
+        let shown = item_of(&r, &p.r#ref);
+        let info = approve(&mut r, &p.r#ref, &shown.card_hash).expect("the approval lands");
+        let landing: Hash = info.landing.expect("a landing").landing.parse().unwrap();
+        let to = r.store().log_end();
+        let mut kind_bytes: BTreeMap<u8, KindBytes> = BTreeMap::new();
+        let mut assessments = Vec::new();
+        let mut hashes = Vec::new();
+        scan_frames(&store_dir, from, to, |raw, payload| {
+            let logical = codec::logical_kind(raw);
+            let k = kind_bytes.entry(logical).or_default();
+            k.frames += 1;
+            k.payload += payload.len() as u64;
+            if logical == kinds::ASSESSMENT {
+                assessments.push(Account::read(raw, payload).expect("an assessment").1);
+                hashes.push(Hash::of(payload));
+            }
+        });
+        let named = r.read().reader().landing(&landing).unwrap().assessment;
+        let attached = named.map(|h| {
+            hashes
+                .iter()
+                .position(|x| *x == h)
+                .expect("the landing's assessment was written in its interval")
+        });
+        let delta = (from.segment..=to.segment)
+            .map(|seg| {
+                let len = if seg == to.segment {
+                    to.offset
+                } else {
+                    std::fs::metadata(seg_path(&store_dir, seg)).unwrap().len()
+                };
+                len - if seg == from.segment { from.offset } else { 0 }
+            })
+            .sum();
+        out.push(Measured {
+            delta,
+            kinds: kind_bytes,
+            assessments,
+            attached,
+        });
+    }
+    out
+}
+
+/// The cases the tables pin: claims in the changed document, claims changed, claims in an
+/// unrelated document, and whether canon holds an open tension.
+const CASES: [(usize, usize, usize, bool); 12] = [
+    (4, 2, 0, false),
+    (8, 2, 0, false),
+    (16, 2, 0, false),
+    (32, 2, 0, false),
+    (4, 2, 0, true),
+    (8, 2, 0, true),
+    (16, 2, 0, true),
+    (32, 2, 0, true),
+    (16, 1, 0, false),
+    (16, 4, 0, false),
+    (8, 2, 24, false),
+    (8, 2, 24, true),
+];
+
+fn case_of(row: (usize, usize, usize, bool)) -> Case {
+    Case {
+        n: row.0,
+        changed: row.1,
+        unrelated: row.2,
+        open_tension: row.3,
+    }
+}
+
+/// The kinds of the log's frames that a landing's interval can write, by their numbers.
+const REF_UPDATE: u8 = kinds::REF_UPDATE;
+const MARKER: u8 = kinds::BATCH_COMMIT;
+
+/// D-SDSV2: the bytes of one landing, by frame kind, as the store writes them: the whole
+/// interval of write, propose, answer and land, with every assessment written in it. The kinds
+/// add up to the sealed log delta once each frame's 37-byte header and the batch markers are
+/// counted. The second landing at a size repeats the first but for the location numbers of the
+/// ref updates and the markers, which a longer log writes in more bytes.
+#[test]
+fn r6905_landing_bytes_by_kind() {
+    // (kind, frames, payload bytes): block 1, change 2, proposal 3, landing 4, ref update 8,
+    // view op 13, batch marker 14, plan 24, assessment 25, snapshot delta 30
+    let base_first: [(u8, u64, u64); 10] = [
+        (1, 2, 138),
+        (2, 1, 290),
+        (3, 1, 110),
+        (4, 1, 227),
+        (8, 8, 498),
+        (13, 3, 287),
+        (14, 3, 108),
+        (24, 2, 979),
+        (25, 1, 2195),
+        (30, 1, 181),
+    ];
+    let mut base_second = base_first;
+    base_second[4].2 = 502;
+    base_second[6].2 = 109;
+    let mut open_second = base_second;
+    open_second[4].2 = 506;
+    open_second[6].2 = 111;
+    open_second[8].2 = 2475;
+    let base = Case {
+        n: 8,
+        changed: 2,
+        unrelated: 0,
+        open_tension: false,
+    };
+    let open = Case {
+        open_tension: true,
+        ..base
+    };
+    // the open tension adds two issue rows to the assessment: 280 bytes
+    let mut open_first = base_first;
+    open_first[8].2 = 2475;
+    for (case, first, second, delta) in [
+        (base, &base_first, &base_second, (5864, 5869)),
+        (open, &open_first, &open_second, (6144, 6155)),
+    ] {
+        let ms = measure_landings(case, 2);
+        assert_eq!(ms[0].table(), first.to_vec(), "{case:?} first");
+        assert_eq!(ms[1].table(), second.to_vec(), "{case:?} second");
+        assert_eq!((ms[0].delta, ms[1].delta), delta, "{case:?}");
+        for m in &ms {
+            // the kinds are the log's bytes: payloads, a header for each frame, the markers
+            assert_eq!(m.physical(), m.delta, "{case:?}");
+            let frames: u64 = m.kinds.values().map(|b| b.frames).sum();
+            let payload: u64 = m.kinds.values().map(|b| b.payload).sum();
+            assert_eq!(payload + frames * FRAME_HEADER, m.delta);
+            // one marker ends each of the three batches: the write, the propose, the answer
+            assert_eq!(m.kind(MARKER).frames, 3);
+            // the version's assessment is written once, at propose; the landing names it
+            assert_eq!(m.assessment().version, 1);
+            // no tension or transition frame: the slope is not theirs
+            assert_eq!(m.kind(kinds::TENSION), KindBytes::default());
+            assert_eq!(m.kind(kinds::TRANSITION), KindBytes::default());
+        }
+        // the second landing is the first but for the location numbers
+        for k in ms[0].kinds.keys() {
+            if *k != REF_UPDATE && *k != MARKER {
+                assert_eq!(ms[0].kind(*k), ms[1].kind(*k), "{case:?} kind {k}");
+            }
+            assert_eq!(ms[0].kind(*k).frames, ms[1].kind(*k).frames);
+        }
+        assert_eq!(ms[0].assessments, ms[1].assessments, "{case:?}");
+        // the same case in a fresh project writes the same bytes
+        let again = measure_landings(case, 2);
+        for (a, b) in ms.iter().zip(&again) {
+            assert_eq!((a.delta, a.table()), (b.delta, b.table()), "{case:?}");
+            assert_eq!(a.assessments, b.assessments, "{case:?}");
+        }
+    }
+}
+
+/// D-SDSV2: what the assessment holds, field by field, at several document sizes. The scope is
+/// each block of the changed document, the issues are each block's coverage issues, and the
+/// reach holds the blocks the change plan names, a neighbor confirm for every claim beside the
+/// changed one: all three grow with the document and none with the changed set or an unrelated
+/// document. An open tension in canon adds its issue rows to the blocks it involves, and no
+/// tension row to the record.
+#[test]
+fn r6905_assessment_bytes_by_field_and_document_size() {
+    // per case: (payload, scope blocks, issue rows, reach ids, issues bytes, scope bytes,
+    // card bytes, confidence bytes, plan payload), taken from the second landing
+    #[rustfmt::skip]
+    let want: [(usize, usize, usize, usize, usize, usize, usize, usize, u64); 12] = [
+        (1735, 6, 7, 4, 615, 49, 490, 200, 499),
+        (2195, 10, 11, 8, 1011, 81, 490, 200, 979),
+        (3117, 18, 19, 16, 1803, 145, 492, 200, 1939),
+        (4957, 34, 35, 32, 3387, 273, 492, 200, 3859),
+        (2015, 6, 9, 4, 895, 49, 490, 200, 499),
+        (2475, 10, 13, 8, 1291, 81, 490, 200, 979),
+        (3397, 18, 21, 16, 2083, 145, 492, 200, 1939),
+        (5237, 34, 37, 32, 3667, 273, 492, 200, 3859),
+        (3017, 18, 19, 16, 1803, 145, 491, 101, 1159),
+        (3315, 18, 19, 16, 1803, 145, 492, 398, 3139),
+        (2195, 10, 11, 8, 1011, 81, 490, 200, 979),
+        (2475, 10, 13, 8, 1291, 81, 490, 200, 979),
+    ];
+    for (row, want) in CASES.into_iter().zip(want) {
+        let case = case_of(row);
+        let ms = measure_landings(case, 2);
+        // the first landing at a size writes the record the second does
+        assert_eq!(ms[0].assessments, ms[1].assessments, "{case:?}");
+        let m = &ms[1];
+        let a = m.assessment();
+        let got = (
+            a.payload,
+            a.scope_blocks,
+            a.issues,
+            a.reach,
+            a.fields["issues"],
+            a.fields["scope.blocks"],
+            a.fields["card"],
+            a.fields["confidence"],
+            m.kind(kinds::PLAN).payload,
+        );
+        assert_eq!(got, want, "{case:?}");
+        // the fields and the version prefix are the payload, and no tension row is stored
+        assert_eq!(a.fields.values().sum::<usize>() + a.residual, a.payload);
+        assert_eq!((a.version, a.residual, a.tensions), (1, 2, 0));
+        // the frame is its payload and a header
+        assert_eq!(
+            m.kind(kinds::ASSESSMENT).physical(),
+            a.payload as u64 + FRAME_HEADER
+        );
+        // what does not move with the document: identity, configuration, counts, facts,
+        // coverage scores
+        assert_eq!(a.fixed(), 215);
+        for (field, bytes) in [
+            ("proposal", 32),
+            ("base", 33),
+            ("method", 1),
+            ("pack", 51),
+            ("config", 32),
+            ("policy", 32),
+            ("facts", 92),
+            ("tensions", 1),
+            ("tensions_omitted", 1),
+            ("suspects", 1),
+            ("suspects_omitted", 1),
+            ("coverage", 37),
+            ("scope.proposal", 32),
+            ("foreign", 0),
+        ] {
+            assert_eq!(a.fields[field], bytes, "{case:?} {field}");
+        }
+        // what moves with it: a block id is 8 bytes in the scope and in the reach, and each
+        // block adds 99 bytes of issues (the open tension adds two rows of 140 bytes)
+        assert_eq!(a.fields["scope.blocks"], 1 + 8 * (case.n + 2));
+        assert_eq!(a.fields["reach"], 1 + 8 * case.n);
+        let tension_rows = if case.open_tension { 280 } else { 0 };
+        assert_eq!(a.fields["issues"], 99 * case.n + 219 + tension_rows);
+        assert_eq!(a.issues, case.n + 3 + 2 * usize::from(case.open_tension));
+        // the plan grows with the document too: 120 bytes for each claim beside the changed
+        // ones, in the two frames it is written in, at two changed claims
+        if case.changed == 2 {
+            assert_eq!(m.kind(kinds::PLAN).payload, 120 * case.n as u64 + 19);
+        }
+    }
+    // the slope of the review's probe: at two changed claims, each claim of the document adds
+    // 115 bytes to the assessment (8 of scope, 8 of reach, 99 of issues) and 120 to the plan
+    let at = |n: usize| {
+        let ms = measure_landings(case_of((n, 2, 0, false)), 2);
+        (ms[1].assessment().payload, ms[1].kind(kinds::PLAN).payload)
+    };
+    let (a16, p16) = at(16);
+    let (a32, p32) = at(32);
+    assert_eq!((a32 - a16, p32 - p16), (16 * 115, 16 * 120));
+}
+
+/// D-SDSV2: the counts the record holds. The scope is the blocks of each document the version
+/// touches and every block of such a document counts, changed or not; a document no landing
+/// touches adds no scope block and no issue. The record's tension list is empty for a canon
+/// tension the version does not involve, while the tension's issues are in the issue list.
+#[test]
+fn r6905_assessment_scope_and_issue_counts() {
+    for (n, changed) in [(4, 1), (8, 2), (16, 4)] {
+        let base = measure_landings(case_of((n, changed, 0, false)), 2);
+        let other = measure_landings(case_of((n, changed, 24, false)), 2);
+        let open = measure_landings(case_of((n, changed, 0, true)), 2);
+        for rep in 0..2 {
+            let (b, o, t) = (
+                base[rep].assessment(),
+                other[rep].assessment(),
+                open[rep].assessment(),
+            );
+            // a doc, a section and each claim are the scope; each of them and three more
+            // rows are issues
+            assert_eq!((b.scope_blocks, b.issues), (n + 2, n + 3), "n {n}");
+            // an unrelated document of 24 claims changes nothing the record holds
+            assert_eq!(o, b, "n {n} rep {rep}");
+            assert!(
+                other[rep].delta.abs_diff(base[rep].delta) < 16,
+                "only the location numbers of the log differ"
+            );
+            // an open tension on two claims adds an issue row to each, and no tension row
+            assert_eq!((t.scope_blocks, t.issues, t.tensions), (n + 2, n + 5, 0));
+            assert_eq!(t.fields["tensions"], b.fields["tensions"]);
+            assert_eq!(t.fields["scope.blocks"], b.fields["scope.blocks"]);
+            assert_eq!(t.fields["issues"] - b.fields["issues"], 280);
+        }
+    }
+}
+
+/// D-SDSV2: the fields, the version prefix and the frame header are every byte of an
+/// assessment's frame, and the frames of the interval and the batch markers are every byte of
+/// the log delta.
+#[test]
+fn r6905_assessment_accounting_reconciles() {
+    for row in [CASES[1], CASES[5]] {
+        let case = case_of(row);
+        for m in measure_landings(case, 2) {
+            let a = m.assessment();
+            let field_bytes: usize = a.fields.values().sum();
+            assert_eq!(field_bytes + a.residual, a.payload, "{case:?}");
+            // the residual is the two bytes of the encoding's version
+            assert_eq!(a.residual, 2);
+            // the grouped fields: fixed identity and configuration, the lists that grow, the
+            // rest
+            let growing: usize = ["scope.blocks", "issues", "reach"]
+                .iter()
+                .map(|k| a.fields[k])
+                .sum();
+            let rest: usize = [
+                "facts",
+                "coverage",
+                "confidence",
+                "card",
+                "tensions",
+                "suspects",
+            ]
+            .iter()
+            .map(|k| a.fields[k])
+            .sum();
+            assert_eq!(
+                a.fixed() + growing + rest + a.fields["foreign"],
+                field_bytes
+            );
+            // every kind's physical bytes, headers and markers included, are the delta
+            assert_eq!(m.physical(), m.delta);
+            let others: u64 = m
+                .kinds
+                .iter()
+                .filter(|(k, _)| **k != kinds::ASSESSMENT)
+                .map(|(_, b)| b.physical())
+                .sum();
+            assert_eq!(
+                others + a.payload as u64 + FRAME_HEADER,
+                m.delta,
+                "{case:?}"
+            );
+            // the assessment's share of the delta, in tenths of a percent
+            let share = (a.payload as u64 + FRAME_HEADER) * 1000 / m.delta;
+            assert_eq!(share, if case.open_tension { 408 } else { 380 }, "{case:?}");
+        }
+    }
+}
+
+// ---- the census ----
+
+/// The log's frames by the kind name this rdy gives them.
+fn kind_name(k: u8) -> String {
+    let names = [
+        (kinds::BLOCK, "BLOCK"),
+        (kinds::CHANGE, "CHANGE"),
+        (kinds::PROPOSAL, "PROPOSAL"),
+        (kinds::LANDING, "LANDING"),
+        (kinds::SNAPSHOT, "SNAPSHOT"),
+        (kinds::BLOB_CHUNK, "BLOB_CHUNK"),
+        (kinds::BLOB_MANIFEST, "BLOB_MANIFEST"),
+        (kinds::REF_UPDATE, "REF_UPDATE"),
+        (kinds::TAG, "TAG"),
+        (kinds::ANSWER, "ANSWER"),
+        (kinds::SIGNATURE, "SIGNATURE"),
+        (kinds::VIEW_OP, "VIEW_OP"),
+        (kinds::BATCH_COMMIT, "BATCH_COMMIT"),
+        (kinds::INTENT, "INTENT"),
+        (kinds::ALT_SET, "ALT_SET"),
+        (kinds::REVIEW, "REVIEW"),
+        (kinds::TENSION, "TENSION"),
+        (kinds::TRANSITION, "TRANSITION"),
+        (kinds::REDACTION, "REDACTION"),
+        (kinds::REDACTION_RESIDUE, "REDACTION_RESIDUE"),
+        (kinds::REDACTION_APPLY, "REDACTION_APPLY"),
+        (kinds::REDACTION_CARRIED, "REDACTION_CARRIED"),
+        (kinds::PLAN, "PLAN"),
+        (kinds::ASSESSMENT, "ASSESSMENT"),
+        (kinds::DISPUTE, "DISPUTE"),
+        (kinds::DISPUTE_RESOLUTION, "DISPUTE_RESOLUTION"),
+        (kinds::CHECK_REQUEST, "CHECK_REQUEST"),
+        (kinds::FOREIGN, "FOREIGN"),
+        (kinds::SNAPSHOT_DELTA, "SNAPSHOT_DELTA"),
+    ];
+    names
+        .iter()
+        .find(|(n, _)| *n == k)
+        .map_or_else(|| format!("KIND_{k}"), |(_, name)| (*name).to_string())
+}
+
+/// Count, sum, minimum, quartile-ish cuts and maximum of `v`.
+fn distribution(mut v: Vec<u64>) -> Value {
+    v.sort_unstable();
+    let at = |p: usize| v.get((v.len().saturating_sub(1) * p) / 100).copied();
+    json!({
+        "count": v.len(),
+        "sum": v.iter().sum::<u64>(),
+        "min": v.first(),
+        "p50": at(50),
+        "p90": at(90),
+        "p99": at(99),
+        "max": v.last(),
+    })
+}
+
+/// The least-squares line of `points` as (intercept, slope), or None for fewer than two
+/// distinct x.
+fn fit(points: &[(f64, f64)]) -> Option<(f64, f64)> {
+    let n = points.len() as f64;
+    let sx: f64 = points.iter().map(|p| p.0).sum();
+    let sy: f64 = points.iter().map(|p| p.1).sum();
+    let sxx: f64 = points.iter().map(|p| p.0 * p.0).sum();
+    let sxy: f64 = points.iter().map(|p| p.0 * p.1).sum();
+    let d = n * sxx - sx * sx;
+    (n >= 2.0 && d != 0.0).then(|| ((sy * sxx - sx * sxy) / d, (n * sxy - sx * sy) / d))
+}
+
+/// D-SDSV2, bench evidence: the stored assessment bytes of each landing in a production dump,
+/// read-only. Run it where the dump is, and keep its output private:
+///
+/// `RDY_R6905_DUMP=<full dump>[:<increment>...] [RDY_R6905_OUT=<json file>] cargo test -p
+/// rdy-engine --test plan r6905_census -- --ignored --nocapture`
+///
+/// It loads the chain into a copy in a temporary directory and opens that copy for reading;
+/// the dump, and any project, are never written, and no proposal is written to the copy. Every
+/// frame of the copy's log is counted by kind. Each ASSESSMENT frame is decoded with the
+/// store's codec and its fields are counted as the pins above count them. A landing is
+/// attributed its assessment through the record's own reference (`LandingRecord.assessment`,
+/// for the version it approved): those are the distinct reachable assessments. The frame
+/// occurrences are every ASSESSMENT frame in the log, and an occurrence no landing names is
+/// reported apart: one of a version that landed under another assessment, or one of a version
+/// that never landed. Nothing is generated and nothing stands in for a missing record; a frame
+/// that does not decode is counted and left out of the fields.
+#[test]
+#[ignore = "bench evidence, not a correctness pin: needs RDY_R6905_DUMP, the dump chain of a production census"]
+fn r6905_census_assessment_bytes_per_landing() {
+    let chain: Vec<std::path::PathBuf> = std::env::split_paths(
+        &std::env::var_os("RDY_R6905_DUMP")
+            .expect("RDY_R6905_DUMP names the dump chain: the full dump, then its increments"),
+    )
+    .collect();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("census");
+    std::fs::create_dir_all(&root).unwrap();
+    let loaded = rdy_engine::load::load_chain(&chain, &root, None)
+        .unwrap_or_else(|e| panic!("load the dump into the isolated copy: {e}"));
+    let end = {
+        let r = Rdy::open_source_read_only(&root).unwrap();
+        r.store().log_end()
+    };
+    let store_dir = root.join(".rdy").join("store").join("segments");
+    let origin = Location {
+        segment: 0,
+        offset: 0,
+    };
+
+    struct Landing {
+        hash: Hash,
+        version: Hash,
+        approved: Option<Hash>,
+        assessment: Option<Hash>,
+    }
+    let mut totals: BTreeMap<u8, KindBytes> = BTreeMap::new();
+    // every ASSESSMENT frame, in log order: its hash, the version it assesses, its account
+    let mut occurrences: Vec<(Hash, Hash, Account)> = Vec::new();
+    let mut undecodable_assessments = 0u64;
+    let mut landings: Vec<Landing> = Vec::new();
+    let mut undecodable_landings = 0u64;
+    scan_frames(&store_dir, origin, end, |raw, payload| {
+        let kind = codec::logical_kind(raw);
+        let k = totals.entry(kind).or_default();
+        k.frames += 1;
+        k.payload += payload.len() as u64;
+        if kind == kinds::ASSESSMENT {
+            match Account::read(raw, payload) {
+                Some((version, account)) => {
+                    occurrences.push((Hash::of(payload), version, account));
+                }
+                None => undecodable_assessments += 1,
+            }
+        } else if kind == kinds::LANDING {
+            let record = codec::split(raw, payload)
+                .ok()
+                .and_then(|o| codec::decode_bounded_split::<LandingRecord>(&o).ok());
+            match record {
+                Some(l) => landings.push(Landing {
+                    hash: Hash::of(payload),
+                    version: l.proposal,
+                    approved: l.approved_version,
+                    assessment: l.assessment,
+                }),
+                None => undecodable_landings += 1,
+            }
+        }
+    });
+    let log_bytes: u64 = totals.values().map(KindBytes::physical).sum();
+
+    // the distinct reachable assessments: those a landing names
+    let by_hash: BTreeMap<Hash, &(Hash, Hash, Account)> =
+        occurrences.iter().map(|o| (o.0, o)).collect();
+    let named: std::collections::BTreeSet<Hash> =
+        landings.iter().filter_map(|l| l.assessment).collect();
+    let landed: std::collections::BTreeSet<Hash> = landings
+        .iter()
+        .flat_map(|l| [Some(l.version), l.approved].into_iter().flatten())
+        .collect();
+    let mut attached_missing = 0u64;
+    let mut rows: Vec<(Hash, &Account)> = Vec::new();
+    for l in &landings {
+        match l.assessment {
+            Some(h) => match by_hash.get(&h) {
+                Some(o) => rows.push((l.hash, &o.2)),
+                None => attached_missing += 1,
+            },
+            None => {}
+        }
+    }
+    let without_assessment = landings.iter().filter(|l| l.assessment.is_none()).count();
+    // occurrences no landing names
+    let (mut other_version, mut never_landed) = (KindBytes::default(), KindBytes::default());
+    let mut named_occurrences = KindBytes::default();
+    for (hash, version, account) in &occurrences {
+        let bucket = if named.contains(hash) {
+            &mut named_occurrences
+        } else if landed.contains(version) {
+            &mut other_version
+        } else {
+            &mut never_landed
+        };
+        bucket.frames += 1;
+        bucket.payload += account.payload as u64;
+    }
+    let distinct: std::collections::BTreeSet<Hash> = occurrences.iter().map(|o| o.0).collect();
+    let bytes =
+        |k: &KindBytes| json!({"frames": k.frames, "payload": k.payload, "physical": k.physical()});
+    // per-field contributions, over the landings' assessments (one per landing) and over every
+    // decoded occurrence
+    let field_totals = |accounts: &[&Account]| {
+        let mut sum: BTreeMap<&str, u64> = BTreeMap::new();
+        let mut payload = 0u64;
+        for a in accounts {
+            payload += a.payload as u64;
+            *sum.entry("residual").or_default() += a.residual as u64;
+            for (k, v) in &a.fields {
+                *sum.entry(*k).or_default() += *v as u64;
+            }
+        }
+        let share: BTreeMap<&str, f64> = sum
+            .iter()
+            .map(|(k, v)| {
+                (
+                    *k,
+                    if payload == 0 {
+                        0.0
+                    } else {
+                        *v as f64 / payload as f64
+                    },
+                )
+            })
+            .collect();
+        json!({"payload": payload, "bytes": sum, "share": share})
+    };
+    let landing_accounts: Vec<&Account> = rows.iter().map(|r| r.1).collect();
+    let occurrence_accounts: Vec<&Account> = occurrences.iter().map(|o| &o.2).collect();
+    let points: Vec<(f64, f64)> = rows
+        .iter()
+        .map(|(_, a)| (a.scope_blocks as f64, a.payload as f64))
+        .collect();
+    let mut largest: Vec<&(Hash, &Account)> = rows.iter().collect();
+    largest.sort_by_key(|(_, a)| std::cmp::Reverse(a.payload));
+    let largest: Vec<Value> = largest
+        .iter()
+        .take(10)
+        .map(|(landing, a)| {
+            json!({
+                "landing": landing.to_string(),
+                "payload": a.payload,
+                "frame": a.payload as u64 + FRAME_HEADER,
+                "scope_blocks": a.scope_blocks,
+                "issues": a.issues,
+                "tensions": a.tensions,
+                "reach": a.reach,
+                "fields": a.fields,
+                "residual": a.residual,
+            })
+        })
+        .collect();
+    let kinds_json: BTreeMap<String, Value> = totals
+        .iter()
+        .map(|(k, b)| (kind_name(*k), json!({"frames": b.frames, "payload": b.payload, "framing": b.frames * FRAME_HEADER, "physical": b.physical()})))
+        .collect();
+    let assessment_frames = totals.get(&kinds::ASSESSMENT).copied().unwrap_or_default();
+    let census = json!({
+        "attribution": "a landing's assessment is the record its LandingRecord names; an occurrence is any ASSESSMENT frame of the log; an occurrence no landing names is an assessment of a version that landed under another assessment, or of a version that never landed",
+        "loaded": {
+            "dump_format": loaded.dump_format,
+            "batches": loaded.batches,
+            "frames": loaded.frames,
+            "landings": loaded.landings,
+            "warnings": loaded.warnings.len(),
+        },
+        "log": {
+            "end": [end.segment, end.offset],
+            "frames": totals.values().map(|b| b.frames).sum::<u64>(),
+            "physical_bytes": log_bytes,
+            "kinds": kinds_json,
+        },
+        "assessment_frames": {
+            "occurrences": bytes(&assessment_frames),
+            "decoded": occurrences.len(),
+            "undecodable": undecodable_assessments,
+            "distinct": distinct.len(),
+            "named_by_a_landing": bytes(&named_occurrences),
+            "landed_under_another": bytes(&other_version),
+            "never_landed": bytes(&never_landed),
+            "share_of_log": assessment_frames.physical() as f64 / log_bytes.max(1) as f64,
+        },
+        "landings": {
+            "records": landings.len(),
+            "undecodable": undecodable_landings,
+            "with_assessment": landings.len() - without_assessment,
+            "without_assessment": without_assessment,
+            "assessment_not_in_log": attached_missing,
+            "distinct_assessments": named.len(),
+        },
+        "per_landing": {
+            "payload": distribution(rows.iter().map(|r| r.1.payload as u64).collect()),
+            "frame": distribution(rows.iter().map(|r| r.1.payload as u64 + FRAME_HEADER).collect()),
+            "document_scope_blocks": distribution(rows.iter().map(|r| r.1.scope_blocks as u64).collect()),
+            "issues": distribution(rows.iter().map(|r| r.1.issues as u64).collect()),
+            "tension_rows": distribution(rows.iter().map(|r| r.1.tensions as u64).collect()),
+            "reach": distribution(rows.iter().map(|r| r.1.reach as u64).collect()),
+            "payload_per_scope_block_fit": fit(&points).map(|(a, b)| json!({"intercept": a, "slope": b})),
+            "fields_over_landings": field_totals(&landing_accounts),
+        },
+        "fields_over_occurrences": field_totals(&occurrence_accounts),
+        "largest_landings": largest,
+    });
+    let text = serde_json::to_string_pretty(&census).unwrap();
+    if let Some(out) = std::env::var_os("RDY_R6905_OUT") {
+        let per_landing: Vec<Value> = rows
+            .iter()
+            .map(|(l, a)| json!({"landing": l.to_string(), "payload": a.payload, "scope_blocks": a.scope_blocks, "issues": a.issues, "tensions": a.tensions, "reach": a.reach, "fields": a.fields}))
+            .collect();
+        let whole = json!({"census": census, "landings": per_landing});
+        std::fs::write(out, serde_json::to_vec_pretty(&whole).unwrap()).unwrap();
+    }
+    println!("R6905_CENSUS {text}");
 }

@@ -1318,4 +1318,195 @@ mod tests {
             ]
         );
     }
+
+    // ---- r6905: what a stored assessment costs ----
+    //
+    // A pin records the bytes today's record takes in the store, field by field, and where it
+    // stops growing. It holds no promise that a record may grow without bound, and it changes
+    // nothing a landing writes.
+
+    /// The postcard bytes of one value: what a field of a stored record takes.
+    fn enc<T: serde::Serialize>(v: &T) -> usize {
+        postcard::to_allocvec(v).expect("a record encodes").len()
+    }
+
+    /// The bytes of a length prefix (postcard's varint).
+    fn varint(n: usize) -> usize {
+        let bits = usize::BITS - n.leading_zeros();
+        (bits.max(1) as usize).div_ceil(7)
+    }
+
+    /// Each field of `a` and the bytes it encodes to, in the order the record stores them. The
+    /// scope's blocks are counted apart from its proposal.
+    fn fields_of(a: &Assessment) -> Vec<(&'static str, usize)> {
+        vec![
+            ("proposal", enc(&a.proposal)),
+            ("base", enc(&a.base)),
+            ("method", enc(&a.method)),
+            ("pack", enc(&a.pack)),
+            ("config", enc(&a.config)),
+            ("policy", enc(&a.policy)),
+            ("facts", enc(&a.facts)),
+            ("tensions", enc(&a.tensions)),
+            ("tensions_omitted", enc(&a.tensions_omitted)),
+            ("suspects", enc(&a.suspects)),
+            ("suspects_omitted", enc(&a.suspects_omitted)),
+            ("coverage", enc(&a.coverage)),
+            ("confidence", enc(&a.confidence)),
+            ("reach", enc(&a.reach)),
+            ("card", enc(&a.card)),
+            ("scope.proposal", enc(&a.scope.proposal)),
+            ("scope.blocks", enc(&a.scope.blocks)),
+            ("issues", enc(&a.issues)),
+        ]
+    }
+
+    /// The payload the store writes for `a`, and its encoding version.
+    fn stored(a: &Assessment) -> (Vec<u8>, u16) {
+        let (raw, payload) = codec::item_new(kinds::ASSESSMENT, a);
+        let version = codec::split(raw, &payload).unwrap().version;
+        (payload, version)
+    }
+
+    /// The record of the fixture with `scope` blocks in its scope and `rows` issue rows on other
+    /// blocks, everything else as it is.
+    fn sized(scope: usize, rows: usize) -> Assessment {
+        let f = fx();
+        let mut i = inputs(&f);
+        i.scope_blocks = (0..scope).map(|n| nth("n", n)).collect();
+        i.issues = (0..rows)
+            .map(|n| issue(&nth("m", n).to_string(), "untied_content", "tie it"))
+            .collect();
+        build(i).unwrap()
+    }
+
+    #[test]
+    fn r6905_assessment_accounting_reconciles() {
+        // the fields add up to the stored payload, but for the two bytes of the version the
+        // container puts in front of the body: nothing else is hidden in the record
+        let mut cases = vec![sized(3, 3), sized(0, 0), sized(200, 150)];
+        let f = fx();
+        let mut long = inputs(&f);
+        let held = Item {
+            facts: vec![fact("Change plan", &"p".repeat(5_000))],
+            ..card()
+        };
+        long.card = &held;
+        cases.push(build(long).unwrap());
+        let none = Fx {
+            tensions: vec![],
+            answers: vec![],
+            ..fx()
+        };
+        cases.push(build(inputs(&none)).unwrap());
+        for a in cases {
+            let fields = fields_of(&a);
+            let sum: usize = fields.iter().map(|(_, n)| n).sum();
+            let (payload, version) = stored(&a);
+            assert_eq!(version, 1, "a record with no foreign part is encoding 1");
+            let o = codec::split(kinds::ASSESSMENT | codec::VERSIONED, &payload).unwrap();
+            assert_eq!(o.body.len(), sum, "{fields:?}");
+            assert_eq!(payload.len(), sum + 2, "the residual is the version prefix");
+            assert_eq!(o.body, postcard::to_allocvec(&a).unwrap().as_slice());
+            // the record decodes to what was stored, whole
+            let back: Assessment = codec::decode_bounded_split(&o).unwrap();
+            assert_eq!(back, a);
+            // display text is no measure of what the store holds
+            assert_ne!(serde_json::to_vec(&a).unwrap().len(), o.body.len());
+        }
+        // the fixed fields do not move with the scope or its issues
+        let small = fields_of(&sized(3, 3));
+        let large = fields_of(&sized(200, 150));
+        for ((name, a), (_, b)) in small.iter().zip(&large) {
+            let grows = ["scope.blocks", "issues"].contains(name);
+            assert_eq!(a != b, grows, "{name}: {a} then {b}");
+        }
+    }
+
+    #[test]
+    fn r6905_assessment_scope_and_issue_counts() {
+        // counts: the record holds each distinct scope block and each distinct issue row once
+        let f = fx();
+        let mut i = inputs(&f);
+        i.scope_blocks = (0..40).map(|n| nth("n", n)).collect();
+        i.issues = (0..25)
+            .flat_map(|n| {
+                let row = issue(&nth("m", n).to_string(), "untied_content", "tie it");
+                [row.clone(), row]
+            })
+            .collect();
+        let a = build(i).unwrap();
+        assert_eq!((a.scope.blocks.len(), a.issues.len()), (40, 25));
+        // bytes: a scope block is an 8-byte id; an issue row is as long as its fields are
+        let base = fields_of(&sized(0, 0));
+        let at = |rows: &[(&'static str, usize)], k: &str| {
+            rows.iter().find(|(n, _)| *n == k).map(|(_, n)| *n).unwrap()
+        };
+        let id_bytes = enc(&nth("n", 0));
+        assert_eq!(
+            id_bytes, 8,
+            "a block id is a length byte and seven text bytes"
+        );
+        let row_bytes = enc(&issue("m-00000", "untied_content", "tie it"));
+        assert_eq!(row_bytes, 41);
+        for (scope, rows) in [(1, 1), (10, 7), (100, 100), (1_000, 600)] {
+            let got = fields_of(&sized(scope, rows));
+            assert_eq!(
+                at(&got, "scope.blocks"),
+                at(&base, "scope.blocks") - varint(0) + varint(scope) + scope * id_bytes,
+                "scope {scope}"
+            );
+            assert_eq!(
+                at(&got, "issues"),
+                at(&base, "issues") - varint(0) + varint(rows) + rows * row_bytes,
+                "rows {rows}"
+            );
+            // the reach is what the version writes: more scope blocks add nothing to it
+            assert_eq!(at(&got, "reach"), at(&base, "reach"));
+            assert_eq!(at(&got, "card"), at(&base, "card"));
+        }
+    }
+
+    #[test]
+    fn r6905_assessment_lists_stop_at_the_cap_and_the_record_at_the_store() {
+        // a list keeps its first MAX_ROWS rows in order and says nothing of the rest: no count,
+        // no issue; the whole record is checked as the store reads it (O9)
+        let f = fx();
+        let mut i = inputs(&f);
+        i.scope_blocks = (0..MAX_ROWS + 3).map(|n| nth("n", n)).collect();
+        let a = build(i).unwrap();
+        assert_eq!(a.scope.blocks.len(), MAX_ROWS);
+        assert_eq!(a.scope.blocks.first(), Some(&nth("n", 0)));
+        assert_eq!(a.scope.blocks.last(), Some(&nth("n", MAX_ROWS - 1)));
+        let mut i = inputs(&f);
+        i.issues = mentions(MAX_ROWS + 3);
+        let b = build(i).unwrap();
+        assert_eq!(b.issues.len(), MAX_ROWS);
+        assert_eq!(b.validate(), Ok(()));
+        // every list at its cap fits the byte limit of a record and is still refused: the
+        // decoder counts values, and it stops at a million of them
+        let mut full = a.clone();
+        full.issues = b.issues.clone();
+        full.reach = (0..MAX_ROWS).map(|n| nth("w", n)).collect();
+        let (payload, _) = stored(&full);
+        assert_eq!(payload.len(), 14_401_092);
+        assert!(payload.len() < rdy_store::bounded::MAX_RECORD_BYTES);
+        assert_eq!(codec::fits_latest(kinds::ASSESSMENT, &full), Ok(()));
+        let o = codec::split(kinds::ASSESSMENT | codec::VERSIONED, &payload).unwrap();
+        assert_eq!(
+            codec::decode_bounded_split::<Assessment>(&o).unwrap_err(),
+            rdy_store::bounded::RecordError::Limit {
+                name: "decoded values",
+                maximum: 1_000_000,
+            }
+        );
+        // half the scope and reach with every issue row is the largest record the fixture
+        // gives that the store takes: 13.6 MB of the 16.7 MB a record may hold
+        let mut i = inputs(&f);
+        i.written = (0..MAX_ROWS / 2).map(|n| nth("w", n)).collect();
+        i.scope_blocks = (0..MAX_ROWS / 2).map(|n| nth("n", n)).collect();
+        i.issues = mentions(MAX_ROWS);
+        let (half, _) = stored(&build(i).unwrap());
+        assert_eq!(half.len(), 13_601_140);
+    }
 }
