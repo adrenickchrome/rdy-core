@@ -31,6 +31,10 @@ const SELECTED_SHA: &str = "ae12effedbadf18ebc3c09c47bd1fbd77a7ccadefe15e889eff2
 /// the 0.66.0 to 0.67.0 step.
 const SUCCESSOR: &str = "rdy-0680-v1.json";
 
+/// The wire fixtures that a later release recaptured (0.68.0): their files are no longer the
+/// copies whose digest this release's fixture captured.
+const RECAPTURED_LATER: [&str; 1] = ["sync-client-wire-v4.json"];
+
 /// The source file of each current-fixture selector, from the workspace root.
 const SELECTORS: [&str; 3] = [
     "crates/rdy-qa/tests/release/release_contract.rs",
@@ -332,6 +336,11 @@ fn r67018_contract_0670_matches_the_build() {
         .filter(|p| p.starts_with("/sync/fixture_digests/"))
     {
         let name = path.rsplit('/').next().unwrap();
+        if RECAPTURED_LATER.contains(&name) {
+            // the file moved since: the frozen fixture keeps this digest, and the successor's
+            // `r68011_cursor_fixture_digest_matches_engine` pins the copy as it stands
+            continue;
+        }
         let file = std::fs::read(wire.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(
             now["sync"]["fixture_digests"][name].as_str(),

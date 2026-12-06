@@ -643,11 +643,12 @@ const KEPT_TREES: [(&str, usize, &str); 12] = [
         95,
         "d5c0dae9e8f99b1eb0d7ffb4a5bf84ab0410699a4fcaff6fbb171406c1694021",
     ),
-    // the sync tree's digest moved once: the wire fixtures were recaptured from the hub
+    // the sync tree's digest moved twice: the wire fixtures were recaptured from the hub, and the
+    // hub's pull cursor (0.68.0) recaptured v1, v2 and v3a, which a later plan owns from here
     (
         "fixtures/sync",
-        20,
-        "369b766965be4c39f7845ebfac5ba3e7c9ea73d2db95934cdebde1e9f4036560",
+        17,
+        "7376a410f55f2a7ca54d12ef583e77cd4eed3813531b964391557232cc1264eb",
     ),
 ];
 
@@ -658,8 +659,9 @@ const KEPT_TREES: [(&str, usize, &str); 12] = [
 /// report's `ref_update` and `log_bytes`, and the inbox cursor), canon states' (0.59.0)
 /// state fixtures and wire fixture, the redacted disclosure review, whose removal
 /// manifest binds frame places that span maps moved, neighbor plans' (0.61.0) first-use
-/// fixtures of `neighbor_plan`, and the view write's wire fixture (0.67.0).
-const LATER_OWNED: [&str; 28] = [
+/// fixtures of `neighbor_plan`, the view write's wire fixture (0.67.0), and the wire fixtures v1,
+/// v2 and v3a that the hub's pull cursor recaptured (0.68.0; v4 is owned since 0.67.0).
+const LATER_OWNED: [&str; 31] = [
     "v4-f1-dedup-spans",
     "dedup-spans-1",
     "v4-f1-reduction",
@@ -670,6 +672,9 @@ const LATER_OWNED: [&str; 28] = [
     "sync5-canon-state",
     "sync-client-wire-v6",
     "sync-client-wire-v4",
+    "sync-client-wire-v1",
+    "sync-client-wire-v2",
+    "sync-client-wire-v3a",
     "rdy_compact--dry-run.json",
     "rdy_compact--unsupported.json",
     "rdy_inbox--page.json",

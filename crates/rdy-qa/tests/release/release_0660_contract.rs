@@ -35,6 +35,14 @@ const SUCCESSOR: &str = "rdy-0670-v1.json";
 /// The latest successor, which every selector names now.
 const LATEST: &str = "rdy-0680-v1.json";
 
+/// The wire fixtures that a later release recaptured (0.68.0): their files are no longer the
+/// copies whose digest this release's fixture captured.
+const RECAPTURED_LATER: [&str; 3] = [
+    "sync-client-wire-v1.json",
+    "sync-client-wire-v2.json",
+    "sync-client-wire-v3a.json",
+];
+
 /// The source file of each current-fixture selector, from the workspace root.
 const SELECTORS: [&str; 3] = [
     "crates/rdy-qa/tests/release/release_contract.rs",
@@ -414,6 +422,11 @@ fn r66018_contract_0660_matches_the_build() {
     let wire = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/sync");
     for path in CHANGED.iter().filter(|p| p.starts_with("/sync/")) {
         let name = path.rsplit('/').next().unwrap();
+        if RECAPTURED_LATER.contains(&name) {
+            // the file moved since: the frozen fixture keeps this digest, and the successor's
+            // `r68011_cursor_fixture_digest_matches_engine` pins the copy as it stands
+            continue;
+        }
         let file = std::fs::read(wire.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(
             now["sync"]["fixture_digests"][name].as_str(),

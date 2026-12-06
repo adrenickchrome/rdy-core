@@ -656,9 +656,9 @@ fn scc10_contract_delta_is_exactly_the_owned_leaves() {
 
 /// The sha256 of each wire fixture, in one place: a recapture of a wire fixture moves its digest
 /// here.
-const WIRE_V1_SHA: &str = "0b16f74caf251045dbb01d6c453cb1d8c88e7454fba38793a009d58ccc74a23f";
-const WIRE_V2_SHA: &str = "80e7eefb69a9b2510d2af1b896a2ed5152fb1d457e6918a56411ddeb7f5d4906";
-const WIRE_V3A_SHA: &str = "19ba4be503601c1c2545689999ed050a5045e6cbdad00af357e9bcfaed66bbe4";
+const WIRE_V1_SHA: &str = "528c089621be86f2e6ff5705366b18f0e8a803a7f562556385e6743b167a3cbd";
+const WIRE_V2_SHA: &str = "e21e2ade45014cccb5727579ff40c17f16c567dc61d14dc33055aa82d8169147";
+const WIRE_V3A_SHA: &str = "1c9411835e338c95fab56d51f6df9cafe7616a00a0eb296396ca15006e615b7b";
 const WIRE_V5_SHA: &str = "cddf08298930e2cb3479ff3d51834ba5b85462145fbad7aa76e844854ce361ac";
 
 /// The wire digests (length and blake3) that [`CURRENT`] shipped with. The wire files have been
