@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import shutil
 import signal
 import subprocess
@@ -22,10 +23,21 @@ import urllib.response
 
 import yaml  # test-only, hash-pinned in tests/ci/requirements-release-producers.txt
 
-try:
-    import tomllib
-except ImportError:  # Python before 3.11; CI runs 3.13
-    tomllib = None
+
+def toml_parser(import_module=importlib.import_module):
+    """tomllib (Python 3.11 and later), else the test-only tomli of requirements-release-producers.txt (Python
+    3.9 and 3.10), else None. The caller turns None into a failure, never a skip."""
+    for name in ('tomllib', 'tomli'):
+        try:
+            return import_module(name)
+        except ImportError:
+            continue
+    return None
+
+
+tomllib = toml_parser()
+TOML_MISSING = ('reading the manifest needs tomllib (Python 3.11 or later) or the test-only tomli: install it with '
+                'python3 -m pip install --require-hashes -r tests/ci/requirements-release-producers.txt')
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / '.github/workflows'
@@ -707,9 +719,9 @@ REALISTIC_HEX = '9f3ac27e' + '5b18d460ab3c'
 REALISTIC_B64 = 'Zk4pQw9' + 'rT2mXv7LcB1nYh5JdG8sKa3UeF6oWi0Rq4tPz2M'
 
 
-@unittest.skipIf(tomllib is None, 'tomllib needs Python 3.11 or later')
 class SecretAllowlists(unittest.TestCase):
     def setUp(self):
+        self.assertIsNotNone(tomllib, TOML_MISSING)  # a missing parser fails the allowlist checks, never skips them
         self.config = gitleaks_config()
 
     def test_config_extends_defaults_and_every_allowlist_is_described(self):
@@ -1762,7 +1774,7 @@ class GateWorkflowPolicy(unittest.TestCase):
     def test_r690g_release_test_inventory_is_unchanged(self):
         # The gate repair cuts build work only: the gate selects the same tests in the same profile, with the
         # same tiers, prerequisites, retry and kept target, and the candidate runs none of them.
-        self.assertIsNotNone(tomllib, 'reading the manifest needs Python 3.11 or later')
+        self.assertIsNotNone(tomllib, TOML_MISSING)
         config = tomllib.loads((ROOT / '.cargo/config.toml').read_text())
         self.assertEqual(config['alias'], {'qa': 'run -p rdy-qa --features gate-graph --profile gate --bin qa-gate --'})
         self.assertEqual(tomllib.loads((ROOT / 'Cargo.toml').read_text())['profile']['gate'], {
@@ -2222,6 +2234,9 @@ if NAME == 'qa-release-sources':
     os.mkdir(value('--out'))
     with open(os.path.join(value('--out'), 'imbl-7.0.2.crate'), 'wb') as f:
         f.write(b'other' if DIFFER == 'sources' else b'crate')
+    for n in range(1, int(os.environ.get('REDUCED_CRATES', '1'))):
+        with open(os.path.join(value('--out'), 'extra-%d.crate' % n), 'wb') as f:
+            f.write(b'extra')
     print('sources part' + (' changed' if DIFFER == 'output' else ''))
 elif NAME == 'qa-release-package':
     os.mkdir(value('--out'))
@@ -2237,6 +2252,19 @@ elif NAME == 'qa-release-package':
 """) + ')')
 
 
+# A `wc -l < file` that prints the count the way GNU wc (bare) or BSD wc (padded to eight columns) does, or
+# a line that is no count. It logs each call; the step counts standard input.
+WC_STUB = r"""#!/usr/bin/env python3
+import os, sys
+assert sys.argv[1:] == ['-l'], sys.argv
+count = sys.stdin.buffer.read().count(b'\n')
+with open(os.environ['WC_LOG'], 'a') as log:
+    log.write('wc -l\n')
+style = os.environ['WC_STYLE']
+sys.stdout.write({'gnu': '%d\n', 'bsd': '%8d\n', 'junk': 'many %d\n'}[style] % count)
+"""
+
+
 class ReducedReleaseTools(unittest.TestCase):
     """The nightly's reduced-tools step: the candidate's two-call build in a fresh target, the reduced
     normal graph, and both real no-default-feature tools run on a synthetic input and compared with the
@@ -2248,7 +2276,7 @@ class ReducedReleaseTools(unittest.TestCase):
         self.assertEqual(len(found), 1)
         return found[0]
 
-    def run_step(self, **env):
+    def run_step(self, wc=None, **env):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         root = Path(temp.name).resolve()
@@ -2256,6 +2284,10 @@ class ReducedReleaseTools(unittest.TestCase):
         (root / 'runner').mkdir()
         (root / 'bin' / 'cargo').write_text(REDUCED_CARGO)
         (root / 'bin' / 'cargo').chmod(0o755)
+        if wc is not None:
+            (root / 'bin' / 'wc').write_text(WC_STUB)
+            (root / 'bin' / 'wc').chmod(0o755)
+            env.update(WC_STYLE=wc, WC_LOG=str(root / 'wc.log'))
         log = root / 'cargo.log'
         done = subprocess.run(
             ['bash', '-c', self.step()['run']], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -2318,6 +2350,405 @@ class ReducedReleaseTools(unittest.TestCase):
                 done, calls, root = self.run_step(GRAPH_EXTRA=extra)
                 self.assertNotEqual(done.returncode, 0)
                 self.assertFalse((root / 'runner' / 'reduced-tools' / 'reduced').exists())
+
+    def test_r69010_reduced_tools_counts_accept_bsd_and_gnu_padding(self):
+        # GNU wc prints `1`, BSD wc prints `       1`: the line says the same count for both, and a count the
+        # tools did not produce is never accepted.
+        for style in ('gnu', 'bsd'):
+            for crates in (1, 3, 12):
+                with self.subTest(wc=style, crates=crates):
+                    done, calls, root = self.run_step(wc=style, REDUCED_CRATES=str(crates))
+                    self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                    work = root / 'runner' / 'reduced-tools'
+                    # the counts the step read, taken from the files themselves
+                    self.assertEqual(len((work / 'reduced' / 'sources.manifest').read_text().splitlines()), crates)
+                    self.assertEqual(len((work / 'reduced' / 'archive.manifest').read_text().splitlines()), 2)
+                    self.assertEqual(done.stdout.splitlines()[-1],
+                                     f'reduced tools: {crates} source crates, 2 archive entries, as the default tools')
+                    self.assertEqual((root / 'wc.log').read_text().splitlines(), ['wc -l', 'wc -l'])
+        # a wc that prints no count fails the step: no line says a count it did not read
+        done, calls, root = self.run_step(wc='junk')
+        self.assertNotEqual(done.returncode, 0)
+        self.assertNotIn('as the default tools', done.stdout)
+        self.assertIn('no line count', done.stderr)
+        # the unpadded count is the only one interpolated: no raw `wc -l` inside the line
+        self.assertNotIn('$(wc -l', self.step()['run'])
+
+
+# The two stand-ins of the bench step. `cargo` records each call and proves the bench lock is held by the
+# shell, not by the child: it has no descriptor 9, and a fresh open of the lock file cannot take the lock (a
+# test child that outlives the run never holds the bench). With a gate
+# directory it then tells the test it is inside (`ack`: the call's first word) and waits for the test's reply
+# (`go`: `ok` or `fail`), so a test holds a process inside the lock without a sleep. `flock` is util-linux
+# flock with the one form the step uses, `-x -w 600 9`, on the kernel lock (the Mac has no flock command): a
+# holder that is not free tells the test it is waiting (`blocked`) and then waits. `FLOCK_RESULT=timeout`
+# stands in for the timeout: it exits 1 at once.
+BENCH_CARGO = r"""#!/usr/bin/env python3
+import fcntl, json, os, sys
+args = sys.argv[1:]
+lock = os.environ['RDY_BENCH_LOCK']
+try:
+    os.fstat(9)
+    inherited = True
+except OSError:
+    inherited = False
+fresh = os.open(lock, os.O_RDWR)
+try:
+    fcntl.flock(fresh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    held = False
+except BlockingIOError:
+    held = True
+with open(os.environ['BENCH_LOG'], 'a') as log:
+    log.write(json.dumps({'id': os.environ['BENCH_ID'], 'args': args, 'fd9_inherited': inherited, 'lock_held': held,
+                          'offline': os.environ.get('CARGO_NET_OFFLINE')}) + '\n')
+gate = os.environ.get('BENCH_GATE')
+if gate:
+    with open(os.path.join(gate, 'ack'), 'w') as ack:
+        ack.write(args[0] + '\n')
+    with open(os.path.join(gate, 'go')) as go:
+        sys.exit(0 if go.readline().strip() == 'ok' else 1)
+"""
+BENCH_FLOCK = r"""#!/usr/bin/env python3
+import fcntl, json, os, sys
+args = sys.argv[1:]
+with open(os.environ['FLOCK_LOG'], 'a') as log:
+    log.write(json.dumps({'id': os.environ['BENCH_ID'], 'args': args}) + '\n')
+if os.environ.get('FLOCK_RESULT') == 'timeout':
+    sys.exit(1)
+assert args == ['-x', '-w', '600', '9'], args
+try:
+    fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    gate = os.environ.get('BENCH_GATE')
+    if gate:
+        with open(os.path.join(gate, 'blocked'), 'w') as blocked:
+            blocked.write('blocked\n')
+    fcntl.flock(9, fcntl.LOCK_EX)
+"""
+BENCH_GUARD = 120  # seconds a test waits for a stand-in before it fails: no wait is part of a pass
+
+
+class BenchLock(unittest.TestCase):
+    """The bench job's lock. Its two steps run here in bash, against a temporary home and lock; only cargo and
+    flock are stand-ins."""
+    LOCK_STEP = 'Bench lock path'
+    HOLD_STEP = 'Release CLI and deep gate with perf, under the bench lock'
+
+    def setUp(self):
+        self.doc = workflow('nightly.yml')
+        self.steps = self.doc['jobs']['bench']['steps']
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(os.path.realpath(temp.name))
+        self.bin = self.root / 'bin'
+        self.bin.mkdir()
+        for name, source in (('cargo', BENCH_CARGO), ('flock', BENCH_FLOCK)):
+            (self.bin / name).write_text(source)
+            (self.bin / name).chmod(0o755)
+        self.log = self.root / 'cargo.log'
+        self.flock_log = self.root / 'flock.log'
+        self.open_fds = []
+        self.procs = []
+        self.gates = {}
+        self.addCleanup(self.close_all)
+
+    def close_all(self):
+        for proc in self.procs:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        for fd in self.open_fds:
+            os.close(fd)
+
+    def step(self, name):
+        found = [step for step in self.steps if step.get('name') == name]
+        self.assertEqual(len(found), 1, name)
+        return found[0]
+
+    def names(self):
+        return [step.get('name') for step in self.steps]
+
+    def home_with_lock_folder(self, name='home'):
+        home = self.root / name
+        (home / 'rdy-bench').mkdir(parents=True)
+        return home
+
+    def run_lock_step(self, home, env_file):
+        env = dict(os.environ, HOME=str(home), GITHUB_ENV=str(env_file))
+        return subprocess.run(['bash', '-e', '-c', self.step(self.LOCK_STEP)['run']], cwd=self.root, env=env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    def env_file_values(self, env_file):
+        values = {}
+        for line in env_file.read_text().splitlines():
+            key, _, value = line.partition('=')
+            values[key] = value
+        return values
+
+    def hold_env(self, lock, ident='p1', gate=None, **extra):
+        step_env = dict(self.step(self.HOLD_STEP)['env'])
+        env = dict(os.environ, PATH=str(self.bin) + os.pathsep + os.environ['PATH'], HOME=str(self.root / 'scratch'),
+                   BENCH_LOG=str(self.log), FLOCK_LOG=str(self.flock_log), BENCH_ID=ident, **step_env)
+        env.pop('RDY_BENCH_LOCK', None)
+        if lock is not None:
+            env['RDY_BENCH_LOCK'] = str(lock)
+        if gate is not None:
+            env['BENCH_GATE'] = str(gate)
+        env.update(extra)
+        return env
+
+    def start_hold(self, lock, ident, gated=True, **extra):
+        """The hold step as a process; with `gated`, its fifos: read `ack`/`blocked`, write `go`."""
+        gate = None
+        if gated:
+            gate = self.root / ('gate-' + ident)
+            gate.mkdir()
+            for name in ('ack', 'go', 'blocked'):
+                os.mkfifo(gate / name)
+            # opened read-write, so neither side of a fifo waits for the other to open it
+            fds = {name: os.open(gate / name, os.O_RDWR | os.O_NONBLOCK) for name in ('ack', 'go', 'blocked')}
+            self.open_fds.extend(fds.values())
+            self.gates[ident] = fds
+        proc = subprocess.Popen(['bash', '-e', '-c', self.step(self.HOLD_STEP)['run']], cwd=self.root,
+                                env=self.hold_env(lock, ident, gate, **extra), stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True)
+        self.procs.append(proc)
+        return proc
+
+    def line_from(self, ident, name):
+        fd = self.gates[ident][name]
+        ready, _, _ = select.select([fd], [], [], BENCH_GUARD)
+        self.assertTrue(ready, f'{ident} {name}: nothing within {BENCH_GUARD} s')
+        data = b''
+        while not data.endswith(b'\n'):
+            data += os.read(fd, 1)
+        return data.decode().strip()
+
+    def reply(self, ident, word):
+        os.write(self.gates[ident]['go'], (word + '\n').encode())
+
+    def finish(self, proc):
+        out, _ = proc.communicate(timeout=BENCH_GUARD)
+        return proc.returncode, out
+
+    def calls(self):
+        if not self.log.exists():
+            return []
+        return [json.loads(line) for line in self.log.read_text().splitlines()]
+
+    def seen(self):
+        return [(call['id'], call['args'][0]) for call in self.calls()]
+
+    def test_r69010_nightly_uses_original_home_bench_lock(self):
+        # the lock path is resolved before the scratch home replaces HOME, and nothing derives it again
+        names = self.names()
+        self.assertLess(names.index(self.LOCK_STEP), names.index('Scratch home'))
+        self.assertIn(self.HOLD_STEP, names)
+        runs = {step.get('name'): step.get('run', '') for step in self.steps}
+        self.assertEqual([name for name, run in runs.items() if 'rdy-bench' in run], [self.LOCK_STEP])
+        self.assertEqual([name for name, run in runs.items() if 'bench.flock' in run], [self.LOCK_STEP])
+        self.assertEqual([name for name, run in runs.items() if 'RDY_BENCH_LOCK' in run],
+                         [self.LOCK_STEP, self.HOLD_STEP])
+        self.assertNotIn('HOME', runs[self.HOLD_STEP])
+        self.assertNotIn('mkdir', runs[self.LOCK_STEP])  # a missing folder is refused, never created
+
+        # the account's home is a link: the path is the canonical one, in the file the wrapper locks
+        real = self.home_with_lock_folder('real')
+        link = self.root / 'link'
+        os.symlink(real, link)
+        env_file = self.root / 'github-env'
+        env_file.write_text('')
+        done = self.run_lock_step(link, env_file)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        lock = real / 'rdy-bench' / 'bench.flock'
+        self.assertEqual(env_file.read_text(), f'RDY_BENCH_LOCK={lock}\n')
+
+        # the scratch home step then replaces HOME for every later step; the lock path stays the first one
+        scratch_step = self.step('Scratch home')
+        scratch_env = dict(os.environ, HOME=str(link), GITHUB_ENV=str(env_file), RUNNER_TEMP=str(self.root / 'runner'))
+        (self.root / 'runner').mkdir()
+        done = subprocess.run(['bash', '-e', '-c', scratch_step['run']], cwd=self.root, env=scratch_env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        values = self.env_file_values(env_file)
+        self.assertEqual(values['HOME'], str(self.root / 'runner' / 'home'))
+        self.assertEqual(values['RDY_BENCH_LOCK'], str(lock))
+        self.assertFalse((self.root / 'runner' / 'home' / 'rdy-bench').exists())
+
+        # the hold step, with the later HOME, locks that first file and opens no other
+        env = self.hold_env(values['RDY_BENCH_LOCK'], gate=None, HOME=values['HOME'])
+        done = subprocess.run(['bash', '-e', '-c', self.step(self.HOLD_STEP)['run']], cwd=self.root, env=env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(self.seen(), [('p1', 'build'), ('p1', 'qa')])
+        self.assertEqual(sorted(path.name for path in (self.root / 'runner' / 'home').iterdir()), [])
+        self.assertEqual(sorted(path.name for path in (real / 'rdy-bench').iterdir()), ['bench.flock'])
+
+        # a folder that is missing, a file, a relative HOME, or a lock path that is a folder: refused, with
+        # nothing written for later steps and nothing created
+        cases = {}
+        cases['missing'] = self.root / 'no-folder'
+        cases['missing'].mkdir()
+        cases['a file'] = self.root / 'file-folder'
+        (cases['a file']).mkdir()
+        (cases['a file'] / 'rdy-bench').write_text('not a folder')
+        cases['lock is a folder'] = self.home_with_lock_folder('lock-folder')
+        (cases['lock is a folder'] / 'rdy-bench' / 'bench.flock').mkdir()
+        if hasattr(os, 'geteuid') and os.geteuid() != 0:  # root writes anywhere
+            cases['not writable'] = self.home_with_lock_folder('read-only')
+            (cases['not writable'] / 'rdy-bench').chmod(0o500)
+            self.addCleanup((cases['not writable'] / 'rdy-bench').chmod, 0o700)
+        for label, home in cases.items():
+            with self.subTest(refused=label):
+                empty = self.root / ('env-' + label.replace(' ', '-'))
+                empty.write_text('')
+                done = self.run_lock_step(home, empty)
+                self.assertNotEqual(done.returncode, 0, done.stdout)
+                self.assertEqual(empty.read_text(), '')
+        self.assertEqual(list((cases['missing']).iterdir()), [])
+        empty = self.root / 'env-relative'
+        empty.write_text('')
+        done = self.run_lock_step('relative/home', empty)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertEqual(empty.read_text(), '')
+
+    def test_r69010_bench_lock_spans_build_perf_and_soak(self):
+        # the shell that runs the release build and the whole deep invocation takes the lock first: one step,
+        # the exact lock command, the descriptor never closed or handed back, the lock file never touched
+        run = self.step(self.HOLD_STEP)['run']
+        lines = [line.strip() for line in run.splitlines() if line.strip() and not line.strip().startswith('#')]
+        build, deep = 'cargo build --release --locked -p rdy-cli', 'cargo qa --deep --require-all'
+        self.assertEqual([line for line in lines if 'cargo' in line], [build + ' 9>&-', deep + ' 9>&-'])
+        build, deep = build + ' 9>&-', deep + ' 9>&-'  # the shell holds the lock; a child does not carry it on
+        take = [line for line in lines if line.startswith('flock ')]
+        self.assertEqual(take, ['flock -x -w 600 9 || { echo "the bench is busy: no exclusive lock on '
+                                '$RDY_BENCH_LOCK within 600 s"; exit 75; }'])
+        opened = [line for line in lines if line.startswith('exec ')]
+        self.assertEqual(len(opened), 1)
+        self.assertTrue(opened[0].startswith('exec 9<>"$RDY_BENCH_LOCK" ||'))  # read-write: no truncation
+        self.assertLess(lines.index(opened[0]), lines.index(take[0]))
+        self.assertLess(lines.index(take[0]), lines.index(build))
+        self.assertLess(lines.index(build), lines.index(deep))
+        self.assertEqual(lines[0], 'set -eu')
+        for line in (build, deep):  # a failing command fails the step: no `||`, no `&&` list, no `true`
+            self.assertNotRegex(line, r'\|\||&&|;|\btrue\b')
+        for word in ('9<&-', 'flock -u', 'flock -n', 'rm ', 'unlink', 'mv ', 'ln ', 'trap', 'continue-on-error',
+                     'bench.flock'):
+            self.assertNotIn(word, run, word)
+        # no other step of the job builds or runs the gate, so nothing measured runs outside the lock
+        for step in self.steps:
+            if step.get('name') != self.HOLD_STEP:
+                self.assertNotIn('cargo build', step.get('run', ''), step.get('name'))
+                self.assertNotIn('cargo qa', step.get('run', ''), step.get('name'))
+        step = self.step(self.HOLD_STEP)
+        self.assertEqual(step['env'], {'CARGO_NET_OFFLINE': 'true'})
+        self.assertNotIn('if', step)
+        self.assertNotIn('continue-on-error', step)
+        self.assertNotIn('continue-on-error', self.doc['jobs']['bench'])
+        # the report upload and the failing-tests listing keep their conditions, after the locked step
+        names = self.names()
+        self.assertEqual(self.step('Upload the qa report')['if'], 'always()')
+        self.assertEqual(self.step('Failing tests')['if'], 'failure()')
+        self.assertLess(names.index(self.HOLD_STEP), names.index('Failing tests'))
+        self.assertLess(names.index('Failing tests'), names.index('Upload the qa report'))
+        self.assertEqual(self.step('Upload the qa report')['with']['path'], 'target/qa/report.*')
+
+        # two processes: neither the build nor the deep gate of the second starts while the first holds the
+        # lock; both start after its release
+        home = self.home_with_lock_folder()
+        lock = home / 'rdy-bench' / 'bench.flock'
+        lock.write_text('marker')
+        inode = lock.stat().st_ino
+        first = self.start_hold(lock, 'p1')
+        self.assertEqual(self.line_from('p1', 'ack'), 'build')  # inside the lock, in the release build
+        second = self.start_hold(lock, 'p2')
+        self.assertEqual(self.line_from('p2', 'blocked'), 'blocked')  # waiting for the lock, run nothing
+        self.assertEqual(self.seen(), [('p1', 'build')])
+        self.reply('p1', 'ok')
+        self.assertEqual(self.line_from('p1', 'ack'), 'qa')  # the deep gate, perf and soak included, still held
+        self.assertEqual(self.seen(), [('p1', 'build'), ('p1', 'qa')])
+        self.assertIsNone(second.poll())
+        self.reply('p1', 'ok')
+        self.assertEqual(self.finish(first)[0], 0)
+        self.assertEqual(self.line_from('p2', 'ack'), 'build')
+        self.reply('p2', 'ok')
+        self.assertEqual(self.line_from('p2', 'ack'), 'qa')
+        self.reply('p2', 'ok')
+        self.assertEqual(self.finish(second)[0], 0)
+        self.assertEqual(self.seen(), [('p1', 'build'), ('p1', 'qa'), ('p2', 'build'), ('p2', 'qa')])
+        for call in self.calls():
+            self.assertFalse(call['fd9_inherited'], call)  # the shell keeps the descriptor, a leaked child cannot
+            self.assertTrue(call['lock_held'], call)  # and the lock is held while the child runs
+            self.assertEqual(call['offline'], 'true')
+        self.assertEqual([call['args'] for call in self.calls()[:2]], [build.split()[1:-1], deep.split()[1:-1]])
+        # the lock file is the same file as before, and was not truncated
+        self.assertEqual(lock.stat().st_ino, inode)
+        self.assertEqual(lock.read_text(), 'marker')
+        self.assertEqual([json.loads(line)['args'] for line in self.flock_log.read_text().splitlines()],
+                         [['-x', '-w', '600', '9']] * 2)
+
+    def test_r69010_bench_lock_contention_and_failure_never_run_unlocked(self):
+        home = self.home_with_lock_folder()
+        lock = home / 'rdy-bench' / 'bench.flock'
+        lock.write_text('')
+        inode = lock.stat().st_ino
+
+        # a failing child releases the lock for the next holder, and the failed step runs nothing more
+        for failing in ('build', 'qa'):
+            with self.subTest(failing=failing):
+                self.log.write_text('')
+                first = self.start_hold(lock, 'f-' + failing + '-1')
+                one, two = 'f-' + failing + '-1', 'f-' + failing + '-2'
+                self.assertEqual(self.line_from(one, 'ack'), 'build')
+                second = self.start_hold(lock, two)
+                self.assertEqual(self.line_from(two, 'blocked'), 'blocked')
+                self.assertEqual(self.seen(), [(one, 'build')])
+                if failing == 'build':
+                    self.reply(one, 'fail')
+                else:
+                    self.reply(one, 'ok')
+                    self.assertEqual(self.line_from(one, 'ack'), 'qa')
+                    self.assertEqual(self.seen(), [(one, 'build'), (one, 'qa')])
+                    self.assertIsNone(second.poll())
+                    self.reply(one, 'fail')
+                code, _ = self.finish(first)
+                self.assertNotEqual(code, 0)
+                self.assertEqual(self.line_from(two, 'ack'), 'build')  # released: the next holder enters
+                self.reply(two, 'ok')
+                self.assertEqual(self.line_from(two, 'ack'), 'qa')
+                self.reply(two, 'ok')
+                self.assertEqual(self.finish(second)[0], 0)
+                expected = [(one, 'build')] + ([(one, 'qa')] if failing == 'qa' else [])
+                self.assertEqual(self.seen(), expected + [(two, 'build'), (two, 'qa')])
+
+        # the lock wait ends without the lock: the step fails, and neither the build nor the gate runs
+        self.log.write_text('')
+        self.flock_log.write_text('')
+        proc = self.start_hold(lock, 'timed-out', gated=False, FLOCK_RESULT='timeout')
+        code, out = self.finish(proc)
+        self.assertNotEqual(code, 0)
+        self.assertIn('the bench is busy', out)
+        self.assertEqual(self.calls(), [])
+        self.assertEqual([json.loads(line)['args'] for line in self.flock_log.read_text().splitlines()],
+                         [['-x', '-w', '600', '9']])
+
+        # no lock path, a lock in a folder that does not exist, or a lock path that is a folder: nothing runs
+        # and no lock file appears anywhere else
+        for label, path in (('unset', None), ('no folder', self.root / 'gone' / 'bench.flock'),
+                            ('a folder', home / 'rdy-bench')):
+            with self.subTest(refused=label):
+                self.flock_log.write_text('')
+                proc = self.start_hold(path, 'refused-' + label.replace(' ', '-'), gated=False)
+                code, out = self.finish(proc)
+                self.assertNotEqual(code, 0, out)
+                self.assertEqual(self.calls(), [])
+                self.assertEqual(self.flock_log.read_text(), '')
+        self.assertFalse((self.root / 'gone').exists())
+        self.assertFalse((self.root / 'scratch').exists())
+
+        # the same lock file through all of it
+        self.assertEqual(lock.stat().st_ino, inode)
+        self.assertEqual(sorted(path.name for path in lock.parent.iterdir()), ['bench.flock'])
 
 
 if __name__ == '__main__':

@@ -360,12 +360,29 @@ class Refusals(unittest.TestCase):
 class Parser(WorkflowCase):
     def test_rprd1_yaml_parser_is_pinned_and_required(self):
         lines = [line for line in REQUIREMENTS.read_text().splitlines() if line and not line.startswith('#')]
-        joined = ' '.join(line.rstrip('\\').strip() for line in lines).split()
-        self.assertEqual(joined[0], 'PyYAML==6.0.3')
-        hashes = joined[1:]
+        # One requirement ends where a line has no continuation: PyYAML, then the TOML parser Python 3.9 and
+        # 3.10 need (3.11 and later have tomllib), whose marker leaves it out everywhere else.
+        requirements, block = [], []
+        for line in lines:
+            block.append(line.rstrip('\\').strip())
+            if not line.endswith('\\'):
+                requirements.append(' '.join(block))
+                block = []
+        self.assertEqual(block, [])
+        self.assertEqual(len(requirements), 2)
+        heads = [requirement.split(' --hash=')[0] for requirement in requirements]
+        self.assertEqual(heads, ['PyYAML==6.0.3', 'tomli==2.2.1 ; python_version < "3.11"'])
+        for requirement in requirements:
+            for entry in requirement.split()[1:]:
+                if entry.startswith('--hash='):
+                    self.assertRegex(entry, r'^--hash=sha256:[0-9a-f]{64}$')
+        hashes = requirements[0].split()[1:]
         self.assertTrue(hashes)
         for entry in hashes:
             self.assertRegex(entry, r'^--hash=sha256:[0-9a-f]{64}$')
+        # the pure-Python wheel and the source archive of tomli 2.2.1, the files Python 3.9 and 3.10 install
+        self.assertIn('--hash=sha256:cb55c73c5f4408779d0cf3eef9f762b9c9f147a77de7b258bef0a5628adc85cc', requirements[1])
+        self.assertIn('--hash=sha256:cd45e1dc79c835ce60f7404ec8119f2eb06d38b1deba146f07ced3bbc44505ff', requirements[1])
         # CI (Python 3.13 on Linux x86-64) and the local gate (Python 3.13 on macOS arm64) both resolve.
         self.assertIn('--hash=sha256:0f29edc409a6392443abf94b9cf89ce99889a1dd5376d94316ae5145dfedd5d6', hashes)
         self.assertIn('--hash=sha256:2283a07e2c21a2aa78d9c4442724ec1eb15f5e42a723b99cb3d822d48f5f7ad1', hashes)

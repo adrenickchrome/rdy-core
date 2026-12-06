@@ -11,14 +11,26 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-try:
-    import tomllib
-except ImportError:  # Python before 3.11; CI runs 3.12 and later
-    tomllib = None
 import unittest
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def toml_parser(import_module=importlib.import_module):
+    """tomllib (Python 3.11 and later), else the test-only tomli of requirements-release-producers.txt (Python
+    3.9 and 3.10), else None. The caller turns None into a failure, never a skip."""
+    for name in ('tomllib', 'tomli'):
+        try:
+            return import_module(name)
+        except ImportError:
+            continue
+    return None
+
+
+tomllib = toml_parser()
+TOML_MISSING = ('reading the manifest needs tomllib (Python 3.11 or later) or the test-only tomli: install it with '
+                'python3 -m pip install --require-hashes -r tests/ci/requirements-release-producers.txt')
 
 
 def load(name):
@@ -740,7 +752,7 @@ class rsig4_Candidate(Fixture):
                     self.assertNotIn(word, job, word)
                 self.assertIn('ref: ${{ needs.check.outputs.commit }}\n', job)
         # the gate profile is the release profile with every check the tests run under
-        self.assertIsNotNone(tomllib, 'reading the manifest needs Python 3.11 or later')
+        self.assertIsNotNone(tomllib, TOML_MISSING)
         profile = tomllib.loads((ROOT / 'Cargo.toml').read_text())['profile']['gate']
         self.assertEqual(profile, {'inherits': 'release', 'opt-level': 1, 'codegen-units': 256, 'debug': False,
                                    'incremental': False, 'debug-assertions': True, 'overflow-checks': True})
@@ -1290,7 +1302,7 @@ class agi6_Candidate(Fixture):
 
         # The normal graph of that build: the manifest's features, dependencies and binaries, and
         # the library's modules.
-        self.assertIsNotNone(tomllib, 'reading the manifest needs Python 3.11 or later')
+        self.assertIsNotNone(tomllib, TOML_MISSING)
         manifest = tomllib.loads((ROOT / 'crates/rdy-qa/Cargo.toml').read_text())
         features = manifest['features']
         self.assertEqual(features['default'], ['qa'])
@@ -1336,6 +1348,47 @@ class agi6_Candidate(Fixture):
         self.assertEqual(len(modules), len(re.findall(r'\bmod \w+', library)))
         self.assertEqual(sorted(name for gate, name in modules if not gate), REDUCED_MODULES)
         self.assertGreater(len(modules), len(REDUCED_MODULES))
+
+    def test_r69010_reduced_tools_manifest_runs_with_python39_parser(self):
+        # Both import branches: tomllib first and tomli only without it; neither one: no parser, which the
+        # manifest checks report as a failure with the prerequisite, not a skip.
+        seen = []
+
+        def importer(*available):
+            def import_module(name):
+                seen.append(name)
+                if name not in available:
+                    raise ImportError(name)
+                return 'module:' + name
+            return import_module
+
+        self.assertEqual(toml_parser(importer('tomllib', 'tomli')), 'module:tomllib')
+        self.assertEqual(seen, ['tomllib'])  # tomli is never imported where tomllib exists
+        seen.clear()
+        self.assertEqual(toml_parser(importer('tomli')), 'module:tomli')
+        self.assertEqual(seen, ['tomllib', 'tomli'])
+        seen.clear()
+        self.assertIsNone(toml_parser(importer()))
+        self.assertEqual(seen, ['tomllib', 'tomli'])
+        self.assertIn('tomli', TOML_MISSING)
+        self.assertIn('tests/ci/requirements-release-producers.txt', TOML_MISSING)
+        # this run has a parser, and on Python 3.9 and 3.10 it is the pinned tomli
+        self.assertIsNotNone(tomllib, TOML_MISSING)
+        if sys.version_info < (3, 11):
+            self.assertEqual(tomllib.__name__, 'tomli')
+        # the reduced-tools contract is never skipped, and the parser reads what its assertions read
+        method = type(self).test_r6803_candidate_builds_reduced_tools
+        self.assertFalse(getattr(method, '__unittest_skip__', False))
+        manifest = tomllib.loads((ROOT / 'crates/rdy-qa/Cargo.toml').read_text())
+        self.assertEqual(manifest['features']['default'], ['qa'])
+        self.assertEqual(sorted(name for name, spec in manifest['dependencies'].items()
+                                if not (isinstance(spec, dict) and spec.get('optional'))),
+                         REDUCED_NORMAL_DEPENDENCIES)
+        self.assertEqual(tomllib.loads((ROOT / 'Cargo.toml').read_text())['profile']['gate']['inherits'], 'release')
+        # the pinned requirement installs it only where tomllib is missing
+        requirements = (ROOT / 'tests/ci/requirements-release-producers.txt').read_text()
+        self.assertEqual(re.findall(r'(?m)^tomli==.*?(?= \\$)', requirements),
+                         ['tomli==2.2.1 ; python_version < "3.11"'])
 
     # R690G: every selected native candidate starts clean at S. No compiled output, fingerprint, build-script
     # output or compiler cache from anywhere but the job's own new target enters the signed archive's build.
@@ -1471,7 +1524,7 @@ class agi6_Candidate(Fixture):
                 self.assertIn('--work "' if name != 'build-windows' else '--work "$env:', job)
                 for word in ('--profile gate', '--release', 'cargo build', 'cargo test', 'cargo qa', 'gate-target'):
                     self.assertNotIn(word, job, word)
-        self.assertIsNotNone(tomllib, 'reading the Cargo config needs Python 3.11 or later')
+        self.assertIsNotNone(tomllib, TOML_MISSING)
         config = tomllib.loads((ROOT / '.cargo/config.toml').read_text())
         self.assertNotIn('build', config)
         self.assertNotIn('release', tomllib.loads((ROOT / 'Cargo.toml').read_text()).get('profile', {}))
