@@ -1452,6 +1452,43 @@ pub fn is_heavy(package: &str, kind: &str, _name: &str) -> bool {
     package == "rdy-qa" && kind == "test"
 }
 
+/// The variable that sets the test threads of each heavy rdy-qa area binary.
+pub const HEAVY_TEST_THREADS_VAR: &str = "RDY_GATE_HEAVY_TEST_THREADS";
+
+/// The most test threads [`HEAVY_TEST_THREADS_VAR`] may name.
+pub const MAX_HEAVY_TEST_THREADS: usize = 64;
+
+/// The value of [`HEAVY_TEST_THREADS_VAR`]: `None` when it is unset or empty (the binaries start
+/// as before), else a whole number of 1 to [`MAX_HEAVY_TEST_THREADS`]. Anything else is refused
+/// with a message that names the variable.
+pub fn heavy_test_threads(value: Option<&str>) -> Result<Option<usize>, String> {
+    let Some(text) = value.filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    let whole = text.bytes().all(|b| b.is_ascii_digit());
+    match text.parse::<usize>() {
+        Ok(n) if whole && (1..=MAX_HEAVY_TEST_THREADS).contains(&n) => Ok(Some(n)),
+        _ => Err(format!(
+            "{HEAVY_TEST_THREADS_VAR} is {text:?}: it must be a whole number from 1 to \
+             {MAX_HEAVY_TEST_THREADS}, or unset"
+        )),
+    }
+}
+
+/// The arguments that the gate gives the test binary `name` of `package` (a target of `kind`):
+/// `--test-threads <n>` for a heavy binary when `threads` names a number, else none.
+pub fn area_test_args(
+    package: &str,
+    kind: &str,
+    name: &str,
+    threads: Option<usize>,
+) -> Vec<String> {
+    match threads {
+        Some(n) if is_heavy(package, kind, name) => vec!["--test-threads".into(), n.to_string()],
+        _ => vec![],
+    }
+}
+
 /// Runs `run` on every item. The items for which `alone` is false share up to `jobs` workers;
 /// after them, each item for which `alone` is true runs by itself, so it never overlaps another.
 /// The results come back in the order of `items`.
@@ -1540,6 +1577,70 @@ pub fn run_areas_capped<T: Sync, R: Send>(
         .into_iter()
         .map(|r| r.expect("every item ran"))
         .collect()
+}
+
+/// A check that some items of a pool must pass before they run: the release preflight, which
+/// the release area needs ([`run_areas_checked`]).
+pub struct PoolCheck<'a, T, A, E> {
+    /// Whether an item needs the check.
+    pub needs: &'a (dyn Fn(&T) -> bool + Sync),
+    /// The check: `Ok` lets the items that need it run, `Err` is its refusal.
+    pub check: Box<dyn FnOnce() -> Result<A, E> + Send + 'a>,
+}
+
+/// [`run_areas_capped`], with an optional [`PoolCheck`]. The check runs on its own thread beside
+/// the pool, so the items that do not need it start at once. An item that needs it waits for it
+/// on its worker, and runs only when it passed: its result is `None` when the check refused it.
+/// The second value is the check's result, `None` with no check. A check that panics refuses
+/// every item that needs it, and its panic goes on once the pool has ended.
+pub fn run_areas_checked<T: Sync, R: Send, A: Send, E: Send>(
+    items: &[T],
+    alone: impl Fn(&T) -> bool,
+    jobs: usize,
+    heavy: impl Fn(&T) -> bool + Sync,
+    cap: usize,
+    check: Option<PoolCheck<'_, T, A, E>>,
+    run: impl Fn(&T) -> R + Sync,
+) -> (Vec<Option<R>>, Option<Result<A, E>>) {
+    use std::sync::{Condvar, Mutex};
+    enum State<A, E> {
+        Running,
+        Done(Result<A, E>),
+        Panicked(Box<dyn std::any::Any + Send>),
+    }
+    let Some(PoolCheck { needs, check }) = check else {
+        let out = run_areas_capped(items, alone, jobs, heavy, cap, run);
+        return (out.into_iter().map(Some).collect(), None);
+    };
+    let state = Mutex::new(State::Running);
+    let ended = Condvar::new();
+    let out = std::thread::scope(|s| {
+        s.spawn(|| {
+            let done = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(check)) {
+                Ok(result) => State::Done(result),
+                Err(p) => State::Panicked(p),
+            };
+            *state.lock().unwrap_or_else(|p| p.into_inner()) = done;
+            ended.notify_all();
+        });
+        run_areas_capped(items, alone, jobs, heavy, cap, |item| {
+            if needs(item) {
+                let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
+                while matches!(*st, State::Running) {
+                    st = ended.wait(st).unwrap_or_else(|p| p.into_inner());
+                }
+                if !matches!(*st, State::Done(Ok(_))) {
+                    return None;
+                }
+            }
+            Some(run(item))
+        })
+    });
+    match state.into_inner().unwrap_or_else(|p| p.into_inner()) {
+        State::Done(result) => (out, Some(result)),
+        State::Panicked(p) => std::panic::resume_unwind(p),
+        State::Running => unreachable!("the check's thread ended with the scope"),
+    }
 }
 
 /// The working directory and the whole environment that `cargo test` gives an `rdy-qa` test
@@ -3308,6 +3409,43 @@ not json
             (lanes[0] - lanes[1]).abs() < smallest,
             "lanes {lanes:?}, smallest heavy allowance {smallest}"
         );
+    }
+
+    #[test]
+    fn r6801_a_check_that_panics_refuses_its_items_and_panics_after_the_pool() {
+        use std::sync::Mutex;
+        let ran = Mutex::new(vec![]);
+        let needs = |i: &usize| *i == 0;
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_areas_checked(
+                &[0_usize, 1, 2],
+                |_| false,
+                BINARY_JOBS,
+                |_| true,
+                2,
+                Some(PoolCheck::<usize, (), ()> {
+                    needs: &needs,
+                    check: Box::new(|| panic!("the check broke")),
+                }),
+                |i| ran.lock().unwrap().push(*i),
+            )
+        }));
+        let p = caught.expect_err("the check's panic goes on");
+        assert_eq!(panic_text(p.as_ref()), "the check broke");
+        let mut ran = ran.into_inner().unwrap();
+        ran.sort();
+        assert_eq!(ran, [1, 2], "the item that needs the check never ran");
+        // with no check every item runs, as on the capped pool
+        let (out, result) = run_areas_checked::<_, _, (), ()>(
+            &[3_usize, 4],
+            |_| false,
+            BINARY_JOBS,
+            |_| true,
+            1,
+            None,
+            |i| i * 2,
+        );
+        assert_eq!((out, result), (vec![Some(6), Some(8)], None));
     }
 
     #[test]

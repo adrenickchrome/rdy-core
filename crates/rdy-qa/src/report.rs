@@ -2019,8 +2019,16 @@ mod tests {
             include_str!("bin/qa-gate.rs")
                 .split_whitespace()
                 .collect::<String>()
-                .contains("run_areas_capped(&jobs,alone,BINARY_JOBS,heavy,heavy_cap"),
+                .contains("run_areas_checked(&jobs,alone,BINARY_JOBS,heavy,heavy_cap,preflight"),
             "every test binary shares the one pool and runs"
+        );
+        // the pool beside the release preflight is the capped pool
+        assert!(
+            include_str!("gate_steps.rs")
+                .split_whitespace()
+                .collect::<String>()
+                .contains("run_areas_capped(items,alone,jobs,heavy,cap,|item|{ifneeds(item)"),
+            "the checked pool runs on the capped pool"
         );
         let out = "\
      Running tests/a.rs (target/debug/deps/a-1)
