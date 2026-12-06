@@ -1163,9 +1163,10 @@ fn release_all(c: &mut Census, old: Option<std::sync::Arc<ReadState>>) -> Releas
 
 /// The census of workload `kind` to landing 96: a row at each checkpoint, and at 24 and 96,
 /// after the row, every owner released ([`release_all`]). With `reader`, a state read at landing
-/// 5 is held until the last release. With `tracked`, where each allocation made between the
-/// two releases was made is kept while it lives ([`live_alloc::sites`]).
-fn census(kind: Kind, reader: bool, tracked: bool) -> (Vec<Row>, Vec<Released>) {
+/// 5 is held until the last release. With `window`, the landings `first..=last` keep where each
+/// allocation they make was made while it lives ([`live_alloc::sites`]), and the last release
+/// sorts those still live by owner.
+fn census(kind: Kind, reader: bool, window: Option<(usize, usize)>) -> (Vec<Row>, Vec<Released>) {
     let start = live_alloc::now();
     let mut c = Census::new(kind);
     reads(&c.r, None);
@@ -1195,10 +1196,13 @@ fn census(kind: Kind, reader: bool, tracked: bool) -> (Vec<Row>, Vec<Released>) 
         }
     };
     for i in 0..=CENSUS_AT[3] {
+        if window.is_some_and(|(first, _)| first == i) {
+            live_alloc::sites::open();
+        }
         if i > 0 {
             c.land_one(i);
         }
-        if tracked && i == CENSUS_AT[3] {
+        if window.is_some_and(|(_, last)| last == i) {
             live_alloc::sites::close();
         }
         if i == 5 && reader {
@@ -1235,7 +1239,7 @@ fn census(kind: Kind, reader: bool, tracked: bool) -> (Vec<Row>, Vec<Released>) 
         }
         rel.at = i;
         if last
-            && tracked
+            && window.is_some()
             && let Some(sv) = live_alloc::sites::take(attribute)
         {
             // a counted copy: what the recorder made is dropped as it was made, uncounted
@@ -1243,9 +1247,6 @@ fn census(kind: Kind, reader: bool, tracked: bool) -> (Vec<Row>, Vec<Released>) 
             live_alloc::sites::drop_uncounted(sv);
         }
         released.push(rel);
-        if !last && tracked {
-            live_alloc::sites::open();
-        }
         // the release published states of its own
         if !last {
             before = Some(std::sync::Arc::downgrade(&c.r.read()));
@@ -1256,14 +1257,6 @@ fn census(kind: Kind, reader: bool, tracked: bool) -> (Vec<Row>, Vec<Released>) 
     eprintln!("{kind:?}: closing the handle frees {freed} of the {rest} bytes it held");
     (rows, released)
 }
-
-/// How much more the excess of a run may be than another run's of the same workload, once
-/// every owner is released: hash tables are seeded at random, so their capacities, and the
-/// bytes they allocate, differ between runs. Measured on Linux at 96 landings of a new view
-/// closed per landing: 19,869, 21,653 and 22,149 bytes in three runs, 2,280 apart; with the old
-/// reader dropped, 20,413 and 12,245. The old reader holds about 650 KB of its own; a part of it
-/// kept past its drop larger than this would fail.
-const READER_JITTER: isize = 8 * 1024;
 
 /// r6901: the same-workload census, reconciled owner by owner. In each workload (reused
 /// names, a new view closed per landing, and real content added per landing) what the
@@ -1279,8 +1272,10 @@ const READER_JITTER: isize = 8 * 1024;
 /// every allocation of those 72 landings that the index database's release frees belongs to
 /// the database (redb) or to the store's included sets by view name, and after the release at
 /// 96 every one still live belongs to a named owner. An old reader held from landing 5 frees
-/// bytes of its own when it drops, and after it its workload's excess at 96 is at most the
-/// excess of the same workload, run without it, at 96, and [`READER_JITTER`].
+/// bytes of its own when it drops; landings 1 to 5, the reader's, keep where each allocation
+/// they make was made, and once the reader drops and every owner is released at 96, every one
+/// still live belongs to a named owner. Its excess at 96 is reported beside the same workload's
+/// run without it.
 #[test]
 fn r6901_retained_bytes_census() {
     let _serial = serial();
@@ -1291,11 +1286,17 @@ fn r6901_retained_bytes_census() {
         (Kind::Content, false),
         (Kind::NewClosed, true),
     ] {
-        // where each allocation is made is kept in the run that adds content, which takes the
-        // path a new view closed per landing takes too: the recorder captures a backtrace for
-        // each allocation, so one run keeps the binary's time down
-        let tracked = kind == Kind::Content;
-        let (rows, released) = census(kind, reader, tracked);
+        // where each allocation is made is kept between the two releases in the run that adds
+        // content, which takes the path a new view closed per landing takes too, and over the
+        // old reader's landings in the reader's run: the recorder captures a backtrace for each
+        // allocation, so the other runs keep the binary's time down
+        let window = match (kind, reader) {
+            (Kind::Content, false) => Some((25, CENSUS_AT[3])),
+            (_, true) => Some((1, 5)),
+            _ => None,
+        };
+        let tracked = window.is_some();
+        let (rows, released) = census(kind, reader, window);
         for r in &rows {
             eprintln!(
                 "{kind:?} {}: held {} fresh {} excess {} drift {} / {} model {} copied {}: {} open, {} closed views, {} plan heads, {} as-of, {} memo, {} coverage carried, store maps {} / {} B, briefs {} / {} entries",
@@ -1378,18 +1379,23 @@ fn r6901_retained_bytes_census() {
         }
         let (early, late) = (&released[0], &released[1]);
         if reader {
+            // two runs of one workload differ by their hash seeds (and so by their tables'
+            // capacities): the plain run's excess at 96 is reported beside, not compared
             let base: &Released = plain.as_ref().expect("the plain run went first");
             let freed = late.freed[11].1;
             eprintln!(
-                "{kind:?} with an old reader: it frees {freed} when dropped; the excess at 96 is then {} against {} without it",
+                "{kind:?} with an old reader: it frees {freed} when dropped; the excess at 96 is then {} (the run without it: {})",
                 late.excess, base.excess
             );
             assert!(freed > 0, "{kind:?}: the old reader held bytes of its own");
+            let (_, unnamed) = late
+                .survivors
+                .as_ref()
+                .expect("the reader's landings were tracked");
             assert!(
-                late.excess - base.excess <= READER_JITTER,
-                "{kind:?}: once the old reader drops, the excess at 96 is {} against {} in the same workload run without it",
-                late.excess,
-                base.excess
+                unnamed.is_empty(),
+                "{kind:?}: {} allocations of the old reader's landings stay live after it dropped and every owner was released, with no named owner",
+                unnamed.len()
             );
             continue;
         }
