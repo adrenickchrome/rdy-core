@@ -996,6 +996,11 @@ fn owner_of(bt: &str) -> Option<&'static str> {
             // entries its byte budget held at once
             return Some("store's landing snapshot maps (table capacity)");
         }
+        if name.starts_with("rdy_store::store::Store>::append_held") {
+            // a held batch's frames, kept by the store as its last batch once sealed
+            // (`Store::last_batch`): one batch's
+            return Some("store's last batch (its frames)");
+        }
         if name.starts_with("rdy_engine::brief::") {
             // the records of created blocks each write registers (`Rdy::briefs`)
             return Some("brief registry");
@@ -1142,7 +1147,8 @@ fn census(kind: Kind, reader: bool, tracked: bool) -> (Vec<Row>, Vec<Released>) 
                 "{kind:?} {i}: a state published at the last checkpoint is still held"
             );
         }
-        if !(reader && i == 5) {
+        // (none at the last: a weak handle keeps its state's allocation until it drops)
+        if !(reader && i == 5) && i < CENSUS_AT[3] {
             before = Some(std::sync::Arc::downgrade(&c.r.read()));
         }
         rows.push(row(&c, i));
@@ -1170,7 +1176,9 @@ fn census(kind: Kind, reader: bool, tracked: bool) -> (Vec<Row>, Vec<Released>) 
             live_alloc::sites::open();
         }
         // the release published states of its own
-        before = Some(std::sync::Arc::downgrade(&c.r.read()));
+        if !last {
+            before = Some(std::sync::Arc::downgrade(&c.r.read()));
+        }
     }
     let rest = live_alloc::now() - start - c.own_bytes() as isize;
     let freed = freed_by(|| drop(c));
