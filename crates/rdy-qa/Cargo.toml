@@ -41,7 +41,12 @@ spin = { version = "0.9", optional = true } # `default`, from fjall (flume)
 enum_dispatch = { version = "0.3", optional = true } # a proc macro of fjall: `once_cell` for the build host
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_Security_Authorization", "Win32_NetworkManagement_IpHelper", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Memory"] }
+# The workspace entry carries the feature groups that `platform` uses (Authorization, IpHelper,
+# ToolHelp, JobObjects), so `rdy-cli` alone resolves the same windows-sys and the candidate's
+# second call (the release tools) reuses every unit of the first. Win32_System_Memory is already
+# on in rdy-cli's own graph (schannel, stacker). A group added here and not to the workspace
+# entry makes that call compile the engine and the daemon again on Windows.
+windows-sys = { workspace = true, features = ["Win32_System_Memory"] }
 
 [dev-dependencies]
 rdy-graph.workspace = true
