@@ -106,27 +106,48 @@ impl Home {
         let port = origin.rsplit(':').next().unwrap();
         let pem = self.dir.path().join(format!("ca-{port}.pem"));
         std::fs::write(&pem, hub.ca_pem()).unwrap();
-        let mut text = std::fs::read_to_string(self.config()).unwrap();
-        if !text.contains("hub:") {
-            text.push_str("hub:\n  installs:\n");
-        }
-        text.push_str(&format!(
-            "    \"{origin}\":\n      ca_file: {}\n",
-            rdy_qa::fixtures::yaml_path(&pem)
-        ));
-        std::fs::write(self.config(), text).unwrap();
+        let mut entry = serde_yaml_ng::Mapping::new();
+        entry.insert("ca_file".into(), pem.display().to_string().into());
+        self.set_install(origin, entry);
     }
 
-    /// Adds an install that has settings only (a pinned origin), and no credential.
+    /// Adds an install that has settings only (a pinned origin), and no credential. An entry
+    /// the origin already has is replaced.
     fn settings_only(&self, origin: &str) {
-        let mut text = std::fs::read_to_string(self.config()).unwrap();
-        if !text.contains("hub:") {
-            text.push_str("hub:\n  installs:\n");
-        }
-        text.push_str(&format!(
-            "    \"{origin}\":\n      pinned_origins: [\"{origin}\"]\n"
-        ));
-        std::fs::write(self.config(), text).unwrap();
+        let mut entry = serde_yaml_ng::Mapping::new();
+        entry.insert("pinned_origins".into(), vec![origin].into());
+        self.set_install(origin, entry);
+    }
+
+    /// Sets the `hub.installs` entry of `origin` in the user config, replacing any entry the
+    /// origin has: a port the system hands out twice is one origin, never a key written twice.
+    /// Every other setting and install is kept, and the config must parse after the write.
+    fn set_install(&self, origin: &str, entry: serde_yaml_ng::Mapping) {
+        use serde_yaml_ng::Value;
+        let bytes = std::fs::read(self.config()).unwrap();
+        let mut map = rdy_engine::hub_config::parse_settings(&bytes)
+            .unwrap_or_else(|e| panic!("the config parses: {} {} {}", e.code, e.message, e.fix));
+        let hub = map
+            .entry("hub".into())
+            .or_insert_with(|| Value::Mapping(Default::default()));
+        let installs = hub
+            .as_mapping_mut()
+            .expect("hub is a mapping")
+            .entry("installs".into())
+            .or_insert_with(|| Value::Mapping(Default::default()));
+        installs
+            .as_mapping_mut()
+            .expect("installs is a mapping")
+            .insert(origin.into(), Value::Mapping(entry));
+        let out = rdy_engine::hub_config::encode_settings(&map)
+            .unwrap_or_else(|e| panic!("the config encodes: {} {} {}", e.code, e.message, e.fix));
+        rdy_engine::hub_config::parse_settings(&out).unwrap_or_else(|e| {
+            panic!(
+                "the written config parses: {} {} {}",
+                e.code, e.message, e.fix
+            )
+        });
+        std::fs::write(self.config(), out).unwrap();
     }
 
     fn read_creds(&self) -> CredentialFile {
@@ -308,6 +329,17 @@ fn pending(origin: &str, expires_at_ms: i64) -> Credential {
 
 fn err_code(v: &Value) -> &str {
     v["code"].as_str().unwrap_or("")
+}
+
+/// The command failed with `E_UPSTREAM_AUTH`. A failure prints the whole parsed error (`code`,
+/// `message` and `fix`), so a different refusal names itself.
+fn assert_upstream_auth(out: &Output, what: &str) {
+    let (_, e) = parsed(out);
+    assert_eq!(
+        e["code"], "E_UPSTREAM_AUTH",
+        "{what}: code {} message {} fix {}",
+        e["code"], e["message"], e["fix"]
+    );
 }
 
 /// The card of a text sign-in request: the six lines, the hash line and the answer line.
@@ -1237,6 +1269,103 @@ impl Consumer {
     }
 }
 
+/// A config that names one origin twice is refused as a settings file, not as a credential
+/// file. The duplicate is written by hand: no helper is involved.
+#[test]
+fn r6802_duplicate_origin_has_the_settings_refusal() {
+    let home = Home::new();
+    let cwd = tempfile::tempdir().unwrap();
+    let c = cwd.path();
+    let o = "https://hub.example.com:4433";
+    let text = std::fs::read_to_string(home.config()).unwrap();
+    std::fs::write(
+        home.config(),
+        format!(
+            "{text}hub:\n  installs:\n    \"{o}\":\n      pinned_origins: [\"{o}\"]\n    \"{o}\":\n      pinned_origins: [\"{o}\"]\n"
+        ),
+    )
+    .unwrap();
+    let (ok, e) = home.json(c, &["auth", "state", "--install", o]);
+    assert!(!ok, "{e}");
+    assert_eq!(err_code(&e), "E_CONFIG", "{e}");
+    assert_eq!(
+        e["message"],
+        format!(
+            "config is not a valid bounded mapping in {}",
+            home.config().display()
+        ),
+        "{e}"
+    );
+    assert_eq!(
+        e["fix"], "fix the config syntax, duplicate keys or aliases",
+        "{e}"
+    );
+    assert_ne!(
+        e["message"], "the credential file is not a valid bounded mapping",
+        "a settings refusal, not a credential one: {e}"
+    );
+}
+
+/// An origin that is trusted again (a port the system handed out twice) replaces its entry:
+/// the config holds the origin once, keeps its other origins and settings, and still parses.
+#[test]
+fn r6802_a_reused_origin_is_trusted_once() {
+    let home = Home::new();
+    let cwd = tempfile::tempdir().unwrap();
+    let c = cwd.path();
+    let hub = Server::start();
+    let other = "https://other.example.com:4434";
+    let o = hub.origin().to_string();
+    home.settings_only(other);
+    home.trust_at(&o, &hub);
+    home.trust_at(&o, &hub);
+    home.settings_only(&o);
+
+    let bytes = std::fs::read(home.config()).unwrap();
+    let text = String::from_utf8(bytes.clone()).unwrap();
+    let keys = text
+        .lines()
+        .filter(|l| {
+            l.trim().trim_end_matches(':').trim_matches('"') == o && l.trim_end().ends_with(':')
+        })
+        .count();
+    assert_eq!(keys, 1, "{text}");
+    let map = rdy_engine::hub_config::parse_settings(&bytes).unwrap_or_else(|e| {
+        panic!(
+            "the config parses: {} {} {}\n{text}",
+            e.code, e.message, e.fix
+        )
+    });
+    assert_eq!(
+        map.get("actor").and_then(|v| v.as_str()),
+        Some(PERSON),
+        "{text}"
+    );
+    let installs = map
+        .get("hub")
+        .and_then(|h| h.get("installs"))
+        .and_then(|i| i.as_mapping())
+        .unwrap_or_else(|| panic!("hub.installs: {text}"));
+    assert_eq!(installs.len(), 2, "{text}");
+    let this = installs.get(o.as_str()).expect("this origin");
+    assert_eq!(
+        this.get("pinned_origins")
+            .and_then(|p| p.as_sequence())
+            .map(Vec::len),
+        Some(1),
+        "the last write replaces the entry: {text}"
+    );
+    assert!(
+        this.get("ca_file").is_none(),
+        "replaced, not merged: {text}"
+    );
+    let theirs = installs.get(other).expect("the other origin is kept");
+    assert!(theirs.get("pinned_origins").is_some(), "{text}");
+    // the settings are read by the command line
+    let (ok, e) = home.json(c, &["auth", "state", "--install", &o]);
+    assert!(ok, "{e}");
+}
+
 #[test]
 fn hsa8_token_consumer_gets_access_only_after_durable_refresh() {
     let home = Home::new();
@@ -1251,7 +1380,7 @@ fn hsa8_token_consumer_gets_access_only_after_durable_refresh() {
     let out = home.run(c, &[], &token);
     assert!(!out.status.success());
     assert!(out.stdout.is_empty());
-    assert_eq!(parsed(&out).1["code"], "E_UPSTREAM_AUTH");
+    assert_upstream_auth(&out, "not signed in");
 
     // fresh access is returned from the file, with no request, as one JSON line
     let later = now() + 3_000_000;
@@ -1362,7 +1491,7 @@ fn hsa8_token_consumer_gets_access_only_after_durable_refresh() {
     let out = consumer.finish(Vec::new(), &token);
     assert!(!out.status.success());
     assert!(out.stdout.is_empty());
-    assert_eq!(parsed(&out).1["code"], "E_UPSTREAM_AUTH");
+    assert_upstream_auth(&out, "the final save fails");
     assert!(blocker.is_dir(), "the save failed at its temp name");
     std::fs::remove_dir_all(&blocker).unwrap();
     assert_eq!(
@@ -1388,7 +1517,7 @@ fn hsa8_token_consumer_gets_access_only_after_durable_refresh() {
     let out = home.run(c, &[], &["--json", "auth", "token", "--install", &o]);
     assert!(!out.status.success());
     assert!(out.stdout.is_empty(), "no partial success on stdout");
-    assert_eq!(parsed(&out).1["code"], "E_UPSTREAM_AUTH");
+    assert_upstream_auth(&out, "a refused refresh");
     assert_eq!(
         home.read_creds().get(&Origin::parse(&o).unwrap()),
         Some(&Credential::ReauthRequired)
