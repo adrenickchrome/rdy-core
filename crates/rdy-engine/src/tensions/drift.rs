@@ -49,6 +49,11 @@ thread_local! {
     /// This thread's count of canon blocks the canon form examined (see
     /// [`canon_blocks_examined`]).
     static CANON_EXAMINED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// This thread's count of candidate pairs the canon form checked (see
+    /// [`candidate_pairs_checked`]).
+    static PAIRS_CHECKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// This thread's count of history steps the canon form read (see [`history_steps_read`]).
+    static STEPS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Counts `n` canon blocks examined.
@@ -64,6 +69,24 @@ fn examined(n: usize) {
 #[doc(hidden)]
 pub fn canon_blocks_examined() -> u64 {
     CANON_EXAMINED.with(std::cell::Cell::get)
+}
+
+/// This thread's count so far of the candidate pairs the canon form checked: each block `y`
+/// that shares enough shingles with an older text of an edited block `x` to be tested against
+/// it, once per older text. Unlike [`canon_blocks_examined`] it does not count an index visit
+/// or a block taken as `x`, so a positive count over a run says drift tested a pair. A test
+/// reads the difference over a call.
+#[doc(hidden)]
+pub fn candidate_pairs_checked() -> u64 {
+    PAIRS_CHECKED.with(std::cell::Cell::get)
+}
+
+/// This thread's count so far of the history steps the canon form read: each older version of
+/// an edited block whose step it took from canon's history. A test reads the difference over a
+/// call.
+#[doc(hidden)]
+pub fn history_steps_read() -> u64 {
+    STEPS_READ.with(std::cell::Cell::get)
 }
 
 /// The most removed words [`RestatementDrift::seeds_as_y`] filters an unread seed by substring
@@ -860,6 +883,7 @@ impl RestatementDrift {
                 };
                 let (c, step) = (s.0, &s.1);
                 used.insert(c);
+                STEPS_READ.with(|n| n.set(n.get() + 1));
                 let hi = hi_at.as_ref().map_or(&x_landed, |h| &h.1.landed_at);
                 // the landings p was x's text through: [its landing, hi); the first text's from
                 // before every landing
@@ -872,6 +896,7 @@ impl RestatementDrift {
                                 continue;
                             }
                             examined(1);
+                            PAIRS_CHECKED.with(|n| n.set(n.get() + 1));
                             let y_landed = newest.of(&mut steps, &y)?;
                             if lo.is_none_or(|lo| &y_landed >= lo)
                                 && &y_landed < hi
