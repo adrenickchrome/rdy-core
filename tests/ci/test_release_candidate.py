@@ -11,7 +11,10 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-import tomllib
+try:
+    import tomllib
+except ImportError:  # Python before 3.11; CI runs 3.12 and later
+    tomllib = None
 import unittest
 import zipfile
 
@@ -1239,6 +1242,7 @@ class agi6_Candidate(Fixture):
 
         # The normal graph of that build: the manifest's features, dependencies and binaries, and
         # the library's modules.
+        self.assertIsNotNone(tomllib, 'reading the manifest needs Python 3.11 or later')
         manifest = tomllib.loads((ROOT / 'crates/rdy-qa/Cargo.toml').read_text())
         features = manifest['features']
         self.assertEqual(features['default'], ['qa'])
@@ -1268,10 +1272,11 @@ class agi6_Candidate(Fixture):
         self.assertEqual(sorted(bins), sorted(set(tools) - set(RELEASE_TOOLS)))
         for name, entry in bins.items():
             self.assertEqual(entry, {'name': name, 'path': 'src/bin/' + name + '.rs', 'required-features': ['qa']})
-        modules = re.findall(r'^((?:#\[cfg\(feature = "qa"\)\]\n)?)pub mod (\w+);$',
-                             (ROOT / 'crates/rdy-qa/src/lib.rs').read_text(), re.M)
+        library = (ROOT / 'crates/rdy-qa/src/lib.rs').read_text()
+        modules = re.findall(r'^((?:#\[cfg\(feature = "qa"\)\]\n)?)pub mod (\w+);$', library, re.M)
+        # every module of the library is a plain `pub mod`, `qa`-gated or not
+        self.assertEqual(len(modules), len(re.findall(r'\bmod \w+', library)))
         self.assertEqual(sorted(name for gate, name in modules if not gate), REDUCED_MODULES)
-        self.assertEqual(len(modules), len(REDUCED_MODULES) + len([1 for gate, _ in modules if gate]))
         self.assertGreater(len(modules), len(REDUCED_MODULES))
 
     def test_agi6_the_guide_at_the_commit_must_stand_on_its_own(self):
