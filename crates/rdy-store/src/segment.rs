@@ -981,6 +981,9 @@ struct TailMemo {
     /// mismatch, or a marker inside the batch). Candidates are tried in file order, so every
     /// later marker naming such a start meets the same frame before it reaches itself.
     dead_starts: BTreeSet<u64>,
+    /// True if a whole frame whose payload is all zero bytes counts as a frame (a hole reads
+    /// as zeros): the open's tail check, which only decides between a refusal and a cut.
+    zeros: bool,
 }
 
 /// One step of a candidate batch's chain: the frame at `offset` if it ends at or before `bound`.
@@ -1042,7 +1045,9 @@ fn tail_frame(
             .overlay(ov.files, loc, header[4], hash, &mut payload)?;
     }
     count_hashed(payload.len());
-    let found = (Hash::of(&payload) == hash).then_some((header[4], hash, end));
+    let whole = Hash::of(&payload) == hash
+        || (memo.zeros && !payload.is_empty() && payload.iter().all(|b| *b == 0));
+    let found = whole.then_some((header[4], hash, end));
     memo.frames.insert(offset, found);
     Ok(match found {
         Some((kind, hash, end)) => Step::Frame(kind, hash, end),
@@ -1111,10 +1116,55 @@ fn acknowledged_batch_follows(
     holes: &Holes,
     ov: Option<Ov<'_>>,
 ) -> io::Result<bool> {
+    batch_follows(
+        f,
+        seg,
+        boundary,
+        stop,
+        file_len,
+        holes,
+        ov,
+        TailMemo::default(),
+    )
+}
+
+/// [`acknowledged_batch_follows`] for the open's tail check: a whole frame of a candidate's
+/// chain whose payload is all zero bytes also counts, as an authorized hole does (a hole reads
+/// as zeros). A committed batch behind the damage whose zeros the bootstrap could not reach
+/// (its scan of the sealed batches ends at the damage too) is found, so the open refuses
+/// instead of cutting it. It decides only between a refusal and a cut: reads use the
+/// authorized holes alone.
+fn committed_batch_follows(
+    f: &File,
+    seg: u32,
+    boundary: u64,
+    stop: u64,
+    file_len: u64,
+    holes: &Holes,
+    ov: Option<Ov<'_>>,
+) -> io::Result<bool> {
+    let memo = TailMemo {
+        zeros: true,
+        ..TailMemo::default()
+    };
+    batch_follows(f, seg, boundary, stop, file_len, holes, ov, memo)
+}
+
+/// The search of [`acknowledged_batch_follows`], with `memo`'s rule for zero payloads.
+#[allow(clippy::too_many_arguments)]
+fn batch_follows(
+    f: &File,
+    seg: u32,
+    boundary: u64,
+    stop: u64,
+    file_len: u64,
+    holes: &Holes,
+    ov: Option<Ov<'_>>,
+    mut memo: TailMemo,
+) -> io::Result<bool> {
     let mut buf = vec![0u8; (file_len - stop) as usize];
     pio::read_exact_at(f, &mut buf, stop)?;
     let h = HEADER as usize;
-    let mut memo = TailMemo::default();
     for pos in 0..buf.len() {
         if pos + h > buf.len() {
             break;
@@ -1177,7 +1227,7 @@ fn check_tail(
         offset: b,
     };
     if floor.is_some_and(|fl| fl > end_of_good)
-        || acknowledged_batch_follows(f, seg, b, scan.stop, file_len, holes, ov)?
+        || committed_batch_follows(f, seg, b, scan.stop, file_len, holes, ov)?
     {
         return Err(damaged_error(scan.stop, &path));
     }
@@ -1208,7 +1258,7 @@ fn refuse_acknowledged_damage(
         offset: b,
     };
     let follows = floor.is_some_and(|fl| fl > end_of_good)
-        || acknowledged_batch_follows(f, seg, b, scan.stop, file_len, holes, ov)?;
+        || committed_batch_follows(f, seg, b, scan.stop, file_len, holes, ov)?;
     if follows {
         let e = damaged_error(scan.stop, &seg_path(dir, seg));
         return Err(damage_refusal(e, f, seg, scan.stop, file_len));

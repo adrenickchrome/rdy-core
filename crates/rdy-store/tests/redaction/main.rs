@@ -12,3 +12,4 @@ mod redaction_import;
 mod redaction_land;
 mod redaction_records;
 mod redaction_recovery;
+mod redaction_take_damage;
