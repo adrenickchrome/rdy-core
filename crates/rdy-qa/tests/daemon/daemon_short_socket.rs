@@ -518,6 +518,65 @@ fn df3_a_project_check_during_a_delete_makes_nothing_in_the_project() {
     wait_endpoint_gone(&endpoint);
 }
 
+/// D-122E5 with df3: the record the reconcile after `ready` writes (D-77GYQ) makes nothing in a
+/// project being deleted, so the delete finishes. The write is held before it makes its file (a
+/// test hook, no sleep) while the delete goes part way, then let go. Two orders: the run
+/// directory first, its start lock gone (the order the gate's macOS delete took), and the store
+/// first.
+#[test]
+fn df3_the_reconcile_record_makes_nothing_in_a_project_being_deleted() {
+    for run_first in [true, false] {
+        let base = short_tempdir();
+        let project = long_project(base.path());
+        let (reached, release) = rdy_engine::transition_cache::hold_record_write(&project);
+        let run = rdy_daemon::start(rdy_daemon::ServeOptions {
+            project: project.clone(),
+            version: "t".into(),
+            detach: false,
+            idle_timeout: None,
+            human_actor: None,
+            site_lan_override: None,
+        })
+        .unwrap();
+        let endpoint = RunDir::of_project(&project);
+        reached
+            .recv_timeout(std::time::Duration::from_secs(120))
+            .expect("the reconcile after ready writes its record");
+        if run_first {
+            std::fs::remove_file(endpoint.start_lock()).unwrap();
+        } else {
+            std::fs::remove_dir_all(project.join(".rdy/store")).unwrap();
+        }
+        release.send(()).unwrap();
+        // the writer serves in order: this read ends after the reconcile (an error only when
+        // the writer ended, which it does after the reconcile too)
+        let _ = run
+            .shared()
+            .writer
+            .read(Box::new(|_| Ok(serde_json::Value::Null)));
+        let made: Vec<String> = std::fs::read_dir(endpoint.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("transition-baseline"))
+            .collect();
+        assert!(
+            made.is_empty(),
+            "the record was made in a project being deleted ({}): {made:?}",
+            if run_first {
+                "run first"
+            } else {
+                "store first"
+            }
+        );
+        // the daemon may drain meanwhile and delete its own run files: on Windows a file whose
+        // delete is pending refuses the open of this delete for a moment
+        remove_dir_all_retrying(&project);
+        run.handle().tick();
+        assert_eq!(run.wait().unwrap(), rdy_daemon::ExitReason::ProjectGone);
+        wait_endpoint_gone(&endpoint);
+    }
+}
+
 /// A foreground daemon of a [`long_project`] under `base`, its project, and its run directory.
 fn served_long(base: &Path) -> (rdy_daemon::ServeRun, PathBuf, RunDir) {
     let project = long_project(base);

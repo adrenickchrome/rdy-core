@@ -2429,8 +2429,10 @@ mod r68010 {
     fn fixture() -> (tempfile::TempDir, BlockId) {
         let d = tempfile::tempdir().unwrap();
         let mut r = Rdy::init(d.path(), "rdy-standard").unwrap();
-        // the run directory a daemon's start leaves: the record goes only there
+        // the run directory a daemon's start leaves, with its start lock: the record goes only
+        // there
         std::fs::create_dir(d.path().join(".rdy/run")).unwrap();
+        std::fs::write(d.path().join(".rdy/run/start.lock"), b"").unwrap();
         let w = put(
             &mut r,
             "base",
@@ -2524,6 +2526,41 @@ mod r68010 {
             assert!(!BOOM.load(Ordering::SeqCst), "moves boom");
             Ok(())
         }
+    }
+
+    /// The log end of the closed project at `dir`, as text.
+    fn log_end(dir: &Path) -> String {
+        let r = Rdy::open(dir).unwrap();
+        let end = format!("{:?}", r.store().log_end());
+        r.close().unwrap();
+        end
+    }
+
+    /// r68010: a reconcile after ready that moves nothing writes nothing to the log (no batch,
+    /// no frame), whether it reuses the open-move tables or builds in full; it only replaces the
+    /// record.
+    #[test]
+    fn r68010_a_reconcile_that_moves_nothing_writes_no_frame() {
+        let (d, _) = fixture();
+        let dir = d.path();
+        let before = log_end(dir);
+        let rep = reconcile(dir, |_| {});
+        assert_eq!(rep.path, FirstBatchPath::Reused);
+        assert!(rep.logged.is_empty(), "{:?}", rep.logged);
+        assert_eq!(
+            log_end(dir),
+            before,
+            "a reconcile that reused wrote to the log"
+        );
+        set_record_bytes_for_tests(dir, None).unwrap();
+        let rep = reconcile(dir, |_| {});
+        assert_eq!(rep.path, FirstBatchPath::Full("no_record"));
+        assert!(rep.logged.is_empty(), "{:?}", rep.logged);
+        assert_eq!(log_end(dir), before, "a full reconcile wrote to the log");
+        assert!(
+            record_bytes_for_tests(dir).is_some(),
+            "the record was replaced"
+        );
     }
 
     /// r68010: the reconcile after ready reuses the open-move tables (nothing to detect) only

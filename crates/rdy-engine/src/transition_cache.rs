@@ -88,15 +88,19 @@ fn read_record(root: &Path) -> Option<Record> {
 
 /// Replaces the record of the project at `root` whole: a private file beside it, renamed over
 /// it. Not synced: a record lost to a crash costs a full reconcile, never a wrong one. Only into
-/// a run directory that stands (a daemon's start makes it): an open, a load or a host that embeds
-/// rdy writes no run state (`rdy_store::start_lock`), so without one there is no record and the
-/// first batch after open reconciles in full.
+/// a run directory that stands as a daemon's start leaves it, with its start lock (an open, a
+/// load or a host that embeds rdy writes no run state, `rdy_store::start_lock`, so without one
+/// there is no record and the first batch after open reconciles in full), and only while the
+/// project's store stands. A project being deleted gets nothing (D-122E5 with df3): its parts
+/// are checked right before the file is made, and again after the rename, which takes back what
+/// it made when they went meanwhile. Nothing written is no error: the old record, if any, stays.
 fn write_record(root: &Path, record: &Record) -> io::Result<()> {
     let dir = root.join(".rdy").join(RECORD_DIR);
-    if !std::fs::symlink_metadata(&dir)?.is_dir() {
-        return Err(io::Error::new(io::ErrorKind::NotFound, "no run directory"));
-    }
     let bytes = serde_json::to_vec(record)?;
+    hold_before_write(root);
+    if !project_stands(root) {
+        return Ok(());
+    }
     let tmp = dir.join(format!("{RECORD_FILE}.{}.tmp", std::process::id()));
     let _ = std::fs::remove_file(&tmp);
     let written = pio::open_no_follow(
@@ -108,7 +112,75 @@ fn write_record(root: &Path, record: &Record) -> io::Result<()> {
     if written.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
+    if !project_stands(root) {
+        remove_record_in(&dir);
+        return Ok(());
+    }
     written
+}
+
+/// Whether the project at `root` stands as a running daemon keeps it: its store and the store's
+/// lock, and its run directory with the start lock in it (that file stays once it stands). A
+/// delete takes one of them away before it can remove the run directory.
+fn project_stands(root: &Path) -> bool {
+    let rdy = root.join(".rdy");
+    let store = rdy.join(rdy_store::layout::STORE_DIR);
+    let is = |p: &Path, dir: bool| {
+        std::fs::symlink_metadata(p).is_ok_and(|m| if dir { m.is_dir() } else { m.is_file() })
+    };
+    let run = rdy.join(RECORD_DIR);
+    is(&store, true)
+        && is(&store.join("lock"), false)
+        && is(&run, true)
+        && is(&run.join(rdy_store::layout::START_LOCK_FILE), false)
+}
+
+/// Test hook: a pause before the record's write, by project root (see [`hold_record_write`]).
+static HOLDS: Mutex<BTreeMap<PathBuf, RecordHold>> = Mutex::new(BTreeMap::new());
+
+/// One held write: `reached` gets a message when the write reaches the pause, which lasts until
+/// `release` gets one (or its sender is dropped).
+struct RecordHold {
+    reached: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+/// Test hook: the next record write of the project at `root` stops before it checks the
+/// project and makes its file. The first channel hears when it stops; a send on (or a drop of)
+/// the second lets it go on.
+#[doc(hidden)]
+pub fn hold_record_write(
+    root: &Path,
+) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    let (reached_tx, reached) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    HOLDS.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        hold_key(root),
+        RecordHold {
+            reached: reached_tx,
+            release: release_rx,
+        },
+    );
+    (reached, release)
+}
+
+/// A project's key in [`HOLDS`]: its canonical root, so a test names it by any path.
+fn hold_key(root: &Path) -> PathBuf {
+    std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
+}
+
+fn hold_before_write(root: &Path) {
+    let hold = {
+        let mut holds = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+        if holds.is_empty() {
+            return;
+        }
+        holds.remove(&hold_key(root))
+    };
+    if let Some(h) = hold {
+        let _ = h.reached.send(());
+        let _ = h.release.recv();
+    }
 }
 
 /// Removes the record, and this process's temporary file beside it, from the run directory
@@ -409,8 +481,11 @@ mod tests {
     fn fixture(unrelated: usize) -> (tempfile::TempDir, Claims) {
         let d = tempfile::tempdir().unwrap();
         let mut r = Rdy::init(d.path(), "rdy-standard").unwrap();
-        // the run directory a daemon's start leaves: the record goes only there
-        pio::create_private_dir(&d.path().join(".rdy").join(RECORD_DIR)).unwrap();
+        // the run directory a daemon's start leaves, with its start lock: the record goes only
+        // there
+        let run = d.path().join(".rdy").join(RECORD_DIR);
+        pio::create_private_dir(&run).unwrap();
+        std::fs::write(run.join(rdy_store::layout::START_LOCK_FILE), b"").unwrap();
         let w = put(
             &mut r,
             "base",
