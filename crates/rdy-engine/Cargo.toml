@@ -67,6 +67,8 @@ nightly-tests = []
 test-support = []
 
 [build-dependencies]
+# build/source_identity.rs: the source build id the transition baseline names (D-77GYQ).
+blake3.workspace = true
 # build/guide.rs: the closed check of the compiled agent guide.
 rdy-model.workspace = true
 serde.workspace = true

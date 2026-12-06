@@ -505,6 +505,7 @@ impl Rdy {
             commit_seed: None,
             transition_error: None,
             full_publish_panics: 0,
+            baseline_pack: Mutex::new(None),
             instruction_env: Default::default(),
         };
         r.invalidate();

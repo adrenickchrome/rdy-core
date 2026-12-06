@@ -1,13 +1,17 @@
 //! Compiles the agent guide (D-GEKKY): checks `release/agent-guide.json` against its digest, then
 //! writes a static catalogue and the exact bundle bytes to `OUT_DIR`. A bad input stops the build;
 //! there is no empty-guide fallback. Only after that check does it check the kungfu tool table and
-//! values (D-Y18E1) and write the table's static rows.
+//! values (D-Y18E1) and write the table's static rows. Last it sets `RDY_BUILD`, the source build
+//! id (D-CCC6E), as the daemon's build computes it: the transition baseline names it (D-77GYQ).
 #[allow(dead_code)]
 #[path = "build/guide.rs"]
 mod guide;
 #[allow(dead_code)]
 #[path = "build/kungfu.rs"]
 mod kungfu;
+#[allow(dead_code)]
+#[path = "build/source_identity.rs"]
+mod source_identity;
 
 use std::path::{Path, PathBuf};
 
@@ -28,6 +32,7 @@ fn main() {
         Path::new("build.rs").to_path_buf(),
         Path::new("build").join("guide.rs"),
         Path::new("build").join("kungfu.rs"),
+        Path::new("build").join("source_identity.rs"),
     ] {
         println!("cargo:rerun-if-changed={}", path.display());
     }
@@ -54,4 +59,13 @@ fn main() {
     write("agent-guide.json", &catalogue.bytes);
     write("embedded_guide.rs", guide::generate(&catalogue).as_bytes());
     write("kungfu_table.rs", kungfu::generate(&table).as_bytes());
+    match source_identity::source_build_inputs(root, &source_identity::LIMITS, &mut |_, _| {}) {
+        Ok(out) => {
+            for p in &out.rerun {
+                println!("cargo:rerun-if-changed={}", p.display());
+            }
+            println!("cargo:rustc-env=RDY_BUILD={}", out.id);
+        }
+        Err(e) => stop(format!("cannot compute RDY_BUILD: {e}")),
+    }
 }

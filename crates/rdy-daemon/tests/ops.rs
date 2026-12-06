@@ -2331,3 +2331,305 @@ fn r6806_daemon_status_sees_next_config_change() {
     assert_eq!((next.config_opens, next.local_opens), (1, 1));
     shared.shutdown().unwrap();
 }
+
+#[allow(dead_code)]
+#[path = "../build_support.rs"]
+mod build_support;
+#[allow(dead_code)]
+#[path = "../../rdy-engine/build/source_identity.rs"]
+mod source_identity;
+
+/// r68010: the engine's build id is the daemon's (the transition baseline record names it), and
+/// both build helpers give one id for a source tree, and another one after a source changes.
+#[test]
+fn r68010_engine_build_matches_daemon() {
+    assert_eq!(rdy_engine::BUILD, rdy_daemon::BUILD);
+    let d = tempfile::tempdir().unwrap();
+    let put = |rel: &str, bytes: &[u8]| {
+        let p = d.path().join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, bytes).unwrap();
+    };
+    put("Cargo.toml", b"[workspace]");
+    put("Cargo.lock", b"# lock");
+    put("crates/x/src/lib.rs", b"pub fn x() {}");
+    let ids = || {
+        let daemon =
+            build_support::source_build_inputs(d.path(), &build_support::LIMITS, &mut |_, _| {})
+                .unwrap()
+                .id;
+        let engine = source_identity::source_build_inputs(
+            d.path(),
+            &source_identity::LIMITS,
+            &mut |_, _| {},
+        )
+        .unwrap()
+        .id;
+        assert_eq!(engine, daemon);
+        engine
+    };
+    let before = ids();
+    put("crates/x/src/lib.rs", b"pub fn x() -> u8 { 1 }");
+    let after = ids();
+    assert_ne!(before, after, "a changed source changes the build");
+}
+
+mod r68010 {
+    //! The daemon's reconcile after ready (`reconcile_soon`) under the transition baseline
+    //! record (D-77GYQ): it logs what the full reconcile gives, reusing the open-move tables
+    //! only when the record holds.
+    use rdy_daemon::Shared;
+    use rdy_engine::tensions::{DETECTORS, DetectCx, Detector, Found, TensionKind};
+    use rdy_engine::transition_cache::{
+        FirstBatchPath, FirstBatchReport, first_batch_for_tests, partial_history_for_tests,
+        record_bytes_for_tests, set_record_bytes_for_tests, watch_first_batch_for_tests,
+    };
+    use rdy_engine::{Rdy, Session, WriteRequest};
+    use rdy_model::{BlockId, Role};
+    use rdy_store::transition::{Cause, TransitionsV1};
+    use serde_json::{Value, json};
+    use std::collections::BTreeSet;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn writer(view: &str) -> Session {
+        Session::human(format!("human:{view}"), Role::Writer).unwrap()
+    }
+
+    fn put(r: &mut Rdy, view: &str, ops: Value) -> rdy_engine::WriteResult {
+        r.write(
+            &writer(view),
+            WriteRequest {
+                view: view.into(),
+                ops: serde_json::from_value(ops).unwrap(),
+                justification: None,
+                message: String::new(),
+            },
+        )
+        .unwrap_or_else(|e| panic!("write to {view}: {e}"))
+    }
+
+    fn upd(r: &mut Rdy, view: &str, id: &BlockId, body: &str) {
+        put(
+            r,
+            view,
+            json!([{"op": "update", "id": id.to_string(), "body": body}]),
+        );
+    }
+
+    fn land(r: &mut Rdy, view: &str) {
+        let p = r
+            .propose(&writer(view), view, view, Some("test summary"))
+            .unwrap();
+        let approver = Session::human("human:founder".into(), Role::Approver).unwrap();
+        r.land(&approver, &p.id).unwrap();
+    }
+
+    /// A landed doc; an open edit collision (`x`, `y` on `refunds`) and an open suspect (a
+    /// claim that cites `terms`, after a landed update of `terms`). Returns `refunds`.
+    fn fixture() -> (tempfile::TempDir, BlockId) {
+        let d = tempfile::tempdir().unwrap();
+        let mut r = Rdy::init(d.path(), "rdy-standard").unwrap();
+        let w = put(
+            &mut r,
+            "base",
+            json!([
+                {"op": "create", "type": "doc", "id": "$d", "fields": {"name": "spec", "title": "Spec", "doc_type": "page"}},
+                {"op": "create", "type": "section", "id": "$s", "parent": "$d", "fields": {"title": "Rules"}},
+                {"op": "create", "type": "claim", "id": "$r", "parent": "$s", "body": "Refunds take a week."},
+                {"op": "create", "type": "claim", "id": "$t", "parent": "$s", "body": "Terms renew yearly."}
+            ]),
+        );
+        let id = |k: &str| BlockId::parse(&w.created[k]).unwrap();
+        let (section, refunds, terms) = (id("$s"), id("$r"), id("$t"));
+        put(
+            &mut r,
+            "base",
+            json!([{"op": "create", "type": "claim", "parent": section.to_string(),
+                    "body": format!("Renewal builds on {{{{{terms}}}}}.")}]),
+        );
+        land(&mut r, "base");
+        upd(&mut r, "m", &terms, "Terms renew each year.");
+        land(&mut r, "m");
+        upd(&mut r, "x", &refunds, "Refunds take a week, by x.");
+        upd(&mut r, "y", &refunds, "Refunds take a week, by y.");
+        r.close().unwrap();
+        (d, refunds)
+    }
+
+    /// Opens `dir` (after `before`), serves it, runs the reconcile after ready and returns its
+    /// report, checked against the full reconcile.
+    fn reconcile(dir: &Path, before: impl FnOnce(&mut Rdy)) -> FirstBatchReport {
+        let mut r = Rdy::open(dir).unwrap();
+        before(&mut r);
+        let root = r.root().to_path_buf();
+        watch_first_batch_for_tests(&root, true);
+        let shared = Shared::new(r);
+        shared.writer.reconcile_soon();
+        // the writer serves in order: this read runs after the reconcile
+        shared.writer.read(Box::new(|_| Ok(Value::Null))).unwrap();
+        let rep = first_batch_for_tests(&root).expect("the reconcile's batch");
+        let unlogged = shared
+            .writer
+            .read(Box::new(|r| Ok(json!(r.fsck()?.unlogged_moves))))
+            .unwrap();
+        shared.shutdown().unwrap();
+        let full = rep.full.clone().expect("the shadow reconcile");
+        assert_eq!(norm(&rep.logged), norm(&full), "{:?}", rep.path);
+        assert_eq!(unlogged, json!(0), "{:?}", rep.path);
+        rep
+    }
+
+    /// `rec`'s moves: each cause and re-key pair, and the record without its clock reading.
+    fn norm(rec: &TransitionsV1) -> (Vec<Cause>, Vec<(String, Option<String>)>, TransitionsV1) {
+        let mut causes = vec![];
+        let mut rekeys = vec![];
+        for m in rec.resolved.iter().chain(&rec.opened) {
+            causes.push(m.why.cause);
+            rekeys.push((m.tension.to_string(), m.rekey.map(|k| k.to_string())));
+        }
+        for m in rec.gone.iter().chain(&rec.new) {
+            causes.push(m.why.cause);
+        }
+        let mut plain = rec.clone();
+        plain.at_ms = 0;
+        (causes, rekeys, plain)
+    }
+
+    fn json_record(dir: &Path, edit: impl FnOnce(&mut serde_json::Map<String, Value>)) {
+        let bytes = record_bytes_for_tests(dir).expect("a record");
+        let mut v: serde_json::Map<String, Value> = serde_json::from_slice(&bytes).unwrap();
+        edit(&mut v);
+        set_record_bytes_for_tests(dir, Some(&serde_json::to_vec(&v).unwrap())).unwrap();
+    }
+
+    static BOOM: AtomicBool = AtomicBool::new(false);
+    struct Boom;
+    static BOOM_DETECTORS: [&dyn Detector; 1] = [&Boom];
+
+    impl Detector for Boom {
+        fn kind(&self) -> TensionKind {
+            TensionKind::EditCollision
+        }
+        fn detect(
+            &self,
+            _cx: &DetectCx<'_>,
+            _seeds: Option<&BTreeSet<BlockId>>,
+            _out: &mut Vec<Found>,
+        ) -> Result<(), rdy_engine::RdyError> {
+            assert!(!BOOM.load(Ordering::SeqCst), "moves boom");
+            Ok(())
+        }
+    }
+
+    /// r68010: the reconcile after ready reuses the open-move tables (nothing to detect) only
+    /// when the record holds; a pack, build or detector change, another process's write, a
+    /// missing or damaged record, a failed transition, a crash before the record was replaced
+    /// or an incomplete history reconciles in full. Each logs what the full reconcile gives,
+    /// causes (reopened) and re-key pairs included.
+    #[test]
+    fn r68010_daemon_reconcile_equals_full() {
+        let (d, refunds) = fixture();
+        let dir = d.path();
+
+        // a valid record: the reconcile logs nothing, and detects nothing
+        let rep = reconcile(dir, |_| {});
+        assert_eq!(rep.path, FirstBatchPath::Reused);
+        assert!(rep.logged.is_empty(), "{:?}", rep.logged);
+
+        // a pack change while no rdy ran: the reconcile re-keys the collision
+        std::fs::write(
+            dir.join(".rdy/packs/soft.yaml"),
+            "name: soft\nversion: \"1\"\nextends: rdy-standard\ntensions:\n  edit_collision: advisory\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join(".rdy.yaml"), "pack: soft\n").unwrap();
+        let rep = reconcile(dir, |_| {});
+        assert_eq!(rep.path, FirstBatchPath::Full("pack"));
+        assert!(
+            rep.logged
+                .opened
+                .iter()
+                .any(|m| m.why.cause == Cause::Reopened && m.rekey.is_some()),
+            "{:?}",
+            rep.logged
+        );
+        // the reconcile kept the record: the next one reuses
+        assert_eq!(reconcile(dir, |_| {}).path, FirstBatchPath::Reused);
+
+        // a build change
+        json_record(dir, |v| {
+            v.insert("build".into(), json!("another build"));
+        });
+        assert_eq!(reconcile(dir, |_| {}).path, FirstBatchPath::Full("build"));
+
+        // other detectors
+        let fewer: &'static [&'static dyn Detector] = &DETECTORS[1..];
+        // (all but edit collision: the reconcile resolves the collision)
+        let rep = reconcile(dir, |r| r.set_detectors_for_tests(fewer));
+        assert_eq!(rep.path, FirstBatchPath::Full("detectors"));
+        assert!(!rep.logged.resolved.is_empty(), "{:?}", rep.logged);
+        // that batch kept no record
+        assert_eq!(reconcile(dir, |_| {}).path, FirstBatchPath::Full("end"));
+
+        // another process's write, by a build with other detectors that keeps no record
+        let mut other = Rdy::open(dir).unwrap();
+        other.set_detectors_for_tests(fewer);
+        upd(
+            &mut other,
+            "y",
+            &refunds,
+            "Refunds take a week, by y elsewhere.",
+        );
+        other.close().unwrap();
+        assert_eq!(reconcile(dir, |_| {}).path, FirstBatchPath::Full("end"));
+
+        // a missing record, a damaged one, one with an unknown key
+        set_record_bytes_for_tests(dir, None).unwrap();
+        assert_eq!(
+            reconcile(dir, |_| {}).path,
+            FirstBatchPath::Full("no_record")
+        );
+        set_record_bytes_for_tests(dir, Some(b"not json")).unwrap();
+        assert_eq!(
+            reconcile(dir, |_| {}).path,
+            FirstBatchPath::Full("no_record")
+        );
+        json_record(dir, |v| {
+            v.insert("extra".into(), json!(1));
+        });
+        assert_eq!(
+            reconcile(dir, |_| {}).path,
+            FirstBatchPath::Full("no_record")
+        );
+
+        // a transition that failed: the batch was sealed without its moves
+        let mut r = Rdy::open(dir).unwrap();
+        r.set_detectors_for_tests(&BOOM_DETECTORS);
+        BOOM.store(true, Ordering::SeqCst);
+        upd(&mut r, "x", &refunds, "Refunds take a week, by x, failed.");
+        BOOM.store(false, Ordering::SeqCst);
+        assert!(r.last_transition_error().is_some());
+        r.close().unwrap();
+        assert_eq!(reconcile(dir, |_| {}).path, FirstBatchPath::Full("end"));
+
+        // a crash after the seal, before the record was replaced
+        let kept = record_bytes_for_tests(dir).unwrap();
+        let mut r = Rdy::open(dir).unwrap();
+        upd(&mut r, "x", &refunds, "Refunds take a week, by x, crash.");
+        r.close().unwrap();
+        set_record_bytes_for_tests(dir, Some(&kept)).unwrap();
+        assert_eq!(reconcile(dir, |_| {}).path, FirstBatchPath::Full("end"));
+
+        // an incomplete history
+        let rep = reconcile(dir, |r| partial_history_for_tests(r.root(), true));
+        assert_eq!(rep.path, FirstBatchPath::Full("history"));
+        partial_history_for_tests(dir, false);
+
+        // and the record holds again
+        assert_eq!(
+            reconcile(dir, |r| partial_history_for_tests(r.root(), false)).path,
+            FirstBatchPath::Reused
+        );
+    }
+}

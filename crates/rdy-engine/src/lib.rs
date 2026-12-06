@@ -164,6 +164,7 @@ pub mod tensions;
 pub mod testkit;
 pub mod tool_reads;
 pub mod trace;
+pub mod transition_cache;
 pub mod transitions;
 mod tree_io;
 pub mod vector_neighbors;
@@ -278,6 +279,11 @@ use read_state::AsOfCache;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+/// The rdy build: a digest of the workspace's sources and build inputs, computed by the build
+/// script as the daemon's is (`rdy_daemon::BUILD`), so both name the same build. The transition
+/// baseline record keeps it (D-77GYQ).
+pub const BUILD: &str = env!("RDY_BUILD");
+
 pub struct Rdy {
     root: PathBuf,
     /// The published read state (snap1). Declared before `store`, with the shared caches, so a
@@ -337,6 +343,9 @@ pub struct Rdy {
     transition_error: Option<RdyError>,
     /// Test hook: how many of the next `Delta::Full` publishes panic (0 in every real run).
     full_publish_panics: u32,
+    /// The last pack whose digest the transition baseline record took, with that digest
+    /// (D-77GYQ, [`transition_cache`]).
+    baseline_pack: Mutex<Option<(Arc<Pack>, rdy_model::Hash)>>,
     /// What the host gives a propose for its `Instruction coverage` fact: the agent session
     /// marks and the person-layer reader (stage 1, D-DAXES). Empty until a host sets it.
     instruction_env: instruction_coverage::InstructionEnv,

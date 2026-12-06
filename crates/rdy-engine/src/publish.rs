@@ -5,7 +5,7 @@ use crate::handle::EpochCaches;
 use crate::read_state::memo::{LandingInputs, ReadMemo};
 use crate::read_state::{self, CoordHeads, Entry, InflightCell, StateRules};
 use crate::semantic::state::SemanticState;
-use crate::tensions::set::TensionCell;
+use crate::tensions::set::{CarryStep, TensionCell};
 use crate::{Delta, Event, Rdy, RdyError, ReadState, events, transitions};
 use rdy_model::{Hash, Op, Tag, Verdict};
 use rdy_store::segment::Location;
@@ -23,6 +23,17 @@ const LANDING_UNREAD_REFS: [&str; 5] = [
     rdy_store::ANSWER_REF,
     rdy_store::PENDING_REF,
 ];
+
+/// What the next state must read as the state before did for the first batch's step to carry
+/// (`Rdy::step_holds`).
+enum StepGate {
+    /// The same foreign state.
+    Foreign,
+    /// The same foreign state and alternative sets' members.
+    Alt,
+    /// A fast forward of canon from this head (`Rdy::forward_holds`).
+    Forward(Hash),
+}
 
 impl Rdy {
     /// Publishes the state after a write (snap1), re-reading what `delta` names and carrying the
@@ -65,6 +76,11 @@ impl Rdy {
         } else {
             delta
         };
+        // D-77GYQ: the first batch after open may log its moves around the step it carries
+        let step = match self.logged {
+            None => self.first_step(&delta, forward.as_ref()),
+            Some(_) => None,
+        };
         let built = self
             .next_state(&prev, delta, seed.as_ref())
             .map(|mut next| {
@@ -78,12 +94,14 @@ impl Rdy {
             });
         match built {
             Ok(mut next) => {
-                let logged = self.seal_with_moves(&prev, &next, recheck)?;
+                let step = step.and_then(|s| self.step_holds(&prev, &next, s));
+                let logged = self.seal_with_moves(&prev, &next, recheck, step.as_ref())?;
                 next.seq = self.store.log_end();
                 let next = Arc::new(next);
                 let n = match logged {
                     Some(n) => {
                         self.logged = Some(Arc::clone(&next));
+                        self.stamp_baseline();
                         n
                     }
                     None => 0,
@@ -199,6 +217,7 @@ impl Rdy {
             // the sealed moves fold the log to this state
             self.logged = Some(Arc::clone(&next));
             self.transition_error = None;
+            self.stamp_baseline();
         }
         self.state.store(next);
         self.emit_last_batch();
@@ -218,7 +237,57 @@ impl Rdy {
         let Some(cause) = self.batch_cause(&frames, recheck) else {
             return Ok(None);
         };
-        self.compute_moves(prev, next, &frames, cause).map(Some)
+        self.compute_moves(prev, next, &frames, cause, None)
+            .map(Some)
+    }
+
+    /// The step the first batch after open carries its tension set across, by `delta` (and
+    /// `forward`, a fast forward of canon's ops); `None` when it carries none, and the batch
+    /// takes the full reconcile. [`Rdy::step_holds`] checks the next state agrees.
+    fn first_step(
+        &self,
+        delta: &Delta,
+        forward: Option<&(Hash, Vec<Op>)>,
+    ) -> Option<(CarryStep, StepGate)> {
+        Some(match delta {
+            Delta::Seq | Delta::Tags => (CarryStep::Same, StepGate::Foreign),
+            Delta::Coord { closed } if closed.is_empty() => (CarryStep::Same, StepGate::Alt),
+            Delta::View { .. } | Delta::Coord { .. } => (CarryStep::Views, StepGate::Alt),
+            Delta::Commit { view, change, ops } if self.carries_tensions(ops) => (
+                CarryStep::Commit {
+                    change: *change,
+                    view: view.clone(),
+                    ops: ops.clone(),
+                },
+                StepGate::Foreign,
+            ),
+            Delta::Landed { ops, .. } => (CarryStep::Landed(ops.clone()), StepGate::Alt),
+            Delta::Full => {
+                let (from, ops) = forward?;
+                (CarryStep::Landed(ops.clone()), StepGate::Forward(*from))
+            }
+            _ => return None,
+        })
+    }
+
+    /// `step`'s carry when `next` (built from `prev`) reads what the carry takes as unchanged:
+    /// the same foreign state, and for a view op or a landing the same alternative sets' members;
+    /// for a fast forward, what [`Rdy::forward_holds`] checks.
+    fn step_holds(
+        &self,
+        prev: &ReadState,
+        next: &ReadState,
+        (step, gate): (CarryStep, StepGate),
+    ) -> Option<CarryStep> {
+        let holds = match gate {
+            StepGate::Foreign => Arc::ptr_eq(&prev.foreign, &next.foreign),
+            StepGate::Alt => {
+                Arc::ptr_eq(&prev.foreign, &next.foreign)
+                    && next.coord_heads.alt_members == prev.coord_heads.alt_members
+            }
+            StepGate::Forward(from) => matches!(self.forward_holds(prev, next, from), Ok(true)),
+        };
+        holds.then_some(step)
     }
 
     /// Seals the open batch (or writes a batch of its own) with the moves between the logged
@@ -234,6 +303,7 @@ impl Rdy {
         prev: &ReadState,
         next: &ReadState,
         recheck: Option<Cause>,
+        step: Option<&CarryStep>,
     ) -> Result<Option<usize>, RdyError> {
         // a read-only store (D-WWAK7) logs no moves: its reads build the same state in memory,
         // and no write leaves a batch open
@@ -245,7 +315,7 @@ impl Rdy {
             self.store.seal(vec![])?;
             return Ok(None);
         };
-        let rec = match self.compute_moves(prev, next, &frames, cause) {
+        let rec = match self.compute_moves(prev, next, &frames, cause, step) {
             Ok(rec) => rec,
             Err(e) => return self.seal_without_moves(e),
         };
@@ -284,12 +354,14 @@ impl Rdy {
         next: &ReadState,
         frames: &[(u8, Hash)],
         cause: Option<Cause>,
+        step: Option<&CarryStep>,
     ) -> Result<TransitionsV1, RdyError> {
         let logged = self.logged.as_deref();
         let computed = catch_unwind(AssertUnwindSafe(|| match logged {
             Some(base) => transitions::moves(base, next, frames, cause),
-            // the batch's own moves take `cause`; the moves since open, `reopened`
-            None => transitions::reconcile_moves(next, Some(prev), frames, cause),
+            // the batch's own moves take `cause`; the moves since open, `reopened`. With the
+            // baseline record (D-77GYQ), around `step`
+            None => self.first_batch_moves(prev, next, frames, cause, step),
         }));
         match computed {
             Ok(r) => r,
@@ -798,7 +870,7 @@ impl Rdy {
     /// create of an id another view created is a create/create conflict the in-flight merge
     /// drops, so the blocks written under that id elsewhere lose their path. None of them
     /// carries. A failed index read never carries.
-    fn writes_fresh(
+    pub(crate) fn writes_fresh(
         &self,
         prev: &ReadState,
         set: &crate::tensions::set::TensionSet,
@@ -1175,6 +1247,7 @@ impl Rdy {
                     // the sealed moves fold the log to this state (the preview's equivalent)
                     self.logged = Some(Arc::clone(&next));
                     self.transition_error = None;
+                    self.stamp_baseline();
                 }
                 self.state.store(next);
                 self.emit_last_batch();
@@ -1202,7 +1275,8 @@ impl Rdy {
         let Some(cause) = self.batch_cause(&frames, recheck) else {
             return Ok(None);
         };
-        self.compute_moves(prev, &preview, &frames, cause).map(Some)
+        self.compute_moves(prev, &preview, &frames, cause, None)
+            .map(Some)
     }
 
     /// Publishes a state that holds error `e` and nothing else: no entry, no build and no cache
@@ -1348,6 +1422,22 @@ impl Rdy {
         let Some(base) = self.logged.as_deref() else {
             return Ok(None);
         };
+        if !self.forward_holds(base, next, from)? {
+            return Ok(None);
+        }
+        Ok(base
+            .tensions_without_build()
+            .map(|set| Arc::new(TensionCell::after_landing(set, ops))))
+    }
+
+    /// Whether `base`, a state that read canon at `from`, reads what a tension set reads besides
+    /// canon and the in-flight changes as `next` does ([`Rdy::forward_tensions`]).
+    fn forward_holds(
+        &self,
+        base: &ReadState,
+        next: &ReadState,
+        from: Hash,
+    ) -> Result<bool, RdyError> {
         let same = base.error.is_none()
             && next.error.is_none()
             && base.canon_head == Some(from)
@@ -1359,15 +1449,10 @@ impl Rdy {
             && next.history_frontier()?.is_none()
             && same_semantic_tensions(&base.semantic, next.reader())?;
         if !same {
-            return Ok(None);
+            return Ok(false);
         }
         let foreign = crate::foreign::ForeignState::after(&base.foreign, next.reader(), next.seq)?;
-        if !Arc::ptr_eq(&foreign, &base.foreign) {
-            return Ok(None);
-        }
-        Ok(base
-            .tensions_without_build()
-            .map(|set| Arc::new(TensionCell::after_landing(set, ops))))
+        Ok(Arc::ptr_eq(&foreign, &base.foreign))
     }
 
     /// Rebuilds the store's index from its log (an open batch is sealed first) and republishes

@@ -5,7 +5,7 @@
 //! Index reads on other threads can see an open batch's frames before its seal (a failed seal
 //! or a kill removes them), so no reader off the writer thread derives a move, a refusal or a
 //! notification from them: the moves come only from here, inside the batch that made them.
-use crate::tensions::set::TensionSet;
+use crate::tensions::set::{CarryStep, TensionSet, seeded_pair};
 use crate::tensions::{SideRef, Tension, TensionSeverity, TensionStatus, tension_id};
 use crate::{RdyError, ReadState, Scope, events};
 use imbl::ordmap::DiffItem;
@@ -68,13 +68,34 @@ pub(crate) fn moves(
     frames: &[(u8, Hash)],
     cause: Option<Cause>,
 ) -> Result<TransitionsV1, RdyError> {
-    let reader = next.reader();
     let bset = base.tensions()?;
     let nset = next.tensions()?;
-    let (resolved, opened) = tension_moves(base, &bset, next, &nset);
-    let (gone, new) = suspect_moves(base, next)?;
+    let sus = suspect_moves(base, next)?;
+    moves_of(base, &bset, next, &nset, &sus, frames, cause, false)
+        .map(|rec| rec.expect("the moves between two whole sets are always known"))
+}
+
+/// The moves between `base` and `next`, whose sets are `bset` and `nset` and whose suspect
+/// moves are `sus` (see [`moves`]). With `partial`, the two sets hold only the tensions around
+/// a step (`seeded_pair`): `None` when a dismissal moved, which reaches tensions away from it.
+#[allow(clippy::too_many_arguments)]
+fn moves_of(
+    base: &ReadState,
+    bset: &TensionSet,
+    next: &ReadState,
+    nset: &TensionSet,
+    sus: &SuspectSets,
+    frames: &[(u8, Hash)],
+    cause: Option<Cause>,
+    partial: bool,
+) -> Result<Option<TransitionsV1>, RdyError> {
+    let reader = next.reader();
+    let Some((resolved, opened)) = tension_moves(base, bset, next, nset, partial) else {
+        return Ok(None);
+    };
+    let (gone, new) = sus;
     if resolved.is_empty() && opened.is_empty() && gone.is_empty() && new.is_empty() {
-        return Ok(empty());
+        return Ok(Some(empty()));
     }
     let (rekey_to, rekey_from) = rekeys(&resolved, &opened);
     let batch = match cause {
@@ -100,7 +121,7 @@ pub(crate) fn moves(
             tension: t.id,
             kind: t.kind.name().to_string(),
             severity: t.severity.to_string(),
-            sides: sides(base, &bset, t)?,
+            sides: sides(base, bset, t)?,
             rekey: rekey_to.get(&t.id).copied(),
             why: w,
         });
@@ -110,19 +131,19 @@ pub(crate) fn moves(
             tension: t.id,
             kind: t.kind.name().to_string(),
             severity: t.severity.to_string(),
-            sides: sides(next, &nset, t)?,
+            sides: sides(next, nset, t)?,
             rekey: rekey_from.get(&t.id).copied(),
             why: batch.clone(),
         });
     }
     for s in gone.values() {
-        rec.gone.push(suspect_move(base, &bset, s, batch.clone())?);
+        rec.gone.push(suspect_move(base, bset, s, batch.clone())?);
     }
     for s in new.values() {
-        rec.new.push(suspect_move(next, &nset, s, batch.clone())?);
+        rec.new.push(suspect_move(next, nset, s, batch.clone())?);
     }
     rec.at_ms = at_ms(reader, next, frames);
-    Ok(rec)
+    Ok(Some(rec))
 }
 
 /// The moves between the open sets the log folds to (the store's open-move tables) and `next`:
@@ -152,27 +173,27 @@ pub(crate) fn reconcile_moves(
         .map(|t| (t.id, t))
         .collect();
     let next_sus = canon_suspects(next)?;
-    let opening: Vec<Hash> = next_open
-        .keys()
-        .filter(|id| !table_t.contains_key(id))
-        .copied()
+    let opening: Vec<&Arc<Tension>> = next_open
+        .iter()
+        .filter(|(id, _)| !table_t.contains_key(id))
+        .map(|(_, t)| *t)
         .collect();
     let resolving: Vec<(Hash, Hash)> = table_t
         .iter()
         .filter(|(id, _)| !next_open.contains_key(id))
         .map(|(id, rec)| (*id, *rec))
         .collect();
-    let new_keys: Vec<Hash> = next_sus
-        .keys()
-        .filter(|k| !table_s.contains_key(k))
-        .copied()
+    let new: Vec<(Hash, &AnySuspect)> = next_sus
+        .iter()
+        .filter(|(k, _)| !table_s.contains_key(k))
+        .map(|(k, s)| (*k, s))
         .collect();
-    let gone_keys: Vec<(Hash, Hash)> = table_s
+    let gone: Vec<(Hash, Hash)> = table_s
         .iter()
         .filter(|(k, _)| !next_sus.contains_key(k))
         .map(|(k, rec)| (*k, *rec))
         .collect();
-    if opening.is_empty() && resolving.is_empty() && new_keys.is_empty() && gone_keys.is_empty() {
+    if opening.is_empty() && resolving.is_empty() && new.is_empty() && gone.is_empty() {
         return Ok(empty());
     }
     // the moves the batch itself made, with their causes and re-keys
@@ -180,18 +201,141 @@ pub(crate) fn reconcile_moves(
         Some(p) => Some(moves(p, next, frames, cause)?),
         None => None,
     };
+    let f = Fold {
+        resolving,
+        opening,
+        gone,
+        new,
+    };
+    fold(next, &nset, f, made.as_ref(), frames)
+}
+
+/// D-77GYQ: the moves of the first batch after open when the transition baseline holds, so the
+/// store's open-move tables are `prev`'s open sets as a full build gives them: the moves
+/// `reconcile_moves(next, Some(prev), frames, cause)` gives, found around `step` alone. With the
+/// tables equal to `prev`'s open sets, every move of `next` against them is the batch's own:
+/// the moves between `prev` and `next`, computed as a later batch computes them (the sets of
+/// `seeded_pair`, or `prev`'s whole set when a read built it, which `next`'s carries), then
+/// folded against the tables as `reconcile_moves` folds them, so each resolution takes its
+/// record's entry and the re-keys pair the same way. `Ok(None)` when they cannot be found so:
+/// the step does not carry, a dismissal moved, or the tables do not hold `prev`'s side of
+/// every move (they then hold no full build's sets either). The caller then builds in full.
+pub(crate) fn baseline_moves(
+    prev: &ReadState,
+    next: &ReadState,
+    frames: &[(u8, Hash)],
+    cause: Option<Cause>,
+    step: &CarryStep,
+    landed: bool,
+    fresh: &dyn Fn(&TensionSet) -> bool,
+) -> Result<Option<TransitionsV1>, RdyError> {
+    // the sets of the step: none when the next state keeps the state before's unbuilt set
+    let sets: Option<(Arc<TensionSet>, Arc<TensionSet>, bool)> = match prev.tensions_without_build()
+    {
+        Some(b) => match next.tensions_without_build() {
+            Some(n) => Some((b, n, false)),
+            None => return Ok(None),
+        },
+        None => match step {
+            CarryStep::Same
+                if Arc::ptr_eq(&prev.tensions, &next.tensions)
+                    && Arc::ptr_eq(&prev.dismissals, &next.dismissals) =>
+            {
+                None
+            }
+            CarryStep::Same => return Ok(None),
+            _ => match seeded_pair(prev, next, step, landed, fresh)? {
+                Some((p, n)) => Some((Arc::new(p), Arc::new(n), true)),
+                None => return Ok(None),
+            },
+        },
+    };
+    let sus = suspect_moves(prev, next)?;
+    let made = match &sets {
+        Some((b, n, partial)) => match moves_of(prev, b, next, n, &sus, frames, cause, *partial)? {
+            Some(m) => m,
+            None => return Ok(None),
+        },
+        // one set: only the suspects could move, and with the same canon, pack and cut none does
+        None if sus.0.is_empty() && sus.1.is_empty() => empty(),
+        None => return Ok(None),
+    };
+    let Some((_, nset, _)) = sets.as_ref().filter(|_| !made.is_empty()) else {
+        return Ok(Some(empty()));
+    };
+    let reader = next.reader();
+    let table_t: BTreeMap<Hash, Hash> = reader.open_tensions()?.into_iter().collect();
+    let table_s: BTreeMap<Hash, Hash> = reader.open_suspects()?.into_iter().collect();
+    // the tables hold the state before's side of every move and none of the next state's
+    let mut resolving = Vec::with_capacity(made.resolved.len());
+    for m in &made.resolved {
+        match table_t.get(&m.tension) {
+            Some(r) => resolving.push((m.tension, *r)),
+            None => return Ok(None),
+        }
+    }
+    let mut gone = Vec::with_capacity(made.gone.len());
+    for m in &made.gone {
+        let key = m.key();
+        match table_s.get(&key) {
+            Some(r) => gone.push((key, *r)),
+            None => return Ok(None),
+        }
+    }
+    if made.opened.iter().any(|m| table_t.contains_key(&m.tension))
+        || made.new.iter().any(|m| table_s.contains_key(&m.key()))
+    {
+        return Ok(None);
+    }
+    let mut opening = Vec::with_capacity(made.opened.len());
+    for m in &made.opened {
+        match nset.get(&m.tension) {
+            Some(t) => opening.push(t),
+            None => return Ok(None),
+        }
+    }
+    let new: Vec<(Hash, &AnySuspect)> = sus.1.iter().map(|(k, s)| (*k, s)).collect();
+    let f = Fold {
+        resolving,
+        opening,
+        gone,
+        new,
+    };
+    fold(next, nset, f, Some(&made), frames).map(Some)
+}
+
+/// The moves a reconcile folds: the tensions it resolves (each with the record that opened it)
+/// and opens, and the suspects it makes gone (each with the record that made it new) and new,
+/// each list in id or key order.
+struct Fold<'a> {
+    resolving: Vec<(Hash, Hash)>,
+    opening: Vec<&'a Arc<Tension>>,
+    gone: Vec<(Hash, Hash)>,
+    new: Vec<(Hash, &'a AnySuspect)>,
+}
+
+/// The record of the moves `f` against the open-move tables, `next` (whose set is `nset`)
+/// holding the open side: a move that `made` (the batch's own moves) holds takes its cause and
+/// its re-key; every other takes `reopened` and re-keys by the second rule of `rekeys` (see
+/// [`reconcile_moves`]).
+fn fold(
+    next: &ReadState,
+    nset: &TensionSet,
+    f: Fold<'_>,
+    made: Option<&TransitionsV1>,
+    frames: &[(u8, Hash)],
+) -> Result<TransitionsV1, RdyError> {
+    let reader = next.reader();
     let made_t = |list: fn(&TransitionsV1) -> &Vec<TensionMoveV1>, id: &Hash| {
-        made.as_ref()
-            .and_then(|m| list(m).iter().find(|t| t.tension == *id).cloned())
+        made.and_then(|m| list(m).iter().find(|t| t.tension == *id).cloned())
     };
     let made_s = |list: fn(&TransitionsV1) -> &Vec<SuspectMoveV1>, key: &Hash| {
-        made.as_ref()
-            .and_then(|m| list(m).iter().find(|s| s.key() == *key).cloned())
+        made.and_then(|m| list(m).iter().find(|s| s.key() == *key).cloned())
     };
     // a move the batch did not make was made while no rdy ran
     let other = why(Cause::Reopened, None);
-    let opening_set: BTreeSet<Hash> = opening.iter().copied().collect();
-    let resolving_set: BTreeSet<Hash> = resolving.iter().map(|(id, _)| *id).collect();
+    let opening_set: BTreeSet<Hash> = f.opening.iter().map(|t| t.id).collect();
+    let resolving_set: BTreeSet<Hash> = f.resolving.iter().map(|(id, _)| *id).collect();
     // the re-keys: the batch's own first, then the second rule of `rekeys` for the rest
     let mut rekey_to: BTreeMap<Hash, Hash> = BTreeMap::new();
     let mut rekey_from: BTreeMap<Hash, Hash> = BTreeMap::new();
@@ -201,25 +345,24 @@ pub(crate) fn reconcile_moves(
             rekey_from.insert(n, o);
         }
     };
-    for (id, _) in &resolving {
+    for (id, _) in &f.resolving {
         if let Some(n) = made_t(|m| &m.resolved, id).and_then(|m| m.rekey)
             && opening_set.contains(&n)
         {
             pair(*id, n);
         }
     }
-    for id in &opening {
-        if let Some(o) = made_t(|m| &m.opened, id).and_then(|m| m.rekey)
+    for t in &f.opening {
+        if let Some(o) = made_t(|m| &m.opened, &t.id).and_then(|m| m.rekey)
             && resolving_set.contains(&o)
         {
-            pair(o, *id);
+            pair(o, t.id);
         }
     }
-    for id in &opening {
-        let t = next_open[id];
+    for t in &f.opening {
         let o = tension_id(t.kind, other_severity(t.severity), &t.involved);
         if resolving_set.contains(&o) {
-            pair(o, *id);
+            pair(o, t.id);
         }
     }
     let mut records: BTreeMap<Hash, TransitionsV1> = BTreeMap::new();
@@ -233,7 +376,7 @@ pub(crate) fn reconcile_moves(
         Ok(r)
     };
     let mut rec = empty();
-    for (id, opened_by) in &resolving {
+    for (id, opened_by) in &f.resolving {
         let opened = record(*opened_by)?
             .opened
             .into_iter()
@@ -246,19 +389,18 @@ pub(crate) fn reconcile_moves(
             ..opened
         });
     }
-    for id in &opening {
-        let t = next_open[id];
-        let why = made_t(|m| &m.opened, id).map_or_else(|| other.clone(), |m| m.why);
+    for t in &f.opening {
+        let why = made_t(|m| &m.opened, &t.id).map_or_else(|| other.clone(), |m| m.why);
         rec.opened.push(TensionMoveV1 {
             tension: t.id,
             kind: t.kind.name().to_string(),
             severity: t.severity.to_string(),
-            sides: sides(next, &nset, t)?,
-            rekey: rekey_from.get(id).copied(),
+            sides: sides(next, nset, t)?,
+            rekey: rekey_from.get(&t.id).copied(),
             why,
         });
     }
-    for (key, made_by) in &gone_keys {
+    for (key, made_by) in &f.gone {
         let new = record(*made_by)?
             .new
             .into_iter()
@@ -267,10 +409,9 @@ pub(crate) fn reconcile_moves(
         let why = made_s(|m| &m.gone, key).map_or_else(|| other.clone(), |m| m.why);
         rec.gone.push(SuspectMoveV1 { why, ..new });
     }
-    for key in &new_keys {
+    for (key, s) in &f.new {
         let why = made_s(|m| &m.new, key).map_or_else(|| other.clone(), |m| m.why);
-        rec.new
-            .push(suspect_move(next, &nset, &next_sus[key], why)?);
+        rec.new.push(suspect_move(next, nset, s, why)?);
     }
     rec.at_ms = at_ms(reader, next, frames);
     Ok(rec)
@@ -313,16 +454,22 @@ fn is_open(st: &ReadState, t: &Tension) -> bool {
     !t.read_time && st.tension_status(t) == TensionStatus::Open
 }
 
+/// The tensions a step resolved and those it opened, each by id.
+type TensionMoves = (Vec<Arc<Tension>>, Vec<Arc<Tension>>);
+
 /// The tensions that `next` opened and the ones it resolved against `base`, each by id: the
 /// candidates of `TensionSet::diff`, plus every id in both sets whose tension differs (a pack
 /// reload that changes a type's tracking fields keeps the id and moves the vkey, so a
 /// dismissal bound to the old vkey lapses), plus every tension whose vkey's dismissal differs.
+/// With `partial` (sets that hold only the tensions around a step), `None` when a dismissal
+/// moved: its tensions may lie away from the step.
 fn tension_moves(
     base: &ReadState,
     bset: &TensionSet,
     next: &ReadState,
     nset: &TensionSet,
-) -> (Vec<Arc<Tension>>, Vec<Arc<Tension>>) {
+    partial: bool,
+) -> Option<TensionMoves> {
     let mut ids: BTreeSet<Hash> = bset
         .changed(nset)
         .into_iter()
@@ -338,6 +485,9 @@ fn tension_moves(
             })
             .collect();
         if !vkeys.is_empty() {
+            if partial {
+                return None;
+            }
             ids.extend(
                 bset.iter()
                     .chain(nset.iter())
@@ -357,7 +507,7 @@ fn tension_moves(
             _ => {}
         }
     }
-    (out_resolved, out_opened)
+    Some((out_resolved, out_opened))
 }
 
 /// The re-keys among `resolved` and `opened` (both by id): first, per vkey, the resolved and

@@ -3323,6 +3323,43 @@ impl Store {
         self.last_batch_end
     }
 
+    /// The end of the last sealed batch (the open held batch's start, else the end of the log)
+    /// and the hash of that batch's last frame, its batch marker (D-77GYQ: the record outside
+    /// the store that lets the first batch after open trust the open-move tables). It reads at
+    /// most 64 frame headers just before that end (a marker's payload is at most 64 bytes) and
+    /// one marker frame; it never walks the log. `None` when no marker that matches its batch's
+    /// start ends there: an empty log, or a segment that starts there.
+    pub fn last_sealed_frame(&self) -> Result<Option<(Location, Hash)>, StoreError> {
+        let end = self.open.as_ref().map_or(self.log.end(), |o| o.start);
+        let Some(f) = self.log.readers().get(end.segment as usize) else {
+            return Ok(None);
+        };
+        for len in 1..=crate::segment::MARKER_MAX {
+            let Some(at) = end.offset.checked_sub(HEADER + len) else {
+                break;
+            };
+            // the header and its payload must end exactly at `end`
+            let Some((n, kind, _)) = crate::segment::header_at(f, at, end.offset)? else {
+                continue;
+            };
+            if u64::from(n) != len || kind != kinds::BATCH_COMMIT {
+                continue;
+            }
+            let loc = Location {
+                segment: end.segment,
+                offset: at,
+            };
+            let (_, hash, payload) = self.log.read_hashed(loc)?;
+            let Some(m) = kinds::BatchCommit::decode(&payload) else {
+                continue;
+            };
+            if m.start.segment == end.segment && m.start.offset <= at {
+                return Ok(Some((end, hash)));
+            }
+        }
+        Ok(None)
+    }
+
     /// Turns held batches on or off (plan M2e2, D-Z0EMP). Turning them off seals an open batch
     /// first.
     pub fn set_held(&mut self, on: bool) -> Result<(), StoreError> {
@@ -7530,5 +7567,41 @@ mod tests {
             "{}",
             &src[start..end]
         );
+    }
+
+    /// D-77GYQ: the bounded accessor names the end of the last sealed batch and that batch's
+    /// marker, the frame that ends there; an open held batch leaves both where they were, and a
+    /// reopen reads the same.
+    #[test]
+    fn r68010_last_sealed_frame_is_the_marker_at_the_sealed_end() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("s");
+        let mut s = Store::create(&dir).unwrap();
+        s.write(vec![(kinds::ANSWER, vec![1])]).unwrap();
+        let end = s.log_end();
+        let (at, h) = s
+            .last_sealed_frame()
+            .unwrap()
+            .expect("a marker ends the log");
+        assert_eq!(at, end);
+        let start = Location {
+            segment: end.segment,
+            offset: 0,
+        };
+        let frames = s.log.scan_from(start).unwrap();
+        let (loc, kind, last) = *frames.last().unwrap();
+        assert_eq!((kind, last), (kinds::BATCH_COMMIT, h));
+        assert!(loc.offset < end.offset);
+        s.set_held(true).unwrap();
+        s.write(vec![(kinds::ANSWER, vec![2])]).unwrap();
+        assert!(s.open_batch().is_some(), "the write is held");
+        assert_eq!(s.last_sealed_frame().unwrap(), Some((end, h)));
+        s.seal(vec![]).unwrap();
+        let (at2, h2) = s.last_sealed_frame().unwrap().unwrap();
+        assert_eq!(at2, s.log_end());
+        assert_ne!((at2, h2), (end, h));
+        s.close().unwrap();
+        let s = Store::open(&dir).unwrap();
+        assert_eq!(s.last_sealed_frame().unwrap(), Some((at2, h2)));
     }
 }

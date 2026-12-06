@@ -654,21 +654,9 @@ fn carry(
     change: Hash,
     view: &str,
 ) -> Result<Option<(TensionSet, BTreeSet<BlockId>)>, RdyError> {
-    if let Some(e) = &st.error {
-        return Err(e.clone());
-    }
-    let set = st.inflight_set()?;
-    if !prev.writes.extends_to(&set, &change) {
+    let Some((seeds, writes)) = commit_step(st, prev, change, view)? else {
         return Ok(None);
-    }
-    let seeds = seeds_of(st, &change)?;
-    // a change that writes more blocks than were in flight (an import into an empty flight)
-    // re-detects nearly everything, and a seeded run over many seeds costs more than one full
-    // run: build it in full
-    if too_many(&seeds, &prev.writes) {
-        return Ok(None);
-    }
-    let writes = Arc::new(prev.writes.with_change(st, change, view)?);
+    };
     let mut next = TensionSet {
         writes: Arc::clone(&writes),
         ..prev.clone()
@@ -698,6 +686,33 @@ fn carry(
         around_all.extend(around);
     }
     Ok(Some((next, around_all)))
+}
+
+/// What [`carry`] re-detects around for `change`, committed to `view`: its seeds and the
+/// writes after it; `None` when the carry does not run (the state's in-flight set is not
+/// `prev`'s plus `change`, or the change writes more blocks than were in flight, [`too_many`]).
+fn commit_step(
+    st: &ReadState,
+    prev: &TensionSet,
+    change: Hash,
+    view: &str,
+) -> Result<Option<(BTreeSet<BlockId>, Arc<Writes>)>, RdyError> {
+    if let Some(e) = &st.error {
+        return Err(e.clone());
+    }
+    let set = st.inflight_set()?;
+    if !prev.writes.extends_to(&set, &change) {
+        return Ok(None);
+    }
+    let seeds = seeds_of(st, &change)?;
+    // a change that writes more blocks than were in flight (an import into an empty flight)
+    // re-detects nearly everything, and a seeded run over many seeds costs more than one full
+    // run: build it in full
+    if too_many(&seeds, &prev.writes) {
+        return Ok(None);
+    }
+    let writes = Arc::new(prev.writes.with_change(st, change, view)?);
+    Ok(Some((seeds, writes)))
 }
 
 /// Whether a step that commits `ops` (or takes them out of flight) may carry the tension set:
@@ -816,26 +831,27 @@ fn too_many(seeds: &BTreeSet<BlockId>, before: &Writes) -> bool {
     seeds.len() > CARRY_SEEDS_FLOOR && seeds.len() > before.blocks().count()
 }
 
-/// The step carry (plan M2e2: a batch's moves are computed from its delta), after a view op or a
-/// landing. `prev` was built on the state before, with the same coordination refs and the same
-/// verdicts. A view op changed only which changes are in flight and in which views; a landing
-/// (`landed`: the ops it applied to canon) also moved canon. The changes whose membership or
-/// views differ, and the blocks the landed ops write, are the step; their blocks (and their
-/// decisions' targets) are the seeds, as for a commit. The writes move only on the changes'
-/// blocks ([`Writes::with_changes`]). The in-flight part drops every tension on a seed and each
-/// kind's tensions on a block of its reach, read before and after the step (so a change that
-/// left flight still names the groups its writes were in), and re-detects around the seeds,
-/// the reach, and every block of a tension it dropped (a group that loses a member keeps the
-/// rest). A landing's canon part is the new canon's, built as a full build builds it; a view
-/// op's stays. Its in-flight cost follows the step, not the size of the set; when nothing
-/// moved, it is `prev`. `None` when the step does not carry ([`views_step_carries`]; a
-/// landing's ops as a commit's, [`ops_carry`]) or is too large ([`too_many`]): the set is
-/// built in full.
-fn step_carry(
+/// What [`step_carry`] does with a step.
+enum ViewsStep {
+    /// The step does not carry: the set is built in full.
+    No,
+    /// Nothing moved: the set is `prev`.
+    Unchanged,
+    /// The step's seeds and the writes after it: the carry re-detects around them.
+    Carry {
+        seeds: BTreeSet<BlockId>,
+        writes: Arc<Writes>,
+    },
+}
+
+/// The step of [`step_carry`] from `prev` to `st` (`landed`: a landing's ops): the changes whose
+/// membership or views differ and the blocks the landed ops write give the seeds, as for a
+/// commit; the writes move only on those changes.
+fn views_step(
     st: &ReadState,
     prev: &TensionSet,
     landed: Option<&[Op]>,
-) -> Result<Option<TensionSet>, RdyError> {
+) -> Result<ViewsStep, RdyError> {
     if let Some(e) = &st.error {
         return Err(e.clone());
     }
@@ -856,7 +872,7 @@ fn step_carry(
     let mut landed_blocks = BTreeSet::new();
     if let Some(ops) = landed {
         if !ops_carry(st.pack(), reader, ops) {
-            return Ok(None);
+            return Ok(ViewsStep::No);
         }
         let created: Vec<&BlockId> = ops
             .iter()
@@ -866,7 +882,7 @@ fn step_carry(
             })
             .collect();
         if reader.ever_deleted(created)? {
-            return Ok(None);
+            return Ok(ViewsStep::No);
         }
         landed_blocks.extend(ops.iter().map(|op| op.block_id().clone()));
         seeds_of_ops(st, ops, &mut seeds)?;
@@ -876,7 +892,7 @@ fn step_carry(
             seeds.extend(t.blocks());
         }
     } else if changed.is_empty() {
-        return Ok(Some(prev.clone()));
+        return Ok(ViewsStep::Unchanged);
     }
     for c in &changed {
         seeds_into(st, &reader.change(c)?, &mut seeds)?;
@@ -885,7 +901,7 @@ fn step_carry(
     // empty flight) re-detects nearly everything around its seeds, and a seeded run over many
     // seeds costs more than one full run: build it in full
     if too_many(&seeds, &prev.writes) {
-        return Ok(None);
+        return Ok(ViewsStep::No);
     }
     let writes = if changed.is_empty() {
         Arc::clone(&prev.writes)
@@ -893,8 +909,36 @@ fn step_carry(
         Arc::new(prev.writes.with_changes(st, &set, &changed)?)
     };
     if !views_step_carries(st, &prev.writes, &writes, &set, &changed, &landed_blocks)? {
-        return Ok(None);
+        return Ok(ViewsStep::No);
     }
+    Ok(ViewsStep::Carry { seeds, writes })
+}
+
+/// The step carry (plan M2e2: a batch's moves are computed from its delta), after a view op or a
+/// landing. `prev` was built on the state before, with the same coordination refs and the same
+/// verdicts. A view op changed only which changes are in flight and in which views; a landing
+/// (`landed`: the ops it applied to canon) also moved canon. The changes whose membership or
+/// views differ, and the blocks the landed ops write, are the step; their blocks (and their
+/// decisions' targets) are the seeds, as for a commit. The writes move only on the changes'
+/// blocks ([`Writes::with_changes`]). The in-flight part drops every tension on a seed and each
+/// kind's tensions on a block of its reach, read before and after the step (so a change that
+/// left flight still names the groups its writes were in), and re-detects around the seeds,
+/// the reach, and every block of a tension it dropped (a group that loses a member keeps the
+/// rest). A landing's canon part is the new canon's, built as a full build builds it; a view
+/// op's stays. Its in-flight cost follows the step, not the size of the set; when nothing
+/// moved, it is `prev`. `None` when the step does not carry ([`views_step_carries`]; a
+/// landing's ops as a commit's, [`ops_carry`]) or is too large ([`too_many`]): the set is
+/// built in full.
+fn step_carry(
+    st: &ReadState,
+    prev: &TensionSet,
+    landed: Option<&[Op]>,
+) -> Result<Option<TensionSet>, RdyError> {
+    let (seeds, writes) = match views_step(st, prev, landed)? {
+        ViewsStep::No => return Ok(None),
+        ViewsStep::Unchanged => return Ok(Some(prev.clone())),
+        ViewsStep::Carry { seeds, writes } => (seeds, writes),
+    };
     let canon = match landed {
         Some(_) => canon_of_landing(st, &prev.canon, &seeds)?,
         None => Arc::clone(&prev.canon),
@@ -942,6 +986,134 @@ fn step_carry(
         }
     }
     Ok(Some(next))
+}
+
+/// The step a first batch after open carries its tension set across (D-77GYQ): the carry its
+/// next state's set would take from the state before's, had that state built its set.
+#[derive(Clone, Debug)]
+pub(crate) enum CarryStep {
+    /// The set is the state before's (a tag, a proposal's own records, the reconcile after open).
+    Same,
+    /// A commit of `ops` to `view` as change `change` ([`carry`]).
+    Commit {
+        change: Hash,
+        view: String,
+        ops: Vec<Op>,
+    },
+    /// A view op, or a close of alternative members that keeps the sets' members
+    /// ([`step_carry`]).
+    Views,
+    /// A landing, or a fast forward of canon, that applied `ops` ([`step_carry`]).
+    Landed(Vec<Op>),
+}
+
+/// D-77GYQ: the sets of the step from `prev` to `next` around what the step moves, built with
+/// no full build of either. P holds `prev`'s in-flight writes, every in-flight tension of `prev`
+/// that involves a block the carry re-detects around (for a view op or a landing, also every
+/// block of such a tension: the carry re-detects around the blocks of each tension it drops),
+/// and, for a landing, `prev`'s whole canon part. The in-flight scope's seeded run finds every
+/// tension that involves a seed, in any state, so P holds exactly `prev`'s tensions there. N is
+/// the carry of P to `next`, the carry a later batch takes from the logged state's whole set.
+/// Away from those blocks the carry keeps every tension as it was, so P and N differ exactly
+/// where `prev`'s whole set and its carry differ. A landing needs `prev`'s whole canon part: the
+/// canon form of restatement drift runs around seeds as `x` only, so a seeded run of `prev`
+/// cannot name the drifts whose `y` the landing writes. `fresh` is the commit's check of the
+/// blocks it creates against P's writes ([`Rdy::writes_fresh`](crate::Rdy)). `None` when the
+/// step does not carry (a full build is needed), or it is a landing and `landed` is false.
+pub(crate) fn seeded_pair(
+    prev: &ReadState,
+    next: &ReadState,
+    step: &CarryStep,
+    landed: bool,
+    fresh: &dyn Fn(&TensionSet) -> bool,
+) -> Result<Option<(TensionSet, TensionSet)>, RdyError> {
+    if let Some(e) = prev.error.as_ref().or(next.error.as_ref()) {
+        return Err(e.clone());
+    }
+    let ops = match step {
+        CarryStep::Same => return Ok(None),
+        CarryStep::Landed(_) if !landed => return Ok(None),
+        CarryStep::Landed(ops) => Some(ops.as_slice()),
+        CarryStep::Commit { .. } | CarryStep::Views => None,
+    };
+    let writes = Arc::new(Writes::build(prev, &*prev.inflight_set()?)?);
+    // canon moves only with a landing, whose canon part carries from the whole part before
+    let canon = match ops {
+        Some(_) => canon_of(prev, prev.detectors, true)?,
+        None => Arc::default(),
+    };
+    let bare = TensionSet {
+        canon: Arc::clone(&canon),
+        writes: Arc::clone(&writes),
+        ..TensionSet::default()
+    };
+    let region = match step {
+        CarryStep::Commit { change, view, .. } => {
+            if !fresh(&bare) {
+                return Ok(None);
+            }
+            let Some((seeds, after)) = commit_step(next, &bare, *change, view)? else {
+                return Ok(None);
+            };
+            let cx = DetectCx::new(next, &after, canon_index_of(next)?, DetectScope::Inflight);
+            let mut around = seeds.clone();
+            for d in next.detectors {
+                around.extend(d.reach(&cx, &seeds)?);
+            }
+            around
+        }
+        _ => match views_step(next, &bare, ops)? {
+            ViewsStep::No => return Ok(None),
+            ViewsStep::Unchanged => BTreeSet::new(),
+            ViewsStep::Carry {
+                seeds,
+                writes: after,
+            } => {
+                let index = canon_index_of(next)?;
+                let cx = DetectCx::new(next, &after, Arc::clone(&index), DetectScope::Inflight);
+                let before = DetectCx::new(next, &writes, index, DetectScope::Inflight);
+                let mut around = seeds.clone();
+                for d in next.detectors {
+                    around.extend(d.reach(&cx, &seeds)?);
+                    around.extend(d.reach(&before, &seeds)?);
+                }
+                around
+            }
+        },
+    };
+    let cx = DetectCx::new(prev, &writes, canon_index_of(prev)?, DetectScope::Inflight);
+    let mut found = detect_around(prev, &cx, &region)?;
+    if !matches!(step, CarryStep::Commit { .. }) {
+        let mut wider = region.clone();
+        for t in &found {
+            wider.extend(t.blocks());
+        }
+        if wider.len() > region.len() {
+            found = detect_around(prev, &cx, &wider)?;
+        }
+    }
+    let p = TensionSet::of(canon, found, writes);
+    let n = match step {
+        CarryStep::Commit { change, view, .. } => carry(next, &p, *change, view)?.map(|(s, _)| s),
+        _ => step_carry(next, &p, ops)?,
+    };
+    Ok(n.map(|n| (p, n)))
+}
+
+/// What every detector of `st` finds in the scope `cx` reads that involves one of `blocks`.
+fn detect_around(
+    st: &ReadState,
+    cx: &DetectCx<'_>,
+    blocks: &BTreeSet<BlockId>,
+) -> Result<Vec<Arc<Tension>>, RdyError> {
+    let mut out = vec![];
+    if blocks.is_empty() {
+        return Ok(out);
+    }
+    for d in st.detectors {
+        out.extend(detect_kept(st, cx, *d, Some(blocks))?);
+    }
+    Ok(out)
 }
 
 /// The tensions `d` finds in the scope `cx` reads (with `seeds`, those that involve a seed), as
