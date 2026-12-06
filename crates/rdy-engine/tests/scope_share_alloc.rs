@@ -19,21 +19,36 @@ mod live_alloc {
 
     static LIVE: AtomicIsize = AtomicIsize::new(0);
 
+    thread_local! {
+        /// The live bytes this thread allocated and freed (its own count: another thread's
+        /// allocations never move it). A const cell with no destructor: reading it allocates
+        /// nothing, so the allocator may use it.
+        static MINE: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Adds `n` to this thread's count (nothing while the thread ends).
+    fn mine(n: isize) {
+        let _ = MINE.try_with(|c| c.set(c.get() + n));
+    }
+
     // SAFETY: every call goes to `System` with the caller's arguments unchanged.
     #[allow(unsafe_code)]
     unsafe impl GlobalAlloc for Live {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
             LIVE.fetch_add(layout.size() as isize, Ordering::Relaxed);
+            mine(layout.size() as isize);
             // SAFETY: the caller's layout, as `GlobalAlloc::alloc` requires.
             unsafe { System.alloc(layout) }
         }
         unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
             LIVE.fetch_add(layout.size() as isize, Ordering::Relaxed);
+            mine(layout.size() as isize);
             // SAFETY: the caller's layout, as `GlobalAlloc::alloc_zeroed` requires.
             unsafe { System.alloc_zeroed(layout) }
         }
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
             LIVE.fetch_sub(layout.size() as isize, Ordering::Relaxed);
+            mine(-(layout.size() as isize));
             // SAFETY: `ptr` came from `System` with `layout` (every allocation here is System's).
             unsafe { System.dealloc(ptr, layout) }
         }
@@ -42,6 +57,7 @@ mod live_alloc {
                 new_size as isize - layout.size() as isize,
                 Ordering::Relaxed,
             );
+            mine(new_size as isize - layout.size() as isize);
             // SAFETY: `ptr` came from `System` with `layout`; the caller's new size.
             unsafe { System.realloc(ptr, layout, new_size) }
         }
@@ -52,6 +68,14 @@ mod live_alloc {
         let start = LIVE.load(Ordering::SeqCst);
         f();
         LIVE.load(Ordering::SeqCst) - start
+    }
+
+    /// The bytes `f` left live on this thread: what it allocated and did not free, whatever
+    /// another thread does meanwhile.
+    pub fn kept_here_by(f: impl FnOnce()) -> isize {
+        let start = MINE.with(std::cell::Cell::get);
+        f();
+        MINE.with(std::cell::Cell::get) - start
     }
 }
 
@@ -272,7 +296,8 @@ fn scopes_off_canon_add_under_a_tenth_of_canon() {
 
 /// r6901: the drift cache's accounted bytes cover what it allocates (its cell, both tables at
 /// capacity, every kept value at capacity), with bounds that keep everything and with bounds
-/// that evict; dropping the cache releases all of it.
+/// that evict; dropping the cache releases all of it. Counted on this test's thread alone, so
+/// the harness's other threads add nothing.
 #[test]
 fn r6901_drift_cache_accounts_its_allocation() {
     use rdy_engine::tensions::drift::{CacheCaps, TextCache};
@@ -293,7 +318,7 @@ fn r6901_drift_cache_accounts_its_allocation() {
     ] {
         let mut cache = None;
         let mut stats = None;
-        let kept = live_alloc::kept_by(|| {
+        let kept = live_alloc::kept_here_by(|| {
             let c = TextCache::with_caps_for_tests(caps);
             for i in 0..3_000 {
                 c.put_body_for_tests(version(i), &body(i));
@@ -317,7 +342,7 @@ fn r6901_drift_cache_accounts_its_allocation() {
             s.bytes <= s.caps.bytes && s.entries() <= s.caps.entries,
             "{s:?}"
         );
-        let freed = live_alloc::kept_by(|| drop(cache.take()));
+        let freed = live_alloc::kept_here_by(|| drop(cache.take()));
         assert!(
             -freed >= kept,
             "dropping the cache released {} of {kept} bytes",
