@@ -61,7 +61,7 @@ pub const COHORT_LANDINGS: u64 = 5;
 pub const COHORT_WORDS: usize = 64;
 /// How many times the release input repeats the cohort. The count matches the production
 /// candidate checks, not their ratio to canon versions. The production census (commit 278c48e6,
-/// dump rdyhub-design-20261206T043506Z, sha256 04befc13…d97a) measured V 43,751 canon versions,
+/// production design dump, sha256 04befc13…d97a) measured V 43,751 canon versions,
 /// E 28,136 eligible texts, H 25,970 edited-source history steps and C 17,455 candidate checks.
 /// One cohort adds about 53 versions, 24 history steps and 13.9 checks, so 17,455 / 13.875 is
 /// 1,258 cohorts. C/V cannot be matched by cohort count: it is about 0.20 here against 0.399 in
