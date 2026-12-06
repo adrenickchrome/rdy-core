@@ -22,7 +22,8 @@
 //! Candidates come from an inverted index (shingle to blocks) probed with a prefix filter: a `y`
 //! at or above the threshold shares at least `ceil(t * |p| / 100)` shingles with `p`, so it
 //! holds one of any `|p| - ceil(t * |p| / 100) + 1` of them; the rarest are probed. Version
-//! texts are hashed once and kept by version across carries ([`TextCache`]).
+//! texts are hashed once and kept by version across carries ([`TextCache`]), within the
+//! cache's bounds ([`CacheCaps`]): an evicted text is hashed again from its source when read.
 //!
 //! The canon form runs around seeds ([`Detector::canon_seeded`]): a canon drift `(x, y)` reads
 //! `x`'s history and text, `y`'s text and newest landing, and canon's landing order, nothing
@@ -233,6 +234,13 @@ impl Default for TextCache {
     }
 }
 
+/// An entry of either map.
+#[derive(Clone, Copy, Debug)]
+enum Key {
+    Text(Hash),
+    Removed((Hash, Hash)),
+}
+
 /// A kept value with its last use (the eviction stamp) and its accounted payload bytes.
 #[derive(Debug)]
 struct Slot<V> {
@@ -292,6 +300,9 @@ fn removed_bytes(r: &[String], cap: usize) -> usize {
         + r.iter().map(String::capacity).sum::<usize>()
 }
 
+/// The bytes a platform lock may take in an allocation of its own.
+const MUTEX_BOX: usize = 64;
+
 /// An `Arc`'s two counts, before its value.
 const ARC_HEADER: usize = 2 * std::mem::size_of::<usize>();
 
@@ -301,8 +312,10 @@ impl Cached {
             + table_bytes::<((Hash, Hash), Slot<Arc<Vec<String>>>)>(self.removed.capacity())
     }
 
+    /// The cell: the shared allocation of the lock and both maps, and room for a platform
+    /// lock kept in an allocation of its own.
     fn fixed() -> usize {
-        ARC_HEADER + std::mem::size_of::<Mutex<Cached>>()
+        ARC_HEADER + std::mem::size_of::<Mutex<Cached>>() + MUTEX_BOX
     }
 
     fn bytes(&self) -> usize {
@@ -378,16 +391,73 @@ impl Cached {
         r
     }
 
-    /// Whether a value of `bytes` may be kept at all: within the byte bound alone, and some
-    /// entry is allowed. A larger one is counted and not kept.
+    /// Whether a value of `bytes` may be kept at all: some entry is allowed and the value alone
+    /// is within the byte bound. A larger one is counted and not kept.
     fn fits(&mut self, bytes: usize) -> bool {
-        let _ = bytes;
+        if self.caps.entries == 0 || bytes > self.caps.bytes {
+            self.oversized += u64::from(self.caps.entries > 0);
+            return false;
+        }
         true
     }
 
-    /// Brings the cache within its bounds after an insertion, and notes its peak.
+    /// Brings the cache within its bounds after an insertion, and notes its peak. Past a bound
+    /// it evicts the least recently used entries of either map down to an eighth under each
+    /// bound (so a full cache does not sort its stamps on every insertion), and shrinks a
+    /// table its entries no longer need before it evicts more for bytes. The sort runs under
+    /// the lock, over at most the entry bound's stamps; no value is computed here.
     fn settle(&mut self) {
+        let (entries, bytes) = (self.caps.entries, self.caps.bytes);
+        if self.entries() > entries || self.bytes() > bytes {
+            let low = |cap: usize| cap - cap / 8;
+            let (low_entries, low_bytes) = (low(entries), low(bytes));
+            let mut order: Vec<(u64, Key)> = self
+                .texts
+                .iter()
+                .map(|(k, s)| (s.used, Key::Text(*k)))
+                .chain(self.removed.iter().map(|(k, s)| (s.used, Key::Removed(*k))))
+                .collect();
+            order.sort_unstable_by_key(|(used, _)| *used);
+            let mut shrunk = false;
+            for (_, key) in order {
+                if self.entries() <= low_entries {
+                    if self.bytes() <= low_bytes {
+                        break;
+                    }
+                    if !shrunk {
+                        shrunk = true;
+                        self.shrink();
+                        if self.bytes() <= low_bytes {
+                            break;
+                        }
+                    }
+                }
+                self.evict(key);
+            }
+            if self.bytes() > bytes {
+                self.shrink();
+            }
+        }
         self.peak = self.peak.max(self.bytes());
+    }
+
+    /// Drops the entry for `key`: the cache's reference to its value, not the value a reader
+    /// holds.
+    fn evict(&mut self, key: Key) {
+        let bytes = match key {
+            Key::Text(k) => self.texts.remove(&k).map(|s| s.bytes),
+            Key::Removed(k) => self.removed.remove(&k).map(|s| s.bytes),
+        };
+        if let Some(b) = bytes {
+            self.payload -= b;
+            self.evicted += 1;
+        }
+    }
+
+    /// Shrinks both tables to what their entries need.
+    fn shrink(&mut self) {
+        self.texts.shrink_to_fit();
+        self.removed.shrink_to_fit();
     }
 
     fn stats(&self) -> CacheStats {
@@ -1991,8 +2061,8 @@ mod tests {
             )
             .unwrap();
             std::fs::write(root.join(".rdy.yaml"), "pack: strict\n").unwrap();
-            let r = Rdy::open(&root).unwrap();
-            let mut r = step(r, "pack changed", &[]);
+            // (the moves the pack makes are logged by the first batch after open, the write)
+            let mut r = Rdy::open(&root).unwrap();
             upd(&mut r, "e", &y, &format!("In short: {SAID} Tomorrow."));
             r = step(r, "y edited under the new pack", &[]);
             // an incomplete history: the first batch after open reconciles in full

@@ -58,6 +58,14 @@ mod live_alloc {
 #[global_allocator]
 static ALLOC: live_alloc::Live = live_alloc::Live;
 
+/// The tests of this binary run one at a time: each reads the live bytes of the whole process.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Takes this binary's one-at-a-time lock (a test that failed holding it does not stop the rest).
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// The summary a version is proposed with.
 const SUMMARY: &str = "test summary";
 
@@ -175,6 +183,7 @@ fn weight_cost(st: &ReadState, scope: &Scope, source: &str, query: &[&str]) -> i
 
 #[test]
 fn scopes_off_canon_add_under_a_tenth_of_canon() {
+    let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let mut r = Rdy::init(dir.path(), "rdy-standard").unwrap();
     // about 4000 blocks, landed
@@ -257,6 +266,62 @@ fn scopes_off_canon_add_under_a_tenth_of_canon() {
         assert!(
             added * 10 < canon,
             "{what} added {added} bytes with its weights: canon holds {canon}"
+        );
+    }
+}
+
+/// r6901: the drift cache's accounted bytes cover what it allocates (its cell, both tables at
+/// capacity, every kept value at capacity), with bounds that keep everything and with bounds
+/// that evict; dropping the cache releases all of it.
+#[test]
+fn r6901_drift_cache_accounts_its_allocation() {
+    use rdy_engine::tensions::drift::{CacheCaps, TextCache};
+    let _serial = serial();
+    let body = |i: usize| {
+        (0..(9 + i % 30))
+            .map(|w| format!("w{i}x{w}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let version = |i: usize| Hash::of(format!("version {i}").as_bytes());
+    for caps in [
+        CacheCaps::DEFAULT,
+        CacheCaps {
+            entries: 256,
+            bytes: 64 * 1024,
+        },
+    ] {
+        let mut cache = None;
+        let mut stats = None;
+        let kept = live_alloc::kept_by(|| {
+            let c = TextCache::with_caps_for_tests(caps);
+            for i in 0..3_000 {
+                c.put_body_for_tests(version(i), &body(i));
+                if i % 3 == 0 {
+                    let words = (0..(1 + i % 7))
+                        .map(|w| format!("removed{i}word{w}"))
+                        .collect();
+                    c.put_removed_for_tests(version(i), version(i + 1), words);
+                }
+            }
+            stats = Some(c.stats());
+            cache = Some(c);
+        });
+        let s = stats.unwrap();
+        eprintln!("{caps:?}: {kept} bytes allocated, {s:?}");
+        assert!(
+            kept > 0 && kept as usize <= s.bytes,
+            "{kept} allocated: {s:?}"
+        );
+        assert!(
+            s.bytes <= s.caps.bytes && s.entries() <= s.caps.entries,
+            "{s:?}"
+        );
+        let freed = live_alloc::kept_by(|| drop(cache.take()));
+        assert!(
+            -freed >= kept,
+            "dropping the cache released {} of {kept} bytes",
+            -freed
         );
     }
 }
