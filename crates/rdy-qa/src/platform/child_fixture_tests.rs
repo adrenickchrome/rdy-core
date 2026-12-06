@@ -324,9 +324,24 @@ fn wx23c_fixture_is_absent_from_product_release() {
         "mod child_fixture is not behind cfg(test)"
     );
     assert!(source.contains("fn fixture_entry()"));
-    // no product binary names the fixture, and the crate adds no binary target
-    let manifest = std::fs::read_to_string(root.join("Cargo.toml")).expect("manifest");
-    assert!(!manifest.contains("[[bin]]"));
+    // no product binary names the fixture, and the crate adds no binary target: a `[[bin]]` entry
+    // only puts a binary of src/bin behind the `qa` feature
+    let manifest: toml::Table =
+        toml::from_str(&std::fs::read_to_string(root.join("Cargo.toml")).expect("manifest"))
+            .expect("manifest TOML");
+    let bins = manifest.get("bin").and_then(|bins| bins.as_array());
+    for bin in bins.map(Vec::as_slice).unwrap_or_default() {
+        let name = bin.get("name").and_then(|v| v.as_str()).expect("a name");
+        let path = format!("src/bin/{name}.rs");
+        assert_eq!(
+            bin.get("path").and_then(|v| v.as_str()),
+            Some(path.as_str())
+        );
+        assert!(
+            root.join(&path).is_file(),
+            "{path} is not a binary of src/bin"
+        );
+    }
     for entry in std::fs::read_dir(root.join("src/bin")).expect("bins") {
         let path = entry.expect("entry").path();
         let text = std::fs::read_to_string(&path).expect("bin source");
