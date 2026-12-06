@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 import unittest
 import zipfile
 
@@ -39,6 +40,26 @@ V = '0.42.0'
 S = 'a' * 40
 RUN_ID = 9001
 ATTEMPT = 2
+
+# The candidate's build (`candidate.py build`): rdy, then rdy-qa's two release tools without the `qa`
+# feature, in the same target.
+RELEASE_TOOLS = ['qa-release-package', 'qa-release-sources']
+REDUCED_BUILD = [
+    ['build', '--release', '--locked', '-p', 'rdy-cli', '--bin', 'rdy'],
+    ['build', '--release', '--locked', '-p', 'rdy-qa', '--no-default-features', '--bin', 'qa-release-sources',
+     '--bin', 'qa-release-package'],
+]
+# The rdy-qa modules that release_install and release_notices reach; every other module is `qa`.
+REDUCED_MODULES = sorted(['daemon', 'edit_loop', 'fixtures', 'instructions', 'intake', 'mcp', 'platform',
+                          'release_install', 'release_keys', 'release_notices', 'seams', 'soak', 'tensions'])
+# rdy-qa's normal dependencies without `qa`: what those modules use.
+REDUCED_NORMAL_DEPENDENCIES = sorted([
+    'clap', 'postcard', 'rdy-daemon', 'rdy-engine', 'rdy-mcp', 'rdy-model', 'rdy-schema', 'rdy-store', 'regex',
+    'serde', 'serde_json', 'serde_yaml_ng', 'sha2', 'spdx', 'ssh-key', 'tempfile', 'tokio', 'toml'])
+# The direct dependencies that only `qa` modules use.
+QA_ONLY_DEPENDENCIES = sorted(['ed25519-dalek', 'proptest', 'rcgen', 'rdy-render', 'rustls', 'zstd'])
+# The `gate-graph` pins: optional, and only that feature turns them on.
+GATE_GRAPH_PINS = sorted(['enum_dispatch', 'num-traits', 'spin', 'zerocopy'])
 
 
 def sha(data):
@@ -832,17 +853,23 @@ class agi6_Candidate(Fixture):
             'print(path)\n' % (str(tools / 'packaged-rdy'), exe, str(log))))
         bin_dir = self.tmp / 'bin'
         bin_dir.mkdir()
+        # each build call makes only the binaries it names (`--bin`), in the target it is given
         guide_tests.write_executable(bin_dir / 'cargo', (
             '#!/usr/bin/env python3\n'
             'import json, os, shutil, sys\n'
             'open(%r, "a").write(json.dumps(sys.argv[1:]) + "\\n")\n'
+            'open(%r, "a").write(os.environ.get("CARGO_TARGET_DIR", "") + "\\n")\n'
             'if sys.argv[1] == "build":\n'
             '    release = os.path.join(os.environ["CARGO_TARGET_DIR"], "release")\n'
-            '    os.makedirs(release)\n'
-            '    shutil.copy(%r, os.path.join(release, "rdy%s"))\n'
-            '    for tool in ("qa-release-sources%s", "qa-release-package%s"):\n'
-            '        shutil.copy(os.path.join(%r, tool), release)\n'
-            % (str(self.tmp / 'cargo-calls.jsonl'), str(tools / 'built-rdy'), exe, exe, exe, str(tools))))
+            '    os.makedirs(release, exist_ok=True)\n'
+            '    names = [sys.argv[i + 1] for i, a in enumerate(sys.argv[:-1]) if a == "--bin"]\n'
+            '    if "rdy" in names:\n'
+            '        shutil.copy(%r, os.path.join(release, "rdy%s"))\n'
+            '    for tool in ("qa-release-sources", "qa-release-package"):\n'
+            '        if tool in names:\n'
+            '            shutil.copy(os.path.join(%r, tool + "%s"), release)\n'
+            % (str(self.tmp / 'cargo-calls.jsonl'), str(self.tmp / 'cargo-targets.txt'), str(tools / 'built-rdy'),
+               exe, str(tools), exe)))
         if target == LINUX:
             self.fake_qemu(bin_dir)
         gate = self.tmp / 'fast-gate.json'
@@ -1182,18 +1209,70 @@ class agi6_Candidate(Fixture):
                 self.assertFalse((self.tmp / 'work' / 'guide-check').exists(), 'cleanup runs on failure too')
 
     def test_relc2_the_build_compiles_rdy_and_the_two_release_tools_only(self):
-        # rdy-qa has nine binaries; the candidate build runs two of them, so it builds only those.
+        # rdy-qa has ten binaries; the candidate build runs two of them, so it builds only those.
         raw = guide_tests.valid_bundle(V)
         reply = guide_tests.reply_of(json.loads(raw))
         repo, commit = self.source_commit(raw)
         bin_dir, gate, _ = self.toolchain(reply, reply)
         self.build(repo, commit, bin_dir, gate)
         calls = [json.loads(line) for line in (self.tmp / 'cargo-calls.jsonl').read_text().splitlines()]
-        self.assertEqual(calls, [
-            ['fetch', '--locked'],
-            ['build', '--release', '--locked', '-p', 'rdy-cli', '-p', 'rdy-qa', '--bin', 'rdy',
-             '--bin', 'qa-release-sources', '--bin', 'qa-release-package'],
-        ])
+        self.assertEqual(calls, [['fetch', '--locked']] + REDUCED_BUILD)
+
+    def test_r6803_candidate_builds_reduced_tools(self):
+        # rdy alone, then the two release tools without rdy-qa's `qa` feature, in the one target
+        raw = guide_tests.valid_bundle(V)
+        reply = guide_tests.reply_of(json.loads(raw))
+        repo, commit = self.source_commit(raw)
+        bin_dir, gate, log = self.toolchain(reply, reply)
+        self.build(repo, commit, bin_dir, gate)
+        calls = [json.loads(line) for line in (self.tmp / 'cargo-calls.jsonl').read_text().splitlines()]
+        self.assertEqual(calls, [['fetch', '--locked']] + REDUCED_BUILD)
+        for call in calls[1:]:
+            self.assertNotIn('--bins', call)
+            self.assertNotIn('--all-features', call)
+            self.assertNotIn('--features', call)
+        targets = (self.tmp / 'cargo-targets.txt').read_text().splitlines()
+        self.assertEqual(targets, [str(self.tmp / 'work' / 'target')] * 3)
+        # both tools ran: the sources were staged and the archive packaged from the reduced build
+        self.assertEqual(log.read_text(), 'package\n')
+        self.assertEqual((self.tmp / 'work' / 'sources' / 'imbl-7.0.2.crate').read_bytes(), b'crate')
+
+        # The normal graph of that build: the manifest's features, dependencies and binaries, and
+        # the library's modules.
+        manifest = tomllib.loads((ROOT / 'crates/rdy-qa/Cargo.toml').read_text())
+        features = manifest['features']
+        self.assertEqual(features['default'], ['qa'])
+        self.assertEqual(sorted(features['qa']), sorted('dep:' + name for name in QA_ONLY_DEPENDENCIES))
+        dependencies = manifest['dependencies']
+        normal = sorted(name for name, spec in dependencies.items()
+                        if not (isinstance(spec, dict) and spec.get('optional')))
+        self.assertEqual(normal, REDUCED_NORMAL_DEPENDENCIES)
+        optional = sorted(name for name, spec in dependencies.items()
+                          if isinstance(spec, dict) and spec.get('optional'))
+        self.assertEqual(optional, sorted(QA_ONLY_DEPENDENCIES + GATE_GRAPH_PINS))
+        windows = manifest['target']["cfg(windows)"]['dependencies']
+        self.assertEqual(sorted(windows), ['windows-sys'])
+        self.assertFalse(windows['windows-sys'].get('optional', False))
+        # no other feature turns `qa` or a QA-only dependency back on
+        for name, enabled in features.items():
+            if name in ('default', 'qa'):
+                continue
+            for entry in enabled:
+                self.assertNotEqual(entry, 'qa', name)
+                dependency = entry.split('/')[0].removeprefix('dep:')
+                if dependency in QA_ONLY_DEPENDENCIES:
+                    self.assertTrue(entry.startswith(dependency + '?/'), (name, entry))
+        self.assertEqual(manifest['dev-dependencies']['rdy-qa'], {'path': '.', 'features': ['gate-graph']})
+        bins = {entry['name']: entry for entry in manifest['bin']}
+        tools = sorted(path.stem for path in (ROOT / 'crates/rdy-qa/src/bin').glob('*.rs'))
+        self.assertEqual(sorted(bins), sorted(set(tools) - set(RELEASE_TOOLS)))
+        for name, entry in bins.items():
+            self.assertEqual(entry, {'name': name, 'path': 'src/bin/' + name + '.rs', 'required-features': ['qa']})
+        modules = re.findall(r'^((?:#\[cfg\(feature = "qa"\)\]\n)?)pub mod (\w+);$',
+                             (ROOT / 'crates/rdy-qa/src/lib.rs').read_text(), re.M)
+        self.assertEqual(sorted(name for gate, name in modules if not gate), REDUCED_MODULES)
+        self.assertEqual(len(modules), len(REDUCED_MODULES) + len([1 for gate, _ in modules if gate]))
+        self.assertGreater(len(modules), len(REDUCED_MODULES))
 
     def test_agi6_the_guide_at_the_commit_must_stand_on_its_own(self):
         raw = guide_tests.valid_bundle(V)

@@ -2153,5 +2153,138 @@ class NightlyPolicy(unittest.TestCase):
             self.assertNotIn('the reason', text)
 
 
+# The stub cargo of the reduced-tools step: it logs each call with its target, and a build writes the
+# tools it names into that target. Each tool is a stub that stages sources and packages a real archive;
+# `REDUCED_DIFFER` makes the tools of the no-default-feature build differ in one way.
+REDUCED_CARGO = r"""#!/usr/bin/env python3
+import json, os, stat, sys
+args = sys.argv[1:]
+with open(os.environ['CARGO_LOG'], 'a') as log:
+    log.write(json.dumps({'args': args, 'target': os.environ.get('CARGO_TARGET_DIR')}) + '\n')
+if args[0] == 'tree':
+    # the whole graph has rustls through rdy-engine; the direct edges (`--depth 1`) do not
+    direct = '--depth' in args
+    graph = ['rdy-qa v0.67.0 (/src/crates/rdy-qa)', 'rdy-daemon v0.67.0 (/src/crates/rdy-daemon)',
+             'serde v1.0.0' if direct else 'rustls v0.23.46']
+    extra = os.environ.get('GRAPH_EXTRA', '')
+    if extra and extra.endswith(':direct') == direct:
+        graph.append(extra.split(':')[0] + ' v1.0.0')
+    print('\n'.join(graph))
+    sys.exit(0)
+assert args[0] == 'build', args
+release = os.path.join(os.environ['CARGO_TARGET_DIR'], 'release')
+os.makedirs(release, exist_ok=True)
+names = [args[i + 1] for i, a in enumerate(args[:-1]) if a == '--bin']
+differ = os.environ.get('REDUCED_DIFFER', '') if '--no-default-features' in args else ''
+for name in names:
+    path = os.path.join(release, name)
+    with open(path, 'w') as tool:
+        tool.write('#!/usr/bin/env python3\nDIFFER = %r\nNAME = %r\n' % (differ, name) + TOOL)
+    os.chmod(path, 0o755)
+""".replace('TOOL)', repr("""
+import io, os, sys, tarfile
+value = lambda flag: sys.argv[sys.argv.index(flag) + 1]
+if NAME == 'qa-release-sources':
+    os.mkdir(value('--out'))
+    with open(os.path.join(value('--out'), 'imbl-7.0.2.crate'), 'wb') as f:
+        f.write(b'other' if DIFFER == 'sources' else b'crate')
+    print('sources part' + (' changed' if DIFFER == 'output' else ''))
+elif NAME == 'qa-release-package':
+    os.mkdir(value('--out'))
+    stem = 'rdy-' + value('--version') + '-' + value('--target')
+    path = os.path.join(value('--out'), stem + '.tar.gz')
+    with tarfile.open(path, 'w:gz') as archive:
+        archive.add(value('--binary'), arcname=stem + '/rdy')
+        info = tarfile.TarInfo(stem + '/LICENSE-MIT')
+        data = b'mit' + (b'!' if DIFFER == 'content' else b'')
+        info.size, info.mode = len(data), 0o600 if DIFFER == 'mode' else 0o644
+        archive.addfile(info, io.BytesIO(data))
+    print(path)
+""") + ')')
+
+
+class ReducedReleaseTools(unittest.TestCase):
+    """The nightly's reduced-tools step: the candidate's two-call build in a fresh target, the reduced
+    normal graph, and both real no-default-feature tools run on a synthetic input and compared with the
+    default tools. The step runs here in bash; only cargo and the tools it builds are stand-ins."""
+
+    def step(self):
+        doc = workflow('nightly.yml')
+        found = [step for step in steps_of(doc, 'own') if step.get('name') == 'Reduced release tools']
+        self.assertEqual(len(found), 1)
+        return found[0]
+
+    def run_step(self, **env):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name).resolve()
+        (root / 'bin').mkdir()
+        (root / 'runner').mkdir()
+        (root / 'bin' / 'cargo').write_text(REDUCED_CARGO)
+        (root / 'bin' / 'cargo').chmod(0o755)
+        log = root / 'cargo.log'
+        done = subprocess.run(
+            ['bash', '-c', self.step()['run']], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            env=dict(os.environ, PATH=str(root / 'bin') + os.pathsep + os.environ['PATH'],
+                     RUNNER_TEMP=str(root / 'runner'), CARGO_TARGET_DIR=str(root / 'kept'),
+                     CARGO_LOG=str(log), **env))
+        calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+        return done, calls, root
+
+    def test_r6803_nightly_runs_reduced_tools(self):
+        step = self.step()
+        self.assertEqual(step['if'], "${{ !cancelled() && matrix.os == 'linux' }}")
+        self.assertEqual(step['env'], {'CARGO_NET_OFFLINE': 'true'})
+        lines = command_lines(step)
+        builds = [line for line in lines if line.startswith('cargo build ') or ' cargo build ' in line]
+        self.assertEqual(builds, [
+            'CARGO_TARGET_DIR="$reduced" cargo build --release --locked -p rdy-cli --bin rdy',
+            'CARGO_TARGET_DIR="$reduced" cargo build --release --locked -p rdy-qa --no-default-features '
+            '--bin qa-release-sources --bin qa-release-package',
+            'cargo build --release --locked -p rdy-qa --bin qa-release-sources --bin qa-release-package',
+        ])
+        self.assertIn('rm -rf "$work"', lines)
+        self.assertLess(lines.index('rm -rf "$work"'), lines.index(builds[0]))
+
+        done, calls, root = self.run_step()
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        work = root / 'runner' / 'reduced-tools'
+        reduced, kept = str(work / 'target'), str(root / 'kept')
+        self.assertEqual([(call['args'][:2], call['target']) for call in calls], [
+            (['build', '--release'], reduced), (['build', '--release'], reduced), (['build', '--release'], kept),
+            (['tree', '--locked'], kept), (['tree', '--locked'], kept)])
+        self.assertEqual(calls[1]['args'], ['build', '--release', '--locked', '-p', 'rdy-qa', '--no-default-features',
+                                            '--bin', 'qa-release-sources', '--bin', 'qa-release-package'])
+        for call in calls[3:]:
+            self.assertIn('--no-default-features', call['args'])
+            self.assertEqual(call['args'][call['args'].index('-e') + 1], 'normal')
+        # both tools of each build ran on the synthetic input and their results were compared
+        for kind in ('reduced', 'default'):
+            self.assertEqual((work / kind / 'sources' / 'imbl-7.0.2.crate').read_bytes(), b'crate')
+            archive = work / kind / 'package' / 'rdy-0.1.0-x86_64-unknown-linux-gnu.tar.gz'
+            self.assertEqual((work / kind / 'package.txt').read_text(), str(archive) + '\n')
+            self.assertEqual((work / kind / 'unpacked' / 'rdy-0.1.0-x86_64-unknown-linux-gnu' / 'rdy').read_bytes(),
+                             (work / 'rdy').read_bytes())
+            manifest = (work / kind / 'archive.manifest').read_text().splitlines()
+            self.assertEqual([row.split()[:3] for row in manifest], [
+                ['0', '644', 'rdy-0.1.0-x86_64-unknown-linux-gnu/LICENSE-MIT'],
+                ['0', '755', 'rdy-0.1.0-x86_64-unknown-linux-gnu/rdy']])
+        self.assertIn('reduced tools: 1 source crates, 2 archive entries, as the default tools', done.stdout)
+
+        # a difference in what the reduced tools stage, print or package fails the step
+        for differ in ('sources', 'output', 'content', 'mode'):
+            with self.subTest(differ=differ):
+                done, calls, _ = self.run_step(REDUCED_DIFFER=differ)
+                self.assertNotEqual(done.returncode, 0)
+                self.assertNotIn('as the default tools', done.stdout)
+        # a QA-only crate in the reduced graph, or a QA-only direct dependency, fails it before any tool runs
+        for extra in ('proptest:graph', 'rcgen:graph', 'rustls:direct', 'rdy-render:direct', 'zstd:direct',
+                      'ed25519-dalek:direct', 'proptest:direct'):
+            with self.subTest(extra=extra):
+                done, calls, root = self.run_step(GRAPH_EXTRA=extra)
+                self.assertNotEqual(done.returncode, 0)
+                self.assertFalse((root / 'runner' / 'reduced-tools' / 'reduced').exists())
+
+
 if __name__ == '__main__':
     unittest.main()
