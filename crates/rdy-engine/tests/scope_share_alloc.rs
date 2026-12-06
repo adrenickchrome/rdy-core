@@ -35,34 +35,42 @@ mod live_alloc {
     #[allow(unsafe_code)]
     unsafe impl GlobalAlloc for Live {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            LIVE.fetch_add(layout.size() as isize, Ordering::Relaxed);
-            mine(layout.size() as isize);
+            if !sites::busy() {
+                LIVE.fetch_add(layout.size() as isize, Ordering::Relaxed);
+                mine(layout.size() as isize);
+            }
             // SAFETY: the caller's layout, as `GlobalAlloc::alloc` requires.
             let p = unsafe { System.alloc(layout) };
             sites::born(p, layout.size());
             p
         }
         unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-            LIVE.fetch_add(layout.size() as isize, Ordering::Relaxed);
-            mine(layout.size() as isize);
+            if !sites::busy() {
+                LIVE.fetch_add(layout.size() as isize, Ordering::Relaxed);
+                mine(layout.size() as isize);
+            }
             // SAFETY: the caller's layout, as `GlobalAlloc::alloc_zeroed` requires.
             let p = unsafe { System.alloc_zeroed(layout) };
             sites::born(p, layout.size());
             p
         }
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-            LIVE.fetch_sub(layout.size() as isize, Ordering::Relaxed);
-            mine(-(layout.size() as isize));
+            if !sites::busy() {
+                LIVE.fetch_sub(layout.size() as isize, Ordering::Relaxed);
+                mine(-(layout.size() as isize));
+            }
             sites::died(ptr);
             // SAFETY: `ptr` came from `System` with `layout` (every allocation here is System's).
             unsafe { System.dealloc(ptr, layout) }
         }
         unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-            LIVE.fetch_add(
-                new_size as isize - layout.size() as isize,
-                Ordering::Relaxed,
-            );
-            mine(new_size as isize - layout.size() as isize);
+            if !sites::busy() {
+                LIVE.fetch_add(
+                    new_size as isize - layout.size() as isize,
+                    Ordering::Relaxed,
+                );
+                mine(new_size as isize - layout.size() as isize);
+            }
             // SAFETY: `ptr` came from `System` with `layout`; the caller's new size.
             let p = unsafe { System.realloc(ptr, layout, new_size) };
             sites::moved(ptr, p, layout.size(), new_size);
@@ -72,7 +80,9 @@ mod live_alloc {
 
     /// Where the allocations made while a window is open were made, kept while they live: a
     /// census attributes what stays retained to the code that allocated it. Off (one relaxed
-    /// load per call) unless a window is open or allocations of one are still live.
+    /// load per call) unless a window is open or allocations of one are still live. The
+    /// recorder's own allocations are made and freed while its thread is busy, and the counts
+    /// above leave them out, so recording moves no count.
     pub mod sites {
         use std::backtrace::Backtrace;
         use std::collections::HashMap;
@@ -89,6 +99,11 @@ mod live_alloc {
         thread_local! {
             /// Set while this thread records or forgets one (the recording allocates itself).
             static BUSY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+
+        /// Whether this thread is inside the recorder: its allocations are the recorder's own.
+        pub(super) fn busy() -> bool {
+            BUSY.try_with(std::cell::Cell::get).unwrap_or(false)
         }
 
         /// Runs `f` unless this thread is already inside the recorder (or ending).
@@ -159,15 +174,31 @@ mod live_alloc {
             OPEN.store(false, Ordering::SeqCst);
         }
 
-        /// The recorded allocations still live, as (size, where it was made), and forgets them.
-        pub fn take() -> Vec<(usize, Backtrace)> {
-            let mut out = vec![];
+        /// Forgets the recorded allocations still live, after `f` read them as (size, where
+        /// it was made). `f` runs inside the recorder: what it allocates is not counted, so what
+        /// it returns is dropped with [`drop_uncounted`].
+        pub fn take<R>(f: impl FnOnce(Vec<(usize, String)>) -> R) -> Option<R> {
+            let mut out = None;
             guarded(|| {
                 let m = LIVE.lock().unwrap_or_else(|e| e.into_inner()).take();
-                out = m.map(|m| m.into_values().collect()).unwrap_or_default();
+                let live = m
+                    .map(|m| {
+                        m.into_values()
+                            .map(|(size, bt)| (size, format!("{bt}")))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                out = Some(f(live));
             });
             ANY.store(false, Ordering::SeqCst);
             out
+        }
+
+        /// Drops `v`, made inside the recorder, as the recorder: uncounted.
+        pub fn drop_uncounted<T>(v: T) {
+            let mut v = Some(v);
+            guarded(|| drop(v.take()));
+            assert!(v.is_none(), "dropped inside the recorder");
         }
     }
 
@@ -936,10 +967,9 @@ struct Released {
     /// The excess once every owner is released and the fresh open's reads are made again.
     excess: isize,
     /// At the last checkpoint of a tracked run: the allocations made from the first
-    /// checkpoint's release to this one's that are still live after it, by owner (bytes,
-    /// allocations), and those of no named owner, with where each was made.
-    survivors: Vec<(&'static str, usize, usize)>,
-    unattributed: Vec<(usize, String)>,
+    /// checkpoint's release to this checkpoint that are still live after its release, by owner
+    /// ([`attribute`]). Made inside the recorder: dropped with `drop_uncounted`.
+    survivors: Option<Survivors>,
 }
 
 /// The owner of an allocation that stays live after every release: the innermost frame in a
@@ -973,12 +1003,14 @@ fn owner_of(bt: &str) -> Option<&'static str> {
     None
 }
 
-/// Sorts what the window left live by owner.
-fn attribute(live: Vec<(usize, std::backtrace::Backtrace)>) -> Released {
+/// Sorts what the window left live by owner: (owner, bytes, allocations), and those of no
+/// named owner with where each was made.
+type Survivors = (Vec<(&'static str, usize, usize)>, Vec<(usize, String)>);
+
+fn attribute(live: Vec<(usize, String)>) -> Survivors {
     let mut by: BTreeMap<&'static str, (usize, usize)> = BTreeMap::new();
     let mut unattributed = vec![];
-    for (size, bt) in live {
-        let text = format!("{bt}");
+    for (size, text) in live {
         match owner_of(&text) {
             Some(o) => {
                 let e = by.entry(o).or_default();
@@ -988,14 +1020,10 @@ fn attribute(live: Vec<(usize, std::backtrace::Backtrace)>) -> Released {
             None => unattributed.push((size, text)),
         }
     }
-    Released {
-        at: 0,
-        freed: vec![],
-        logged_published: false,
-        excess: 0,
-        survivors: by.into_iter().map(|(o, (b, n))| (o, b, n)).collect(),
+    (
+        by.into_iter().map(|(o, (b, n))| (o, b, n)).collect(),
         unattributed,
-    }
+    )
 }
 
 /// The bytes `f` frees (what was live before it less what is live after).
@@ -1049,8 +1077,7 @@ fn release_all(c: &mut Census, old: Option<std::sync::Arc<ReadState>>) -> Releas
         freed,
         logged_published,
         excess: 0,
-        survivors: vec![],
-        unattributed: vec![],
+        survivors: None,
     }
 }
 
@@ -1091,6 +1118,9 @@ fn census(kind: Kind, reader: bool, tracked: bool) -> (Vec<Row>, Vec<Released>) 
         if i > 0 {
             c.land_one(i);
         }
+        if tracked && i == CENSUS_AT[3] {
+            live_alloc::sites::close();
+        }
         if i == 5 && reader {
             old = Some(c.r.read());
         }
@@ -1112,9 +1142,6 @@ fn census(kind: Kind, reader: bool, tracked: bool) -> (Vec<Row>, Vec<Released>) 
             continue;
         }
         let last = i == CENSUS_AT[3];
-        if last && tracked {
-            live_alloc::sites::close();
-        }
         let mut rel = release_all(&mut c, if last { old.take() } else { None });
         // the fresh copy is reindexed too: both hold an index database just rebuilt
         let fresh = fresh_open(&c, true);
@@ -1122,10 +1149,13 @@ fn census(kind: Kind, reader: bool, tracked: bool) -> (Vec<Row>, Vec<Released>) 
         let drift = c.r.read().drift_cache_stats().map_or(0, |d| d.bytes) as isize;
         rel.excess = (held - drift) - (fresh.0 - fresh.1 as isize);
         rel.at = i;
-        if last && tracked {
-            let a = attribute(live_alloc::sites::take());
-            rel.survivors = a.survivors;
-            rel.unattributed = a.unattributed;
+        if last
+            && tracked
+            && let Some(sv) = live_alloc::sites::take(attribute)
+        {
+            // a counted copy: what the recorder made is dropped as it was made, uncounted
+            rel.survivors = Some(sv.clone());
+            live_alloc::sites::drop_uncounted(sv);
         }
         released.push(rel);
         if !last && tracked {
@@ -1210,13 +1240,14 @@ fn r6901_retained_bytes_census() {
                 rel.at,
                 row.drift
             );
-            for (owner, bytes, n) in &rel.survivors {
+            let (named, unnamed) = rel.survivors.clone().unwrap_or_default();
+            for (owner, bytes, n) in &named {
                 eprintln!(
                     "{kind:?} {}: still live from the window: {owner}: {bytes} B in {n}",
                     rel.at
                 );
             }
-            for (size, bt) in &rel.unattributed {
+            for (size, bt) in &unnamed {
                 eprintln!(
                     "{kind:?} {}: still live from the window, no named owner: {size} B made at\n{bt}",
                     rel.at
@@ -1241,10 +1272,11 @@ fn r6901_retained_bytes_census() {
             "{kind:?}: once released, the excess grew {} bytes over 72 landings",
             late.excess - early.excess
         );
+        let (_, unnamed) = late.survivors.as_ref().expect("the run was tracked");
         assert!(
-            late.unattributed.is_empty(),
+            unnamed.is_empty(),
             "{kind:?}: {} allocations of the 72 landings stay live after every release with no named owner",
-            late.unattributed.len()
+            unnamed.len()
         );
     }
 }

@@ -1036,6 +1036,12 @@ impl LiveSite {
         self.checks.load(Ordering::SeqCst)
     }
 
+    /// Test hook: the doc counts the site keeps for the versions page (at most [`MAX_COUNTS`]).
+    #[doc(hidden)]
+    pub fn held_counts(&self) -> usize {
+        lock(&self.counts).len()
+    }
+
     /// Test hook: the bytes of the inactive targets' builds (a build and no open stream).
     #[doc(hidden)]
     pub fn held_inactive_bytes(&self) -> u64 {
@@ -2345,6 +2351,189 @@ mod tests {
             served.live.revs, fresh.revs,
             "the served build is the reloaded pack's"
         );
+        sh.shutdown().unwrap();
+    }
+
+    /// A line of the site census's doc, the same length at every landing.
+    fn census_line(k: usize, n: usize) -> String {
+        format!("Block {k} keeps the batch window at {n:04} minutes after the nightly run.")
+    }
+
+    /// The site's census at a checkpoint: the targets it keeps, its builds, its doc counts, its
+    /// ledger, and the weak handles of the review preparations it keeps.
+    #[derive(Debug)]
+    struct SiteRow {
+        at: usize,
+        targets: usize,
+        builds: usize,
+        counts: usize,
+        streams: usize,
+        ledger: Ledger,
+    }
+
+    /// r6901 (site-held values): over 96 landings that rewrite a fixed doc (a new view each,
+    /// closed once it lands), the live site builds canon and the versions menu after each
+    /// landing, renders the landed version's review page, and renders an old version's page
+    /// rotating over the last 24 landings. At 0, 5, 24 and 96 landings the site keeps at most
+    /// [`MAX_SCOPES`] targets with no open page, at most [`MAX_COUNTS`] doc counts, and a
+    /// ledger within its cap; its review pages and preparations are only those of targets it
+    /// keeps. A state published at one checkpoint is held at the next by nobody, the site
+    /// included, and a preparation the site dropped is released. With the cap at 0 the site
+    /// holds no build, page or preparation.
+    #[test]
+    fn r6901_site_holds_bounded_values_across_landings() {
+        const AT: [usize; 4] = [0, 5, 24, 96];
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = Rdy::init(dir.path(), "rdy-standard").unwrap();
+        let writer = Session::human("human:qa".into(), Role::Writer).unwrap();
+        let approver = Session::human("human:qa".into(), Role::Approver).unwrap();
+        let mut ops = vec![
+            json!({"op": "create", "type": "doc", "id": "$d", "fields": {"name": "jobs", "title": "Jobs", "doc_type": "overview"}}),
+        ];
+        for k in 0..5 {
+            ops.push(json!({"op": "create", "type": "prose", "id": format!("$p{k}"), "parent": "$d", "body": census_line(k, 0)}));
+        }
+        let w = r
+            .write(
+                &writer,
+                WriteRequest {
+                    view: "seed".into(),
+                    ops: rdy_engine::parse_ops(serde_json::from_value(json!(ops)).unwrap())
+                        .unwrap(),
+                    justification: None,
+                    message: String::new(),
+                },
+            )
+            .unwrap();
+        let ids: Vec<String> = (0..5)
+            .map(|k| w.created[&format!("$p{k}")].clone())
+            .collect();
+        let p = r
+            .propose(&writer, "seed", "seed", Some("test summary"))
+            .unwrap();
+        r.land(&approver, &p.id).unwrap();
+        let sh = Shared::new(r);
+        let site = &sh.site;
+        let versions = SiteTarget::Source(ScopeRef::Versions);
+        let mut landed: Vec<String> = vec![];
+        let mut rows = vec![];
+        let mut before: Option<Weak<ReadState>> = None;
+        let mut preps: Vec<Weak<PreparedReview>> = vec![];
+        for i in 0..=AT[3] {
+            if i > 0 {
+                let ids = ids.clone();
+                let (writer, approver) = (writer.clone(), approver.clone());
+                let id = sh
+                    .writer
+                    .run(Box::new(move |r: &mut Rdy| {
+                        let view = format!("land-{i:04}");
+                        let ops: Vec<Value> = (0..5)
+                            .map(|k| json!({"op": "update", "id": ids[k], "body": census_line(k, i)}))
+                            .collect();
+                        r.write(
+                            &writer,
+                            WriteRequest {
+                                view: view.clone(),
+                                ops: rdy_engine::parse_ops(ops).unwrap(),
+                                justification: None,
+                                message: String::new(),
+                            },
+                        )?;
+                        let p = r.propose(&writer, &view, &view, Some("test summary"))?;
+                        r.land(&approver, &p.id)?;
+                        if !r.read().view_head(&view).is_some_and(|h| h.closed) {
+                            r.view_close(&writer, &[view], "")?;
+                        }
+                        Ok(Value::String(p.id))
+                    }))
+                    .unwrap();
+                landed.push(id.as_str().unwrap().to_string());
+                let version = |id: &str| {
+                    SiteTarget::Source(ScopeRef::Proposal(
+                        rdy_engine::site_scope::proposal_ref(id)
+                            .or_else(|| rdy_engine::site_scope::proposal_ref(&format!("P-{id}")))
+                            .unwrap_or_else(|| panic!("a version id: {id}")),
+                    ))
+                };
+                site.refresh(&sh, &C).unwrap();
+                site.refresh(&sh, &versions).unwrap();
+                let now = version(&landed[landed.len() - 1]);
+                site.review_page(&sh, &now, "index.html").unwrap();
+                if let Some(h) = site.prepared_handle(&now) {
+                    preps.push(h);
+                }
+                let back = 1 + (i * 7) % 24;
+                if let Some(at) = landed.len().checked_sub(back) {
+                    site.review_page(&sh, &version(&landed[at]), "index.html")
+                        .unwrap();
+                }
+            }
+            if !AT.contains(&i) {
+                continue;
+            }
+            if let Some(w) = before.take() {
+                assert!(
+                    w.upgrade().is_none(),
+                    "{i}: a state published at the last checkpoint is still held"
+                );
+            }
+            before = Some(Arc::downgrade(&sh.state.load_full()));
+            let row = SiteRow {
+                at: i,
+                targets: site.scopes(),
+                builds: site.held_builds(),
+                counts: site.held_counts(),
+                streams: site.streams(),
+                ledger: site.ledger(),
+            };
+            eprintln!(
+                "site {}: {} targets, {} builds, {} doc counts, {} streams; ledger {} (eager {}, shared {}, pages {}, warnings {}), {} pages kept, {} prepared; {} of {} preparations made still live",
+                row.at,
+                row.targets,
+                row.builds,
+                row.counts,
+                row.streams,
+                row.ledger.total,
+                row.ledger.eager,
+                row.ledger.shared,
+                row.ledger.pages,
+                row.ledger.warnings,
+                row.ledger.kept.len(),
+                row.ledger.prepared.len(),
+                preps.iter().filter(|w| w.strong_count() > 0).count(),
+                preps.len(),
+            );
+            assert_eq!(row.streams, 0, "{i}: no page is open");
+            assert!(row.targets <= MAX_SCOPES, "{i}: {row:?}");
+            assert!(row.counts <= MAX_COUNTS, "{i}: {row:?}");
+            assert!(row.ledger.total <= MAX_INACTIVE_BUILD_BYTES, "{i}: {row:?}");
+            assert!(
+                preps.iter().filter(|w| w.strong_count() > 0).count() <= row.ledger.prepared.len(),
+                "{i}: a preparation the site dropped is still held: {row:?}"
+            );
+            rows.push(row);
+        }
+        // the review targets kept at 96 are the same number as at 24: the site keeps no more
+        // as landings add versions
+        let (early, late) = (&rows[2], &rows[3]);
+        assert_eq!(early.targets, late.targets, "{rows:?}");
+        assert_eq!(
+            early.ledger.prepared.len(),
+            late.ledger.prepared.len(),
+            "{rows:?}"
+        );
+        // with the cap at 0, the site drops every build, page and preparation it holds
+        site.set_inactive_build_cap(Some(0));
+        let ledger = site.ledger();
+        eprintln!(
+            "site with the cap at 0: {ledger:?}, {} builds",
+            site.held_builds()
+        );
+        assert!(
+            preps.iter().all(|w| w.strong_count() == 0),
+            "every preparation is released once the site drops them"
+        );
+        assert_eq!((ledger.pages, ledger.shared), (0, 0), "{ledger:?}");
         sh.shutdown().unwrap();
     }
 }
