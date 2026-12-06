@@ -623,6 +623,8 @@ fn path_of(project: Option<&Path>, level: Level, user_file: Option<&Path>) -> Op
 
 thread_local! {
     static PROJECT_FILE_OPENS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static CONFIG_FILE_OPENS: std::cell::RefCell<std::collections::BTreeMap<PathBuf, u64>> =
+        const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
 }
 
 /// Test hook: how many times the config readers have opened a project's `.rdy.yaml` on the
@@ -632,8 +634,16 @@ pub fn project_file_opens_on_this_thread() -> u64 {
     PROJECT_FILE_OPENS.with(std::cell::Cell::get)
 }
 
-/// Counts an open of `path` if it is a project's `.rdy.yaml`.
+/// Test hook: how many times the config readers have opened each settings file, by the path
+/// they opened, on the calling thread.
+#[doc(hidden)]
+pub fn config_file_opens_on_this_thread() -> std::collections::BTreeMap<PathBuf, u64> {
+    CONFIG_FILE_OPENS.with(|m| m.borrow().clone())
+}
+
+/// Counts an open of `path`, and of a project's `.rdy.yaml` apart.
 pub(crate) fn note_open(path: &Path) {
+    CONFIG_FILE_OPENS.with(|m| *m.borrow_mut().entry(path.to_path_buf()).or_insert(0) += 1);
     if path.file_name().is_some_and(|n| n == PROJECT_FILE) {
         PROJECT_FILE_OPENS.with(|n| n.set(n.get() + 1));
     }
@@ -693,14 +703,20 @@ fn decode_file(bytes: &[u8], shown: &str) -> Result<Mapping, RdyError> {
 /// bound; that there is none; or why it could not be read. The parts of one `rdy status` take the
 /// file from it, so it is opened once and they all see the same bytes. Each part reads it as it
 /// reads the file itself.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ProjectFile(Result<Option<Vec<u8>>, RdyError>);
 
 impl ProjectFile {
     /// Reads the `.rdy.yaml` of the project at `project`. It never fails: a part that takes the
     /// file meets the failure, as it would reading it.
     pub fn read(project: &Path) -> ProjectFile {
-        ProjectFile(read_bytes(&project.join(PROJECT_FILE), PROJECT_FILE))
+        ProjectFile::read_at(&project.join(PROJECT_FILE), PROJECT_FILE)
+    }
+
+    /// Reads the settings file at `path`, named `shown` in a message, as [`ProjectFile::read`]
+    /// reads `.rdy.yaml`.
+    fn read_at(path: &Path, shown: &str) -> ProjectFile {
+        ProjectFile(read_bytes(path, shown))
     }
 
     /// Whether the read found no file.
@@ -718,6 +734,85 @@ impl ProjectFile {
         match &self.0 {
             Ok(bytes) => bytes.as_deref().map(|b| decode_file(b, shown)).transpose(),
             Err(e) => Err(e.clone()),
+        }
+    }
+}
+
+/// The settings files of one status read, each opened once: the user config (at the path the
+/// environment names, taken once), `.rdy.yaml` and `.rdy/local.yaml`, with each file's outcome
+/// as its own: its bytes, that it is missing, or why it did not read. The parts of the status
+/// (the config warnings, the hub floors and MCP over HTTP's setting) read the settings from it,
+/// each as it reads the file itself, so they all see the same bytes. It holds no more than one
+/// read: nothing keeps it for a later status.
+#[derive(Clone, Debug)]
+pub struct ConfigSnapshot {
+    project_root: PathBuf,
+    user_file: Option<PathBuf>,
+    project: ProjectFile,
+    user: Option<ProjectFile>,
+    local: ProjectFile,
+}
+
+impl ConfigSnapshot {
+    /// Reads the files of the project at `project`, and the user config at `user_file` if there
+    /// is one. It never fails: a part that takes a file meets its failure, as it would reading
+    /// it.
+    pub fn read(project: &Path, user_file: Option<&Path>) -> ConfigSnapshot {
+        ConfigSnapshot::of(project, user_file, ProjectFile::read(project))
+    }
+
+    /// [`ConfigSnapshot::read`] with the user config of the environment
+    /// ([`user_file_from_env`]), the path taken once.
+    pub fn read_for_env(project: &Path) -> ConfigSnapshot {
+        ConfigSnapshot::read(project, user_file_from_env().as_deref())
+    }
+
+    /// The snapshot of `project` over `config`, a read of its `.rdy.yaml` the caller made; the
+    /// other files are read now.
+    pub fn with_project_file(
+        project: &Path,
+        user_file: Option<&Path>,
+        config: &ProjectFile,
+    ) -> ConfigSnapshot {
+        ConfigSnapshot::of(project, user_file, config.clone())
+    }
+
+    fn of(project: &Path, user_file: Option<&Path>, config: ProjectFile) -> ConfigSnapshot {
+        // the order the settings are read in: the user config, `.rdy.yaml`, then the local file
+        let user = user_file.map(|f| ProjectFile::read_at(f, &file_name(Level::User, Some(f))));
+        ConfigSnapshot {
+            project_root: project.to_path_buf(),
+            user_file: user_file.map(Path::to_path_buf),
+            project: config,
+            user,
+            local: ProjectFile::read_at(&local_path(project), LOCAL_FILE),
+        }
+    }
+
+    /// The project the snapshot is of.
+    pub fn project(&self) -> &Path {
+        &self.project_root
+    }
+
+    /// The user config's path, as the snapshot took it.
+    pub fn user_file(&self) -> Option<&Path> {
+        self.user_file.as_deref()
+    }
+
+    /// The read of the project's `.rdy.yaml`.
+    pub fn project_file(&self) -> &ProjectFile {
+        &self.project
+    }
+
+    /// The file of `level` as [`read_file`] gives it, from the bytes read; `None` for a level
+    /// with no file.
+    pub(crate) fn mapping(&self, level: Level) -> Result<Option<Mapping>, RdyError> {
+        let shown = file_name(level, self.user_file());
+        match level {
+            Level::Project => self.project.mapping(&shown),
+            Level::Local => self.local.mapping(&shown),
+            Level::User => self.user.as_ref().map_or(Ok(None), |f| f.mapping(&shown)),
+            Level::Default => Ok(None),
         }
     }
 }
@@ -799,21 +894,17 @@ enum Given<'a> {
     Nothing,
     /// The project and local files ([`effective_from`]).
     Files(GivenFiles<'a>),
-    /// The project file alone, as one read of it found it.
-    Project(&'a ProjectFile),
+    /// The project, user and local files, as one read of them found them.
+    Snapshot(&'a ConfigSnapshot),
 }
 
-/// `effective` over `.rdy.yaml` as `config`, one read of it, found it.
-pub(crate) fn effective_with(
-    project: &Path,
-    user_file: Option<&Path>,
-    config: &ProjectFile,
-) -> Result<Effective, RdyError> {
+/// `effective` over the files of `snapshot`, one read of each, found them.
+pub(crate) fn effective_snapshot(snapshot: &ConfigSnapshot) -> Result<Effective, RdyError> {
     build(
-        Some(project),
-        user_file,
+        Some(snapshot.project()),
+        snapshot.user_file(),
         Read::Strict,
-        Given::Project(config),
+        Given::Snapshot(snapshot),
     )
 }
 
@@ -823,13 +914,13 @@ pub fn effective_lenient(project: &Path, user_file: Option<&Path>) -> Effective 
     lenient(project, user_file, Given::Nothing)
 }
 
-/// `effective_lenient` over `.rdy.yaml` as `config`, one read of it, found it.
-pub(crate) fn effective_lenient_with(
-    project: &Path,
-    user_file: Option<&Path>,
-    config: &ProjectFile,
-) -> Effective {
-    lenient(project, user_file, Given::Project(config))
+/// `effective_lenient` over the files of `snapshot`, one read of each, found them.
+pub fn effective_lenient_snapshot(snapshot: &ConfigSnapshot) -> Effective {
+    lenient(
+        &snapshot.project_root,
+        snapshot.user_file(),
+        Given::Snapshot(snapshot),
+    )
 }
 
 fn lenient(project: &Path, user_file: Option<&Path>, given: Given<'_>) -> Effective {
@@ -855,21 +946,30 @@ pub fn config_warnings_for_env(project: &Path) -> Vec<Issue> {
 /// [`config_warnings_for_env`] over `config`, the read of the project's `.rdy.yaml` the caller
 /// made.
 pub fn config_warnings_for_env_from(project: &Path, config: &ProjectFile) -> Vec<Issue> {
-    let mut warnings =
-        effective_lenient_with(project, user_file_from_env().as_deref(), config).warnings;
-    warnings.extend(pack_warnings_from(project, config));
+    config_warnings_snapshot(&ConfigSnapshot::with_project_file(
+        project,
+        user_file_from_env().as_deref(),
+        config,
+    ))
+}
+
+/// The warnings of the settings in `snapshot` (the config's, in the order of the levels), then
+/// [`pack_warnings`]: no file is read again.
+pub fn config_warnings_snapshot(snapshot: &ConfigSnapshot) -> Vec<Issue> {
+    let mut warnings = effective_lenient_snapshot(snapshot).warnings;
+    warnings.extend(pack_warnings_from(snapshot));
     warnings
 }
 
 /// The `W_PACK_SEVERITY` warnings of the project's pack (`pack_load::pack_severity_warnings`);
 /// never fails (a pack that fails to load adds none).
 pub fn pack_warnings(project: &Path) -> Vec<Issue> {
-    pack_warnings_from(project, &ProjectFile::read(project))
+    pack_warnings_from(&ConfigSnapshot::read_for_env(project))
 }
 
-/// [`pack_warnings`] over `config`, one read of the project's `.rdy.yaml`.
-fn pack_warnings_from(project: &Path, config: &ProjectFile) -> Vec<Issue> {
-    crate::pack_load::project_pack_warnings(project, config).unwrap_or_default()
+/// [`pack_warnings`] over `snapshot`, one read of each settings file.
+fn pack_warnings_from(snapshot: &ConfigSnapshot) -> Vec<Issue> {
+    crate::pack_load::project_pack_warnings(snapshot).unwrap_or_default()
 }
 
 /// The warnings of the user config at `user_file` alone, for a command that runs with no
@@ -1424,7 +1524,7 @@ fn build(
         && match &given {
             Given::Nothing => !p.join(PROJECT_FILE).exists(),
             Given::Files(_) => false,
-            Given::Project(f) => f.is_missing(),
+            Given::Snapshot(c) => c.project.is_missing(),
         }
     {
         return Err(missing_project(p));
@@ -1439,7 +1539,7 @@ fn build(
         let read = match (&given, level) {
             (Given::Files(g), Level::Project) => parse_bytes(g.project, &shown).map(Some),
             (Given::Files(g), Level::Local) => g.local.map(|b| parse_bytes(b, &shown)).transpose(),
-            (Given::Project(f), Level::Project) => f.mapping(&shown),
+            (Given::Snapshot(c), _) => c.mapping(level),
             _ => read_file(&path, &shown),
         };
         match read {
@@ -2660,6 +2760,237 @@ mod tests {
         assert!(
             user_config_warnings(&uf).is_empty(),
             "a file that does not parse"
+        );
+    }
+
+    /// One status read's inputs: the contents of the user, project and local files; `None` is
+    /// no file. The bytes are written as given.
+    struct Fixture {
+        dir: tempfile::TempDir,
+        user: tempfile::TempDir,
+    }
+
+    impl Fixture {
+        fn new(user: Option<&[u8]>, project: Option<&[u8]>, local: Option<&[u8]>) -> Fixture {
+            let f = Fixture {
+                dir: tempfile::tempdir().unwrap(),
+                user: tempfile::tempdir().unwrap(),
+            };
+            std::fs::create_dir_all(f.dir.path().join(".rdy")).unwrap();
+            f.set(Level::User, user);
+            f.set(Level::Project, project);
+            f.set(Level::Local, local);
+            f
+        }
+
+        fn path(&self, level: Level) -> PathBuf {
+            match level {
+                Level::User => self.user.path().join("config.yaml"),
+                Level::Project => self.dir.path().join(PROJECT_FILE),
+                Level::Local => local_path(self.dir.path()),
+                Level::Default => unreachable!(),
+            }
+        }
+
+        /// Writes, replaces or removes the file of `level`.
+        fn set(&self, level: Level, bytes: Option<&[u8]>) {
+            let path = self.path(level);
+            match bytes {
+                Some(b) => std::fs::write(path, b).unwrap(),
+                None => drop(std::fs::remove_file(path)),
+            }
+        }
+
+        fn user_file(&self) -> PathBuf {
+            self.path(Level::User)
+        }
+    }
+
+    /// What the readers of a status give for one set of files, each as the reader that reads the
+    /// files itself gives it: the settings, the config warnings and the hub settings.
+    fn previous_readers(f: &Fixture) -> Vec<String> {
+        let user = f.user_file();
+        let e = effective_lenient(f.dir.path(), Some(&user));
+        let hub = crate::hub_config::HubConfig::load(Some(f.dir.path()), Some(&user));
+        vec![
+            format!("{:?}", e.origins),
+            format!("{:?}", e.merged),
+            format!("{:?}", e.warnings),
+            format!("{hub:?}"),
+            format!("{:?}", hub.as_ref().err().map(|e| &e.issues)),
+        ]
+    }
+
+    /// The same, from one snapshot of the files.
+    fn snapshot_readers(f: &Fixture) -> Vec<String> {
+        let snap = ConfigSnapshot::read(f.dir.path(), Some(&f.user_file()));
+        let e = effective_lenient_snapshot(&snap);
+        let hub = crate::hub_config::HubConfig::load_snapshot(&snap);
+        // the warnings of a status: the settings' in order, then the pack's
+        let all = config_warnings_snapshot(&snap);
+        assert_eq!(
+            format!("{:?}", &all[..e.warnings.len()]),
+            format!("{:?}", e.warnings),
+            "the settings' warnings come first and unchanged"
+        );
+        vec![
+            format!("{:?}", e.origins),
+            format!("{:?}", e.merged),
+            format!("{:?}", e.warnings),
+            format!("{hub:?}"),
+            format!("{:?}", hub.as_ref().err().map(|e| &e.issues)),
+        ]
+    }
+
+    const HUB_USER: &[u8] = b"serve:\n  idle_timeout: 7\n  ui: false\nviews:\n  idle_days: 3\nremotes:\n  mirror: {url: \"https://hub.example.com/m\", mode: share}\nhub:\n  installs:\n    \"https://hub.example.com\":\n      pinned_origins: [\"https://cdn.example.com\"]\n";
+    const HUB_PROJECT: &[u8] = b"pack: rdy-standard\nserve:\n  idle_timeout: 5\n  site_port: 4000\nremotes:\n  origin: {url: \"https://hub.example.com/p\", mode: share}\n  extra: {url: \"https://hub.example.com/x\", mode: pull}\n";
+    const HUB_LOCAL: &[u8] = b"serve:\n  idle_timeout: 9\n  mcp_http: true\nremotes:\n  origin: {url: \"https://hub.example.com/q\", mode: pull}\nhub:\n  installs:\n    \"https://hub.example.com\":\n      pinned_origins: [\"https://cdn2.example.com\"]\n";
+
+    /// The files a status meets, one case each: the levels conflicting, absent files, files that do
+    /// not read, unknown keys and keys of another file, and hub settings.
+    fn status_cases() -> Vec<(&'static str, Fixture)> {
+        let long = vec![b'#'; MAX_CONFIG_BYTES + 1];
+        vec![
+            (
+                "conflicting levels and hub settings",
+                Fixture::new(Some(HUB_USER), Some(HUB_PROJECT), Some(HUB_LOCAL)),
+            ),
+            ("no files", Fixture::new(None, None, None)),
+            ("project only", Fixture::new(None, Some(b"pack: p\n"), None)),
+            (
+                "no project file",
+                Fixture::new(Some(HUB_USER), None, Some(HUB_LOCAL)),
+            ),
+            (
+                "unknown keys at every level",
+                Fixture::new(
+                    Some(b"serv:\n  idle_timeout: 4\ncolour: red\n"),
+                    Some(b"pack: p\nnotes:\n  deep:\n    key: 1\nserve:\n  idle_timout: 3\n"),
+                    Some(b"packs: x\nserve:\n  ui: false\n  mcp_htp: true\n"),
+                ),
+            ),
+            (
+                "keys that belong in another file",
+                Fixture::new(
+                    Some(b"pack: p\nviews:\n  idle_days: 2\n"),
+                    Some(b"actor: human:all\nserve:\n  mcp_http: true\n"),
+                    Some(b"pack: q\nreviews:\n  lease_ttl: 5\n"),
+                ),
+            ),
+            (
+                "values out of range or of the wrong type",
+                Fixture::new(
+                    Some(b"views:\n  idle_days: many\n"),
+                    Some(b"pack: p\nserve:\n  idle_timeout: 0\n  site_port: 12\n"),
+                    Some(b"serve:\n  site_lan: sometimes\n"),
+                ),
+            ),
+            (
+                "files that do not read",
+                Fixture::new(
+                    Some(b"serve: [unclosed\n"),
+                    Some(b"- a\n- list\n"),
+                    Some(&[0xff, 0xfe, b'x']),
+                ),
+            ),
+            (
+                "files over the bound",
+                Fixture::new(Some(&long), Some(b"pack: p\n"), Some(&long)),
+            ),
+            (
+                "an invalid user file under good project and local files",
+                Fixture::new(Some(b"a: 1\na: 2\n"), Some(HUB_PROJECT), Some(HUB_LOCAL)),
+            ),
+            (
+                "more than one share remote",
+                Fixture::new(
+                    Some(HUB_USER),
+                    Some(HUB_PROJECT),
+                    Some(
+                        b"remotes:\n  second: {url: \"https://hub.example.com/s\", mode: share}\n",
+                    ),
+                ),
+            ),
+        ]
+    }
+
+    /// A status reads each settings file once, and its readers give what the readers that read
+    /// the files themselves gave: the values, the origins, the warnings in their order and the
+    /// hub settings, over the files as they are, for every case a status can meet.
+    #[test]
+    fn r6806_status_snapshot_equals_previous_readers() {
+        for (what, f) in status_cases() {
+            assert_eq!(snapshot_readers(&f), previous_readers(&f), "{what}");
+        }
+        // the cases are not all alike: some have warnings and some have hub settings
+        let (warned, with_hub) = status_cases().iter().fold((0, 0), |(w, h), (_, f)| {
+            let r = previous_readers(f);
+            (
+                w + usize::from(r[2] != "[]"),
+                h + usize::from(r[3].starts_with("Ok(")),
+            )
+        });
+        assert!(warned >= 5 && with_hub >= 5, "{warned} {with_hub}");
+    }
+
+    /// The snapshot is one read and keeps nothing: a status after a file changed reads the new
+    /// bytes, for each file and each way a file can change.
+    #[test]
+    fn r6806_status_sees_next_config_change() {
+        let f = Fixture::new(Some(HUB_USER), Some(HUB_PROJECT), Some(HUB_LOCAL));
+        let user = f.user_file();
+        let first = snapshot_readers(&f);
+        assert_eq!(first, previous_readers(&f));
+        let mut seen = vec![first];
+        let steps: [(&str, Level, Option<&[u8]>); 9] = [
+            (
+                "the user file changes",
+                Level::User,
+                Some(b"serve:\n  idle_timeout: 11\ncolour: red\n"),
+            ),
+            (
+                "the project file changes",
+                Level::Project,
+                Some(b"pack: p2\nserve:\n  idle_timeout: 12\n"),
+            ),
+            (
+                "the local file changes",
+                Level::Local,
+                Some(b"serve:\n  idle_timeout: 13\n  mcp_htp: true\n"),
+            ),
+            ("the local file goes", Level::Local, None),
+            ("the user file goes", Level::User, None),
+            (
+                "the user file returns, broken",
+                Level::User,
+                Some(b"serve: [unclosed\n"),
+            ),
+            ("the project file goes", Level::Project, None),
+            (
+                "the project file returns",
+                Level::Project,
+                Some(HUB_PROJECT),
+            ),
+            ("the user file is mended", Level::User, Some(HUB_USER)),
+        ];
+        for (what, level, bytes) in steps {
+            f.set(level, bytes);
+            let now = snapshot_readers(&f);
+            assert_eq!(now, previous_readers(&f), "{what}");
+            assert!(
+                seen.last() != Some(&now),
+                "{what}: the status shows the change"
+            );
+            seen.push(now);
+        }
+        // a snapshot holds the bytes it read, whatever happens to the files after
+        let snap = ConfigSnapshot::read(f.dir.path(), Some(&user));
+        let held = format!("{:?}", effective_lenient_snapshot(&snap).merged);
+        f.set(Level::Project, Some(b"pack: later\n"));
+        f.set(Level::User, None);
+        assert_eq!(
+            format!("{:?}", effective_lenient_snapshot(&snap).merged),
+            held
         );
     }
 }

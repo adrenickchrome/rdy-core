@@ -12,7 +12,7 @@
 //! that a recorded floor does not know warns `W_HUB_FLOOR` and runs. No feature has an older
 //! encoding yet, so no floor changes what rdy writes.
 
-use crate::config_levels::{ProjectFile, user_file_from_env};
+use crate::config_levels::{ConfigSnapshot, ProjectFile, user_file_from_env};
 use crate::error::{E_STORE_FORMAT, HUB_FLOOR_FIX, HUB_FLOOR_MESSAGE, RdyError, hub_floor_warning};
 use crate::hub_config::{HubConfig, RemoteMode, is_remote_name};
 use crate::hub_publish_wire::PublishState;
@@ -321,7 +321,16 @@ pub fn status_rows_from(
     user_file: Option<&Path>,
     config: &ProjectFile,
 ) -> Vec<FloorRow> {
-    let Ok(settings) = HubConfig::load_with(project, user_file, config) else {
+    status_rows_snapshot(
+        state,
+        &ConfigSnapshot::with_project_file(project, user_file, config),
+    )
+}
+
+/// [`status_rows`] over `snapshot`, one read of each settings file.
+pub fn status_rows_snapshot(state: &ReadState, snapshot: &ConfigSnapshot) -> Vec<FloorRow> {
+    let project = snapshot.project();
+    let Ok(settings) = HubConfig::load_snapshot(snapshot) else {
         return Vec::new();
     };
     let Some(features) = state

@@ -10,7 +10,7 @@ use crate::site::live::{LiveSite, spawn_site_worker};
 use crate::watch::PackWatch;
 use crate::writer::{Writer, WriterHandle};
 use arc_swap::ArcSwap;
-use rdy_engine::config_levels::ProjectFile;
+use rdy_engine::config_levels::{ConfigSnapshot, ProjectFile};
 use rdy_engine::engine::{
     Engine, ExportRequest, McpHttpFacts, ReadFn, RenderRequest, SiteFacts, SiteLink, SyncCall,
     WriteFn,
@@ -396,6 +396,10 @@ impl Engine for DaemonEngine {
 
     fn mcp_http_from(&self, config: &ProjectFile) -> Option<McpHttpFacts> {
         self.mcp_http_facts(|root| rdy_engine::serve_config_from(root, config))
+    }
+
+    fn mcp_http_snapshot(&self, snapshot: &ConfigSnapshot) -> Option<McpHttpFacts> {
+        self.mcp_http_facts(|_| rdy_engine::serve_config_snapshot(snapshot))
     }
 
     /// The person layer through the meta project's own daemon (ain4), as this daemon's version.

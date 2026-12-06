@@ -1,8 +1,8 @@
 //! Loading and reloading the project's pack, and the fingerprint of its files.
 
 use crate::check::rules::{CompiledRules, compile_pack_rules};
-use crate::config::{Config, parse_config, read_config, read_config_from};
-use crate::config_levels::{self, ProjectFile};
+use crate::config::{Config, parse_config, read_config, read_config_snapshot};
+use crate::config_levels::{self, ConfigSnapshot};
 use crate::handle::io;
 use crate::{Delta, E_CONFIG, Rdy, RdyError, ServeConfig};
 use rdy_schema::{AreaMatcher, Issue, Pack, PackSet, Severity, TensionKind, TensionSeverity};
@@ -220,20 +220,18 @@ const KEPT_PROJECTS: usize = 16;
 
 static PACK_WARNINGS: Mutex<BTreeMap<PathBuf, ResolvedWarnings>> = Mutex::new(BTreeMap::new());
 
-/// The `W_PACK_SEVERITY` warnings of the pack the project at `project` names, over `config`, one
-/// read of its `.rdy.yaml`. The settings and the pack files are read on every call, and the
+/// The `W_PACK_SEVERITY` warnings of the pack the project of `snapshot` names, over the settings
+/// files as the snapshot read them. The pack files are read on every call, and the
 /// warnings are those of the files as read: the pack is resolved once for the bytes of
 /// `.rdy.yaml`, the name the settings give and the bytes of every pack file, and the last answer
 /// of each project is kept. A pack that does not resolve warns nothing, and that answer is kept
 /// too; an error reading the settings or a pack file is not.
-pub(crate) fn project_pack_warnings(
-    project: &Path,
-    config: &ProjectFile,
-) -> Result<Vec<Issue>, RdyError> {
-    let name = read_config_from(project, config)?.pack;
+pub(crate) fn project_pack_warnings(snapshot: &ConfigSnapshot) -> Result<Vec<Issue>, RdyError> {
+    let project = snapshot.project();
+    let name = read_config_snapshot(snapshot)?.pack;
     let packs = read_packs(project)?;
     // the settings were read from these bytes, so there are some
-    let config = config.bytes().unwrap_or_default();
+    let config = snapshot.project_file().bytes().unwrap_or_default();
     let kept = || PACK_WARNINGS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(r) = kept().get(project)
         && r.config == config

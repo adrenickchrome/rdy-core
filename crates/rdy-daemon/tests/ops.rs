@@ -27,7 +27,7 @@ fn doc(e: &Local, name: &str) -> Value {
     .unwrap()
 }
 
-fn cx<'a>(e: &'a Local, s: &'a Session, cwd: &'a std::path::Path) -> OpContext<'a> {
+fn cx<'a>(e: &'a dyn Engine, s: &'a Session, cwd: &'a std::path::Path) -> OpContext<'a> {
     OpContext {
         engine: e,
         session: s,
@@ -2046,25 +2046,69 @@ fn counted_project() -> (tempfile::TempDir, Local) {
 /// One `status` read: its reply and what it cost, counted.
 struct CountedStatus {
     reply: Value,
+    /// Opens of the project's `.rdy.yaml`.
     config_opens: u64,
+    /// Opens of the user config, by the path the environment names.
+    user_opens: u64,
+    /// Opens of the project's `.rdy/local.yaml`.
+    local_opens: u64,
     pack_resolves: u64,
     index_reads: u64,
 }
 
-fn counted_status(e: &Local, cwd: &std::path::Path) -> CountedStatus {
+/// The opens of the settings file at `path` on this thread so far, by the path it was opened as
+/// (a path and its canonical form count as one file).
+fn opens_of(path: &std::path::Path) -> u64 {
+    let want = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    rdy_engine::config_levels::config_file_opens_on_this_thread()
+        .into_iter()
+        .filter(|(p, _)| p.canonicalize().unwrap_or_else(|_| p.clone()) == want)
+        .map(|(_, n)| n)
+        .sum()
+}
+
+fn counted_status(e: &dyn Engine, cwd: &std::path::Path) -> CountedStatus {
     let s = human();
     let c = cx(e, &s, cwd);
+    user_config_home();
     let state = e.read();
+    let root = e.root();
+    let user_file = rdy_engine::config_levels::user_file_from_env().expect("a user config path");
+    let local_file = root.join(".rdy/local.yaml");
     let index_reads = state.reader().index_read_transactions();
     let config_opens = rdy_engine::config_levels::project_file_opens_on_this_thread();
+    let user_opens = opens_of(&user_file);
+    let local_opens = opens_of(&local_file);
     let pack_resolves = rdy_engine::pack_resolves_on_this_thread();
     let reply = dispatch(&c, "status", json!({})).unwrap();
     CountedStatus {
         config_opens: rdy_engine::config_levels::project_file_opens_on_this_thread() - config_opens,
+        user_opens: opens_of(&user_file) - user_opens,
+        local_opens: opens_of(&local_file) - local_opens,
         pack_resolves: rdy_engine::pack_resolves_on_this_thread() - pack_resolves,
         index_reads: state.reader().index_read_transactions() - index_reads,
         reply,
     }
+}
+
+/// Points the user config at a directory of this test process's own, and writes the user config
+/// there: a mapping that sets nothing a status shows. Every test of this binary that reads the
+/// user config reads this one.
+fn user_config_home() -> &'static std::path::Path {
+    static HOME: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    HOME.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("rdy")).unwrap();
+        std::fs::write(dir.path().join("rdy/config.yaml"), "serve:\n  ui: true\n").unwrap();
+        // SAFETY: the std environment is locked for each read and write, and this runs once,
+        // before any test of this binary needs the user config's place
+        #[allow(unsafe_code)]
+        unsafe {
+            std::env::set_var("XDG_CONFIG_HOME", dir.path());
+        }
+        dir
+    })
+    .path()
 }
 
 /// The status reply's `W_PACK_SEVERITY` lines.
@@ -2162,4 +2206,128 @@ fn r67038_status_one_read_transaction() {
             "after a write, read {i}"
         );
     }
+}
+
+/// A project a daemon serves, whose status has each config file to read: `.rdy.yaml` (an unknown
+/// key and a share remote), `.rdy/local.yaml` (MCP over HTTP on) and the user config. HTTP facts
+/// are initialized, so the status asks the daemon for them.
+fn daemon_counted_project() -> (
+    tempfile::TempDir,
+    std::sync::Arc<rdy_daemon::Shared>,
+    rdy_daemon::Daemon,
+) {
+    use std::sync::Arc;
+    user_config_home();
+    let dir = tempfile::tempdir().unwrap();
+    drop(Rdy::init(dir.path(), "rdy-standard").unwrap());
+    std::fs::write(dir.path().join(".rdy/packs/lax.yaml"), lax_pack("lax")).unwrap();
+    std::fs::write(dir.path().join(".rdy.yaml"), counted_config("lax")).unwrap();
+    std::fs::write(
+        dir.path().join(".rdy/local.yaml"),
+        "serve:\n  mcp_http: true\n",
+    )
+    .unwrap();
+    let floor = dir.path().join(".rdy/run/hub-floor");
+    std::fs::create_dir_all(&floor).unwrap();
+    std::fs::write(
+        floor.join("origin.json"),
+        r#"{"rdy":"0.1.0","core_features":[],"at":"2026-01-01T00:00:00Z","url":"https://hub.example.com/p"}"#,
+    )
+    .unwrap();
+    let shared = rdy_daemon::Shared::new(Rdy::open(dir.path()).unwrap());
+    let handler = rdy_daemon::serve::ServeHandler::new(Arc::clone(&shared), None);
+    let daemon = rdy_daemon::Daemon::new(
+        rdy_daemon::DaemonConfig::new(rdy_daemon::RunDir::of_project(dir.path()), "t".into()),
+        Arc::new(handler),
+    );
+    assert!(shared.http.set(daemon.handle().http_admission()).is_ok());
+    (dir, shared, daemon)
+}
+
+/// A status read through a daemon opens each config file once: the config warnings, the hub
+/// floors and MCP over HTTP's setting take the three files from one read. The control, an engine
+/// with no daemon, reads each once as well.
+#[test]
+fn r6806_daemon_status_reads_each_config_once() {
+    let (d, shared, _daemon) = daemon_counted_project();
+    let engine = shared.engine();
+    for i in 0..3 {
+        let read = counted_status(&*engine, d.path());
+        assert_eq!(
+            (read.config_opens, read.user_opens, read.local_opens),
+            (1, 1, 1),
+            "daemon read {i}: project, user, local"
+        );
+        assert_eq!(read.reply["mcp_http"]["enabled"], true, "{}", read.reply);
+        assert_eq!(read.reply["hub_floors"][0]["remote"], "origin");
+        let warnings = read.reply["warnings"].to_string();
+        assert!(warnings.contains("W_CONFIG_UNKNOWN"), "{warnings}");
+    }
+    shared.shutdown().unwrap();
+    // the control: no daemon, no HTTP facts, and the same single reads
+    let (d, e) = counted_project();
+    std::fs::write(d.path().join(".rdy/local.yaml"), "serve:\n  ui: true\n").unwrap();
+    for i in 0..3 {
+        let read = counted_status(&e, d.path());
+        assert_eq!(
+            (read.config_opens, read.user_opens, read.local_opens),
+            (1, 1, 1),
+            "local read {i}: project, user, local"
+        );
+        assert!(read.reply.get("mcp_http").is_none(), "{}", read.reply);
+    }
+}
+
+/// A status through a daemon sees the next change of each file it can change without disturbing
+/// the other tests of this binary (they share the user config): the files are read again every
+/// time, and the facts present are the facts of the files as they are.
+#[test]
+fn r6806_daemon_status_sees_next_config_change() {
+    let (d, shared, _daemon) = daemon_counted_project();
+    let engine = shared.engine();
+    let warnings = |v: &Value| v["warnings"].to_string();
+    let first = counted_status(&*engine, d.path());
+    assert_eq!(first.reply["mcp_http"]["enabled"], true, "{}", first.reply);
+    assert!(warnings(&first.reply).contains("colour"), "{}", first.reply);
+    assert_eq!(first.reply["hub_floors"][0]["remote"], "origin");
+
+    // the local file turns MCP over HTTP off
+    std::fs::write(
+        d.path().join(".rdy/local.yaml"),
+        "serve:\n  mcp_http: false\n",
+    )
+    .unwrap();
+    let next = counted_status(&*engine, d.path());
+    assert_eq!(next.reply["mcp_http"]["enabled"], false, "{}", next.reply);
+    assert_eq!(next.reply["hub_floors"], first.reply["hub_floors"]);
+    assert_eq!(warnings(&next.reply), warnings(&first.reply));
+    assert_eq!(
+        (next.config_opens, next.user_opens, next.local_opens),
+        (1, 1, 1)
+    );
+
+    // the project file drops its unknown key and its remote, and gains another unknown key
+    std::fs::write(d.path().join(".rdy.yaml"), "pack: lax\nshade: grey\n").unwrap();
+    let next = counted_status(&*engine, d.path());
+    let w = warnings(&next.reply);
+    assert!(w.contains("shade") && !w.contains("colour"), "{w}");
+    assert!(next.reply.get("hub_floors").is_none(), "{}", next.reply);
+    assert_eq!(next.reply["mcp_http"]["enabled"], false);
+
+    // the local file goes: MCP over HTTP is off by default, and the local file is not opened
+    std::fs::remove_file(d.path().join(".rdy/local.yaml")).unwrap();
+    let next = counted_status(&*engine, d.path());
+    assert_eq!(next.reply["mcp_http"]["enabled"], false, "{}", next.reply);
+    assert_eq!((next.config_opens, next.local_opens), (1, 0));
+
+    // the local file returns with MCP over HTTP on
+    std::fs::write(
+        d.path().join(".rdy/local.yaml"),
+        "serve:\n  mcp_http: true\n",
+    )
+    .unwrap();
+    let next = counted_status(&*engine, d.path());
+    assert_eq!(next.reply["mcp_http"]["enabled"], true, "{}", next.reply);
+    assert_eq!((next.config_opens, next.local_opens), (1, 1));
+    shared.shutdown().unwrap();
 }

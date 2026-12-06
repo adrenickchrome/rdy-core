@@ -268,8 +268,16 @@ pub fn serve_config(project: &Path) -> ServeConfig {
 
 /// [`serve_config`] over `config`, the read of the project's `.rdy.yaml` the caller made.
 pub fn serve_config_from(project: &Path, config: &ProjectFile) -> ServeConfig {
-    let user_file = config_levels::user_file_from_env();
-    serve_of(config_levels::effective_lenient_with(project, user_file.as_deref(), config).merged)
+    serve_config_snapshot(&config_levels::ConfigSnapshot::with_project_file(
+        project,
+        config_levels::user_file_from_env().as_deref(),
+        config,
+    ))
+}
+
+/// [`serve_config`] over `snapshot`, one read of each settings file.
+pub fn serve_config_snapshot(snapshot: &config_levels::ConfigSnapshot) -> ServeConfig {
+    serve_of(config_levels::effective_lenient_snapshot(snapshot).merged)
 }
 
 fn serve_of(merged: serde_yaml_ng::Mapping) -> ServeConfig {
@@ -398,14 +406,11 @@ pub(crate) fn read_config(root: &Path) -> Result<Config, RdyError> {
     config_of(effective)
 }
 
-/// [`read_config`] over `.rdy.yaml` as `config`, one read of it, found it.
-pub(crate) fn read_config_from(root: &Path, config: &ProjectFile) -> Result<Config, RdyError> {
-    let user_file = config_levels::user_file_from_env();
-    config_of(config_levels::effective_with(
-        root,
-        user_file.as_deref(),
-        config,
-    )?)
+/// [`read_config`] over the files of `snapshot`, one read of each, found them.
+pub(crate) fn read_config_snapshot(
+    snapshot: &config_levels::ConfigSnapshot,
+) -> Result<Config, RdyError> {
+    config_of(config_levels::effective_snapshot(snapshot)?)
 }
 
 /// The config from the bytes `read_sources` read (the project and local files; the user config
@@ -467,4 +472,65 @@ pub(crate) fn site_identity(root: &Path, cfg: &Config) -> (Arc<str>, Option<Arc<
         .filter(|d| !d.is_empty())
         .map(Arc::from);
     (Arc::from(name), description)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config_levels::{ConfigSnapshot, effective_lenient};
+
+    /// The serve settings from a snapshot are those the reader that reads the files itself gives,
+    /// where the levels conflict, a file is missing and a file does not read.
+    #[test]
+    fn r6806_serve_config_snapshot_equals_the_previous_reader() {
+        let cases: [(&str, [Option<&str>; 3]); 5] = [
+            (
+                "conflicting levels",
+                [
+                    Some("serve:\n  idle_timeout: 7\n  ui: false\n  site_lan: true\n"),
+                    Some("serve:\n  idle_timeout: 5\n  site_port: 4000\n  start_timeout: 9\n"),
+                    Some("serve:\n  idle_timeout: 9\n  mcp_http: true\n"),
+                ],
+            ),
+            ("no files", [None, None, None]),
+            (
+                "local only",
+                [None, None, Some("serve:\n  mcp_http: true\n")],
+            ),
+            (
+                "files that do not read",
+                [
+                    Some("serve: [unclosed\n"),
+                    Some("- a\n"),
+                    Some("serve:\n  ui: nope\n"),
+                ],
+            ),
+            (
+                "values out of range",
+                [
+                    None,
+                    Some("serve:\n  site_port: 12\n  site_lan_address: 8.8.8.8\n"),
+                    Some("serve:\n  idle_timeout: 0\n"),
+                ],
+            ),
+        ];
+        for (what, [user, project, local]) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let home = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(dir.path().join(".rdy")).unwrap();
+            let user_file = home.path().join("config.yaml");
+            for (path, text) in [
+                (user_file.clone(), user),
+                (dir.path().join(".rdy.yaml"), project),
+                (config_levels::local_path(dir.path()), local),
+            ] {
+                if let Some(t) = text {
+                    std::fs::write(path, t).unwrap();
+                }
+            }
+            let previous = serve_of(effective_lenient(dir.path(), Some(&user_file)).merged);
+            let snapshot = ConfigSnapshot::read(dir.path(), Some(&user_file));
+            assert_eq!(serve_config_snapshot(&snapshot), previous, "{what}");
+        }
+    }
 }
