@@ -119,6 +119,13 @@ jobs:
           print('\n'.join(sorted(rows)))
           PY
           }
+          # A line count with no padding: BSD wc pads it with spaces, GNU wc does not, and the count is the same.
+          count() {
+            local lines
+            lines=$(wc -l < "$1" | tr -d '[:space:]')
+            case "$lines" in ''|*[!0-9]*) echo "no line count for $1" >&2; return 1;; esac
+            printf '%s\n' "$lines"
+          }
           work="$RUNNER_TEMP/reduced-tools"
           rm -rf "$work"
           mkdir -p "$work"
@@ -152,7 +159,9 @@ jobs:
           for file in sources.txt sources.manifest archive.manifest; do
             cmp "$work/reduced/$file" "$work/default/$file"
           done
-          echo "reduced tools: $(wc -l < "$work/reduced/sources.manifest") source crates, $(wc -l < "$work/reduced/archive.manifest") archive entries, as the default tools"
+          sources=$(count "$work/reduced/sources.manifest")
+          entries=$(count "$work/reduced/archive.manifest")
+          echo "reduced tools: $sources source crates, $entries archive entries, as the default tools"
   own-windows:
     name: Whole suite on our machine (windows)
     runs-on: [self-hosted, rdy-gate, windows]
@@ -330,6 +339,23 @@ jobs:
           bin="${CARGO_HOME:-$HOME/.cargo}/bin"
           test -x "$bin/rustup" || { echo "no rustup in $bin for $(id -un)"; exit 1; }
           echo "$bin" >> "$GITHUB_PATH"
+      - name: Bench lock path
+        # The one bench lock, ~/rdy-bench/bench.flock of the runner account, the file the manual bench
+        # wrapper locks (a perf run exclusive, every other run shared). It is resolved here, before the
+        # scratch home below replaces HOME, and a later step never derives it again. The folder must exist
+        # and be usable: a missing one is refused, never replaced by a lock nobody else takes.
+        run: |
+          set -eu
+          case "${HOME:-}" in /*) ;; *) echo "HOME is not an absolute path: ${HOME:-}"; exit 1;; esac
+          dir="$HOME/rdy-bench"
+          if ! test -d "$dir" || ! test -w "$dir" || ! test -x "$dir"; then
+            echo "no usable bench lock folder $dir for $(id -un)"
+            exit 1
+          fi
+          lock="$(cd "$dir" && pwd -P)/bench.flock"
+          case "$lock" in *[[:cntrl:]]*) echo "the bench lock path has a control character"; exit 1;; esac
+          if test -e "$lock" && ! test -f "$lock"; then echo "$lock is not a file"; exit 1; fi
+          echo "RDY_BENCH_LOCK=$lock" >> "$GITHUB_ENV"
       - name: Scratch home
         # The build, the perf tier and the tests get an empty home; Cargo and rustup keep the runner
         # account's own homes. The account's own rdy and user config are never read.
@@ -352,15 +378,26 @@ jobs:
         run: rustup toolchain install 1.99.0 --profile minimal --component clippy,rustfmt
       - name: Locked dependencies
         run: cargo fetch --locked
-      - name: Release CLI
-        # The perf tier runs target/release/rdy; the gate's own build goes to target/gate.
+      - name: Release CLI and deep gate with perf, under the bench lock
+        # The perf tier runs target/release/rdy; the gate's own build goes to target/gate. The build and the
+        # measured work run in this one shell, which holds the bench lock exclusive from before the build
+        # to the end of the soak: another build cannot disturb the measured work, and no step before this
+        # one holds anything (a lock held by an earlier step is released when that step ends). The lock
+        # file is opened, never truncated, removed or replaced, so every holder locks the same inode.
+        # A wait of ten minutes without the lock, an unusable lock file, or a failing command fails the
+        # step with nothing run unlocked; the report upload below still runs. Only this shell holds the
+        # descriptor (each command runs with it closed, so a test child that outlives the gate never holds
+        # the bench). Closing it releases the lock when the shell exits, and the system releases it when
+        # the process ends.
         env:
           CARGO_NET_OFFLINE: "true"
-        run: cargo build --release --locked -p rdy-cli
-      - name: Deep gate with perf
-        env:
-          CARGO_NET_OFFLINE: "true"
-        run: cargo qa --deep --require-all
+        run: |
+          set -eu
+          if [ -z "${RDY_BENCH_LOCK:-}" ]; then echo "no bench lock path: RDY_BENCH_LOCK is not set"; exit 1; fi
+          exec 9<>"$RDY_BENCH_LOCK" || { echo "cannot open the bench lock $RDY_BENCH_LOCK"; exit 1; }
+          flock -x -w 600 9 || { echo "the bench is busy: no exclusive lock on $RDY_BENCH_LOCK within 600 s"; exit 75; }
+          cargo build --release --locked -p rdy-cli 9>&-
+          cargo qa --deep --require-all 9>&-
       - name: Failing tests
         if: failure()
         run: |
