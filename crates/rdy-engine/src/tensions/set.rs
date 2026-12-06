@@ -688,6 +688,9 @@ fn carry(
     Ok(Some((next, around_all)))
 }
 
+/// The seeds a commit's carry re-detects around, and the writes after the commit.
+type CommitSeeds = (BTreeSet<BlockId>, Arc<Writes>);
+
 /// What [`carry`] re-detects around for `change`, committed to `view`: its seeds and the
 /// writes after it; `None` when the carry does not run (the state's in-flight set is not
 /// `prev`'s plus `change`, or the change writes more blocks than were in flight, [`too_many`]).
@@ -696,7 +699,7 @@ fn commit_step(
     prev: &TensionSet,
     change: Hash,
     view: &str,
-) -> Result<Option<(BTreeSet<BlockId>, Arc<Writes>)>, RdyError> {
+) -> Result<Option<CommitSeeds>, RdyError> {
     if let Some(e) = &st.error {
         return Err(e.clone());
     }

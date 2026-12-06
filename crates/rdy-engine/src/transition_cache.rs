@@ -41,6 +41,9 @@ const MAX_RECORD_BYTES: u64 = 1024;
 /// The record's format.
 const FORMAT: u32 = 1;
 
+/// A pack and its digest, as the record takes it.
+pub(crate) type PackDigest = (Arc<rdy_schema::Pack>, Hash);
+
 /// The record's file.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -469,7 +472,9 @@ mod tests {
     }
 
     /// Each move's cause, and each re-key pair (the id, the id it replaces or is replaced by).
-    fn causes_and_rekeys(rec: &TransitionsV1) -> (Vec<Cause>, Vec<(Hash, Option<Hash>)>) {
+    type CausesAndRekeys = (Vec<Cause>, Vec<(Hash, Option<Hash>)>);
+
+    fn causes_and_rekeys(rec: &TransitionsV1) -> CausesAndRekeys {
         let mut causes = vec![];
         let mut rekeys = vec![];
         for m in rec.resolved.iter().chain(&rec.opened) {

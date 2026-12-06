@@ -345,7 +345,7 @@ pub struct Rdy {
     full_publish_panics: u32,
     /// The last pack whose digest the transition baseline record took, with that digest
     /// (D-77GYQ, [`transition_cache`]).
-    baseline_pack: Mutex<Option<(Arc<Pack>, rdy_model::Hash)>>,
+    baseline_pack: Mutex<Option<transition_cache::PackDigest>>,
     /// What the host gives a propose for its `Instruction coverage` fact: the agent session
     /// marks and the person-layer reader (stage 1, D-DAXES). Empty until a host sets it.
     instruction_env: instruction_coverage::InstructionEnv,

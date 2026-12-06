@@ -2479,8 +2479,11 @@ mod r68010 {
         rep
     }
 
+    /// Each cause, each re-key pair, and the record without its clock reading.
+    type Moves = (Vec<Cause>, Vec<(String, Option<String>)>, TransitionsV1);
+
     /// `rec`'s moves: each cause and re-key pair, and the record without its clock reading.
-    fn norm(rec: &TransitionsV1) -> (Vec<Cause>, Vec<(String, Option<String>)>, TransitionsV1) {
+    fn norm(rec: &TransitionsV1) -> Moves {
         let mut causes = vec![];
         let mut rekeys = vec![];
         for m in rec.resolved.iter().chain(&rec.opened) {

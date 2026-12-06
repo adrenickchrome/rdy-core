@@ -210,6 +210,10 @@ pub(crate) fn reconcile_moves(
     fold(next, &nset, f, made.as_ref(), frames)
 }
 
+/// The sets of a step, the state before's and the next state's, and whether they hold only
+/// the tensions around the step.
+type StepSets = (Arc<TensionSet>, Arc<TensionSet>, bool);
+
 /// D-77GYQ: the moves of the first batch after open when the transition baseline holds, so the
 /// store's open-move tables are `prev`'s open sets as a full build gives them: the moves
 /// `reconcile_moves(next, Some(prev), frames, cause)` gives, found around `step` alone. With the
@@ -230,8 +234,7 @@ pub(crate) fn baseline_moves(
     fresh: &dyn Fn(&TensionSet) -> bool,
 ) -> Result<Option<TransitionsV1>, RdyError> {
     // the sets of the step: none when the next state keeps the state before's unbuilt set
-    let sets: Option<(Arc<TensionSet>, Arc<TensionSet>, bool)> = match prev.tensions_without_build()
-    {
+    let sets: Option<StepSets> = match prev.tensions_without_build() {
         Some(b) => match next.tensions_without_build() {
             Some(n) => Some((b, n, false)),
             None => return Ok(None),
