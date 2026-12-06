@@ -7530,7 +7530,7 @@ mod tests {
             let held = r.index_cache_bytes();
             eprintln!("{how}: the index cache holds {held} B after the fill");
             assert!(
-                held >= INDEX_CACHE_BYTES / 2 && held <= INDEX_CACHE_BYTES,
+                (INDEX_CACHE_BYTES / 2..=INDEX_CACHE_BYTES).contains(&held),
                 "{how}: the index cache holds {held} B, the cap is {INDEX_CACHE_BYTES}"
             );
             assert_eq!(
@@ -7559,7 +7559,7 @@ mod tests {
         mem.fill_cache_for_tests(FILL_ROWS, FILL_ROW, 8);
         let held = mem.cache_bytes();
         assert!(
-            held >= INDEX_CACHE_BYTES / 2 && held <= INDEX_CACHE_BYTES,
+            (INDEX_CACHE_BYTES / 2..=INDEX_CACHE_BYTES).contains(&held),
             "in memory: the index cache holds {held} B"
         );
     }
