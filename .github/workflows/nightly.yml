@@ -86,6 +86,73 @@ jobs:
           path: target/qa/report.*
           if-no-files-found: warn
           retention-days: 14
+      - name: Reduced release tools
+        # The candidate's build (scripts/release/candidate.py build) in a fresh target: rdy, then the two
+        # release tools without rdy-qa's `qa` feature. Its normal graph has no QA-only direct dependency
+        # and no proptest or rcgen. Both tools then run on a synthetic input, as do the same tools built
+        # with every rdy-qa module in the kept target. The staged sources, the tools' output and the
+        # packaged archive's paths, modes and contents must agree.
+        if: ${{ !cancelled() && matrix.os == 'linux' }}
+        env:
+          CARGO_NET_OFFLINE: "true"
+        run: |
+          set -euo pipefail
+          manifest() {
+            python3 - "$1" <<'PY'
+          import hashlib, os, sys, tarfile
+          path, rows = sys.argv[1], []
+          if os.path.isdir(path):
+              for folder, _, files in os.walk(path):
+                  for name in files:
+                      file = os.path.join(folder, name)
+                      with open(file, 'rb') as f:
+                          digest = hashlib.sha256(f.read()).hexdigest()
+                      rows.append('%o %s %s' % (os.lstat(file).st_mode, os.path.relpath(file, path), digest))
+          else:
+              with tarfile.open(path) as archive:
+                  for member in archive.getmembers():
+                      data = archive.extractfile(member).read() if member.isfile() else b''
+                      rows.append('%s %o %s %s' % (member.type.decode(), member.mode, member.name,
+                                                   hashlib.sha256(data).hexdigest()))
+          if not rows:
+              sys.exit('nothing in ' + path)
+          print('\n'.join(sorted(rows)))
+          PY
+          }
+          work="$RUNNER_TEMP/reduced-tools"
+          rm -rf "$work"
+          mkdir -p "$work"
+          reduced="$work/target"
+          CARGO_TARGET_DIR="$reduced" cargo build --release --locked -p rdy-cli --bin rdy
+          CARGO_TARGET_DIR="$reduced" cargo build --release --locked -p rdy-qa --no-default-features --bin qa-release-sources --bin qa-release-package
+          cargo build --release --locked -p rdy-qa --bin qa-release-sources --bin qa-release-package
+          cargo tree --locked -p rdy-qa --no-default-features -e normal --prefix none -f '{p}' > "$work/graph.txt"
+          cargo tree --locked -p rdy-qa --no-default-features -e normal --depth 1 --prefix none -f '{p}' > "$work/direct.txt"
+          grep -q '^rdy-daemon ' "$work/direct.txt"
+          if grep -E '^(proptest|rcgen) ' "$work/graph.txt"; then echo "the reduced graph has a QA-only crate"; exit 1; fi
+          if grep -E '^(ed25519-dalek|proptest|rcgen|rdy-render|rustls|zstd) ' "$work/direct.txt"; then echo "the reduced graph has a QA-only direct dependency"; exit 1; fi
+          version=0.1.0
+          target=x86_64-unknown-linux-gnu
+          printf '#!/bin/sh\necho "rdy %s"\n' "$version" > "$work/rdy"
+          chmod 755 "$work/rdy"
+          for kind in reduced default; do
+            if [ "$kind" = reduced ]; then tools="$reduced/release"; else tools="$CARGO_TARGET_DIR/release"; fi
+            out="$work/$kind"
+            mkdir "$out"
+            "$tools/qa-release-sources" --version "$version" --out "$out/sources" > "$out/sources.txt"
+            "$tools/qa-release-package" --binary "$work/rdy" --version "$version" --target "$target" --out "$out/package" > "$out/package.txt"
+            archive="$out/package/rdy-$version-$target.tar.gz"
+            test "$(cat "$out/package.txt")" = "$archive"
+            mkdir "$out/unpacked"
+            tar -xzf "$archive" -C "$out/unpacked"
+            cmp "$work/rdy" "$out/unpacked/rdy-$version-$target/rdy"
+            manifest "$out/sources" > "$out/sources.manifest"
+            manifest "$archive" > "$out/archive.manifest"
+          done
+          for file in sources.txt sources.manifest archive.manifest; do
+            cmp "$work/reduced/$file" "$work/default/$file"
+          done
+          echo "reduced tools: $(wc -l < "$work/reduced/sources.manifest") source crates, $(wc -l < "$work/reduced/archive.manifest") archive entries, as the default tools"
   own-windows:
     name: Whole suite on our machine (windows)
     runs-on: [self-hosted, rdy-gate, windows]

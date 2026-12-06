@@ -11,28 +11,28 @@ rdy-model.workspace = true
 rdy-schema.workspace = true
 rdy-store.workspace = true
 rdy-engine.workspace = true
-rdy-render.workspace = true
+rdy-render = { workspace = true, optional = true }
 rdy-mcp.workspace = true
 rdy-daemon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml_ng.workspace = true
 tempfile.workspace = true
-proptest.workspace = true
+proptest = { workspace = true, optional = true }
 postcard.workspace = true
 clap.workspace = true
 tokio.workspace = true
 regex.workspace = true
 ssh-key.workspace = true
 # the QA signer (`signing`) signs with fixed in-memory test keys
-ed25519-dalek.workspace = true
+ed25519-dalek = { workspace = true, optional = true }
 toml.workspace = true
 spdx.workspace = true
 sha2.workspace = true
-zstd.workspace = true
+zstd = { workspace = true, optional = true }
 # the loopback hub fixture of the sync tests and the sync perf rows (`sync_hub`)
-rustls.workspace = true
-rcgen.workspace = true
+rustls = { workspace = true, optional = true }
+rcgen = { workspace = true, optional = true }
 # The pins of the `gate-graph` feature (below): nothing here uses them. Each is built the way a
 # dev-dependency of the workspace makes the gate's build resolve it.
 num-traits = { version = "0.2", optional = true } # `default`, from criterion
@@ -51,6 +51,47 @@ ssh-key.workspace = true
 # every test build of rdy-qa, the gate's among them, has the features the `cargo qa` alias names
 rdy-qa = { path = ".", features = ["gate-graph"] }
 
+# The binaries of the whole QA library (`qa`). The two release tools need no feature.
+[[bin]]
+name = "qa-env-probe"
+path = "src/bin/qa-env-probe.rs"
+required-features = ["qa"]
+
+[[bin]]
+name = "qa-follower"
+path = "src/bin/qa-follower.rs"
+required-features = ["qa"]
+
+[[bin]]
+name = "qa-gate"
+path = "src/bin/qa-gate.rs"
+required-features = ["qa"]
+
+[[bin]]
+name = "qa-perf"
+path = "src/bin/qa-perf.rs"
+required-features = ["qa"]
+
+[[bin]]
+name = "qa-release-install"
+path = "src/bin/qa-release-install.rs"
+required-features = ["qa"]
+
+[[bin]]
+name = "qa-release-readme"
+path = "src/bin/qa-release-readme.rs"
+required-features = ["qa"]
+
+[[bin]]
+name = "qa-release-sample"
+path = "src/bin/qa-release-sample.rs"
+required-features = ["qa"]
+
+[[bin]]
+name = "qa-release-trust"
+path = "src/bin/qa-release-trust.rs"
+required-features = ["qa"]
+
 # The holdout scenarios, outside `tests/`: neither the gate nor a workspace test run builds them
 # (the feature below); the nightly run's shadow jobs do.
 [[test]]
@@ -62,6 +103,13 @@ required-features = ["holdout-tests"]
 workspace = true
 
 [features]
+# The whole QA library: every module, every binary and the dependencies that only they use. Without
+# it (`--no-default-features`), rdy-qa builds only what the two release tools need, `qa-release-sources`
+# and `qa-release-package`: the modules that release_install and release_notices reach (`src/lib.rs`).
+# The candidate build (`scripts/release/candidate.py`) builds those two that way. Every test build
+# has it, through the dev-dependency on rdy-qa itself.
+default = ["qa"]
+qa = ["dep:rdy-render", "dep:proptest", "dep:ed25519-dalek", "dep:zstd", "dep:rustls", "dep:rcgen"]
 # Tests of the nightly tier only (`cargo qa --tier nightly`): `mod nightly` in a test file. The
 # release tier builds without them.
 nightly-tests = []
@@ -76,7 +124,8 @@ holdout-tests = []
 # directory with `--message-format=json`: no unit may be `"fresh": false` in both.
 gate-graph = [
     "rdy-engine/test-support",
-    "rdy-render/probe",
+    # rdy-render comes with `qa`, which every build with this feature has; this never turns it on
+    "rdy-render?/probe",
     "dep:num-traits",
     "dep:zerocopy",
     "dep:spin",
