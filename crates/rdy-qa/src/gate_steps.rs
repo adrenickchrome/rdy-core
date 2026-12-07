@@ -1434,7 +1434,7 @@ pub const HEAVY_JOBS: usize = if cfg!(windows) {
 /// 30 s start. The cli and io areas are two binaries each now (`cli` + `cli_extra`, `io` +
 /// `io_more`), so ten heavy binaries share these lanes. A capacity run of 3 and of 4 at once,
 /// on the gate machine, decides whether this changes.
-pub const WINDOWS_HEAVY_JOBS: usize = 2;
+pub const WINDOWS_HEAVY_JOBS: usize = 4;
 
 /// How many heavy test binaries run at once when their temporary files are on the real disk
 /// (a run with no `--tmp-root`, as the nightly tier runs). Every area writes and flushes its
