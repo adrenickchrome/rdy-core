@@ -3380,12 +3380,19 @@ not json
         for (key, secs) in WINDOWS_0670_SLOW {
             assert_eq!(windows[key], (secs * 1.25).ceil(), "{key}");
         }
-        let lead: Vec<&str> = order[..WINDOWS_0670_SLOW.len()]
+        // the binaries that came after that gate (the second half of the split `cli` area) take
+        // their places by their own allowances; the measured ones keep their order
+        let measured: Vec<&str> = WINDOWS_0670_SLOW.iter().map(|(k, _)| *k).collect();
+        let lead: Vec<&str> = order
             .iter()
             .map(|&i| keys[i].as_str())
+            .filter(|k| *k != CLI_SPLIT_AREA)
+            .take(WINDOWS_0670_SLOW.len())
             .collect();
-        let measured: Vec<&str> = WINDOWS_0670_SLOW.iter().map(|(k, _)| *k).collect();
         assert_eq!(lead, measured);
+        let place = |key: &str| order.iter().position(|&i| keys[i] == key).unwrap();
+        assert!(place("rdy-qa/test/cli") < place(CLI_SPLIT_AREA));
+        assert!(place(CLI_SPLIT_AREA) < place("rdy-qa/test/release"));
         // the heavy binaries share HEAVY_JOBS lanes on Windows (2): each starts in the lane that
         // ends first, in the pool's order. The lanes' planned sums differ by less than the
         // smallest heavy allowance.
@@ -3398,7 +3405,7 @@ not json
             })
             .map(|k| windows[k])
             .collect();
-        assert_eq!(heavy.len(), 7, "{heavy:?}");
+        assert_eq!(heavy.len(), 8, "{heavy:?}");
         let mut lanes = [0.0_f64; 2];
         for secs in &heavy {
             let first = if lanes[0] <= lanes[1] { 0 } else { 1 };
@@ -3409,6 +3416,139 @@ not json
             (lanes[0] - lanes[1]).abs() < smallest,
             "lanes {lanes:?}, smallest heavy allowance {smallest}"
         );
+    }
+
+    /// The second binary of the split `cli` area.
+    const CLI_SPLIT_AREA: &str = "rdy-qa/test/cli_more";
+
+    /// The tests that the area binary `tests/<dir>/main.rs` lists, as `cargo test -- --list`
+    /// names them (`module::name: test`): each `#[test]` function of each `mod` file, through
+    /// inline modules and `#[path]` modules. A module behind the `nightly-tests` feature is not
+    /// built in the release tier and is not listed.
+    fn listed_tests(dir: &Path) -> BTreeSet<String> {
+        fn scan(file: &Path, prefix: &[String], out: &mut BTreeSet<String>) {
+            let text = std::fs::read_to_string(file).unwrap_or_else(|e| panic!("{file:?}: {e}"));
+            // an inline `mod name {` open: its name, its indent, and whether it is not built
+            let mut open: Vec<(String, usize, bool)> = vec![];
+            let mut attrs: Vec<&str> = vec![];
+            for line in text.lines() {
+                let body = line.trim_start();
+                let indent = line.len() - body.len();
+                if body.starts_with("#[") {
+                    attrs.push(body);
+                    continue;
+                }
+                if body.starts_with("//") {
+                    continue;
+                }
+                if body == "}" && open.last().is_some_and(|(_, at, _)| *at == indent) {
+                    open.pop();
+                    attrs.clear();
+                    continue;
+                }
+                let unbuilt = open.iter().any(|(_, _, skip)| *skip)
+                    || attrs.iter().any(|a| a.contains("nightly-tests"));
+                let decl = body.strip_prefix("pub ").unwrap_or(body);
+                if let Some(rest) = decl.strip_prefix("mod ") {
+                    if let Some(name) = rest.strip_suffix(" {") {
+                        open.push((name.to_string(), indent, unbuilt));
+                    } else if let Some(name) = rest.strip_suffix(';')
+                        && !unbuilt
+                    {
+                        let path = attrs.iter().find_map(|a| {
+                            a.strip_prefix("#[path = \"")
+                                .and_then(|r| r.strip_suffix("\"]"))
+                        });
+                        let dir = file.parent().unwrap();
+                        let child = match path {
+                            Some(p) => dir.join(p),
+                            None => dir.join(format!("{name}.rs")),
+                        };
+                        let mut inner = prefix.to_vec();
+                        inner.extend(open.iter().map(|(n, _, _)| n.clone()));
+                        inner.push(name.to_string());
+                        scan(&child, &inner, out);
+                    }
+                } else if !unbuilt
+                    && attrs.contains(&"#[test]")
+                    && let Some(rest) = decl.strip_prefix("async fn ").or(decl.strip_prefix("fn "))
+                {
+                    let name: String = rest
+                        .chars()
+                        .take_while(|c| c.is_alphanumeric() || *c == '_')
+                        .collect();
+                    let mut id: Vec<String> = prefix.to_vec();
+                    id.extend(open.iter().map(|(n, _, _)| n.clone()));
+                    id.push(name);
+                    out.insert(format!("{}: test", id.join("::")));
+                }
+                attrs.clear();
+            }
+        }
+        let mut out = BTreeSet::new();
+        let main = dir.join("main.rs");
+        let text = std::fs::read_to_string(&main).unwrap();
+        for line in text.lines() {
+            if let Some(name) = line.strip_prefix("mod ").and_then(|r| r.strip_suffix(';')) {
+                scan(
+                    &dir.join(format!("{name}.rs")),
+                    &[name.to_string()],
+                    &mut out,
+                );
+            }
+        }
+        out
+    }
+
+    /// The `cli` area was one binary of 460 tests, and the Windows gate packed its pool around that
+    /// one long chain. It is two binaries now, `cli` and `cli_more`. Coverage is the same: the two
+    /// binaries list exactly the tests that the one listed (`fixtures/cli-split`, read from
+    /// `cargo test -p rdy-qa --test cli -- --list` before the split), each test once.
+    #[test]
+    fn r690s_cli_split_keeps_every_test_identity() {
+        let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+        let frozen: BTreeSet<String> =
+            include_str!("../fixtures/cli-split/pre-split-identities.txt")
+                .lines()
+                .map(String::from)
+                .collect();
+        assert_eq!(frozen.len(), 460);
+        let (cli, more) = (
+            listed_tests(&tests.join("cli")),
+            listed_tests(&tests.join("cli_more")),
+        );
+        assert!(cli.is_disjoint(&more), "{:?}", cli.intersection(&more));
+        let union: BTreeSet<String> = cli.union(&more).cloned().collect();
+        assert_eq!(
+            frozen.difference(&union).collect::<Vec<_>>(),
+            Vec::<&String>::new(),
+            "tests the split lost"
+        );
+        assert_eq!(
+            union.difference(&frozen).collect::<Vec<_>>(),
+            Vec::<&String>::new(),
+            "tests the split added"
+        );
+        // about equal halves: neither binary holds more than 55% of the tests
+        for half in [&cli, &more] {
+            assert!((frozen.len() * 45 / 100..=frozen.len() * 55 / 100).contains(&half.len()));
+        }
+        // the modules that other files name by path stay in `cli`, with all of their tests
+        for module in [
+            "cli_sync",
+            "cli_rules",
+            "cli_hub_auth",
+            "cli_hub_keys",
+            "cli_daemon_unix",
+        ] {
+            assert!(tests.join("cli").join(format!("{module}.rs")).is_file());
+            assert!(!tests.join("cli_more").join(format!("{module}.rs")).exists());
+            let own = frozen
+                .iter()
+                .filter(|t| t.starts_with(&format!("{module}::")));
+            assert!(own.clone().count() > 0, "{module}");
+            assert!(own.into_iter().all(|t| cli.contains(t)), "{module}");
+        }
     }
 
     #[test]
@@ -3579,8 +3719,13 @@ not json
         let base = |list: &str| -> BTreeSet<String> {
             list.split_whitespace().map(String::from).collect()
         };
-        let (whole, windows) = (base(BASE_WHOLE_BUILD), base(BASE_WINDOWS_TIER));
+        let (mut whole, mut windows) = (base(BASE_WHOLE_BUILD), base(BASE_WINDOWS_TIER));
         assert_eq!((whole.len(), windows.len()), (201, 55));
+        // the `cli` area was split in two after that gate: its second binary joins every list
+        for list in [&mut whole, &mut windows] {
+            assert!(list.insert(CLI_SPLIT_AREA.to_string()));
+        }
+        assert_eq!((whole.len(), windows.len()), (202, 56));
         let meta = our_metadata();
         for ((os, tier), want) in PLATFORM_TIERS.into_iter().zip([&whole, &whole, &windows]) {
             assert_eq!(&gate_binaries(&meta, &ours, tier), want, "{os}");
