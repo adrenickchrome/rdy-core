@@ -294,7 +294,8 @@ def qa_alias(cwd):
     """The `qa` alias of the checkout's .cargo/config.toml, as written."""
     path = os.path.join(cwd, '.cargo', 'config.toml')
     try:
-        text = open(path, encoding='utf-8').read()
+        with open(path, encoding='utf-8') as f:
+            text = f.read()
     except OSError:
         return None
     match = re.search(r'^qa = "([^"]*)"$', text, re.M)
