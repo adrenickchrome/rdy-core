@@ -343,13 +343,30 @@ jobs:
             $sampler = Start-Job -ArgumentList $samples -ScriptBlock {
               param($out)
               Set-Content -Path $out -Value 'unix,cpu_percent,used_bytes,total_bytes,free_bytes,pagefile_percent,disk_queue,error' -Encoding ascii
+              # CPU is the busy share of the kernel's own processor times between two samples: the
+              # formatted CPU counters read empty on the gate machine
+              $times = $null
+              try {
+                Add-Type -Namespace Capacity -Name Cpu -MemberDefinition '[DllImport("kernel32.dll")] public static extern bool GetSystemTimes(out long idle, out long kernel, out long user);'
+                $times = @(0, 0, 0)
+                [Capacity.Cpu]::GetSystemTimes([ref]$times[0], [ref]$times[1], [ref]$times[2]) | Out-Null
+              } catch {
+                $times = $null
+              }
               while ($true) {
                 $t = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
                 try {
                   $os = Get-CimInstance Win32_OperatingSystem
-                  $cpu = (Get-CimInstance Win32_PerfFormattedData_PerfOS_Processor -Filter "Name='_Total'").PercentProcessorTime
-                  # the formatted counters read empty on the gate machine: the processors' own load is the fallback
-                  if ($null -eq $cpu) { $cpu = (Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average }
+                  $cpu = $null
+                  if ($times) {
+                    $now = @(0, 0, 0)
+                    if ([Capacity.Cpu]::GetSystemTimes([ref]$now[0], [ref]$now[1], [ref]$now[2])) {
+                      $idle = $now[0] - $times[0]
+                      $all = ($now[1] - $times[1]) + ($now[2] - $times[2])
+                      if ($all -gt 0) { $cpu = [math]::Round(100.0 * ($all - $idle) / $all, 1) }
+                      $times = $now
+                    }
+                  }
                   $page = (Get-CimInstance Win32_PerfFormattedData_PerfOS_PagingFile -Filter "Name='_Total'").PercentUsage
                   $disk = (Get-CimInstance Win32_PerfFormattedData_PerfDisk_PhysicalDisk -Filter "Name='_Total'").CurrentDiskQueueLength
                   $total = [int64]$os.TotalVisibleMemorySize * 1024

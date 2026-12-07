@@ -1842,7 +1842,7 @@ class GateWorkflowPolicy(unittest.TestCase):
         self.assertEqual(lines[-1], 'exit 0')
         self.assertIn('if ($sampler) {', lines[cleanup[0] + 1])
         for word in ('Get-CimInstance Win32_OperatingSystem', 'TotalVisibleMemorySize', 'FreePhysicalMemory',
-                     "Win32_PerfFormattedData_PerfOS_Processor -Filter \"Name='_Total'\"", 'PercentProcessorTime',
+                     'GetSystemTimes', '$all - $idle',
                      "Win32_PerfFormattedData_PerfOS_PagingFile -Filter \"Name='_Total'\"",
                      "Win32_PerfFormattedData_PerfDisk_PhysicalDisk -Filter \"Name='_Total'\"",
                      'Start-Sleep -Seconds 1', 'Win32_ComputerSystem', 'NumberOfLogicalProcessors', '$env:GITHUB_SHA'):
