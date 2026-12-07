@@ -1773,7 +1773,8 @@ class GateWorkflowPolicy(unittest.TestCase):
 
     def test_r690g_release_test_inventory_is_unchanged(self):
         # The gate repair cuts build work only: the gate selects the same tests in the same profile, with the
-        # same tiers, prerequisites, retry and kept target, and the candidate runs none of them.
+        # same tiers, prerequisites and retry, and the candidate runs none of them. No target is kept: each
+        # launch builds in a new empty one (scripts/ci/gate_build.py).
         self.assertIsNotNone(tomllib, TOML_MISSING)
         config = tomllib.loads((ROOT / '.cargo/config.toml').read_text())
         self.assertEqual(config['alias'], {'qa': 'run -p rdy-qa --features gate-graph --profile gate --bin qa-gate --'})
@@ -1792,8 +1793,10 @@ class GateWorkflowPolicy(unittest.TestCase):
                                  '--tier fast', '--no-fail-fast'):
                         self.assertNotIn(word, line)
                 self.assertEqual(job['env']['CARGO_INCREMENTAL'], '0')
-                home = step_named({'jobs': {name: job}}, 'Scratch home and kept target')
-                self.assertIn('gate-target', home['run'])
+                step_named({'jobs': {name: job}}, 'Scratch home')
+                self.assertNotIn('CARGO_TARGET_DIR', json.dumps(job))
+                for line in lines:
+                    self.assertIn('scripts/ci/gate_build.py --target-dir ', line)
                 self.assertEqual([s['run'] for s in job['steps'] if s.get('name') == 'Locked dependencies'],
                                  ['cargo fetch --locked'])
         gate = (WORKFLOWS / 'gate.yml').read_text()
@@ -1811,12 +1814,16 @@ class GateWorkflowPolicy(unittest.TestCase):
                 checkouts = [step for step in job['steps'] if str(step.get('uses', '')).startswith('actions/checkout@')]
                 self.assertEqual(len(checkouts), 1)
                 self.assertEqual(checkouts[0]['with'], {'persist-credentials': False})
-                home = step_named({'jobs': {name: job}}, 'Scratch home and kept target')
-                # the work folder's parent, from github.workspace: actionlint knows no runner.workspace
+                home = step_named({'jobs': {name: job}}, 'Scratch home')
                 self.assertNotIn('env', home)
-                self.assertIn('GITHUB_WORKSPACE', home['run'])
                 self.assertNotIn('runner.workspace', home['run'])
-                self.assertIn('gate-target', home['run'])
+                # no kept target: each launch makes a new empty one under RUNNER_TEMP (scripts/ci/gate_build.py)
+                self.assertNotIn('CARGO_TARGET_DIR', home['run'])
+                self.assertNotIn('gate-target', json.dumps(job))
+                for step in job['steps']:
+                    if 'cargo qa' in step.get('run', ''):
+                        self.assertRegex(step['run'], r'RUNNER_TEMP.*gate-build-')
+                        self.assertIn('gate_build.py --target-dir', step['run'])
                 self.assertIn('HOME=', home['run'])
                 self.assertLess(job['steps'].index(home), job['steps'].index(checkouts[0]))
                 for step in job['steps']:

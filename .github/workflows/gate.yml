@@ -9,6 +9,10 @@
 # hangs; the release ceiling (2,700 s over every run) is the budget job's. A failed run may retry its failed test binaries once, in the
 # time left before the ceiling.
 #
+# Every launch, the first run and the retry, builds in a new empty target directory of its own
+# (scripts/ci/gate_build.py): no compiled output survives from an earlier run, so the gate never has to
+# decide whether an old binary is current. The reports and the launch receipts stay in target/qa.
+#
 # Before the founder registers the runners, a manual run with `hosted: true` proves the workflow on
 # GitHub-hosted runners. That run has a longer limit, because hosted runners are slower. It is never
 # release evidence (gate-run reads push runs only), and a run on rel/<V> still counts against the budget.
@@ -42,16 +46,15 @@ jobs:
     steps:
       - name: Not root
         run: test "$(id -u)" -ne 0
-      - name: Scratch home and kept target
-        # The tests get an empty home. Cargo and rustup keep the runner account's own homes, and the
-        # target directory stays beside the work folder, so the next run builds warm.
+      - name: Scratch home
+        # The tests get an empty home. Cargo and rustup keep the runner account's own homes. No target
+        # directory is kept: each launch makes a new one under RUNNER_TEMP.
         run: |
           set -eu
           cargo_home="${CARGO_HOME:-$HOME/.cargo}"
           {
             echo "CARGO_HOME=$cargo_home"
             echo "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}"
-            echo "CARGO_TARGET_DIR=$(dirname "$GITHUB_WORKSPACE")/gate-target"
             echo "HOME=$RUNNER_TEMP/home"
           } >> "$GITHUB_ENV"
           echo "$cargo_home/bin" >> "$GITHUB_PATH"
@@ -85,8 +88,10 @@ jobs:
           CARGO_NET_OFFLINE: "true"
         run: |
           echo "GATE_START=$(date +%s)" >> "$GITHUB_ENV"
+          command -v python3 > /dev/null || { echo "python3 is missing: gate_build.py needs it"; exit 1; }
+          target="$RUNNER_TEMP/gate-build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           status=0
-          cargo qa --tier release --budget-secs "$GATE_BUDGET_SECS" --ceiling-secs "$GATE_CEILING_SECS" --require-all --tmp-root "$GATE_TMP" || status=$?
+          python3 -B scripts/ci/gate_build.py --target-dir "$target" cargo qa --tier release --budget-secs "$GATE_BUDGET_SECS" --ceiling-secs "$GATE_CEILING_SECS" --require-all --tmp-root "$GATE_TMP" || status=$?
           echo "status=$status" >> "$GITHUB_OUTPUT"
       - name: Retry failed binaries once
         # Only the failed binaries, one at a time, in the time left on the clock. The gate refuses a run
@@ -98,7 +103,9 @@ jobs:
         run: |
           left=$(( GATE_CEILING_SECS - ($(date +%s) - GATE_START) ))
           if [ "$left" -le 0 ]; then echo "No time is left on the gate clock for a retry"; exit 1; fi
-          cargo qa --tier release --budget-secs "$left" --ceiling-secs "$left" --require-all --tmp-root "$GATE_TMP" --retry-failed target/qa/report.json ${GATE_FLAKE_LINKS:+--flake-links "$GATE_FLAKE_LINKS"}
+          command -v python3 > /dev/null || { echo "python3 is missing: gate_build.py needs it"; exit 1; }
+          target="$RUNNER_TEMP/gate-build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-retry"
+          python3 -B scripts/ci/gate_build.py --target-dir "$target" cargo qa --tier release --budget-secs "$left" --ceiling-secs "$left" --require-all --tmp-root "$GATE_TMP" --retry-failed target/qa/report.json ${GATE_FLAKE_LINKS:+--flake-links "$GATE_FLAKE_LINKS"}
       - name: Failing tests
         if: always() && steps.gate.outputs.status != '0'
         run: |
@@ -123,7 +130,9 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: qa-report-x86_64-unknown-linux-gnu-a${{ github.run_attempt }}
-          path: target/qa/report.*
+          path: |
+            target/qa/report.*
+            target/qa/gate-launch.json
           if-no-files-found: warn
           retention-days: 90
       - name: Remove the temp root
@@ -142,16 +151,15 @@ jobs:
     steps:
       - name: Not root
         run: test "$(id -u)" -ne 0
-      - name: Scratch home and kept target
-        # The tests get an empty home. Cargo and rustup keep the runner account's own homes, and the
-        # target directory stays beside the work folder, so the next run builds warm.
+      - name: Scratch home
+        # The tests get an empty home. Cargo and rustup keep the runner account's own homes. No target
+        # directory is kept: each launch makes a new one under RUNNER_TEMP.
         run: |
           set -eu
           cargo_home="${CARGO_HOME:-$HOME/.cargo}"
           {
             echo "CARGO_HOME=$cargo_home"
             echo "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}"
-            echo "CARGO_TARGET_DIR=$(dirname "$GITHUB_WORKSPACE")/gate-target"
             echo "HOME=$RUNNER_TEMP/home"
           } >> "$GITHUB_ENV"
           echo "$cargo_home/bin" >> "$GITHUB_PATH"
@@ -181,8 +189,10 @@ jobs:
           CARGO_NET_OFFLINE: "true"
         run: |
           echo "GATE_START=$(date +%s)" >> "$GITHUB_ENV"
+          command -v python3 > /dev/null || { echo "python3 is missing: gate_build.py needs it"; exit 1; }
+          target="$RUNNER_TEMP/gate-build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           status=0
-          cargo qa --tier release --budget-secs "$GATE_BUDGET_SECS" --ceiling-secs "$GATE_CEILING_SECS" --require-all --tmp-root "$GATE_TMP" || status=$?
+          python3 -B scripts/ci/gate_build.py --target-dir "$target" cargo qa --tier release --budget-secs "$GATE_BUDGET_SECS" --ceiling-secs "$GATE_CEILING_SECS" --require-all --tmp-root "$GATE_TMP" || status=$?
           echo "status=$status" >> "$GITHUB_OUTPUT"
       - name: Retry failed binaries once
         # Only the failed binaries, one at a time, in the time left on the clock. The gate refuses a run
@@ -194,7 +204,9 @@ jobs:
         run: |
           left=$(( GATE_CEILING_SECS - ($(date +%s) - GATE_START) ))
           if [ "$left" -le 0 ]; then echo "No time is left on the gate clock for a retry"; exit 1; fi
-          cargo qa --tier release --budget-secs "$left" --ceiling-secs "$left" --require-all --tmp-root "$GATE_TMP" --retry-failed target/qa/report.json ${GATE_FLAKE_LINKS:+--flake-links "$GATE_FLAKE_LINKS"}
+          command -v python3 > /dev/null || { echo "python3 is missing: gate_build.py needs it"; exit 1; }
+          target="$RUNNER_TEMP/gate-build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-retry"
+          python3 -B scripts/ci/gate_build.py --target-dir "$target" cargo qa --tier release --budget-secs "$left" --ceiling-secs "$left" --require-all --tmp-root "$GATE_TMP" --retry-failed target/qa/report.json ${GATE_FLAKE_LINKS:+--flake-links "$GATE_FLAKE_LINKS"}
       - name: Failing tests
         if: always() && steps.gate.outputs.status != '0'
         run: |
@@ -219,7 +231,9 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: qa-report-aarch64-apple-darwin-a${{ github.run_attempt }}
-          path: target/qa/report.*
+          path: |
+            target/qa/report.*
+            target/qa/gate-launch.json
           if-no-files-found: warn
           retention-days: 90
       - name: Remove the RAM disk
@@ -250,9 +264,9 @@ jobs:
               Write-Output 'The release gate must not run as an administrator'
               exit 1
           }
-      - name: Scratch home and kept target
-        # The tests get an empty HOME. Cargo and rustup use the machine's toolchain copy, and the
-        # target directory stays beside the work folder, so the next run builds warm.
+      - name: Scratch home
+        # The tests get an empty HOME. Cargo and rustup use the machine's toolchain copy. No target
+        # directory is kept: each launch makes a new one under RUNNER_TEMP.
         if: ${{ !inputs.hosted }}
         shell: powershell -NoProfile -ExecutionPolicy Bypass -Command ". '{0}'"
         run: |
@@ -269,7 +283,6 @@ jobs:
           New-Item -ItemType Directory -Force -Path $home_ | Out-Null
           Add-Content -Path $env:GITHUB_ENV -Value "CARGO_HOME=$cargoHome"
           Add-Content -Path $env:GITHUB_ENV -Value "RUSTUP_HOME=$rustupHome"
-          Add-Content -Path $env:GITHUB_ENV -Value "CARGO_TARGET_DIR=$(Join-Path (Split-Path -Parent $env:GITHUB_WORKSPACE) 'gate-target')"
           Add-Content -Path $env:GITHUB_ENV -Value "HOME=$home_"
           Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $cargoHome 'bin')
           # GITHUB_PATH puts the last line first: python3 comes before cargo, as in the proven setup.
@@ -312,7 +325,9 @@ jobs:
           CARGO_NET_OFFLINE: "true"
         run: |
           Add-Content -Path $env:GITHUB_ENV -Value "GATE_START=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())"
-          cargo qa --tier release --platform-tier windows --budget-secs $env:GATE_BUDGET_SECS --ceiling-secs $env:GATE_CEILING_SECS --require-all --tmp-root $env:GATE_TMP
+          if (-not (Get-Command python -ErrorAction SilentlyContinue)) { Write-Output 'python is missing: gate_build.py needs it'; exit 1 }
+          $target = Join-Path $env:RUNNER_TEMP "gate-build-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          python -B scripts/ci/gate_build.py --target-dir $target cargo qa --tier release --platform-tier windows --budget-secs $env:GATE_BUDGET_SECS --ceiling-secs $env:GATE_CEILING_SECS --require-all --tmp-root $env:GATE_TMP
           Add-Content -Path $env:GITHUB_OUTPUT -Value "status=$LASTEXITCODE"
           Add-Content -Path $env:GITHUB_ENV -Value "GATE_REPORT=target\qa\report.json"
           exit 0
@@ -329,7 +344,9 @@ jobs:
           if ($left -le 0) { Write-Output 'No time is left on the gate clock for a retry'; exit 1 }
           $flake = @()
           if ($env:GATE_FLAKE_LINKS) { $flake = @('--flake-links', $env:GATE_FLAKE_LINKS) }
-          cargo qa --tier release --platform-tier windows --budget-secs $left --ceiling-secs $left --require-all --tmp-root $env:GATE_TMP --retry-failed target\qa\report.json @flake
+          if (-not (Get-Command python -ErrorAction SilentlyContinue)) { Write-Output 'python is missing: gate_build.py needs it'; exit 1 }
+          $target = Join-Path $env:RUNNER_TEMP "gate-build-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT-retry"
+          python -B scripts/ci/gate_build.py --target-dir $target cargo qa --tier release --platform-tier windows --budget-secs $left --ceiling-secs $left --require-all --tmp-root $env:GATE_TMP --retry-failed target\qa\report.json @flake
           exit $LASTEXITCODE
       - name: Hosted proof under a standard account (Windows tier)
         # The hosted runner only: a temporary standard account, a private checkout and
@@ -378,6 +395,7 @@ jobs:
           path: |
             target/qa/report.*
             target/qa/gate.*
+            target/qa/gate-launch.json
           if-no-files-found: warn
           retention-days: 90
       - name: Remove the temporary account

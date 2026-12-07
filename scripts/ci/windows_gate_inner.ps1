@@ -53,15 +53,28 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 # Offline after the locked fetch: the gate builds only what Cargo.lock names.
 $env:CARGO_NET_OFFLINE = 'true'
+# The gate builds in a new empty target directory of its own (scripts/ci/gate_build.py), which needs
+# Python. The account's PATH may hold the Store's python stub, which runs nothing: each candidate runs first.
+$python = $null
+foreach ($name in @('python3', 'python')) {
+    $found = Get-Command $name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($found) {
+        & $found.Path -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)'
+        if ($LASTEXITCODE -eq 0) { $python = $found.Path; break }
+    }
+}
+if (-not $python) { Write-Output 'Python 3.9 or later is missing: gate_build.py needs it'; exit 1 }
+$gateBuild = Join-Path $Work 'scripts\ci\gate_build.py'
+$target = Join-Path $Work ('target\gate-build-' + [guid]::NewGuid().ToString('N'))
 if ($Mode -eq 'release') {
     # The Windows tier of the release gate, on the gate clock.
     if ($BudgetSecs -le 0) { Write-Output 'The release tier needs -BudgetSecs'; exit 1 }
-    cargo qa --tier release --platform-tier windows --budget-secs $BudgetSecs --require-all
+    & $python -B $gateBuild --target-dir $target cargo qa --tier release --platform-tier windows --budget-secs $BudgetSecs --require-all
 } elseif ($Mode -eq 'nightly') {
     # The whole suite, each night. Perf runs on the bench only.
-    cargo qa --tier nightly --skip-perf --require-all
+    & $python -B $gateBuild --target-dir $target cargo qa --tier nightly --skip-perf --require-all
 } else {
-    cargo qa --skip-perf --require-all
+    & $python -B $gateBuild --target-dir $target cargo qa --skip-perf --require-all
 }
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 exit 0
