@@ -12,11 +12,11 @@
 //! task-11.1). The notifier reads a state that holds them. A write message forwards a pack
 //! reload's batch before the write runs, so a write that fails its seal never decides it.
 //!
-//! Every message publishes but two. The acknowledgement (`WriterHandle::acknowledge`, a test
-//! hook) runs nothing. The reconcile after ready publishes only when readers may see something
-//! new: a move it logged, a failure, or a recovery. One that logs no move and leaves the
-//! published state as it read stores nothing and wakes no site worker, whose builds would come
-//! out the same.
+//! Each message publishes, except the abandon and two more. The acknowledgement
+//! (`WriterHandle::acknowledge`, a test hook) runs nothing. The reconcile after ready publishes
+//! only when readers may see something new: a move it logged, a failure, or a recovery. One that
+//! logs no move and leaves the published state as it read stores nothing and wakes no site
+//! worker, whose builds would come out the same.
 use crate::E_DAEMON_GONE;
 use crate::daemon::log;
 use crate::notify::{INBOX_URI, InboxSubs, NotifyMsg, inbox_subs};
