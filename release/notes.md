@@ -1,6 +1,6 @@
 **Your intent, ready for anyone who needs it.** rdy stores what you intend and decided, and gives it to whoever needs it in a form they can use: a docs site for people, briefings and instructions for agents. Before an agent writes, rdy shows it what governs the change and what depends on it. After the write, rdy shows what the change affected. Nothing joins the accepted design until a person approves it.
 
-A pull now sends the hub's pull cursor, so with a hub that gives cursors, a pull can be much faster. The first write or pull after rdy opens a project can skip the full build of the tension set. A proposal detects the landing's tensions once, and a status read reads each config file once. Opening a store now refuses damage that an earlier rdy could cut away. The store and dump formats and the store features do not change, so rdy 0.68.0 opens a 0.67.0 store as it is. This release keeps the compatibility promise of Release 1. See "About Release 1" below.
+A daemon that serves for a long time keeps less memory. rdy caps the page cache of the index database, the drift text cache and the included sets of views. A check of a history stream for a render or a take repeats less work. When the daemon's first check after it is ready moves nothing, the daemon no longer builds its site pages again. A load, a clone, a follower's first fill or an init now empties an old first-batch record. The first batch after it builds in full. The store and dump formats and the store features do not change, so rdy 0.69.0 opens a 0.68.0 store as it is. This release keeps the compatibility promise of Release 1. See "About Release 1" below.
 
 ## What you get
 
@@ -27,26 +27,26 @@ To install from the archive instead:
 **macOS (Apple silicon):**
 
 ```sh
-curl -LO https://github.com/adrenickchrome/rdy-core/releases/download/v0.68.0/rdy-0.68.0-aarch64-apple-darwin.tar.gz
-tar -xzf rdy-0.68.0-aarch64-apple-darwin.tar.gz
-mkdir -p ~/.local/bin && mv rdy-0.68.0-aarch64-apple-darwin/rdy ~/.local/bin/
+curl -LO https://github.com/adrenickchrome/rdy-core/releases/download/v0.69.0/rdy-0.69.0-aarch64-apple-darwin.tar.gz
+tar -xzf rdy-0.69.0-aarch64-apple-darwin.tar.gz
+mkdir -p ~/.local/bin && mv rdy-0.69.0-aarch64-apple-darwin/rdy ~/.local/bin/
 ```
 
 **Linux (x86_64):**
 
 ```sh
-curl -LO https://github.com/adrenickchrome/rdy-core/releases/download/v0.68.0/rdy-0.68.0-x86_64-unknown-linux-gnu.tar.gz
-tar -xzf rdy-0.68.0-x86_64-unknown-linux-gnu.tar.gz
-mkdir -p ~/.local/bin && mv rdy-0.68.0-x86_64-unknown-linux-gnu/rdy ~/.local/bin/
+curl -LO https://github.com/adrenickchrome/rdy-core/releases/download/v0.69.0/rdy-0.69.0-x86_64-unknown-linux-gnu.tar.gz
+tar -xzf rdy-0.69.0-x86_64-unknown-linux-gnu.tar.gz
+mkdir -p ~/.local/bin && mv rdy-0.69.0-x86_64-unknown-linux-gnu/rdy ~/.local/bin/
 ```
 
 **Windows (x86_64), in PowerShell:**
 
 ```powershell
-Invoke-WebRequest -OutFile rdy-0.68.0-x86_64-pc-windows-msvc.tar.gz https://github.com/adrenickchrome/rdy-core/releases/download/v0.68.0/rdy-0.68.0-x86_64-pc-windows-msvc.tar.gz
-tar.exe -xzf rdy-0.68.0-x86_64-pc-windows-msvc.tar.gz
+Invoke-WebRequest -OutFile rdy-0.69.0-x86_64-pc-windows-msvc.tar.gz https://github.com/adrenickchrome/rdy-core/releases/download/v0.69.0/rdy-0.69.0-x86_64-pc-windows-msvc.tar.gz
+tar.exe -xzf rdy-0.69.0-x86_64-pc-windows-msvc.tar.gz
 New-Item -ItemType Directory -Force "$HOME\.local\bin" | Out-Null
-Move-Item -Force rdy-0.68.0-x86_64-pc-windows-msvc\rdy.exe "$HOME\.local\bin\"
+Move-Item -Force rdy-0.69.0-x86_64-pc-windows-msvc\rdy.exe "$HOME\.local\bin\"
 ```
 
 On macOS and Linux, if `~/.local/bin` is not on your PATH, add `export PATH="$HOME/.local/bin:$PATH"` to your shell profile. On Windows, add `$HOME\.local\bin` to your PATH. Then check:
@@ -55,7 +55,7 @@ On macOS and Linux, if `~/.local/bin` is not on your PATH, add `export PATH="$HO
 rdy --version
 ```
 
-It prints `rdy 0.68.0`.
+It prints `rdy 0.69.0`.
 
 On macOS, if you downloaded the archive in a browser instead of with curl, macOS may block the binary. Run `xattr -d com.apple.quarantine ~/.local/bin/rdy` once.
 
@@ -75,7 +75,7 @@ Each installer checks the release signature and the archive's SHA-256 before it 
 
 ## Release key
 
-This release is signed by rdy's machine release key, the same key that signed 0.46.0, 0.47.0, 0.48.0, 0.49.0, 0.50.0, 0.51.0, 0.52.0, 0.53.0, 0.54.0, 0.55.0, 0.56.0, 0.57.0, 0.60.0, 0.61.0, 0.62.0, 0.63.0, 0.64.0, 0.65.0, 0.66.0 and 0.67.0. To check the signature of your download, follow "Verify the download" in the README. The allowed-signers line for v0.68.0:
+This release is signed by rdy's machine release key, the same key that signed 0.46.0, 0.47.0, 0.48.0, 0.49.0, 0.50.0, 0.51.0, 0.52.0, 0.53.0, 0.54.0, 0.55.0, 0.56.0, 0.57.0, 0.60.0, 0.61.0, 0.62.0, 0.63.0, 0.64.0, 0.65.0, 0.66.0, 0.67.0 and 0.68.0. To check the signature of your download, follow "Verify the download" in the README. The allowed-signers line for v0.69.0:
 
 ```text
 rdy-release namespaces="rdy-release-v1" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIUyk+U70yjuD/Ixg86ti9BBo0Kc/NL0ps3KAOAIVC/8
@@ -83,7 +83,7 @@ rdy-release namespaces="rdy-release-v1" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIUy
 
 Fingerprint: `SHA256:Tj8hfra0U07asaeSZkt1b5e1HGJ+w8vMzLrn+G6/+/M`.
 
-Compare this line and fingerprint with the ones in the README at v0.68.0. Use the key only when both match.
+Compare this line and fingerprint with the ones in the README at v0.69.0. Use the key only when both match.
 
 ## Try it: your first project
 
@@ -159,34 +159,29 @@ Compare this line and fingerprint with the ones in the README at v0.68.0. Use th
 
    The site keeps running after `rdy site` exits. To stop it, close your agent's session first: quit the agent, or end the `rdy mcp` process that your client started. `rdy mcp` ends when its standard input closes. Then run `rdy serve --stop` in the project folder. An `rdy mcp` that is still open logs `E_DAEMON_GONE`. `rdy serve --stop` prints `stopped`, or `no daemon running` when none was running. Your meta project has its own daemon, which starts at the agent's first `rdy_instructions` call. Stop it with `rdy serve --stop --project <path>`. Use the path that `rdy setup` printed when it created the project. By default, the path is `.rdy/meta` in your home folder, such as `~/.rdy/meta`.
 
-## What changed since 0.67.0
+## What changed since 0.68.0
 
 ### Changes
 
-- **A pull sends the hub's cursor.** After a complete pull of canon from a hub that gives a pull cursor, rdy keeps the cursor for that remote in `.rdy/run/hub-cursor/<remote>.json`. The next pull of canon sends it, and the hub uses it to find the new records with less work. The batch does not change. In the tests of rdy 0.67.0, with a test hub on a copy of a large project, a pull of one landing took about 2 s with the cursor, not about 5.9 s. A pull with nothing new took about 0.1 s, not 1.05 s. We did not measure the client of rdy 0.68.0 with a hub.
-  - A clone, a push and the fetch of a view send no cursor.
-  - When the hub refuses the cursor with `E_HUB_BAD_INPUT`, rdy deletes it and pulls once more without it. When the hub cannot trust the cursor, it walks the full closure.
-  - With a hub that gives no cursor, nothing changes. You can delete the file; the next pull then walks in full.
-- **Less work on the first batch after open.** After each batch that logs its tension moves, rdy keeps a record in `.rdy/run/transition-baseline.json`: the end of the log, the hash of its last record, the pack's digest and the rdy build. When the record still matches at the next open, the first write or pull takes the open tensions from the store's tables and checks only around what it changes, instead of a full build. The daemon's check after it starts does the same. The result is the same. We did not time it.
-  - rdy writes the record only when the project's `.rdy/run` folder exists. A daemon's start makes it, and so does a pull that keeps a hub cursor. When the folder does not exist, the first batch builds the full set.
-  - A write that did not update the record, such as one by another rdy build, gives the full build, as before. So do a new pack, a new rdy build and a missing record. Some first batches, such as an import or a removal, always build in full. For a landing, the first batch still checks the whole of canon once.
-  - You can delete the file; the next first batch then builds in full.
-- **A proposal detects tensions once.** A proposal reuses the detection of the landing's tensions that its readiness check ran, so the detection runs once, not twice. The reply does not change.
-- **A status read reads each config file once.** A status read now reads your user config, `.rdy.yaml` and `.rdy/local.yaml` once each. The next status read still sees a change to them.
-- **Less copying per write.** Versions of the graph share the edge lists that do not change. We did not time it.
-- **Upgrade to 0.68.0.** You need no step of your own. Store format 19, dump format 4 and the store features stay as in rdy 0.67.0. rdy 0.68.0 opens a 0.67.0 store as it is, and loads every earlier dump. The agent guide's text changes, so the rulesets whose text changed get new kungfu values. After the upgrade, each agent calls `rdy_instructions` again for its current values.
+- **Less memory in a daemon that serves for a long time.** rdy now opens the index database of a store with a page cache of 64 MiB at most. Before, the database's default allowed up to 1 GiB. So a daemon that served for days could keep pages that it wrote long before. The text cache of the restatement-drift check now holds at most 4,096 entries and 8 MiB. The store keeps the included sets of at most 64 views; for another view, it reads the set from the log again. The results do not change. In a soak test of 400 landings on the bench machine, the daemon's anonymous resident memory peaked at 732 MB. The test's limit is 800 MiB. Memory still grows a little after the caps fill: see the known issues.
+- **The memory figure in `rdy status --json`.** While a daemon serves the project, `memory.capped_cache_bytes` now also counts the index database's page cache, with the landing-map cache. So for the same project, the figure can be larger than in rdy 0.68.0.
+- **Less repeated work in a stream check.** When rdy checks the landings of a history stream for a render or a take, it now moves only the blocks that each landing changes. It checks again only the parents and paths that those changes touch. So after the first landing, it does not read or count an unchanged block again. While it opens a checked stream, rdy keeps up to 4,096 decoded records (8 MiB) that its later checks read again. When a check finds a possible failure, rdy runs the full check, so each result and each first error stays the same. We did not time it with rdy 0.69.0.
+- **No site build after an empty first check.** After a daemon is ready, it checks the tensions once. When that check moves nothing and the state that readers see stays the same, the daemon no longer publishes the state again. Before, the publish made the site build again each open page whose build it had dropped to make room. A check that moves a tension, fails or recovers still publishes.
+- **Where the first-batch record goes.** A daemon's start makes the file `.rdy/run/transition-baseline.json`, empty, beside its start lock. The file stays after the daemon stops. Each rdy that seals a batch that logs tension or suspect moves, with or without a daemon, writes the record into that file in place. A record write makes no file and no folder in `.rdy/run`. With no file, or with an empty or unreadable file, the first batch builds in full. rdy 0.68.0 already worked this way: its notes said that the `.rdy/run` folder was enough, which was wrong.
+- **Upgrade to 0.69.0.** You need no step of your own. Store format 19, dump format 4 and the store features stay as in rdy 0.68.0. rdy 0.69.0 opens a 0.68.0 store as it is, and loads every earlier dump. The agent guide's text changes, so the rulesets whose text changed get new kungfu values. After the upgrade, each agent calls `rdy_instructions` again for its current values.
 
 ### Fixes
 
-- **Damage before a later batch of a removal.** When the log is damaged in a record header or a batch marker, and a complete take or fetch batch whose removed records read as zeros comes after the damage, opening the store now refuses with `E_IO`, as for other damage. Before, the open could cut the log there and lose that batch. The message names the offset of the damage. The fix is `the store's log is damaged where the message says: move that segment aside or restore it from backup, then reopen`. A read-only open refuses too and writes nothing. Damage in the last batch of the log is still cut as a torn end.
+- **A load, a clone and the first-batch record.** A load, a clone, a follower's first fill and an init now empty the first-batch record, or remove its file. They do this under the start lock, before the new store opens. Before, a dump that you loaded again into the same project ended at the same batch as the old store. So the old record could match the new store. The first batch could then take tension tables that the new store never built. When rdy cannot empty the record, the load, the clone, the first fill or the init fails.
 
 ### Project and build
 
-- **A faster Windows gate.** The release preflight now runs beside the test pool. In measured runs on the gate code of this release, the Windows job took about 450 to 465 s, where it took 908 s in the 0.67.0 gate.
-- **A smaller release-tool build.** The release candidate builds fewer release tools. The `rdy` binary is no longer built with the features of the QA tools. On Windows, it keeps four Windows API groups that add no code it uses. Its behaviour does not change.
-- **For a hub that runs rdy as a library.** `KnownPull`, `KnownPage` and `GetRequest` in `hub_sync_wire` gain `cursor: Option<String>`, so a struct literal of them outside rdy-core no longer compiles. Add `cursor: None` where you send no cursor. The new `hub_cursor` module gives `encode_cursor` and `decode_cursor` for the wire text of a cursor. Other changes only add to the API, for example `Store::last_sealed_frame`, `ConfigSnapshot`, and the `Engine` trait's `mcp_http_snapshot` with a default body.
-- **Steadier tests.** A token test that failed at random now writes one trust entry per origin, which is the likely cause. A new failure prints its code, message and fix. The sync perf input now holds restating text, and the release's drift cohort comes from production counts.
-- **The 0.68.0 contract.** `crates/rdy-qa/fixtures/contracts/rdy-0680-v1.json` is the contract of this release. The 0.67.0 contract stays frozen. The changes since 0.67.0 are core's copies of the hub's four client wire fixtures, which now carry the cursor.
+- **Less release build work.** The install checker of each target, which is not signed, now builds with the gate's build profile. The signed archives still build clean from the release commit with the release profile. The `cli` test area is now two test binaries, `cli` and `cli_more`. So the Windows gate's test pool can run them in parallel. Every test still runs.
+- **Portable CI controls.** The line counts in the CI controls accept the output of both BSD and GNU `wc`. The nightly bench job holds one lock on the bench machine through the release build and the whole deep gate. So two bench runs cannot overlap.
+- **A steadier test.** A test of the daemon's UI stream failed at random on hosted macOS. It now waits until the daemon admits the request, and until a stream slot is free before it opens the replacement stream.
+- **More tests.** New tests pin the refusal to open a store when a complete batch of zero bytes follows a torn batch. Other new tests pin the bytes that each landing writes to the log, by frame kind and by assessment field. The sync perf input now has the shape of a production project, with about 11.3 KB for each version, and the release uses 45 cohorts, chosen on the bench machine.
+- **For a hub that runs rdy as a library.** The changes only add to the API, for example `StoreReader::index_cache_bytes`, `index::INDEX_CACHE_BYTES`, `StoreReader::INCLUDED_SETS_MAX` and `snapshot::check_snapshot_chain_rows`. Code outside rdy-core that compiled with rdy 0.68.0 still compiles.
+- **The contract.** No captured surface changed, so this release adds no contract. `crates/rdy-qa/fixtures/contracts/rdy-0680-v1.json` still matches every surface of rdy 0.69.0.
 
 ## Feedback
 
@@ -217,8 +212,10 @@ This is early. Tell us what worked and what did not: https://github.com/adrenick
 - On a hub whose project has a removal, a pull cursor does not make the walk of the records that the client holds shorter. The batch is still complete.
 - An upgrade from an older store format can still be slow for a landing that copies very many large blocks in one change.
 - Opening a store can refuse, not cut, a torn batch when a complete later batch follows it whose records hold only zero bytes.
+- A power loss can come after a load, a clone, a follower's first fill or an init, before the system writes the emptied first-batch record to disk. Then the old record can stay beside the new store. The first batch can then log other tension moves than a full build. After such a power loss, delete `.rdy/run/transition-baseline.json`.
 - A load, a clone or a pull still adds the records that it receives to the log one at a time. On a Mac where other programs flush to disk, a large load can be slow.
 - Your meta project has its own daemon. `rdy serve --stop` in a project does not stop it.
+- A daemon that serves for a long time still keeps a little more memory with each landing after its caches fill. On the bench machine, its live memory outside the capped caches grew by about 35 KB for each landing from landing 300 to 400. We have not found the cause yet.
 - A misspelt or unknown kind under a pack's `tensions_across` is ignored with no warning. The docs say it warns with `W_CONFIG_UNKNOWN`.
 - A publish that is already running fails with `E_UPSTREAM_AUTH` when another sign-in for the same install becomes due. Run `rdy auth state`, then publish again.
 - In a single-file export, a doc whose title holds two spaces in a row, such as `A  B`, gets a link to itself that misses. The heading is `# A B`, but the link is `#a--b`.
@@ -338,8 +335,8 @@ This is early. Tell us what worked and what did not: https://github.com/adrenick
 
 rdy is licensed MIT OR Apache-2.0. The binaries also contain two libraries under the [Mozilla Public License 2.0](https://www.mozilla.org/MPL/2.0/): `imbl` 7.0.2 and `imbl-sized-chunks` 0.2.0. This release attaches the exact source code of each, as its crates.io crate file. Each SHA-256 matches rdy's `Cargo.lock` at this release:
 
-- [imbl-7.0.2.crate](https://github.com/adrenickchrome/rdy-core/releases/download/v0.68.0/imbl-7.0.2.crate) — SHA-256: `46bad832b9b463ed9398b8506488cc2e3b897a9d44f13af115f382aac71f4fec`
-- [imbl-sized-chunks-0.2.0.crate](https://github.com/adrenickchrome/rdy-core/releases/download/v0.68.0/imbl-sized-chunks-0.2.0.crate) — SHA-256: `2a0813be332553f857953298749fa19549e8b61b80589757c29b4e2a804fa9c6`
+- [imbl-7.0.2.crate](https://github.com/adrenickchrome/rdy-core/releases/download/v0.69.0/imbl-7.0.2.crate) — SHA-256: `46bad832b9b463ed9398b8506488cc2e3b897a9d44f13af115f382aac71f4fec`
+- [imbl-sized-chunks-0.2.0.crate](https://github.com/adrenickchrome/rdy-core/releases/download/v0.69.0/imbl-sized-chunks-0.2.0.crate) — SHA-256: `2a0813be332553f857953298749fa19549e8b61b80589757c29b4e2a804fa9c6`
 
 Each archive's `THIRD-PARTY-NOTICES.txt` gives the license of every library in the binary.
 
@@ -398,11 +395,11 @@ cd '/path/to/download' &&
 'printf' '%s\n' 'rdy-release namespaces="rdy-release-v1" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIUyk+U70yjuD/Ixg86ti9BBo0Kc/NL0ps3KAOAIVC/8' > '/path/to/download/release-allowed-signers' &&
 'ssh-keygen' '-Y' 'verify' '-f' 'release-allowed-signers' '-I' 'rdy-release' '-n' 'rdy-release-v1' '-s' 'SHA256SUMS.sig' < '/path/to/download/SHA256SUMS' &&
 'shasum' '-a' '256' '-c' '--ignore-missing' 'SHA256SUMS' &&
-'mkdir' '/path/to/unpack' '/path/to/rdy-0.68.0' &&
-'tar' '-xzf' '/path/to/download/rdy-0.68.0-aarch64-apple-darwin.tar.gz' '-C' '/path/to/unpack' &&
-'mkdir' '-p' '/path/to/rdy-0.68.0/bin' &&
-'install' '-m' '755' '/path/to/unpack/rdy-0.68.0-aarch64-apple-darwin/rdy' '/path/to/rdy-0.68.0/bin/rdy' &&
-'/path/to/rdy-0.68.0/bin/rdy' '--version'
+'mkdir' '/path/to/unpack' '/path/to/rdy-0.69.0' &&
+'tar' '-xzf' '/path/to/download/rdy-0.69.0-aarch64-apple-darwin.tar.gz' '-C' '/path/to/unpack' &&
+'mkdir' '-p' '/path/to/rdy-0.69.0/bin' &&
+'install' '-m' '755' '/path/to/unpack/rdy-0.69.0-aarch64-apple-darwin/rdy' '/path/to/rdy-0.69.0/bin/rdy' &&
+'/path/to/rdy-0.69.0/bin/rdy' '--version'
 ```
 
 On Linux amd64:
@@ -412,11 +409,11 @@ cd '/path/to/download' &&
 'printf' '%s\n' 'rdy-release namespaces="rdy-release-v1" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIUyk+U70yjuD/Ixg86ti9BBo0Kc/NL0ps3KAOAIVC/8' > '/path/to/download/release-allowed-signers' &&
 'ssh-keygen' '-Y' 'verify' '-f' 'release-allowed-signers' '-I' 'rdy-release' '-n' 'rdy-release-v1' '-s' 'SHA256SUMS.sig' < '/path/to/download/SHA256SUMS' &&
 'sha256sum' '-c' '--ignore-missing' 'SHA256SUMS' &&
-'mkdir' '/path/to/unpack' '/path/to/rdy-0.68.0' &&
-'tar' '-xzf' '/path/to/download/rdy-0.68.0-x86_64-unknown-linux-gnu.tar.gz' '-C' '/path/to/unpack' &&
-'mkdir' '-p' '/path/to/rdy-0.68.0/bin' &&
-'install' '-m' '755' '/path/to/unpack/rdy-0.68.0-x86_64-unknown-linux-gnu/rdy' '/path/to/rdy-0.68.0/bin/rdy' &&
-'/path/to/rdy-0.68.0/bin/rdy' '--version'
+'mkdir' '/path/to/unpack' '/path/to/rdy-0.69.0' &&
+'tar' '-xzf' '/path/to/download/rdy-0.69.0-x86_64-unknown-linux-gnu.tar.gz' '-C' '/path/to/unpack' &&
+'mkdir' '-p' '/path/to/rdy-0.69.0/bin' &&
+'install' '-m' '755' '/path/to/unpack/rdy-0.69.0-x86_64-unknown-linux-gnu/rdy' '/path/to/rdy-0.69.0/bin/rdy' &&
+'/path/to/rdy-0.69.0/bin/rdy' '--version'
 ```
 
 On Windows amd64, in PowerShell:
@@ -429,16 +426,16 @@ $s = [IO.File]::Open('C:\path\to\download\release-allowed-signers', [IO.FileMode
 & 'cmd.exe' '/d' '/c' 'ssh-keygen.exe -Y verify -f release-allowed-signers -I rdy-release -n rdy-release-v1 -s SHA256SUMS.sig < SHA256SUMS'
 if ($LASTEXITCODE -ne 0) { throw 'a step failed' }
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $n = 0; foreach ($line in [IO.File]::ReadAllLines('C:\path\to\download\SHA256SUMS')) { $want = $line.Substring(0, 64); $name = $line.Substring(66); $file = [IO.Path]::Combine('C:\path\to\download', $name); if (Test-Path -LiteralPath $file) { $got = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLower(); if ($got -cne $want) { throw ($name + ': FAILED') }; [Console]::Out.Write($name + ': OK' + [char]10); $n++ } }; if ($n -eq 0) { throw 'no archive was checked' }
-foreach ($dir in @('C:\path\to\unpack', 'C:\path\to\rdy-0.68.0')) { if (Test-Path -LiteralPath $dir) { throw ($dir + ' exists') }; [void][IO.Directory]::CreateDirectory($dir) }
-& (Join-Path $env:SystemRoot 'System32\tar.exe') '-xzf' 'C:\path\to\download\rdy-0.68.0-x86_64-pc-windows-msvc.tar.gz' '-C' 'C:\path\to\unpack'
+foreach ($dir in @('C:\path\to\unpack', 'C:\path\to\rdy-0.69.0')) { if (Test-Path -LiteralPath $dir) { throw ($dir + ' exists') }; [void][IO.Directory]::CreateDirectory($dir) }
+& (Join-Path $env:SystemRoot 'System32\tar.exe') '-xzf' 'C:\path\to\download\rdy-0.69.0-x86_64-pc-windows-msvc.tar.gz' '-C' 'C:\path\to\unpack'
 if ($LASTEXITCODE -ne 0) { throw 'a step failed' }
-[void][IO.Directory]::CreateDirectory('C:\path\to\rdy-0.68.0\bin')
-[IO.File]::Copy('C:\path\to\unpack\rdy-0.68.0-x86_64-pc-windows-msvc\rdy.exe', 'C:\path\to\rdy-0.68.0\bin\rdy.exe')
-& 'C:\path\to\rdy-0.68.0\bin\rdy.exe' '--version'
+[void][IO.Directory]::CreateDirectory('C:\path\to\rdy-0.69.0\bin')
+[IO.File]::Copy('C:\path\to\unpack\rdy-0.69.0-x86_64-pc-windows-msvc\rdy.exe', 'C:\path\to\rdy-0.69.0\bin\rdy.exe')
+& 'C:\path\to\rdy-0.69.0\bin\rdy.exe' '--version'
 if ($LASTEXITCODE -ne 0) { throw 'a step failed' }
 }
 # Add the version's bin directory to PATH in this session:
-# $env:Path = 'C:\path\to\rdy-0.68.0\bin;' + $env:Path
+# $env:Path = 'C:\path\to\rdy-0.69.0\bin;' + $env:Path
 # rdy needs SSH_AUTH_SOCK, even when ssh works without it. Set it to the agent pipe:
 # $env:SSH_AUTH_SOCK = '\\.\pipe\openssh-ssh-agent'
 ```
@@ -452,16 +449,16 @@ cd '/path/to/download' &&
 'printf' '%s\n' 'rdy-release namespaces="rdy-release-v1" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIUyk+U70yjuD/Ixg86ti9BBo0Kc/NL0ps3KAOAIVC/8' > '/path/to/download/release-allowed-signers' &&
 'ssh-keygen' '-Y' 'verify' '-f' 'release-allowed-signers' '-I' 'rdy-release' '-n' 'rdy-release-v1' '-s' 'SHA256SUMS.sig' < '/path/to/download/SHA256SUMS' &&
 'shasum' '-a' '256' '-c' '--ignore-missing' 'SHA256SUMS' &&
-'xattr' '-d' 'com.apple.quarantine' '/path/to/download/rdy-0.68.0-aarch64-apple-darwin.tar.gz' &&
-'mkdir' '/path/to/unpack' '/path/to/rdy-0.68.0' &&
-'tar' '-xzf' '/path/to/download/rdy-0.68.0-aarch64-apple-darwin.tar.gz' '-C' '/path/to/unpack' &&
-'mkdir' '-p' '/path/to/rdy-0.68.0/bin' &&
-'install' '-m' '755' '/path/to/unpack/rdy-0.68.0-aarch64-apple-darwin/rdy' '/path/to/rdy-0.68.0/bin/rdy' &&
-'/path/to/rdy-0.68.0/bin/rdy' '--version'
+'xattr' '-d' 'com.apple.quarantine' '/path/to/download/rdy-0.69.0-aarch64-apple-darwin.tar.gz' &&
+'mkdir' '/path/to/unpack' '/path/to/rdy-0.69.0' &&
+'tar' '-xzf' '/path/to/download/rdy-0.69.0-aarch64-apple-darwin.tar.gz' '-C' '/path/to/unpack' &&
+'mkdir' '-p' '/path/to/rdy-0.69.0/bin' &&
+'install' '-m' '755' '/path/to/unpack/rdy-0.69.0-aarch64-apple-darwin/rdy' '/path/to/rdy-0.69.0/bin/rdy' &&
+'/path/to/rdy-0.69.0/bin/rdy' '--version'
 ```
 
 Add the version's bin directory to PATH in this shell.
-Replace `<version-prefix>` with the version prefix, such as `/path/to/rdy-0.68.0`:
+Replace `<version-prefix>` with the version prefix, such as `/path/to/rdy-0.69.0`:
 
 ```sh
 export PATH="<version-prefix>/bin:$PATH"
