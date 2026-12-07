@@ -55,6 +55,22 @@ fn base(s: &Site) -> String {
     format!("http://{}/", s.host())
 }
 
+/// Waits until the site holds at most `n` open streams: a closed stream gives its slot back when
+/// its task sees the close, which an admitted page request does not prove (it needs a connection
+/// permit, not a stream slot). Up to a hang guard, with no sleep.
+#[track_caller]
+fn wait_streams_at_most(s: &Site, n: usize) {
+    let end = std::time::Instant::now() + T;
+    while s.sh.site.streams() > n {
+        assert!(
+            std::time::Instant::now() < end,
+            "still {} open streams, want at most {n}",
+            s.sh.site.streams()
+        );
+        std::thread::yield_now();
+    }
+}
+
 /// The events URL the pending page names.
 #[track_caller]
 fn events_of(s: &Site) -> String {
@@ -333,12 +349,12 @@ fn ui9_ui_stream_shares_limits_epoch_and_shutdown() {
         land(r, "secret").unwrap();
         w.created["$c"].clone()
     });
-    // each closed connection gives its permit back when its task sees the close, which no client
-    // call orders: until one is back the daemon answers `Busy`, as it must, so this first page
-    // request is asked again until the answer is not `Busy`
-    let url_epoch = events_once_admitted(&s);
-    eprintln!("PROBE streams_after_admit={}", s.sh.site.streams());
-    let mut epoch = Sse::open(&url_epoch);
+    // each closed connection gives its permit back, and each closed stream its slot, when its
+    // task sees the close, which no client call orders: until they are back the daemon answers
+    // `Busy`, as it must. So the stream slots are awaited by their count (only `kept` is left),
+    // and then this first page request is asked again until the answer is not `Busy`
+    wait_streams_at_most(&s, 1);
+    let mut epoch = Sse::open(&events_once_admitted(&s));
     let target = id.as_str().unwrap().to_string();
     on_writer(&s.sh, move |r| {
         r.redact_in(
