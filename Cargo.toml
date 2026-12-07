@@ -26,7 +26,7 @@ rdy-daemon = { path = "crates/rdy-daemon" }
 blake3 = "1.8"
 postcard = { version = "1.1", features = ["alloc"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 serde_yaml_ng = "0.10"
 redb = "4"
 minijinja = "2"
