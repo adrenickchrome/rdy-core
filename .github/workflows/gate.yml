@@ -328,7 +328,7 @@ jobs:
         shell: powershell -NoProfile -ExecutionPolicy Bypass -Command ". '{0}'"
         env:
           CARGO_NET_OFFLINE: "true"
-        # A background job samples CPU, physical memory, the paging file and the disk queue once a
+        # A background job samples CPU, physical memory, the paging file and the pending disk I/O count once a
         # second beside the gate (target/qa/capacity-samples.csv); the summary of the whole gate and of
         # the test pool goes to the log and target/qa/capacity.json. The step's status is the gate's.
         run: |
