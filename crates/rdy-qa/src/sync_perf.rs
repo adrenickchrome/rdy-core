@@ -59,10 +59,11 @@ pub const MAX_LANDINGS: u64 = 10_000;
 pub const EDGE_BUDGET: u64 = 500_000;
 const _: () = assert!(EDGE_BUDGET * 2 <= MAX_EDGES);
 
-/// How many times the release input repeats the bulk cohort (see [`PRODUCTION_SHAPE`]). The
-/// count is provisional and is no accepted share: it is chosen only from the bench curve of this
-/// generator (log bytes after K cohorts and each repeated landing's bytes), which the bench
-/// reads with `r6914_probe_counts`.
+/// How many times the release input repeats the bulk cohort (see [`PRODUCTION_SHAPE`]). It is
+/// chosen from the bench run of this generator's one-time writer at K = 45: log 500,041,466 bytes,
+/// 50 repeated landings, 150,089 graph edges, V 44,908 with E/V 0.648, H/V 0.599, C/V 0.384 and
+/// restating 0.661, against production's 43,751, 0.643, 0.594, 0.399 and 0.711. The bench read
+/// matches the model below; `r6914_probe_counts` reads the curve again.
 ///
 /// The model it comes from (counts on a workstation, bytes and edges, no timing; the bench
 /// confirms them). The setup is V 33, 79 graph edges and 100,982 bytes. One cohort adds V 975,
