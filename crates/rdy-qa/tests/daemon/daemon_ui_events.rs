@@ -56,8 +56,33 @@ fn base(s: &Site) -> String {
 }
 
 /// The events URL the pending page names.
+#[track_caller]
 fn events_of(s: &Site) -> String {
-    let page = s.get("/~ui/");
+    events_in(s, s.get("/~ui/"))
+}
+
+/// The events URL the pending page names, once the daemon admits the request: a `Busy` answer
+/// (every connection permit still held) asks again, as a client does, up to a hang guard.
+#[track_caller]
+fn events_once_admitted(s: &Site) -> String {
+    let end = std::time::Instant::now() + T;
+    let mut page = s.get("/~ui/");
+    while page.status == 503 {
+        assert!(
+            std::time::Instant::now() < end,
+            "still Busy: {} (transport: {})",
+            page.head,
+            page.transport
+        );
+        std::thread::yield_now();
+        page = s.get("/~ui/");
+    }
+    events_in(s, page)
+}
+
+/// The events URL the pending page `page` names.
+#[track_caller]
+fn events_in(s: &Site, page: http::Response) -> String {
     assert_eq!(
         page.status, 200,
         "{} (transport: {})",
@@ -308,7 +333,10 @@ fn ui9_ui_stream_shares_limits_epoch_and_shutdown() {
         land(r, "secret").unwrap();
         w.created["$c"].clone()
     });
-    let mut epoch = Sse::open(&events_of(&s));
+    // each closed connection gives its permit back when its task sees the close, which no client
+    // call orders: until one is back the daemon answers `Busy`, as it must, so this first page
+    // request is asked again until the answer is not `Busy`
+    let mut epoch = Sse::open(&events_once_admitted(&s));
     let target = id.as_str().unwrap().to_string();
     on_writer(&s.sh, move |r| {
         r.redact_in(
