@@ -104,6 +104,7 @@ pub const RELEASED: &[(&str, u32, u32)] = &[
     ("0.65.0", 4, 19),
     ("0.66.0", 4, 19),
     ("0.67.0", 4, 19),
+    ("0.68.0", 4, 19),
 ];
 /// The groups of the changes part, in order; each is left out when empty (D-7PQEF).
 pub const CHANGES_GROUPS: [&str; 5] = [
