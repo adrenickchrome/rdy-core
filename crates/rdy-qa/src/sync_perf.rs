@@ -71,7 +71,7 @@ const _: () = assert!(EDGE_BUDGET * 2 <= MAX_EDGES);
 /// made it 1.47 KB, 1,429,250 bytes a cohort, so 340 cohorts held 1.1 million graph edges, past
 /// the stream's limit of 1,000,000: 7.5 times production's versions for its bytes). One repeated
 /// landing adds V, E and H 20 each, no C, 95 graph edges and about 101,700 bytes. So the log is
-/// 100,982 + 10,995,006 K + 101,700 R bytes (about 170 more for each cohort after the first)
+/// 100,982 + 10,995,006 K + 101,700 R bytes (44 more for each cohort after the first: 10,995,050)
 /// and the graph edges 79 + 3,228 K + 95 R.
 ///
 /// The stop rule (500,000,000 to 516,777,216 bytes, at least one repeated landing) and the edge
@@ -4067,7 +4067,7 @@ mod tests {
         }
 
         // the release model (79 + 3,228 K + 95 R edges; 100,982 + 10,995,006 K + 101,700 R bytes,
-        // the cohort at its first, about 170 bytes more for each later one) against the stop
+        // the cohort at its first, 44 bytes more for each later one) against the stop
         // range and the budget. The stop rule runs repeated landings until the log reaches
         // 500,000,000 (at least one), and refuses a log past 516,777,216.
         let model_edges =
