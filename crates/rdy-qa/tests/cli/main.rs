@@ -1,55 +1,32 @@
-//! The `cli` area of the rdy-qa suite: one test binary (`cargo qa --only cli`). Its other half is
-//! the `cli_more` area (`tests/cli_more`): the Windows gate runs the two at once.
+//! The `cli` area of the rdy-qa suite: one test binary (`cargo qa --only cli`, which also runs
+//! `cli_extra`). Its other halves are `cli_extra` (`tests/cli_extra`, reported as `cli`) and the
+//! independent `cli_more` area (`tests/cli_more`): the Windows gate runs them at once.
+//! A module that other code names by path (`cli_rules`, `cli_sync`, `cli_hub_auth`,
+//! `cli_hub_keys`, `cli_daemon_unix`) stays here.
 //! One `mod` line per test file in this directory; a file without its line never runs
 //! (`tlay1_` checks). Keep the list sorted.
 mod cli;
 mod cli_alts;
-mod cli_asbuilt_reads;
 mod cli_asbuilt_release;
-mod cli_carried_warning;
 mod cli_clone;
-mod cli_config;
-mod cli_daemon;
 mod cli_daemon_unix;
-mod cli_dump;
-mod cli_editor;
 mod cli_export;
 mod cli_hub_auth;
 mod cli_hub_keys;
 mod cli_log;
-mod cli_markdown_import;
 mod cli_mcp_http;
-mod cli_partial_history;
-mod cli_plan;
 mod cli_plan_propose;
-mod cli_policy_verify;
-mod cli_preview_docs;
-mod cli_publication_check;
-mod cli_publication_create;
 mod cli_publication_implicit;
-mod cli_publication_isolation;
-mod cli_publication_output;
 mod cli_quarantine;
-mod cli_redaction;
-mod cli_ref;
 mod cli_refusal_recovery;
 mod cli_repo_id;
 mod cli_rule_config;
 mod cli_rules;
-mod cli_search_filters;
-mod cli_semantic;
 mod cli_site_profiles;
-mod cli_state;
 mod cli_status_views;
 mod cli_store_compact;
-mod cli_supporting;
-mod cli_suspects;
 mod cli_sync;
-mod cli_sync_baseline;
 mod cli_tag_relay;
 mod cli_techdocs;
-mod cli_tensions;
 mod cli_vector_search;
-mod cli_wasm_checks;
-mod dogfood061_pending;
 mod dogfood061_plan;

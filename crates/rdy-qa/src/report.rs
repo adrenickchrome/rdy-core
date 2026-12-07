@@ -473,11 +473,17 @@ pub fn plan(only: Option<&str>, files: &[String], skip_perf: bool) -> Result<Pla
     }
 }
 
-/// Test binaries that report under another area: the two engine binaries are one area.
-const GROUPED: &[(&str, &str)] = &[("engine_read", "engine")];
+/// Test binaries that report under another area: the two engine binaries are one area, and so
+/// are the two halves of `cli` and of `io`. `cli_more` is an area of its own.
+const GROUPED: &[(&str, &str)] = &[
+    ("engine_read", "engine"),
+    ("cli_extra", "cli"),
+    ("io_more", "io"),
+];
 
 /// The area of the test binary `tests/<dir>/main.rs`: its directory name, unless `GROUPED` maps
-/// it to another area (`engine_read` -> `engine`). `entity_search` is its own area.
+/// it to another area (`engine_read` -> `engine`, `cli_extra` -> `cli`, `io_more` -> `io`).
+/// `entity_search` is its own area.
 pub fn area_of(dir: &str) -> &str {
     GROUPED
         .iter()
@@ -2721,6 +2727,83 @@ error: 2 targets failed:
         add_run(&mut areas, "engine", true, full.clone());
         add_run(&mut areas, "engine_read", true, full);
         assert!(area_ok(&areas[0]));
+    }
+
+    /// The `cli` and `io` areas are two binaries each: `cli_extra` reports as `cli` and `io_more`
+    /// as `io`, as `engine_read` reports as `engine`. `--only cli` and `--only io` still run the
+    /// whole original area, `cli_more` stays an area of its own, and the split adds no area.
+    #[test]
+    fn r700g_split_only_keeps_both_halves() {
+        assert_eq!(area_of("cli_extra"), "cli");
+        assert_eq!(area_of("io_more"), "io");
+        assert_eq!(area_of("cli_more"), "cli_more");
+        let tests = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+        let binaries = test_areas(&tests);
+        for b in ["cli", "cli_extra", "cli_more", "io", "io_more"] {
+            assert!(binaries.contains(&b.to_string()), "{b}: {binaries:?}");
+        }
+        assert_eq!(
+            plan(Some("cli"), &binaries, true).unwrap().files,
+            ["cli", "cli_extra"]
+        );
+        assert_eq!(
+            plan(Some("io"), &binaries, true).unwrap().files,
+            ["io", "io_more"]
+        );
+        assert_eq!(
+            plan(Some("cli_more"), &binaries, true).unwrap().files,
+            ["cli_more"]
+        );
+        // a half is no area of its own
+        for half in ["cli_extra", "io_more"] {
+            let e = plan(Some(half), &binaries, true).unwrap_err();
+            assert!(e.starts_with(&format!("unknown area `{half}`")), "{e}");
+        }
+        // the areas are the ones before the split: no binary but the two halves reports under
+        // another name than its own, besides `engine_read`
+        let renamed: Vec<&str> = binaries
+            .iter()
+            .map(String::as_str)
+            .filter(|b| area_of(b) != *b)
+            .collect();
+        assert_eq!(renamed, ["cli_extra", "engine_read", "io_more"]);
+        // one row per area, with both binaries' counts and evidence
+        let run = |passed| TestRun {
+            passed,
+            ..TestRun::default()
+        };
+        let mut rows = vec![];
+        add_run(&mut rows, "cli", true, run(116));
+        add_run(&mut rows, "cli_extra", true, run(115));
+        add_run(&mut rows, "cli_more", true, run(229));
+        add_run(&mut rows, "io", true, run(130));
+        add_run(&mut rows, "io_more", true, run(131));
+        let got: Vec<(&str, usize, usize)> = rows
+            .iter()
+            .map(|a| (a.name.as_str(), a.passed, a.binaries.len()))
+            .collect();
+        assert_eq!(got, [("cli", 231, 2), ("cli_more", 229, 1), ("io", 261, 2)]);
+        // an empty or missing half fails its area, as an empty engine_read fails engine
+        let full = run_of(&libtest(&["m::a"], &[], 0, &[]));
+        let empty = run_of(&libtest(&[], &[], 0, &[]));
+        for half in ["cli_extra", "io_more"] {
+            let whole = area_of(half);
+            let mut areas = vec![];
+            add_run(&mut areas, whole, true, full.clone());
+            add_run(&mut areas, half, true, empty.clone());
+            assert_eq!(areas.len(), 1);
+            assert!(!area_ok(&areas[0]), "{half}");
+            let mut areas = vec![];
+            add_run(&mut areas, whole, true, full.clone());
+            add_missing(&mut areas, half);
+            assert!(!area_ok(&areas[0]), "{half}");
+        }
+        // the guarded ids of a half are its area's
+        let list = "     Running tests/cli_extra/main.rs (target/gate/deps/cli_extra-1)\ncli_dump::dd1_x: test\n     Running tests/io_more/main.rs (target/gate/deps/io_more-2)\nio_dump::dl1_x: test\n";
+        let g = guarded_ids(list);
+        assert_eq!(g["cli"], ["dd1".to_string()].into());
+        assert_eq!(g["io"], ["dl1".to_string()].into());
+        assert_eq!(g.len(), 2);
     }
 
     #[test]

@@ -1420,12 +1420,21 @@ fn probe_selected(
 pub const BINARY_JOBS: usize = 6;
 
 /// How many heavy test binaries (rdy-qa area binaries) of the pool run at once. On Windows it is
-/// 2. Each area binary runs its tests on all 16 threads of the gate machine and starts rdy
-/// processes, so one alone keeps the machine busy: alone, cli took 95 s, io 137 s and release
-/// 43 s; with three or four areas at once they took 494 s, 624 s and 292 s, the light binaries
-/// beside them two to three times their time, and daemons missed their 30 s start. Elsewhere it
-/// is [`BINARY_JOBS`]: no cap.
-pub const HEAVY_JOBS: usize = if cfg!(windows) { 2 } else { BINARY_JOBS };
+/// [`WINDOWS_HEAVY_JOBS`]. Elsewhere it is [`BINARY_JOBS`]: no cap.
+pub const HEAVY_JOBS: usize = if cfg!(windows) {
+    WINDOWS_HEAVY_JOBS
+} else {
+    BINARY_JOBS
+};
+
+/// The Windows arm of [`HEAVY_JOBS`]: 2. Each area binary runs its tests on all 16 threads of the
+/// gate machine and starts rdy processes, so one alone keeps the machine busy: alone, cli took
+/// 95 s, io 137 s and release 43 s; with three or four areas at once they took 494 s, 624 s and
+/// 292 s, the light binaries beside them two to three times their time, and daemons missed their
+/// 30 s start. The cli and io areas are two binaries each now (`cli` + `cli_extra`, `io` +
+/// `io_more`), so ten heavy binaries share these lanes. A capacity run of 3 and of 4 at once,
+/// on the gate machine, decides whether this changes.
+pub const WINDOWS_HEAVY_JOBS: usize = 2;
 
 /// How many heavy test binaries run at once when their temporary files are on the real disk
 /// (a run with no `--tmp-root`, as the nightly tier runs). Every area writes and flushes its
@@ -3375,27 +3384,38 @@ not json
             .map(|(k, _)| k.clone())
             .expect("a windows list");
         assert_eq!(keys[order[0]], largest);
-        // each slow binary's allowance is its 0.67.0 Windows time times 1.25, rounded up, so
-        // they lead the pool in the order of those times
+        // each slow binary's allowance is its 0.67.0 Windows time times 1.25, rounded up; the
+        // split `cli` and `io` areas hold that allowance between their two binaries
         for (key, secs) in WINDOWS_0670_SLOW {
-            assert_eq!(windows[key], (secs * 1.25).ceil(), "{key}");
+            let held: f64 = std::iter::once(key)
+                .chain(
+                    SPLIT_HALVES
+                        .iter()
+                        .filter(|(k, _)| *k == key)
+                        .map(|(_, h)| *h),
+                )
+                .map(|k| windows[k])
+                .sum();
+            assert_eq!(held, (secs * 1.25).ceil(), "{key}");
         }
-        // the binaries that came after that gate (the second half of the split `cli` area) take
-        // their places by their own allowances; the measured ones keep their order
-        let measured: Vec<&str> = WINDOWS_0670_SLOW.iter().map(|(k, _)| *k).collect();
+        // the pool starts in the allowances' order; the measured binaries that were not split
+        // keep their order among themselves
+        let secs: Vec<f64> = order.iter().map(|&i| windows[&keys[i]]).collect();
+        assert!(secs.windows(2).all(|w| w[0] >= w[1]), "{secs:?}");
+        let unsplit: Vec<&str> = WINDOWS_0670_SLOW
+            .iter()
+            .map(|(k, _)| *k)
+            .filter(|k| SPLIT_HALVES.iter().all(|(whole, _)| whole != k))
+            .collect();
         let lead: Vec<&str> = order
             .iter()
             .map(|&i| keys[i].as_str())
-            .filter(|k| *k != CLI_SPLIT_AREA)
-            .take(WINDOWS_0670_SLOW.len())
+            .filter(|k| unsplit.contains(k))
             .collect();
-        assert_eq!(lead, measured);
-        let place = |key: &str| order.iter().position(|&i| keys[i] == key).unwrap();
-        assert!(place("rdy-qa/test/cli") < place(CLI_SPLIT_AREA));
-        assert!(place(CLI_SPLIT_AREA) < place("rdy-qa/test/release"));
-        // the heavy binaries share HEAVY_JOBS lanes on Windows (2): each starts in the lane that
-        // ends first, in the pool's order. The lanes' planned sums differ by less than the
-        // smallest heavy allowance.
+        assert_eq!(lead, unsplit);
+        // the heavy binaries share the WINDOWS_HEAVY_JOBS lanes: each starts in the lane that
+        // ends first, in the pool's order. Ten heavy binaries: the eight areas, two of them in
+        // two halves. The lanes' planned sums differ by less than the smallest heavy allowance.
         let heavy: Vec<f64> = order
             .iter()
             .map(|&i| keys[i].as_str())
@@ -3405,18 +3425,177 @@ not json
             })
             .map(|k| windows[k])
             .collect();
-        assert_eq!(heavy.len(), 8, "{heavy:?}");
-        let mut lanes = [0.0_f64; 2];
+        assert_eq!(heavy.len(), 10, "{heavy:?}");
+        let mut lanes = vec![0.0_f64; WINDOWS_HEAVY_JOBS];
         for secs in &heavy {
-            let first = if lanes[0] <= lanes[1] { 0 } else { 1 };
+            let first = (0..lanes.len())
+                .min_by(|&a, &b| lanes[a].total_cmp(&lanes[b]))
+                .unwrap();
             lanes[first] += secs;
         }
         let smallest = heavy.iter().copied().fold(f64::INFINITY, f64::min);
+        let spread = lanes.iter().copied().fold(0.0, f64::max)
+            - lanes.iter().copied().fold(f64::INFINITY, f64::min);
         assert!(
-            (lanes[0] - lanes[1]).abs() < smallest,
+            spread < smallest,
             "lanes {lanes:?}, smallest heavy allowance {smallest}"
         );
     }
+
+    /// The Windows pool after the 0.70.0 split, with its two halves and with a binary that no
+    /// list names, keeps every rule of the pool: each job runs exactly once, at most
+    /// BINARY_JOBS at once and at most the heavy cap of rdy-qa areas at once (the Windows arm,
+    /// or a capacity candidate of 3 or 4), light binaries keep their slots while the heavy
+    /// lanes are full, and the release area waits for its preflight while unrelated work runs.
+    #[test]
+    fn r700g_windows_order_preserves_dispatch() {
+        use std::sync::{Condvar, Mutex};
+        const RELEASE: &str = "rdy-qa/test/release";
+        let (ours, tier) = windows_tier();
+        let mut keys: Vec<String> = tier.into_iter().collect();
+        keys.push("rdy-qa/test/unlisted".into());
+        keys.push("rdy-store/test/unlisted".into());
+        let order = pool_order(&keys, "windows", &ours);
+        let mut each = order.clone();
+        each.sort();
+        assert_eq!(each, (0..keys.len()).collect::<Vec<_>>(), "a permutation");
+        // a binary that no list names has no allowance: it starts last, in the keys' order
+        let tail: Vec<&str> = order[order.len() - 2..]
+            .iter()
+            .map(|&i| keys[i].as_str())
+            .collect();
+        assert_eq!(tail, ["rdy-qa/test/unlisted", "rdy-store/test/unlisted"]);
+        // both halves of each split area are in the pool, by their own allowances
+        for (whole, half) in SPLIT_HALVES {
+            assert!(ours.allowance("windows", whole) > 0.0, "{whole}");
+            assert!(ours.allowance("windows", half) > 0.0, "{half}");
+        }
+        let items: Vec<&str> = order.iter().map(|&i| keys[i].as_str()).collect();
+        let heavy = |k: &&str| {
+            let mut p = k.splitn(3, '/');
+            is_heavy(p.next().unwrap(), p.next().unwrap(), p.next().unwrap_or(""))
+        };
+        assert_eq!(items.iter().filter(|k| heavy(k)).count(), 11);
+        // the Windows arm is 2, or the capacity candidate that passed; never more than the pool,
+        // and the real-disk cap stays 2
+        assert!((2..=4).contains(&WINDOWS_HEAVY_JOBS) && WINDOWS_HEAVY_JOBS <= BINARY_JOBS);
+        assert_eq!(WINDOWS_HEAVY_JOBS.min(REAL_DISK_HEAVY_JOBS), 2);
+        assert_eq!(heavy_jobs(false), HEAVY_JOBS.min(REAL_DISK_HEAVY_JOBS));
+
+        #[derive(Default)]
+        struct Seen {
+            running: usize,
+            heavy: usize,
+            most: usize,
+            most_heavy: usize,
+            light_done: usize,
+            full: bool,
+            ran: Vec<String>,
+        }
+        #[derive(Clone, Copy)]
+        enum Preflight {
+            Pass,
+            Refuse,
+            Panic,
+        }
+        for cap in [WINDOWS_HEAVY_JOBS, 2, 3, 4] {
+            for preflight in [Preflight::Pass, Preflight::Refuse, Preflight::Panic] {
+                let seen = Mutex::new(Seen::default());
+                let moved = Condvar::new();
+                let wait = |why: &str, until: &dyn Fn(&Seen) -> bool| {
+                    let s = seen.lock().unwrap();
+                    let (s, timeout) = moved
+                        .wait_timeout_while(s, Duration::from_secs(60), |s| !until(s))
+                        .unwrap();
+                    drop(s);
+                    assert!(!timeout.timed_out(), "cap {cap}: {why} never happened");
+                };
+                let needs = |k: &&str| *k == RELEASE;
+                let check = PoolCheck::<&str, (), &str> {
+                    needs: &needs,
+                    // unrelated work runs while the preflight is pending
+                    check: Box::new(move || {
+                        wait("a job beside the preflight", &|s| !s.ran.is_empty());
+                        match preflight {
+                            Preflight::Pass => Ok(()),
+                            Preflight::Refuse => Err("refused"),
+                            Preflight::Panic => panic!("the preflight broke"),
+                        }
+                    }),
+                };
+                let run = |k: &&str| {
+                    let h = heavy(k);
+                    {
+                        let mut s = seen.lock().unwrap();
+                        s.running += 1;
+                        s.most = s.most.max(s.running);
+                        if h {
+                            s.heavy += 1;
+                            s.most_heavy = s.most_heavy.max(s.heavy);
+                            s.full |= s.heavy == cap;
+                        }
+                        moved.notify_all();
+                    }
+                    // the first heavy jobs hold their lanes until the lanes are full and a light
+                    // binary has run beside them
+                    if h && !seen.lock().unwrap().full {
+                        wait("full heavy lanes and a light binary", &|s| {
+                            s.full && s.light_done > 0
+                        });
+                    }
+                    let mut s = seen.lock().unwrap();
+                    s.running -= 1;
+                    if h {
+                        s.heavy -= 1;
+                    } else {
+                        s.light_done += 1;
+                    }
+                    s.ran.push(k.to_string());
+                    moved.notify_all();
+                    k.to_string()
+                };
+                let pool = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run_areas_checked(&items, |_| false, BINARY_JOBS, heavy, cap, Some(check), run)
+                }));
+                let s = seen.into_inner().unwrap();
+                assert!(s.most <= BINARY_JOBS, "cap {cap}: {} at once", s.most);
+                assert_eq!(s.most_heavy, cap, "cap {cap}: the heavy lanes");
+                let mut ran = s.ran.clone();
+                ran.sort();
+                let mut want: Vec<String> = items
+                    .iter()
+                    .filter(|k| matches!(preflight, Preflight::Pass) || **k != RELEASE)
+                    .map(|k| k.to_string())
+                    .collect();
+                want.sort();
+                assert_eq!(ran, want, "cap {cap}: each job once");
+                match (preflight, pool) {
+                    (Preflight::Pass, Ok((out, check))) => {
+                        assert!(matches!(check, Some(Ok(()))));
+                        let out: Vec<String> = out.into_iter().map(|o| o.expect("ran")).collect();
+                        let items: Vec<String> = items.iter().map(|k| k.to_string()).collect();
+                        assert_eq!(out, items, "cap {cap}: results in the jobs' order");
+                    }
+                    (Preflight::Refuse, Ok((out, check))) => {
+                        assert!(matches!(check, Some(Err("refused"))));
+                        for (k, o) in items.iter().zip(&out) {
+                            assert_eq!(o.is_none(), *k == RELEASE, "cap {cap}: {k}");
+                        }
+                    }
+                    (Preflight::Panic, Err(p)) => {
+                        assert_eq!(panic_text(p.as_ref()), "the preflight broke");
+                    }
+                    _ => panic!("cap {cap}: the preflight's outcome is lost"),
+                }
+            }
+        }
+    }
+
+    /// The two binaries of each area the 0.70.0 gate split: the original and its second half.
+    const SPLIT_HALVES: [(&str, &str); 2] = [
+        ("rdy-qa/test/cli", "rdy-qa/test/cli_extra"),
+        ("rdy-qa/test/io", "rdy-qa/test/io_more"),
+    ];
 
     /// The second binary of the split `cli` area.
     const CLI_SPLIT_AREA: &str = "rdy-qa/test/cli_more";
@@ -3513,10 +3692,14 @@ not json
                 .map(String::from)
                 .collect();
         assert_eq!(frozen.len(), 460);
-        let (cli, more) = (
+        // the old `cli` half is two binaries since the 0.70.0 split: `cli` and `cli_extra`
+        let (kept, extra) = (
             listed_tests(&tests.join("cli")),
-            listed_tests(&tests.join("cli_more")),
+            listed_tests(&tests.join("cli_extra")),
         );
+        assert!(kept.is_disjoint(&extra), "{:?}", kept.intersection(&extra));
+        let cli: BTreeSet<String> = kept.union(&extra).cloned().collect();
+        let more = listed_tests(&tests.join("cli_more"));
         assert!(cli.is_disjoint(&more), "{:?}", cli.intersection(&more));
         let union: BTreeSet<String> = cli.union(&more).cloned().collect();
         assert_eq!(
@@ -3543,11 +3726,17 @@ not json
         ] {
             assert!(tests.join("cli").join(format!("{module}.rs")).is_file());
             assert!(!tests.join("cli_more").join(format!("{module}.rs")).exists());
+            assert!(
+                !tests
+                    .join("cli_extra")
+                    .join(format!("{module}.rs"))
+                    .exists()
+            );
             let own = frozen
                 .iter()
                 .filter(|t| t.starts_with(&format!("{module}::")));
             assert!(own.clone().count() > 0, "{module}");
-            assert!(own.into_iter().all(|t| cli.contains(t)), "{module}");
+            assert!(own.into_iter().all(|t| kept.contains(t)), "{module}");
         }
     }
 
@@ -3726,6 +3915,14 @@ not json
             assert!(list.insert(CLI_SPLIT_AREA.to_string()));
         }
         assert_eq!((whole.len(), windows.len()), (202, 56));
+        // the `cli` and `io` areas were split once more for the 0.70.0 gate: their second
+        // binaries join every list, and no other binary changes
+        for list in [&mut whole, &mut windows] {
+            for (_, half) in SPLIT_HALVES {
+                assert!(list.insert(half.to_string()));
+            }
+        }
+        assert_eq!((whole.len(), windows.len()), (204, 58));
         let meta = our_metadata();
         for ((os, tier), want) in PLATFORM_TIERS.into_iter().zip([&whole, &whole, &windows]) {
             assert_eq!(&gate_binaries(&meta, &ours, tier), want, "{os}");

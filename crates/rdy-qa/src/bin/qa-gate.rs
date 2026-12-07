@@ -131,6 +131,30 @@ fn on_tmp_root(mut c: Command) -> Command {
     c
 }
 
+/// The file in `target/qa` that holds the test pool's wall-clock interval ([`pool_interval_json`]).
+/// It is a diagnostic: nothing in the gate reads it.
+const POOL_INTERVAL_FILE: &str = "pool-interval.json";
+
+/// The seconds since the Unix epoch, now.
+fn unix_secs() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64())
+}
+
+/// The test pool's interval as one JSON object: its start and end in seconds since the Unix
+/// epoch, how many binaries it ran and how many rdy-qa areas it ran at once.
+fn pool_interval_json(start: f64, end: f64, binaries: usize, heavy_cap: usize) -> String {
+    serde_json::json!({
+        "start_unix": start,
+        "end_unix": end,
+        "secs": end - start,
+        "binaries": binaries,
+        "heavy_cap": heavy_cap,
+    })
+    .to_string()
+}
+
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
@@ -863,8 +887,8 @@ fn main() {
     if now > start {
         record("qa-gate build", (now - start).as_secs_f64(), true);
     }
-    // A crashed run must not leave a stale verdict behind.
-    for f in ["report.md", "report.json"] {
+    // A crashed run must not leave a stale verdict, or a stale pool interval, behind.
+    for f in ["report.md", "report.json", POOL_INTERVAL_FILE] {
         let _ = std::fs::remove_file(root().join("target/qa").join(f));
     }
     let mut notes: Vec<String> = vec![];
@@ -1150,6 +1174,7 @@ fn main() {
     let heavy_cap = heavy_jobs(tmp_root.is_some());
     pool_start.jobs = jobs_start.elapsed().as_secs_f64();
     let t = Instant::now();
+    let pool_began = unix_secs();
     if !jobs.is_empty() {
         eprintln!("{}", pool_start.line());
         eprintln!(
@@ -1208,6 +1233,17 @@ fn main() {
         },
     );
     let pool_secs = t.elapsed().as_secs_f64();
+    if !jobs.is_empty() {
+        // the pool's wall-clock interval, for a resource sampler beside the gate (gate.yml)
+        let line = pool_interval_json(pool_began, unix_secs(), jobs.len(), heavy_cap);
+        eprintln!("==> test pool interval: {line}");
+        let dir = root().join("target/qa");
+        if let Err(e) = std::fs::create_dir_all(&dir)
+            .and_then(|()| std::fs::write(dir.join(POOL_INTERVAL_FILE), format!("{line}\n")))
+        {
+            eprintln!("==> test pool interval: not written: {e}");
+        }
+    }
     // a refused preflight's release area did not run: it is in neither the pool nor its results
     let ran: Vec<(&Job, ChildOutput)> = jobs
         .iter()
@@ -1504,6 +1540,23 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Windows gate samples CPU and memory beside the gate and summarizes the samples of the
+    /// test pool; it reads the pool's wall-clock interval from this one line.
+    #[test]
+    fn r700g_pool_interval_names_its_wall_clock() {
+        let v: serde_json::Value =
+            serde_json::from_str(&pool_interval_json(100.5, 160.25, 58, 2)).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"start_unix": 100.5, "end_unix": 160.25, "secs": 59.75,
+                               "binaries": 58, "heavy_cap": 2})
+        );
+        assert!(!pool_interval_json(1.0, 2.0, 1, 1).contains('\n'));
+        let now = unix_secs();
+        assert!(now > 1.7e9, "{now}");
+        assert_eq!(POOL_INTERVAL_FILE, "pool-interval.json");
+    }
 
     fn parse(args: &[&str]) -> Result<Args, clap::Error> {
         Args::try_parse_from(std::iter::once("qa-gate").chain(args.iter().copied()))
