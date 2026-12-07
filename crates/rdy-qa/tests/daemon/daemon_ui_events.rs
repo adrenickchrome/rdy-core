@@ -336,7 +336,9 @@ fn ui9_ui_stream_shares_limits_epoch_and_shutdown() {
     // each closed connection gives its permit back when its task sees the close, which no client
     // call orders: until one is back the daemon answers `Busy`, as it must, so this first page
     // request is asked again until the answer is not `Busy`
-    let mut epoch = Sse::open(&events_once_admitted(&s));
+    let url_epoch = events_once_admitted(&s);
+    eprintln!("PROBE streams_after_admit={}", s.sh.site.streams());
+    let mut epoch = Sse::open(&url_epoch);
     let target = id.as_str().unwrap().to_string();
     on_writer(&s.sh, move |r| {
         r.redact_in(
