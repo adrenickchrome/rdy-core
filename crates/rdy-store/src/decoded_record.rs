@@ -150,6 +150,43 @@ impl DecodedRecord {
         })
     }
 
+    /// The value as a `T`, when `T` is the type this variant holds (a review, a tension, a
+    /// transition and an assessment hold their wire type); None for another type, a blob chunk
+    /// and a dropped record. A value of a kind its decoder reads through
+    /// [`codec::decode_bounded_split`], or through [`bounded::decode`] where the codec's own
+    /// read of the kind is that decode, is the value `codec::decode_bounded::<T>` of the same
+    /// frame gives; a PLAN holds `crate::plan_record::decode_body`'s record.
+    pub(crate) fn value<T: 'static>(&self) -> Option<&T> {
+        let any: &dyn std::any::Any = match self {
+            DecodedRecord::Block(v) => &**v,
+            DecodedRecord::Change(v) => &**v,
+            DecodedRecord::Proposal(v) => &**v,
+            DecodedRecord::Landing(v) => &**v,
+            DecodedRecord::Snapshot(v) => &**v,
+            DecodedRecord::BlobManifest(v) => &**v,
+            DecodedRecord::Tag(v) => &**v,
+            DecodedRecord::Answer(v) => &**v,
+            DecodedRecord::Signature(v) => &**v,
+            DecodedRecord::ViewOp(v) => &**v,
+            DecodedRecord::Intent(v) => &**v,
+            DecodedRecord::AltSet(v) => &**v,
+            DecodedRecord::Review(v) => &**v,
+            DecodedRecord::Tension(v) => &**v,
+            DecodedRecord::Transition(v) => &**v,
+            DecodedRecord::Redaction(v) => &**v,
+            DecodedRecord::RedactionResidue(v) => &**v,
+            DecodedRecord::RedactionApply(v) => &**v,
+            DecodedRecord::Plan(v) => &**v,
+            DecodedRecord::Assessment(v) => &**v,
+            DecodedRecord::Dispute(v) => &**v,
+            DecodedRecord::DisputeResolution(v) => &**v,
+            DecodedRecord::CheckRequest(v) => &**v,
+            DecodedRecord::SnapshotDelta(v) => &**v,
+            DecodedRecord::BlobChunk | DecodedRecord::Dropped => return None,
+        };
+        any.downcast_ref()
+    }
+
     /// The logical kind of the value; None for a dropped record.
     pub fn kind(&self) -> Option<u8> {
         Some(match self {

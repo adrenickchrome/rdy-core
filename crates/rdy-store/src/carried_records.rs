@@ -18,6 +18,7 @@
 //! `record {hash} (kind {kind}): {reason}` (`StoreError::Decode`). Neither function computes a
 //! readiness, an authorization or a dispute state.
 use crate::codec::{self, ObjectBytes};
+use crate::decoded_record::DecodedRecord;
 use crate::error::StoreError;
 use crate::kinds;
 use crate::object_refs::ObjectKey;
@@ -29,6 +30,7 @@ use rdy_model::{
     Answer, AnswerAct, Assurance, Block, Hash, LandingRecord, Review, ReviewSubject, Verdict,
 };
 use std::collections::HashSet;
+use std::sync::Arc;
 
 /// A kind-None reference names an object of another kind than its field needs.
 pub const WRONG_KIND: &str = "wrong reference kind";
@@ -184,6 +186,30 @@ pub fn validate_local(raw: u8, payload: &[u8]) -> Result<(), &'static str> {
     }
 }
 
+/// [`validate_local`] of a record whose value is `d` ([`DecodedRecord::decode`] of the record,
+/// which split and decoded): the same verdict, read from the value with no decode. None when
+/// `d` does not hold the type [`validate_local`] decodes the kind as (a review holds its wire
+/// type): the caller then runs [`validate_local`] over the record's bytes.
+pub(crate) fn validate_local_value(
+    kind: u8,
+    d: &DecodedRecord,
+) -> Option<Result<(), &'static str>> {
+    Some(match kind {
+        kinds::ASSESSMENT => d.value::<AssessmentV2>()?.validate(),
+        kinds::DISPUTE => d.value::<Dispute>()?.validate(),
+        kinds::DISPUTE_RESOLUTION => d.value::<DisputeResolution>()?.validate(),
+        kinds::CHECK_REQUEST => d.value::<CheckRequest>()?.validate(),
+        kinds::REVIEW => review_local(d.value::<Review>()?),
+        kinds::ANSWER => answer_local(d.value::<Answer>()?),
+        kinds::LANDING => landing_local(d.value::<LandingRecord>()?),
+        kinds::PLAN => plan_local(
+            &d.value::<crate::plan_record::PlanRecord>()?
+                .as_record_plan(),
+        ),
+        _ => Ok(()),
+    })
+}
+
 /// O16: a Check review has verdict Pass, Concern or Fail and a case; Concern and Fail need 1 to
 /// 20 citations and a reason of 1 to 2,000 trimmed scalar values and at most 8,000 bytes; Pass
 /// takes 0 to 20 citations and an empty reason within the same upper bounds. The three verdicts
@@ -292,12 +318,25 @@ pub trait CarriedSource {
     /// The encoding and body of the present object `key`; None when it is not held, or held
     /// only as a removed placeholder.
     fn object(&mut self, key: ObjectKey) -> Result<Option<(u16, Vec<u8>)>, StoreError>;
+
+    /// The decoded value of the present object `key` that the source keeps already, with no
+    /// read and no decode (a checked stream's open keeps the values its checks decoded); None
+    /// when it keeps none, and the object is read and decoded.
+    fn kept(&mut self, _key: ObjectKey) -> Option<Arc<DecodedRecord>> {
+        None
+    }
 }
 
-fn read<T: serde::de::DeserializeOwned + 'static>(
+fn read<T: serde::de::DeserializeOwned + Clone + 'static>(
     source: &mut dyn CarriedSource,
     key: ObjectKey,
 ) -> Result<Option<T>, StoreError> {
+    // a kept value of the type is what the decode below gives (`DecodedRecord::value`)
+    if let Some(d) = source.kept(key)
+        && let Some(v) = d.value::<T>()
+    {
+        return Ok(Some(v.clone()));
+    }
     Ok(source.object(key)?.and_then(|(version, body)| {
         codec::decode_bounded_split(&ObjectBytes {
             kind: key.kind,

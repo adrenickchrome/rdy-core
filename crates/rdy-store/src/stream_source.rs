@@ -26,6 +26,7 @@
 //! stream is handed out. A record that an approved removal covers reads as its dropped
 //! identity, never as its bytes.
 use crate::bounded;
+use crate::decoded_record::DecodedRecord;
 use crate::error::StoreError;
 use crate::format::StoreFeatures;
 use crate::kinds;
@@ -44,12 +45,14 @@ use rdy_model::{Answer, Block, BlockId, Hash, LandingRecord, StateSnapshot, Tag}
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
+use std::sync::Arc;
 
 /// The most records the record cache of one open keeps (`RecordCache`).
 pub const OPEN_CACHE_ENTRIES: usize = 4096;
 
 /// The most accounted bytes the record cache of one open keeps (`RecordCache`): each kept
-/// record's payload and [`OPEN_CACHE_ENTRY_BYTES`].
+/// record's payload, its decoded value's charge (`value_charge`) once it is kept, and
+/// [`OPEN_CACHE_ENTRY_BYTES`].
 pub const OPEN_CACHE_BYTES: usize = 8 * 1024 * 1024;
 
 /// The bytes one kept record is accounted beyond its payload: its key, its slot and its
@@ -81,6 +84,8 @@ const CACHED_KINDS: &[u8] = &[
 /// ([`OpenCounts`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
+    /// The batch check (`check_batch_with`): framing, hashes, each record's one bounded decode.
+    Batch,
     Prerequisites,
     Root,
     Closure,
@@ -95,10 +100,14 @@ enum Phase {
     Opened,
 }
 
-/// Tests only: the record reads of the opens on this thread, by check. `reads` are the frames
-/// read again from the input (each one sought, read and hashed), `hits` the reads the record
-/// cache of the open answered. `kept_entries` and `kept_bytes` are the most any one open's
-/// cache held.
+/// Tests only: the record reads and typed decodes of the opens on this thread, by check.
+/// `reads` are the frames read again from the input (each one sought, read and hashed), `hits`
+/// the reads the record cache of the open answered. `decodes` are the bounded typed decodes
+/// (`crate::bounded::decode` and `crate::plan_record::decode_body`, each one parse of record
+/// bytes into a value), `decoded_hits` the typed reads a value the cache kept answered with no
+/// decode. A frame read and a decode are counted apart: a hit on a kept payload still decodes
+/// it when its value was not kept. `kept_entries` and `kept_bytes` are the most any one open's
+/// cache held, its payloads and its values together.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OpenCounts {
@@ -114,6 +123,18 @@ pub struct OpenCounts {
     pub mask_reads: u64,
     pub opened_reads: u64,
     pub hits: u64,
+    pub batch_decodes: u64,
+    pub prerequisite_decodes: u64,
+    pub root_decodes: u64,
+    pub closure_decodes: u64,
+    pub delta_decodes: u64,
+    pub context_decodes: u64,
+    pub apply_decodes: u64,
+    pub drop_decodes: u64,
+    pub relay_decodes: u64,
+    pub uncovered_decodes: u64,
+    pub mask_decodes: u64,
+    pub decoded_hits: u64,
     pub kept_entries: u64,
     pub kept_bytes: u64,
 }
@@ -132,17 +153,62 @@ impl OpenCounts {
             + self.uncovered_reads
             + self.mask_reads
     }
+
+    /// The typed decodes the checks after the batch check made (every check of the open but
+    /// the batch check's one decode of each record).
+    pub fn check_decodes(&self) -> u64 {
+        self.prerequisite_decodes
+            + self.root_decodes
+            + self.closure_decodes
+            + self.delta_decodes
+            + self.context_decodes
+            + self.apply_decodes
+            + self.drop_decodes
+            + self.relay_decodes
+            + self.uncovered_decodes
+            + self.mask_decodes
+    }
 }
 
 thread_local! {
     static PHASE: Cell<Phase> = const { Cell::new(Phase::Opened) };
     static OPEN_COUNTS: Cell<OpenCounts> = Cell::new(OpenCounts::default());
     static CACHE_CAPS: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+    /// This thread's typed decodes when the current check began.
+    static DECODE_MARK: Cell<u64> = const { Cell::new(0) };
 }
 
-/// Notes that the checks of an open move on to `p`.
+/// This thread's typed decodes so far: the bounded decoder's and the plan decoder's.
+fn decodes_now() -> u64 {
+    bounded::decodes_for_tests().wrapping_add(crate::plan_record::counts_for_tests().decodes)
+}
+
+/// Notes that the checks of an open move on to `p`: the typed decodes since the current check
+/// began are counted under it (none outside an open's checks).
 fn phase(p: Phase) {
-    PHASE.with(|c| c.set(p));
+    let now = decodes_now();
+    let last = DECODE_MARK.with(|c| c.replace(now));
+    let made = if now >= last { now - last } else { now };
+    let at = PHASE.with(|c| c.replace(p));
+    if made > 0 {
+        count(|n| {
+            let field = match at {
+                Phase::Batch => &mut n.batch_decodes,
+                Phase::Prerequisites => &mut n.prerequisite_decodes,
+                Phase::Root => &mut n.root_decodes,
+                Phase::Closure => &mut n.closure_decodes,
+                Phase::Deltas => &mut n.delta_decodes,
+                Phase::Context => &mut n.context_decodes,
+                Phase::Applies => &mut n.apply_decodes,
+                Phase::Drops => &mut n.drop_decodes,
+                Phase::Relay => &mut n.relay_decodes,
+                Phase::Uncovered => &mut n.uncovered_decodes,
+                Phase::Mask => &mut n.mask_decodes,
+                Phase::Opened => return,
+            };
+            *field += made;
+        });
+    }
 }
 
 /// Counts with `f` on this thread's [`OpenCounts`].
@@ -159,6 +225,7 @@ fn count_read() {
     let p = PHASE.with(Cell::get);
     count(|n| {
         let at = match p {
+            Phase::Batch => return,
             Phase::Prerequisites => &mut n.prerequisite_reads,
             Phase::Root => &mut n.root_reads,
             Phase::Closure => &mut n.closure_reads,
@@ -202,18 +269,33 @@ impl std::ops::Drop for OpenCacheCaps {
 
 /// The present records one open read and checked, kept for the later checks of the same open
 /// (the closure walk links each record; the delta, typed-context, apply, relay and step 7
-/// checks decode some of them again). Only the [`CACHED_KINDS`] are kept, at most
+/// checks read some of them again). Only the [`CACHED_KINDS`] are kept, at most
 /// [`OPEN_CACHE_ENTRIES`] records and [`OPEN_CACHE_BYTES`] accounted bytes; a record that
 /// does not fit is not kept, and nothing is evicted. A kept payload is the one the frame read
 /// gave, its hash checked, so a hit answers what a read again would; a miss reads the frame.
+///
+/// A kept record also keeps its decoded value once a check decodes it
+/// ([`DecodedRecord::decode`], the batch check's own decoder), charged by its retained
+/// allocation (`value_charge`) within the same byte cap; a value that does not fit is not
+/// kept. A later check of the same open reads the kept value instead of decoding the payload
+/// again; with no kept value it decodes as it did before.
+///
 /// The cache belongs to one [`Indexed`] for the checks of its open only, and is dropped
 /// before the stream is handed out: no read after the checks, and no other stream or source,
 /// is answered from it.
 struct RecordCache {
-    kept: HashMap<ObjectKey, (u16, Vec<u8>)>,
+    kept: HashMap<ObjectKey, Kept>,
     bytes: usize,
     max_entries: usize,
     max_bytes: usize,
+}
+
+/// One record the open's cache keeps: its encoding and payload, and its decoded value once a
+/// check decoded it.
+struct Kept {
+    encoding: u16,
+    payload: Vec<u8>,
+    value: Option<Arc<DecodedRecord>>,
 }
 
 impl RecordCache {
@@ -238,13 +320,359 @@ impl RecordCache {
         if self.kept.len() >= self.max_entries || size > self.max_bytes - self.bytes {
             return;
         }
-        self.kept.insert(key, (encoding, payload.to_vec()));
+        self.kept.insert(
+            key,
+            Kept {
+                encoding,
+                payload: payload.to_vec(),
+                value: None,
+            },
+        );
         self.bytes += size;
+        self.counted();
+    }
+
+    /// Keeps `value`, the decoded value of the kept record `key`, when its charge fits.
+    fn keep_value(&mut self, key: &ObjectKey, value: &Arc<DecodedRecord>) {
+        let Some(k) = self.kept.get_mut(key) else {
+            return;
+        };
+        if k.value.is_some() {
+            return;
+        }
+        let Some(size) = value_charge(value) else {
+            return;
+        };
+        if size > self.max_bytes - self.bytes {
+            return;
+        }
+        k.value = Some(Arc::clone(value));
+        self.bytes += size;
+        self.counted();
+    }
+
+    /// Notes the most this cache has held.
+    fn counted(&self) {
         let (entries, bytes) = (self.kept.len() as u64, self.bytes as u64);
         count(|n| {
             n.kept_entries = n.kept_entries.max(entries);
             n.kept_bytes = n.kept_bytes.max(bytes);
         });
+    }
+}
+
+/// The bytes a kept decoded value is charged: a conservative estimate of the allocation it
+/// retains while kept, the shared allocation that holds the record (its counts and the
+/// [`DecodedRecord`]), the boxed value's inline size, and its nested storage
+/// ([`Charge`]). None for a value the cache does not keep (a kind outside [`CACHED_KINDS`]).
+fn value_charge(d: &DecodedRecord) -> Option<usize> {
+    fn walk<T: serde::Serialize>(v: &T) -> Option<usize> {
+        let mut c = Charge { bytes: 0 };
+        serde::Serialize::serialize(v, &mut c).ok()?;
+        Some(
+            c.bytes
+                .saturating_add(std::mem::size_of::<T>())
+                .saturating_add(std::mem::size_of::<DecodedRecord>())
+                .saturating_add(2 * CHARGE_ALLOCATION),
+        )
+    }
+    use crate::plan_record::PlanRecord;
+    match d {
+        DecodedRecord::Tag(v) => walk(&**v),
+        DecodedRecord::Answer(v) => walk(&**v),
+        DecodedRecord::Signature(v) => walk(&**v),
+        DecodedRecord::Redaction(v) => walk(&**v),
+        DecodedRecord::RedactionApply(v) => walk(&**v),
+        DecodedRecord::RedactionResidue(v) => walk(&**v),
+        DecodedRecord::Plan(v) => match &**v {
+            // the record's own enum around its version or delta
+            PlanRecord::Full(p) => walk(p),
+            PlanRecord::Delta(p) => walk(p),
+        }
+        .map(|n| n.saturating_add(std::mem::size_of::<PlanRecord>())),
+        DecodedRecord::Dispute(v) => walk(&**v),
+        DecodedRecord::DisputeResolution(v) => walk(&**v),
+        DecodedRecord::CheckRequest(v) => walk(&**v),
+        DecodedRecord::Review(v) => walk(&**v),
+        DecodedRecord::SnapshotDelta(v) => walk(&**v),
+        DecodedRecord::Change(v) => walk(&**v),
+        DecodedRecord::Landing(v) => walk(&**v),
+        _ => None,
+    }
+}
+
+/// The charge of one heap allocation beyond its contents: the allocator's header and rounding.
+const CHARGE_ALLOCATION: usize = 16;
+
+/// The charge of one element of a sequence or map, as a multiple of its inline size: a vector
+/// that grew by doubling holds up to twice its elements, and a B-tree node at its least
+/// occupancy holds a little over twice its entries' size, with its child pointers on top.
+const CHARGE_ELEMENT: usize = 3;
+
+/// A walk of a decoded value through its own `Serialize` that adds up the storage it owns
+/// beyond its inline size: each string or byte string its length and an allocation, each
+/// sequence or map an allocation and [`CHARGE_ELEMENT`] times each element's or entry's inline
+/// size. Struct fields, tuple items, options, newtypes and enum payloads are inline in what
+/// holds them and add only their own nested storage; scalars add nothing. The rdy model's
+/// stored types own their storage through these alone (no boxed or shared field), and a field
+/// a type does not serialize (a read identity) holds no allocation, so the walk misses no
+/// storage. It writes nothing.
+struct Charge {
+    bytes: usize,
+}
+
+/// A [`Charge`] walk never fails; this is the error type `Serialize` asks for.
+#[derive(Debug)]
+struct ChargeError;
+
+impl std::fmt::Display for ChargeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("charge walk failed")
+    }
+}
+
+impl std::error::Error for ChargeError {}
+
+impl serde::ser::Error for ChargeError {
+    fn custom<T: std::fmt::Display>(_: T) -> Self {
+        ChargeError
+    }
+}
+
+impl Charge {
+    fn add(&mut self, n: usize) {
+        self.bytes = self.bytes.saturating_add(n);
+    }
+
+    /// One element or entry part of inline type `T`, then its own storage.
+    fn element<T: serde::Serialize + ?Sized>(&mut self, v: &T) -> Result<(), ChargeError> {
+        self.add(CHARGE_ELEMENT.saturating_mul(std::mem::size_of_val(v)));
+        v.serialize(self)
+    }
+}
+
+impl serde::Serializer for &mut Charge {
+    type Ok = ();
+    type Error = ChargeError;
+    type SerializeSeq = Self;
+    type SerializeTuple = Self;
+    type SerializeTupleStruct = Self;
+    type SerializeTupleVariant = Self;
+    type SerializeMap = Self;
+    type SerializeStruct = Self;
+    type SerializeStructVariant = Self;
+
+    fn is_human_readable(&self) -> bool {
+        false
+    }
+    fn serialize_bool(self, _: bool) -> Result<(), ChargeError> {
+        Ok(())
+    }
+    fn serialize_i8(self, _: i8) -> Result<(), ChargeError> {
+        Ok(())
+    }
+    fn serialize_i16(self, _: i16) -> Result<(), ChargeError> {
+        Ok(())
+    }
+    fn serialize_i32(self, _: i32) -> Result<(), ChargeError> {
+        Ok(())
+    }
+    fn serialize_i64(self, _: i64) -> Result<(), ChargeError> {
+        Ok(())
+    }
+    fn serialize_u8(self, _: u8) -> Result<(), ChargeError> {
+        Ok(())
+    }
+    fn serialize_u16(self, _: u16) -> Result<(), ChargeError> {
+        Ok(())
+    }
+    fn serialize_u32(self, _: u32) -> Result<(), ChargeError> {
+        Ok(())
+    }
+    fn serialize_u64(self, _: u64) -> Result<(), ChargeError> {
+        Ok(())
+    }
+    fn serialize_f32(self, _: f32) -> Result<(), ChargeError> {
+        Ok(())
+    }
+    fn serialize_f64(self, _: f64) -> Result<(), ChargeError> {
+        Ok(())
+    }
+    fn serialize_char(self, _: char) -> Result<(), ChargeError> {
+        Ok(())
+    }
+    fn serialize_str(self, v: &str) -> Result<(), ChargeError> {
+        self.add(v.len().saturating_add(CHARGE_ALLOCATION));
+        Ok(())
+    }
+    fn serialize_bytes(self, v: &[u8]) -> Result<(), ChargeError> {
+        self.add(v.len().saturating_add(CHARGE_ALLOCATION));
+        Ok(())
+    }
+    fn serialize_none(self) -> Result<(), ChargeError> {
+        Ok(())
+    }
+    fn serialize_some<T: serde::Serialize + ?Sized>(self, v: &T) -> Result<(), ChargeError> {
+        v.serialize(self)
+    }
+    fn serialize_unit(self) -> Result<(), ChargeError> {
+        Ok(())
+    }
+    fn serialize_unit_struct(self, _: &'static str) -> Result<(), ChargeError> {
+        Ok(())
+    }
+    fn serialize_unit_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+    ) -> Result<(), ChargeError> {
+        Ok(())
+    }
+    fn serialize_newtype_struct<T: serde::Serialize + ?Sized>(
+        self,
+        _: &'static str,
+        v: &T,
+    ) -> Result<(), ChargeError> {
+        v.serialize(self)
+    }
+    fn serialize_newtype_variant<T: serde::Serialize + ?Sized>(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        v: &T,
+    ) -> Result<(), ChargeError> {
+        v.serialize(self)
+    }
+    fn serialize_seq(self, _: Option<usize>) -> Result<Self, ChargeError> {
+        self.add(CHARGE_ALLOCATION);
+        Ok(self)
+    }
+    fn serialize_tuple(self, _: usize) -> Result<Self, ChargeError> {
+        Ok(self)
+    }
+    fn serialize_tuple_struct(self, _: &'static str, _: usize) -> Result<Self, ChargeError> {
+        Ok(self)
+    }
+    fn serialize_tuple_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self, ChargeError> {
+        Ok(self)
+    }
+    fn serialize_map(self, _: Option<usize>) -> Result<Self, ChargeError> {
+        self.add(CHARGE_ALLOCATION);
+        Ok(self)
+    }
+    fn serialize_struct(self, _: &'static str, _: usize) -> Result<Self, ChargeError> {
+        Ok(self)
+    }
+    fn serialize_struct_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self, ChargeError> {
+        Ok(self)
+    }
+}
+
+impl serde::ser::SerializeSeq for &mut Charge {
+    type Ok = ();
+    type Error = ChargeError;
+    fn serialize_element<T: serde::Serialize + ?Sized>(
+        &mut self,
+        v: &T,
+    ) -> Result<(), ChargeError> {
+        self.element(v)
+    }
+    fn end(self) -> Result<(), ChargeError> {
+        Ok(())
+    }
+}
+
+impl serde::ser::SerializeMap for &mut Charge {
+    type Ok = ();
+    type Error = ChargeError;
+    fn serialize_key<T: serde::Serialize + ?Sized>(&mut self, v: &T) -> Result<(), ChargeError> {
+        self.element(v)
+    }
+    fn serialize_value<T: serde::Serialize + ?Sized>(&mut self, v: &T) -> Result<(), ChargeError> {
+        self.element(v)
+    }
+    fn end(self) -> Result<(), ChargeError> {
+        Ok(())
+    }
+}
+
+impl serde::ser::SerializeTuple for &mut Charge {
+    type Ok = ();
+    type Error = ChargeError;
+    fn serialize_element<T: serde::Serialize + ?Sized>(
+        &mut self,
+        v: &T,
+    ) -> Result<(), ChargeError> {
+        v.serialize(&mut **self)
+    }
+    fn end(self) -> Result<(), ChargeError> {
+        Ok(())
+    }
+}
+
+impl serde::ser::SerializeTupleStruct for &mut Charge {
+    type Ok = ();
+    type Error = ChargeError;
+    fn serialize_field<T: serde::Serialize + ?Sized>(&mut self, v: &T) -> Result<(), ChargeError> {
+        v.serialize(&mut **self)
+    }
+    fn end(self) -> Result<(), ChargeError> {
+        Ok(())
+    }
+}
+
+impl serde::ser::SerializeTupleVariant for &mut Charge {
+    type Ok = ();
+    type Error = ChargeError;
+    fn serialize_field<T: serde::Serialize + ?Sized>(&mut self, v: &T) -> Result<(), ChargeError> {
+        v.serialize(&mut **self)
+    }
+    fn end(self) -> Result<(), ChargeError> {
+        Ok(())
+    }
+}
+
+impl serde::ser::SerializeStruct for &mut Charge {
+    type Ok = ();
+    type Error = ChargeError;
+    fn serialize_field<T: serde::Serialize + ?Sized>(
+        &mut self,
+        _: &'static str,
+        v: &T,
+    ) -> Result<(), ChargeError> {
+        v.serialize(&mut **self)
+    }
+    fn end(self) -> Result<(), ChargeError> {
+        Ok(())
+    }
+}
+
+impl serde::ser::SerializeStructVariant for &mut Charge {
+    type Ok = ();
+    type Error = ChargeError;
+    fn serialize_field<T: serde::Serialize + ?Sized>(
+        &mut self,
+        _: &'static str,
+        v: &T,
+    ) -> Result<(), ChargeError> {
+        v.serialize(&mut **self)
+    }
+    fn end(self) -> Result<(), ChargeError> {
+        Ok(())
     }
 }
 
@@ -296,6 +724,16 @@ pub(crate) trait Records {
     /// for every key of a source with no holder. The closure walk expands these keys first.
     fn in_memory(&self, _key: &ObjectKey) -> bool {
         true
+    }
+    /// The decoded value of `key`'s present record, when the source keeps decoded values for
+    /// its checks (a checked stream's open): what [`DecodedRecord::decode`] of the record gives,
+    /// decoded at most once. None when it keeps none: the caller reads and decodes the record.
+    fn value(&mut self, _key: &ObjectKey) -> Result<Option<Arc<DecodedRecord>>, StreamError> {
+        Ok(None)
+    }
+    /// [`Records::value`] only when the value is kept already: no read and no decode.
+    fn kept(&self, _key: &ObjectKey) -> Option<Arc<DecodedRecord>> {
+        None
     }
     /// The delta the holder holds for `landing`; None for a source with no holder.
     fn held_delta_of(&mut self, _landing: &Hash) -> Result<Option<Hash>, StreamError> {
@@ -363,12 +801,33 @@ pub(crate) fn typed<T: serde::de::DeserializeOwned + 'static>(
     }
 }
 
-/// The seal of the PLAN record `key` of `source`, from its own frame (a whole version or a
+/// [`typed`] through `rec`'s decoded values ([`Records::value`]): a value of type `T` is the
+/// one [`typed`] would decode (`DecodedRecord::value`), so it answers with no decode; with none,
+/// or one of another type, the record is read and decoded by [`typed`].
+fn typed_rec<T: serde::de::DeserializeOwned + Clone + 'static>(
+    rec: &mut dyn Records,
+    key: ObjectKey,
+) -> Result<Option<T>, StreamError> {
+    if let Some(d) = rec.value(&key)?
+        && let Some(v) = d.value::<T>()
+    {
+        return Ok(Some(v.clone()));
+    }
+    typed(rec.object_source(), key)
+}
+
+/// The seal of the PLAN record `key` of `rec`, from its own frame (a whole version or a
 /// delta): None when it is absent, removed or seals nothing.
 fn plan_seal_of(
-    source: &mut dyn ObjectSource,
+    rec: &mut dyn Records,
     key: ObjectKey,
 ) -> Result<Option<rdy_model::plan::PlanSeal>, StreamError> {
+    if let Some(d) = rec.value(&key)?
+        && let Some(r) = d.value::<crate::plan_record::PlanRecord>()
+    {
+        return Ok(r.seal().cloned());
+    }
+    let source = rec.object_source();
     let Some(StreamRecord::Present {
         key,
         encoding,
@@ -401,7 +860,7 @@ pub(crate) fn check_prerequisites(
 
 /// The root TAG `root_key`, decoded; a source without it is E_UNRESOLVED_REF.
 pub(crate) fn root_tag(rec: &mut dyn Records, root_key: ObjectKey) -> Result<Tag, StreamError> {
-    typed(rec.object_source(), root_key)?.ok_or_else(|| missing(root_key))
+    typed_rec(rec, root_key)?.ok_or_else(|| missing(root_key))
 }
 
 /// The key a link names: its own kind, or for a kind-None link the one record of the source of
@@ -480,7 +939,7 @@ pub(crate) const ATTACHING_KINDS: &[u8] = &[
 /// root's relay answer is one that targets exactly the root TAG (`is_relay_answer_of`): an
 /// answer to a tag of the same name that targets another tag object is not attached by name.
 fn attachments<'k>(
-    source: &mut dyn ObjectSource,
+    source: &mut dyn Records,
     root_key: ObjectKey,
     root: Option<&Tag>,
     keys: impl Iterator<Item = &'k ObjectKey>,
@@ -492,7 +951,7 @@ fn attachments<'k>(
     for k in keys.copied() {
         match k.kind {
             kinds::ANSWER => {
-                let Some(answer) = typed::<Answer>(source, k)? else {
+                let Some(answer) = typed_rec::<Answer>(source, k)? else {
                     continue;
                 };
                 for t in &answer.targets {
@@ -505,12 +964,12 @@ fn attachments<'k>(
                 }
             }
             kinds::SIGNATURE => {
-                if let Some(g) = typed::<Signature>(source, k)? {
+                if let Some(g) = typed_rec::<Signature>(source, k)? {
                     a.signatures.entry(g.subject).or_default().push(k);
                 }
             }
             kinds::REDACTION => {
-                if let Some(r) = typed::<Redaction>(source, k)? {
+                if let Some(r) = typed_rec::<Redaction>(source, k)? {
                     a.requests.entry(r.carrier).or_default().push(k);
                 }
             }
@@ -521,17 +980,17 @@ fn attachments<'k>(
                 }
             }
             kinds::DISPUTE => {
-                if let Some(d) = typed::<rdy_model::dispute::Dispute>(source, k)? {
+                if let Some(d) = typed_rec::<rdy_model::dispute::Dispute>(source, k)? {
                     a.disputes.entry(d.landing).or_default().push(k);
                 }
             }
             kinds::DISPUTE_RESOLUTION => {
-                if let Some(r) = typed::<rdy_model::dispute::DisputeResolution>(source, k)? {
+                if let Some(r) = typed_rec::<rdy_model::dispute::DisputeResolution>(source, k)? {
                     a.resolutions.entry(r.dispute).or_default().push(k);
                 }
             }
             kinds::CHECK_REQUEST => {
-                if let Some(r) = typed::<rdy_model::check_request::CheckRequest>(source, k)? {
+                if let Some(r) = typed_rec::<rdy_model::check_request::CheckRequest>(source, k)? {
                     for (kind, h) in [
                         (kinds::CHANGE, r.subject.change),
                         (kinds::PROPOSAL, r.subject.version),
@@ -546,31 +1005,31 @@ fn attachments<'k>(
                 }
             }
             kinds::SNAPSHOT_DELTA => {
-                if let Some(d) = typed::<rdy_model::SnapshotDelta>(source, k)? {
+                if let Some(d) = typed_rec::<rdy_model::SnapshotDelta>(source, k)? {
                     a.deltas.entry(d.landing).or_default().push(k);
                 }
             }
             kinds::TAG => {
-                if let Some(t) = typed::<Tag>(source, k)? {
+                if let Some(t) = typed_rec::<Tag>(source, k)? {
                     a.tags.entry(t.landing).or_default().push(k);
                 }
             }
             kinds::REVIEW => {
                 if let Some(rdy_model::ReviewSubject::Check { request }) =
-                    typed::<rdy_model::Review>(source, k)?.map(|r| r.subject)
+                    typed::<rdy_model::Review>(source.object_source(), k)?.map(|r| r.subject)
                 {
                     a.verdicts.entry(request).or_default().push(k);
                 }
             }
             _ => {
-                let Some(apply) = typed::<RedactionApply>(source, k)? else {
+                let Some(apply) = typed_rec::<RedactionApply>(source, k)? else {
                     continue;
                 };
                 let request = ObjectKey {
                     kind: kinds::REDACTION,
                     hash: apply.request,
                 };
-                if let Some(r) = typed::<Redaction>(source, request)? {
+                if let Some(r) = typed_rec::<Redaction>(source, request)? {
                     for named in named_objects(&r) {
                         a.applies.entry(named).or_default().push(k);
                     }
@@ -619,7 +1078,7 @@ pub(crate) fn check_snapshot_deltas(
     let refused = |landing: Hash| {
         crate::snapshot::stream_refusal(crate::snapshot::FoldRefusal::MissingDelta { landing })
     };
-    let incoming = crate::snapshot::associate_deltas(keys, |k| typed(rec.object_source(), k))?;
+    let incoming = crate::snapshot::associate_deltas(keys, |k| typed_rec(&mut *rec, k))?;
     for (landing, delta) in &incoming {
         if let Some(held) = rec.held_delta_of(landing)?
             && held != *delta
@@ -682,12 +1141,7 @@ fn walk_closure(
     max_edges: u64,
 ) -> Result<(), StreamError> {
     let held = rec.held_attachments()?;
-    let att = attachments(
-        rec.object_source(),
-        root_key,
-        root,
-        input_keys.iter().chain(&held),
-    )?;
+    let att = attachments(&mut *rec, root_key, root, input_keys.iter().chain(&held))?;
     let mut walk = Walk {
         reached: HashSet::new(),
         wanted: HashSet::new(),
@@ -917,6 +1371,16 @@ impl crate::plan::PlanLookup for ContextLookup<'_> {
 
     fn landing_here(&self, p: &Hash) -> Result<Option<Hash>, StoreError> {
         let landing = |h: &Hash| -> Result<Option<LandingRecord>, StoreError> {
+            let key = ObjectKey {
+                kind: kinds::LANDING,
+                hash: *h,
+            };
+            // a kept value is what the decode below gives
+            if let Some(d) = self.rec.borrow().kept(&key)
+                && let Some(l) = d.value::<LandingRecord>()
+            {
+                return Ok(Some(l.clone()));
+            }
             match self.read(kinds::LANDING, h) {
                 Ok((version, b)) => Ok(crate::codec::decode_bounded_split::<LandingRecord>(
                     &crate::codec::ObjectBytes {
@@ -971,6 +1435,30 @@ impl crate::plan::PlanLookup for ContextLookup<'_> {
     }
 }
 
+/// The decoded PLAN record `key` of `rec` (a whole version or a delta, by its own frame): its
+/// kept value, else its frame decoded (`crate::plan_record::decode`); None when it is absent or
+/// removed. A decode refusal names `key`.
+fn plan_record_of(
+    rec: &mut dyn Records,
+    key: ObjectKey,
+) -> Result<Option<crate::plan_record::PlanRecord>, StreamError> {
+    if let Some(d) = rec.value(&key)?
+        && let Some(r) = d.value::<crate::plan_record::PlanRecord>()
+    {
+        return Ok(Some(r.clone()));
+    }
+    let Some(StreamRecord::Present {
+        encoding, payload, ..
+    }) = rec.object_source().record(key)?
+    else {
+        return Ok(None);
+    };
+    let raw = crate::codec::raw_kind(key.kind, encoding);
+    crate::plan_record::decode(raw, &payload)
+        .map(|(r, _)| Some(r))
+        .map_err(|e| StreamError::from_record(0, 0, &e).with_object(Some(key)))
+}
+
 /// Checks the typed context of the incoming plans and plan answers before anything is written,
 /// as fsck checks a holder's: each new PLAN keeps its chain, bound proposal and seal
 /// (`crate::plan::invalid_context`) against the incoming records, the records `rec` holds and
@@ -1002,17 +1490,29 @@ pub(crate) fn check_typed_context(
         if !crate::carried_records::may_carry(k.kind) {
             continue;
         }
-        let record = look.rec.get_mut().object_source().record(k)?;
-        let Some(r @ StreamRecord::Present { .. }) = record else {
-            continue;
+        // the record's kept value gives the verdict its bytes would; with none, its bytes
+        let local = look
+            .rec
+            .get_mut()
+            .kept(&k)
+            .and_then(|d| crate::carried_records::validate_local_value(k.kind, &d));
+        let local = match local {
+            Some(local) => local,
+            None => {
+                let record = look.rec.get_mut().object_source().record(k)?;
+                let Some(r @ StreamRecord::Present { .. }) = record else {
+                    continue;
+                };
+                let StreamRecord::Present { payload, .. } = &r else {
+                    continue;
+                };
+                crate::carried_records::validate_local(r.raw_kind(), payload)
+            }
         };
-        let StreamRecord::Present { payload, .. } = &r else {
-            continue;
-        };
-        if let Err(reason) = crate::carried_records::validate_local(r.raw_kind(), payload) {
+        if let Err(reason) = local {
             return Err(look.broken(k, &carried_text(k, reason)));
         }
-        let mut source = StreamObjects(look.rec.get_mut().object_source(), None);
+        let mut source = StreamObjects(&mut **look.rec.get_mut(), None);
         let found = crate::carried_records::validate_refs(&mut source, k);
         if let Some(e) = source_failure(&mut source) {
             return Err(e);
@@ -1026,21 +1526,14 @@ pub(crate) fn check_typed_context(
     for k in incoming.iter().copied() {
         match k.kind {
             kinds::PLAN => {
-                let record = look.rec.get_mut().object_source().record(k)?;
-                let Some(StreamRecord::Present {
-                    encoding, payload, ..
-                }) = record
-                else {
+                let Some(record) = plan_record_of(*look.rec.get_mut(), k)? else {
                     continue;
                 };
-                let raw = crate::codec::raw_kind(k.kind, encoding);
                 // a whole version reads alone; a delta hydrates through the one plan fold over
                 // the incoming records and the holder's, before any check of its version
-                let p = match crate::plan_record::decode(raw, &payload)
-                    .map_err(|e| StreamError::from_record(0, 0, &e).with_object(Some(k)))?
-                {
-                    (crate::plan_record::PlanRecord::Full(p), _) => Ok(p),
-                    (crate::plan_record::PlanRecord::Delta(_), _) => {
+                let p = match record {
+                    crate::plan_record::PlanRecord::Full(p) => Ok(p),
+                    crate::plan_record::PlanRecord::Delta(_) => {
                         crate::plan::hydrate_for_check(&k.hash, &look)
                     }
                 };
@@ -1077,7 +1570,7 @@ pub(crate) fn check_typed_context(
                 }
             }
             kinds::ANSWER => {
-                let Some(a) = typed::<Answer>(look.rec.get_mut().object_source(), k)? else {
+                let Some(a) = typed_rec::<Answer>(*look.rec.get_mut(), k)? else {
                     continue;
                 };
                 let is_block = |t: &Hash| {
@@ -1166,7 +1659,7 @@ fn carried_text(k: ObjectKey, reason: &str) -> String {
 /// The records of a stream's source as a [`crate::carried_records::CarriedSource`]: a present
 /// record's encoding and body. A stream error stops the read; it is kept and returned by
 /// [`source_failure`].
-struct StreamObjects<'a>(&'a mut dyn ObjectSource, Option<StreamError>);
+struct StreamObjects<'a>(&'a mut dyn Records, Option<StreamError>);
 
 /// The stream error a [`StreamObjects`] read met, if any.
 fn source_failure(s: &mut StreamObjects<'_>) -> Option<StreamError> {
@@ -1174,8 +1667,12 @@ fn source_failure(s: &mut StreamObjects<'_>) -> Option<StreamError> {
 }
 
 impl crate::carried_records::CarriedSource for StreamObjects<'_> {
+    fn kept(&mut self, key: ObjectKey) -> Option<Arc<DecodedRecord>> {
+        self.0.kept(&key)
+    }
+
     fn object(&mut self, key: ObjectKey) -> Result<Option<(u16, Vec<u8>)>, StoreError> {
-        match self.0.record(key) {
+        match self.0.object_source().record(key) {
             Ok(Some(StreamRecord::Present {
                 key,
                 encoding,
@@ -1291,10 +1788,9 @@ pub(crate) fn relay_answers(
     rec: &mut dyn Records,
     input_keys: &[ObjectKey],
 ) -> Result<BTreeMap<Hash, Hash>, StreamError> {
-    let source = rec.object_source();
     let mut out: BTreeMap<Hash, Hash> = BTreeMap::new();
     for k in input_keys.iter().filter(|k| k.kind == kinds::ANSWER) {
-        let Some(a) = typed::<Answer>(source, *k)? else {
+        let Some(a) = typed_rec::<Answer>(&mut *rec, *k)? else {
             continue;
         };
         let [tag] = a.targets[..] else {
@@ -1308,7 +1804,7 @@ pub(crate) fn relay_answers(
             kind: kinds::TAG,
             hash: tag,
         };
-        let Some(t) = typed::<Tag>(source, tag_key)? else {
+        let Some(t) = typed_rec::<Tag>(&mut *rec, tag_key)? else {
             continue;
         };
         if !crate::holder::is_relay_answer_of(&a, &tag, &t.name) {
@@ -1362,6 +1858,15 @@ pub(crate) fn uncovered_change(
         .collect();
     keys.sort_unstable();
     for key in keys {
+        // a kept change is the value `embeds_approved` decodes
+        if let Some(d) = rec.value(key)?
+            && let Some(c) = d.value::<rdy_model::Change>()
+        {
+            if crate::redaction_import::embeds(c, &versions) {
+                return Ok(Some(key.hash));
+            }
+            continue;
+        }
         if let Some(r @ StreamRecord::Present { .. }) = rec.object_source().record(*key)?
             && embeds_approved(&r, &versions)
         {
@@ -1646,13 +2151,13 @@ impl<R: Read + Seek> Indexed<R> {
                 encoding,
             }) => {
                 if let Some(cache) = self.cache.borrow().as_ref()
-                    && let Some((encoding, payload)) = cache.kept.get(&key)
+                    && let Some(k) = cache.kept.get(&key)
                 {
                     count(|n| n.hits += 1);
                     return Ok(Some(StreamRecord::Present {
                         key,
-                        encoding: *encoding,
-                        payload: payload.clone(),
+                        encoding: k.encoding,
+                        payload: k.payload.clone(),
                     }));
                 }
                 count_read();
@@ -1716,6 +2221,49 @@ impl<R: Read + Seek> Indexed<R> {
     }
 }
 
+impl<R: Read + Seek> Indexed<R> {
+    /// The decoded value of `key`'s present record that the open's cache keeps, with no read
+    /// and no decode; None for a covered key, one that is not present, and one whose value is
+    /// not kept.
+    fn kept(&self, key: &ObjectKey) -> Option<Arc<DecodedRecord>> {
+        if self.masked.contains_key(key) {
+            return None;
+        }
+        let cache = self.cache.borrow();
+        let value = cache.as_ref()?.kept.get(key)?.value.clone()?;
+        count(|n| n.decoded_hits += 1);
+        Some(value)
+    }
+
+    /// The decoded value of `key`'s present record, while the open's checks run and the kind
+    /// is one the cache keeps: the kept value, else the record read ([`Indexed::read`]) and
+    /// decoded once by the batch check's decoder ([`DecodedRecord::decode`]), the value kept
+    /// when it fits. A decode refusal is the record's, naming `key`, as a typed read's. None
+    /// otherwise: the caller reads and decodes the record as it did before.
+    fn value(&self, key: &ObjectKey) -> Result<Option<Arc<DecodedRecord>>, StreamError> {
+        if let Some(v) = self.kept(key) {
+            return Ok(Some(v));
+        }
+        if self.cache.borrow().is_none()
+            || !CACHED_KINDS.contains(&key.kind)
+            || self.masked.contains_key(key)
+            || !matches!(self.index.get(key), Some(Place::Present { .. }))
+        {
+            return Ok(None);
+        }
+        let Some(r @ StreamRecord::Present { .. }) = self.read(*key)? else {
+            return Ok(None);
+        };
+        let value = DecodedRecord::decode(&r)
+            .map_err(|e| StreamError::from_record(0, 0, &e).with_object(Some(*key)))?;
+        let value = Arc::new(value);
+        if let Some(cache) = self.cache.borrow_mut().as_mut() {
+            cache.keep_value(key, &value);
+        }
+        Ok(Some(value))
+    }
+}
+
 impl<R: Read + Seek> ObjectSource for Indexed<R> {
     fn record(&mut self, key: ObjectKey) -> Result<Option<StreamRecord>, StreamError> {
         self.read(key)
@@ -1768,11 +2316,28 @@ impl<R: Read + Seek> Records for Indexed<R> {
             None => Ok(None),
             // a chunk names nothing; its bytes are not read for that
             Some(Place::Present { .. }) if key.kind == kinds::BLOB_CHUNK => Ok(Some(vec![])),
-            Some(_) => match self.read(key)? {
-                Some(r) => record_links(key, &r, &self.features).map(Some),
-                None => Ok(None),
-            },
+            Some(_) => {
+                // a present record's links read from its one decoded value, kept for the
+                // later checks: the links `record_links` gives (a present record has no proof)
+                if let Some(d) = self.value(&key)? {
+                    return crate::object_refs::portable_refs_of_decoded(&self.features, &d)
+                        .map(Some)
+                        .map_err(|e| StreamError::from_record(0, 0, &e).with_object(Some(key)));
+                }
+                match self.read(key)? {
+                    Some(r) => record_links(key, &r, &self.features).map(Some),
+                    None => Ok(None),
+                }
+            }
         }
+    }
+
+    fn value(&mut self, key: &ObjectKey) -> Result<Option<Arc<DecodedRecord>>, StreamError> {
+        Indexed::value(self, key)
+    }
+
+    fn kept(&self, key: &ObjectKey) -> Option<Arc<DecodedRecord>> {
+        Indexed::kept(self, key)
     }
 }
 
@@ -1888,6 +2453,7 @@ fn open_checked<R: Read + Seek, E: From<StreamError>>(
         .seek(SeekFrom::Start(0))
         .map_err(|e| StreamError::io(Some(0), 0, &e))?;
     let mut index: BTreeMap<ObjectKey, Place> = BTreeMap::new();
+    phase(Phase::Batch);
     let report = check_batch_with(&mut input, on_header, |n, offset, r, _| {
         let place = match r {
             StreamRecord::Present {
@@ -1913,7 +2479,9 @@ fn open_checked<R: Read + Seek, E: From<StreamError>>(
         };
         index.insert(r.key(), place);
         Ok::<(), E>(())
-    })?;
+    });
+    phase(Phase::Opened);
+    let report = report?;
     let keys: Vec<ObjectKey> = index.keys().copied().collect();
     let mut records = Indexed {
         input: RefCell::new(input),

@@ -609,32 +609,86 @@ fn rooted(bytes: &[u8], landing: Hash) -> Result<rdy_store::stream_source::Roote
     }
 }
 
-/// A rooted open reads each record the checks need again from its frame once per open at most
-/// for the kinds the later checks decode again: the closure walk's read is kept for the delta,
-/// typed-context, apply, relay and step 7 checks. Every request is the one the open makes with
-/// no cache (the same records asked for, in the same order), the cache keeps at most its caps
-/// and nothing over them, and it is gone once the stream is opened: a read after the checks
-/// goes to the input again.
+/// This thread's typed decodes so far: every bounded decode and every PLAN decode, each one
+/// parse of record bytes into a value (the counters the open's own decode counts read).
+fn decodes_now() -> u64 {
+    rdy_store::bounded::decodes_for_tests() + rdy_store::plan_record::counts_for_tests().decodes
+}
+
+/// `f` under the cache caps `caps`, with its open counts and the typed decodes it made, as
+/// measured around it.
+fn with_caps_decodes<T>(
+    caps: Option<(usize, usize)>,
+    f: impl FnOnce() -> T,
+) -> (T, OpenCounts, u64) {
+    let before = decodes_now();
+    let (out, n) = with_caps(caps, f);
+    (out, n, decodes_now() - before)
+}
+
+/// A rooted open decodes each record the later checks need at most once: the batch check
+/// decodes every record, the closure walk decodes each record it links once, and the value of a
+/// kind the cache keeps answers the attachments, the deltas, the typed context (carried record
+/// checks, plans, answers and their landings), the relay answers and step 7 with no decode.
+/// Every request is the one the open makes with no cache (the same records asked for, in the
+/// same order): each one is a frame read, a payload kept, or a value kept. Decodes and frame
+/// reads are counted apart, and the decodes are also measured around the whole open. The cache
+/// keeps at most its caps and nothing over them, and it is gone once the stream is opened: a
+/// read after the checks goes to the input again.
 #[test]
 fn r6903_rooted_checks_share_only_bounded_decodes() {
     let (_dir, head, bytes) = canon_history(12);
-    let (plain, none) = with_caps(Some((0, 0)), || rooted(&bytes, head));
+    let (plain, none, none_total) = with_caps_decodes(Some((0, 0)), || rooted(&bytes, head));
     let facts = plain.unwrap();
-    assert_eq!((none.hits, none.kept_entries, none.kept_bytes), (0, 0, 0));
-    let (cached, kept) = with_caps(None, || rooted(&bytes, head));
+    assert_eq!(
+        (
+            none.hits,
+            none.decoded_hits,
+            none.kept_entries,
+            none.kept_bytes
+        ),
+        (0, 0, 0, 0)
+    );
+    let (cached, kept, kept_total) = with_caps_decodes(None, || rooted(&bytes, head));
     assert_eq!(cached.unwrap(), facts);
     eprintln!("r6903 open counts, no cache: {none:?}");
     eprintln!("r6903 open counts, cache:    {kept:?}");
-    // the same requests, some answered by the cache
-    assert_eq!(kept.open_reads() + kept.hits, none.open_reads());
-    assert!(kept.hits > 0, "{kept:?}");
+    eprintln!("r6903 decodes around the open: {none_total} with no cache, {kept_total} with it");
+    // the counts by check add up to every decode the open made
+    assert_eq!(none.batch_decodes + none.check_decodes(), none_total);
+    assert_eq!(kept.batch_decodes + kept.check_decodes(), kept_total);
+    // the batch check decodes each record once either way
+    assert_eq!(kept.batch_decodes, none.batch_decodes);
+    assert_eq!(kept.batch_decodes, facts.objects.len() as u64);
+    // with no cache the later checks decode records again; with it, the closure walk decodes
+    // each record once and the deltas and the typed context decode nothing
+    assert!(
+        none.delta_decodes > 0 && none.context_decodes > 0,
+        "{none:?}"
+    );
+    assert!(
+        none.check_decodes() > facts.objects.len() as u64,
+        "{none:?}"
+    );
+    assert!(kept.closure_decodes < none.closure_decodes, "{kept:?}");
+    assert!(
+        kept.check_decodes() <= facts.objects.len() as u64,
+        "{kept:?}"
+    );
+    assert_eq!(kept.delta_decodes + kept.context_decodes, 0, "{kept:?}");
+    assert!(kept_total < none_total, "{kept_total} vs {none_total}");
+    // the same requests, some answered by a kept payload or a kept value
+    assert_eq!(
+        kept.open_reads() + kept.hits + kept.decoded_hits,
+        none.open_reads()
+    );
+    assert!(kept.decoded_hits > 0, "{kept:?}");
     assert!(
         kept.open_reads() < none.open_reads(),
         "{kept:?} vs {none:?}"
     );
     // the checks before the closure walk read what they read before; the walk reads each
-    // record once (its attachments, decoded again, are kept), and the checks after it read
-    // only what was not kept
+    // record once, and the checks after it read only what was not kept
     assert_eq!(
         (kept.prerequisite_reads, kept.root_reads),
         (none.prerequisite_reads, none.root_reads)
@@ -644,16 +698,27 @@ fn r6903_rooted_checks_share_only_bounded_decodes() {
     assert!(kept.kept_entries as usize <= OPEN_CACHE_ENTRIES);
     assert!(kept.kept_bytes as usize <= OPEN_CACHE_BYTES);
 
-    // small caps keep within them; a record over the byte cap is never kept
+    // small caps keep within them; a record over the byte cap is never kept, nor its value
     let (small, n) = with_caps(Some((1, 1 << 20)), || rooted(&bytes, head));
     assert_eq!(small.unwrap(), facts);
     assert_eq!(n.kept_entries, 1, "{n:?}");
-    assert_eq!(n.open_reads() + n.hits, none.open_reads());
+    assert_eq!(n.open_reads() + n.hits + n.decoded_hits, none.open_reads());
+    let half = kept.kept_bytes as usize / 2;
+    let (part, n) = with_caps(Some((4096, half)), || rooted(&bytes, head));
+    assert_eq!(part.unwrap(), facts);
+    assert!(n.kept_bytes as usize <= half, "{n:?}");
+    assert!(n.kept_entries > 0, "{n:?}");
+    assert_eq!(n.open_reads() + n.hits + n.decoded_hits, none.open_reads());
     let (tiny, n) = with_caps(Some((4096, OPEN_CACHE_ENTRY_BYTES)), || {
         rooted(&bytes, head)
     });
     assert_eq!(tiny.unwrap(), facts);
-    assert_eq!((n.hits, n.kept_entries, n.kept_bytes), (0, 0, 0), "{n:?}");
+    assert_eq!(
+        (n.hits, n.decoded_hits, n.kept_entries, n.kept_bytes),
+        (0, 0, 0, 0),
+        "{n:?}"
+    );
+    assert_eq!(n.check_decodes(), none.check_decodes(), "{n:?}");
 
     // the cache is the open's: a read of the opened stream goes to the input
     let stream = CheckedStream::open_rooted(Cursor::new(bytes.clone()), head).unwrap();
@@ -661,10 +726,41 @@ fn r6903_rooted_checks_share_only_bounded_decodes() {
     let landing = key(kinds::LANDING, head);
     assert!(stream.read(landing).unwrap().is_some());
     let after = take_open_counts_for_tests();
-    assert_eq!((after.opened_reads, after.hits), (1, 0), "{after:?}");
+    assert_eq!(
+        (after.opened_reads, after.hits, after.decoded_hits),
+        (1, 0, 0),
+        "{after:?}"
+    );
     // and another open of the same bytes starts with nothing kept
     let (_, again) = with_caps(None, || rooted(&bytes, head));
     assert_eq!(again, kept);
+
+    // a tag stream: its root TAG, its relay answer's typed context and the relay check read
+    // the kept values too
+    let src = source();
+    let batch = src.batch();
+    let open = |b: &[u8]| CheckedStream::open(Cursor::new(b.to_vec())).map(|s| s.facts().clone());
+    let (plain, none, none_total) = with_caps_decodes(Some((0, 0)), || open(&batch));
+    let (cached, kept, kept_total) = with_caps_decodes(None, || open(&batch));
+    eprintln!("r6903 tag open counts, no cache: {none:?}");
+    eprintln!("r6903 tag open counts, cache:    {kept:?}");
+    assert_eq!(cached.unwrap(), plain.unwrap());
+    assert_eq!(none.batch_decodes + none.check_decodes(), none_total);
+    assert_eq!(kept.batch_decodes + kept.check_decodes(), kept_total);
+    assert!(
+        none.context_decodes > 0 && none.relay_decodes > 0,
+        "{none:?}"
+    );
+    assert_eq!(
+        (kept.context_decodes, kept.relay_decodes, kept.delta_decodes),
+        (0, 0, 0),
+        "{kept:?}"
+    );
+    assert!(kept_total < none_total, "{kept_total} vs {none_total}");
+    assert_eq!(
+        kept.open_reads() + kept.hits + kept.decoded_hits,
+        none.open_reads()
+    );
 }
 
 /// Streams with several faults at once are refused with the same first error whatever the
