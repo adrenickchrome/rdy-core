@@ -23,7 +23,7 @@ use rdy_engine::{Rdy, Scope, pin_clock};
 use rdy_model::Hash;
 use rdy_model::plan::{PlanAct, PlanKind};
 use rdy_store::object_refs::ObjectKey;
-use rdy_store::sync_stream::StreamPurpose;
+use rdy_store::sync_stream::{MAX_EDGES, StreamPurpose};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -52,18 +52,34 @@ pub const LOG_LOW: u64 = 500_000_000;
 pub const LOG_HIGH: u64 = 516_777_216;
 /// The repeated landings the generator may make before it refuses.
 pub const MAX_LANDINGS: u64 = 10_000;
+/// The most graph edges the canon closure of a frozen input may carry: half of the stream's limit
+/// ([`MAX_EDGES`], 1,000,000), so the hub's walk and the receiver's count, which may differ by the
+/// links a record repeats, both stay inside it. The writer counts them after the cohorts and
+/// refuses at once past this.
+pub const EDGE_BUDGET: u64 = 500_000;
+const _: () = assert!(EDGE_BUDGET * 2 <= MAX_EDGES);
 
 /// How many times the release input repeats the bulk cohort (see [`PRODUCTION_SHAPE`]). The
 /// count is provisional and is no accepted share: it is chosen only from the bench curve of this
-/// generator (log bytes after K cohorts and each repeated landing's bytes), never from the curve
-/// of the earlier generator (11,920·K² + 162,066·K bytes after K cohorts), which put every cohort
-/// under the document the repeated landings edit. Each cohort is now a document of its own, so a
-/// repeated landing's assessment no longer grows with K (r6906); the bytes counted on a
-/// workstation, a count and not a timing, were 100,982 at K 0 and about 1,429,250 for each cohort
-/// after it (1,429,081 / 1,429,244 / 1,429,354 for the first three), for the bench to confirm.
-/// One cohort adds V 975, E 624, H 576 and C 384 to the counts of the production census (see the tests'
-/// `Census`); the repeated landings add V, E and H 20 each, and no C.
-pub const RELEASE_COHORTS: u64 = 100;
+/// generator (log bytes after K cohorts and each repeated landing's bytes), which the bench
+/// reads with `r6914_probe_counts`.
+///
+/// The model it comes from (counts on a workstation, bytes and edges, no timing; the bench
+/// confirms them). The setup is V 33, 79 graph edges and 100,982 bytes. One cohort adds V 975,
+/// E 624, H 576, C 384 and 3,228 graph edges whatever its text, and 10,995,006 bytes at the
+/// release text ([`RELEASE_WORDS`]): 11.3 KB a version, as production's 11.2 KB (the earlier text
+/// made it 1.47 KB, 1,429,250 bytes a cohort, so 340 cohorts held 1.1 million graph edges, past
+/// the stream's limit of 1,000,000: 7.5 times production's versions for its bytes). One repeated
+/// landing adds V, E and H 20 each, no C, 95 graph edges and about 101,700 bytes. So the log is
+/// 100,982 + 10,995,006 K + 101,700 R bytes (about 170 more for each cohort after the first)
+/// and the graph edges 79 + 3,228 K + 95 R.
+///
+/// The stop rule (500,000,000 to 516,777,216 bytes, at least one repeated landing) and the edge
+/// budget ([`EDGE_BUDGET`], 500,000) hold together for K = 33 to 46 with at most 1,400 repeated
+/// landings; the bytes bind (K = 154 would be the edge budget's own bound). At K = 45: R = 51,
+/// V about 43,900 (production's 43,751), 150,184 edges, a log of 500.0 MB. At K = 46 one
+/// repeated landing ends the run at 506.0 MB, and K = 47 is refused past the upper bound.
+pub const RELEASE_COHORTS: u64 = 45;
 /// The largest dump file a measurement reads.
 pub const DUMP_FILE_MAX: u64 = 2_147_483_648;
 /// Cold repetitions of each row.
@@ -121,6 +137,8 @@ pub struct InputFacts {
     pub bytes_by_kind: BTreeMap<u8, u64>,
     pub history_bytes: u64,
     pub history_records: u64,
+    /// The graph edges the canon closure carries ([`EDGE_BUDGET`] bounds them).
+    pub history_edges: u64,
     pub canon: Hash,
 }
 
@@ -139,6 +157,7 @@ impl InputFacts {
             "bytes_by_kind": self.bytes_by_kind,
             "history_bytes": self.history_bytes,
             "history_records": self.history_records,
+            "history_edges": self.history_edges,
             "canon": self.canon.to_string(),
         })
     }
@@ -160,6 +179,9 @@ struct Bounds {
     /// own: the explicit positive control (eight drifts) and negative control. The release input
     /// holds none, so it opens no artificial drift.
     controls: u64,
+    /// The most graph edges the canon closure may carry after the cohorts and after the repeated
+    /// landings ([`EDGE_BUDGET`]).
+    edge_budget: u64,
 }
 
 const RELEASE_BOUNDS: Bounds = Bounds {
@@ -169,6 +191,7 @@ const RELEASE_BOUNDS: Bounds = Bounds {
     cohorts: RELEASE_COHORTS,
     shape: PRODUCTION_SHAPE,
     controls: 0,
+    edge_budget: EDGE_BUDGET,
 };
 
 /// What the generator does next after a completed repeated landing.
@@ -391,11 +414,22 @@ fn generate(
         land_cohort(&mut r, cohort, &b.shape, &mut observe)?;
     }
 
+    // the count the stream refuses on, before any repeated landing: a run that cannot end inside
+    // the limits stops here, at once, not after the hours its landings take
+    check_before_repeats(&r, dir.path(), b)?;
+
     let repeated = run_until_stop(b, |l| {
         repeated_landing(&mut r, &ids, l, &mut observe)?;
         segment_bytes(dir.path())
     })?;
 
+    let history_edges = {
+        let read = r.read();
+        let canon = read
+            .canon_head()
+            .ok_or_else(|| "sync perf input has no canon".to_string())?;
+        check_edges(&read, canon, b, "the repeated landings")?.edges
+    };
     r.read()
         .dump(full)
         .map_err(|e| rdy_failed("write the full dump", e))?;
@@ -420,6 +454,7 @@ fn generate(
         bytes_by_kind: log.by_kind.iter().map(|k| (k.kind, k.bytes)).collect(),
         history_bytes,
         history_records,
+        history_edges,
         canon,
     };
     r.close().map_err(|e| rdy_failed("close the project", e))?;
@@ -513,6 +548,18 @@ struct Shape {
     edits: usize,
     creates: &'static [Made],
     sections: usize,
+    /// The size of the text the cohort's claims hold.
+    words: Words,
+}
+
+/// The size of a bulk cohort's texts, in words: a source and its restaters share a head of
+/// `head` words, a source's tail (rewritten in each edit) and a restater's own tail are `tail`
+/// words, and a loner is `head + tail` words of its own. The words cost the log its bytes (about
+/// 12 or 15 bytes a word, in each version of each claim) and add no record or edge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Words {
+    head: usize,
+    tail: usize,
 }
 
 impl Shape {
@@ -534,22 +581,31 @@ impl Shape {
     }
 }
 
+/// The text of the small fixtures and of the generator before the release text grew: 52 head
+/// words and 12 tail words, 64 words in all.
+const BASE_WORDS: Words = Words { head: 52, tail: 12 };
+
 /// The shape of a release cohort, tuned toward the production census of the 0.68.0 ledger (V
 /// 43,751 versions, E 28,136 eligible, H 25,970 edited-source history steps, C 17,455 candidate
 /// checks: E/V 0.643, H/V 0.594, C/V 0.399, restating fraction 0.711): 24 sources of 24 edits,
 /// 24 restaters (two edit landings in three) and 8 loners, 14 sections retitled in every
-/// landing. Per cohort: V 975, E 624, H 576, C 384 (see [`Shape::expected_census`]).
+/// landing. Per cohort: V 975, E 624, H 576, C 384 (see [`Shape::expected_census`]). Its texts
+/// are [`RELEASE_WORDS`] long, so a version weighs about what a production version does.
 const PRODUCTION_SHAPE: Shape = Shape {
     sources: 24,
     edits: 24,
     creates: &[Made::Restater, Made::Restater, Made::Loner],
     sections: 14,
+    words: RELEASE_WORDS,
 };
 
-/// The words of a head: every source has a head of its own, shared by its restaters.
-const HEAD_WORDS: usize = 52;
-/// The words of a tail: rewritten in each edit of a source, and its restaters' own.
-const TAIL_WORDS: usize = 12;
+/// The texts of a release cohort: [`BASE_WORDS`] times 10 (0.68.0's production log is about
+/// 490 MB for 43,751 versions, 11 KB each; the base text made a version 1.47 KB). The cohort's
+/// versions weigh 1.06 KB more for each 64 words of text.
+const RELEASE_WORDS: Words = Words {
+    head: 10 * BASE_WORDS.head,
+    tail: 10 * BASE_WORDS.tail,
+};
 
 /// `count` words, `prefix` then `tag`, numbered from 0: lowercase alphanumeric words that no
 /// other passage holds, so passages share a shingle only where the generator makes them.
@@ -559,32 +615,33 @@ fn words(prefix: &str, tag: &str, count: usize) -> Vec<String> {
         .collect()
 }
 
-fn source_head(cohort: u64, source: usize) -> Vec<String> {
-    words("h", &format!("{cohort:04}s{source:02}"), HEAD_WORDS)
+fn source_head(cohort: u64, source: usize, size: &Words) -> Vec<String> {
+    words("h", &format!("{cohort:04}s{source:02}"), size.head)
 }
 
 /// Source `source`'s text in version `v`: its head, then a tail no other version holds.
-fn source_text(cohort: u64, source: usize, v: usize) -> String {
-    let mut text = source_head(cohort, source);
+fn source_text(cohort: u64, source: usize, v: usize, size: &Words) -> String {
+    let mut text = source_head(cohort, source, size);
     text.extend(words(
         "t",
         &format!("{cohort:04}s{source:02}v{v:02}"),
-        TAIL_WORDS,
+        size.tail,
     ));
     text.join(" ")
 }
 
-/// A restater of `source`, made at edit landing `j`: its head, then a tail of its own. It shares
-/// 50 of its 62 shingles with the source in every version, 67% of their union.
-fn restater_text(cohort: u64, source: usize, j: usize) -> String {
-    let mut text = source_head(cohort, source);
-    text.extend(words("y", &format!("{cohort:04}j{j:02}"), TAIL_WORDS));
+/// A restater of `source`, made at edit landing `j`: its head, then a tail of its own. At the
+/// base size it shares 50 of its 62 shingles with the source in every version, 67% of their
+/// union.
+fn restater_text(cohort: u64, source: usize, j: usize, size: &Words) -> String {
+    let mut text = source_head(cohort, source, size);
+    text.extend(words("y", &format!("{cohort:04}j{j:02}"), size.tail));
     text.join(" ")
 }
 
-/// A loner made at edit landing `j`: 64 words of its own.
-fn loner_text(cohort: u64, j: usize) -> String {
-    words("n", &format!("{cohort:04}j{j:02}"), HEAD_WORDS + TAIL_WORDS).join(" ")
+/// A loner made at edit landing `j`: as many words as a source, all of its own.
+fn loner_text(cohort: u64, j: usize, size: &Words) -> String {
+    words("n", &format!("{cohort:04}j{j:02}"), size.head + size.tail).join(" ")
 }
 
 /// A section's title in version `v`.
@@ -660,7 +717,7 @@ fn land_cohort_steps(
                 titles.push(title);
             }
             for s in 0..shape.sources {
-                let text = source_text(cohort, s, 0);
+                let text = source_text(cohort, s, 0, &shape.words);
                 ops.push(json!({"op": "create", "type": "claim", "id": format!("$s{s}"), "parent": format!("$n{}", s % shape.sections), "body": text}));
                 claims.push((s, CohortRole::Source, text));
             }
@@ -675,20 +732,20 @@ fn land_cohort_steps(
                 titles.push(title);
             }
             for (s, (id, base)) in made.sources.iter().zip(source_versions).enumerate() {
-                let text = source_text(cohort, s, step);
+                let text = source_text(cohort, s, step, &shape.words);
                 ops.push(json!({"op": "update", "id": id, "base": base, "body": text}));
                 claims.push((s, CohortRole::Source, text));
             }
             match shape.made(step) {
                 Made::Restater => {
                     let s = made.restaters.len() % shape.sources;
-                    let text = restater_text(cohort, s, step);
+                    let text = restater_text(cohort, s, step, &shape.words);
                     let parent = &made.sections[made.restaters.len() % shape.sections];
                     ops.push(json!({"op": "create", "type": "claim", "id": "$m", "parent": parent, "body": text}));
                     claims.push((s, CohortRole::Restater, text));
                 }
                 Made::Loner => {
-                    let text = loner_text(cohort, step);
+                    let text = loner_text(cohort, step, &shape.words);
                     let parent = &made.sections[made.loners.len() % shape.sections];
                     ops.push(json!({"op": "create", "type": "claim", "id": "$m", "parent": parent, "body": text}));
                     claims.push((made.loners.len(), CohortRole::Loner, text));
@@ -982,7 +1039,6 @@ struct HistoryCount {
     edges: u64,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 /// [`HistoryCount`] of the canon history `canon` of `read`. The walk refuses a history past the
 /// stream's limits, so a history over [`MAX_EDGES`] is the walk's own refusal, in the error.
 fn history_count(read: &rdy_engine::ReadState, canon: Hash) -> Result<HistoryCount, String> {
@@ -1006,6 +1062,50 @@ fn history_count(read: &rdy_engine::ReadState, canon: Hash) -> Result<HistoryCou
         count.edges += record.refs.len() as u64 + u64::from(record.proof.is_some());
     }
     Ok(count)
+}
+
+/// Refuses when the canon history of `read` carries more graph edges than `b` allows, naming the
+/// edges counted. `when` says where in the run the count was taken. A history past the stream's
+/// own limit is refused by the walk that counts it, and the refusal is returned with the budget.
+fn check_edges(
+    read: &rdy_engine::ReadState,
+    canon: Hash,
+    b: &Bounds,
+    when: &str,
+) -> Result<HistoryCount, String> {
+    let count = history_count(read, canon).map_err(|e| {
+        format!(
+            "{e} (counted after {when}; the stream limit is {MAX_EDGES} graph edges and this input's budget {})",
+            b.edge_budget
+        )
+    })?;
+    if count.edges > b.edge_budget {
+        return Err(format!(
+            "sync perf input: the canon history holds {} graph edges after {when}, past the budget of {} (the stream limit is {MAX_EDGES}); use fewer cohorts",
+            count.edges, b.edge_budget
+        ));
+    }
+    Ok(count)
+}
+
+/// What the writer checks once the cohorts are landed and before the first repeated landing: the
+/// graph edges of the canon history ([`check_edges`]), and that the log has not passed the upper
+/// bound already (no repeated landing could bring it back).
+fn check_before_repeats(r: &Rdy, project: &Path, b: &Bounds) -> Result<(), String> {
+    let read = r.read();
+    let canon = read
+        .canon_head()
+        .ok_or_else(|| "sync perf input has no canon".to_string())?;
+    check_edges(&read, canon, b, "the cohorts")?;
+    drop(read);
+    let total = segment_bytes(project)?;
+    if total > b.high {
+        return Err(format!(
+            "sync perf input ended past {} log bytes with its cohorts alone ({total})",
+            b.high
+        ));
+    }
+    Ok(())
 }
 
 /// Reads the output paths of the one-time writer from `env` and writes the inputs.
@@ -1512,6 +1612,7 @@ mod tests {
         cohorts: 1,
         shape: SMALL_SHAPE,
         controls: 1,
+        edge_budget: EDGE_BUDGET,
     };
 
     /// A small bulk cohort: three sources of four edits, restaters in three landings of four
@@ -1521,6 +1622,7 @@ mod tests {
         edits: 4,
         creates: &[Made::Restater, Made::Restater, Made::Loner, Made::Restater],
         sections: 2,
+        words: BASE_WORDS,
     };
 
     /// One tiny generated input, made once: its dump, genesis dump and facts.
@@ -1688,6 +1790,7 @@ mod tests {
             cohorts: 0,
             shape: SMALL_SHAPE,
             controls: 0,
+            edge_budget: EDGE_BUDGET,
         };
         let mut calls = 0;
         let n = run_until_stop(&b, |n| {
@@ -3522,12 +3625,14 @@ mod tests {
         edits: 6,
         creates: &[Made::Restater],
         sections: 1,
+        words: BASE_WORDS,
     };
     const LONG_SHAPE: Shape = Shape {
         sources: 1,
         edits: 8,
         creates: &[Made::Loner, Made::Nothing],
         sections: 1,
+        words: BASE_WORDS,
     };
 
     /// r6906: a small cohort's counts are exact and follow its shape. For each shape, the census
@@ -3707,8 +3812,8 @@ mod tests {
         assert_eq!(negative.candidates, 24);
         // the restatement holds: each restater is more than the threshold of its source's text
         assert_eq!(negative.restating_blocks, 12);
-        let src = source_text(0, 0, 3);
-        let res = restater_text(0, 0, 1);
+        let src = source_text(0, 0, 3, &shape.words);
+        let res = restater_text(0, 0, 1, &shape.words);
         let sim = rdy_engine::tensions::drift::similarity_pct(
             &rdy_engine::tensions::drift::shingles(&src),
             &rdy_engine::tensions::drift::shingles(&res),
@@ -3716,12 +3821,17 @@ mod tests {
         assert!(sim >= DRIFT_PCT, "{sim}");
         // and each edit leaves every shingle a restater shares in the source's new text
         for v in 0..=shape.edits {
-            let kept = rdy_engine::tensions::drift::shingles(&source_text(0, 0, v));
+            let kept = rdy_engine::tensions::drift::shingles(&source_text(0, 0, v, &shape.words));
             let shared: BTreeSet<u64> = kept
                 .intersection(&rdy_engine::tensions::drift::shingles(&res))
                 .copied()
                 .collect();
-            let last = rdy_engine::tensions::drift::shingles(&source_text(0, 0, shape.edits));
+            let last = rdy_engine::tensions::drift::shingles(&source_text(
+                0,
+                0,
+                shape.edits,
+                &shape.words,
+            ));
             assert!(shared.is_subset(&last), "version {v}");
         }
 
@@ -3821,6 +3931,285 @@ mod tests {
             println!("{}", probe_row(&format!("K3R{l}"), dir.path(), &r));
         }
         r.close().unwrap();
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // r6914: the frozen input stays inside the stream limits
+    // -----------------------------------------------------------------------------------------
+
+    /// The log bytes and the canon history's counts of `r`, which lives in `dir`.
+    fn log_and_history(dir: &Path, r: &Rdy) -> (u64, HistoryCount) {
+        let read = r.read();
+        let canon = read.canon_head().expect("a canon");
+        (
+            segment_bytes(dir).unwrap(),
+            history_count(&read, canon).unwrap(),
+        )
+    }
+
+    /// A project of the setup and one cohort of `shape`: what the cohort added to the log and to
+    /// the canon history, and the bytes of the claim texts it wrote.
+    fn one_cohort(shape: &Shape) -> (u64, HistoryCount, u64) {
+        let (dir, mut r) = crate::fixtures::project();
+        land_setup(&mut r, &mut |_| {}).unwrap();
+        let (bytes, count) = log_and_history(dir.path(), &r);
+        let mut texts = 0u64;
+        land_cohort(&mut r, 0, shape, &mut |e| {
+            if let Event::Cohort { claims, .. } = e {
+                texts += claims.iter().map(|c| c.body.len() as u64).sum::<u64>();
+            }
+        })
+        .unwrap();
+        let (after, counted) = log_and_history(dir.path(), &r);
+        r.close().unwrap();
+        (
+            after - bytes,
+            HistoryCount {
+                records: counted.records - count.records,
+                versions: counted.versions - count.versions,
+                edges: counted.edges - count.edges,
+            },
+            texts,
+        )
+    }
+
+    /// Production's log (the assessment census, 489.6 MB) over its block versions (the 0.68.0
+    /// census, V 43,751): about 11.2 KB a version.
+    const PRODUCTION_BYTES_PER_VERSION: u64 = 11_190;
+
+    /// r6914: the text a cohort writes sets the bytes of a version, and nothing else. With the
+    /// text 4 times as long a small cohort holds the same versions, records and graph edges, and
+    /// its log grows by twice the bytes of the texts it wrote (two records hold each body).
+    /// A release cohort, with the release text, weighs a version at about what production's
+    /// does (11,276 bytes against 11,190): the earlier text made it 1,465 bytes, 7.6 times too
+    /// light, at 1,429,081 bytes a cohort.
+    #[test]
+    fn r6914_cohort_text_sets_bytes_per_version() {
+        let _ids = SeededIds::new();
+        let _clock = pin_clock(CLOCK_MS);
+        let long = Shape {
+            words: Words {
+                head: 4 * BASE_WORDS.head,
+                tail: 4 * BASE_WORDS.tail,
+            },
+            ..SMALL_SHAPE
+        };
+        let (short_bytes, short_count, short_texts) = one_cohort(&SMALL_SHAPE);
+        let (long_bytes, long_count, long_texts) = one_cohort(&long);
+        assert_eq!(long_count, short_count, "the words add no record or edge");
+        assert!(long_texts > 3 * short_texts, "{long_texts} / {short_texts}");
+        assert_eq!(
+            long_bytes - short_bytes,
+            2 * (long_texts - short_texts),
+            "the log grows by twice the bytes of the texts: two records hold each body"
+        );
+
+        // the release cohort: 1 cohort of the release shape and text
+        let (bytes, count, _) = one_cohort(&PRODUCTION_SHAPE);
+        assert_eq!(count.versions, 975);
+        assert_eq!(count.edges, RELEASE_COHORT_EDGES);
+        let per_version = bytes / count.versions;
+        assert!(
+            per_version.abs_diff(PRODUCTION_BYTES_PER_VERSION) * 10 <= PRODUCTION_BYTES_PER_VERSION,
+            "{per_version} bytes a version ({bytes} for {} versions) against production's {PRODUCTION_BYTES_PER_VERSION}",
+            count.versions
+        );
+        assert_eq!(bytes, RELEASE_COHORT_BYTES);
+    }
+
+    /// The graph edges of one release cohort (V 975), counted as the stream's walk counts them
+    /// (the text adds none), and the log bytes of the first one at the release text.
+    const RELEASE_COHORT_EDGES: u64 = 3_228;
+    const RELEASE_COHORT_BYTES: u64 = 10_995_006;
+    /// The setup's graph edges, and what one repeated landing adds, in edges and bytes.
+    const SETUP_EDGES: u64 = 79;
+    const REPEATED_EDGES: u64 = 95;
+    const REPEATED_BYTES: u64 = 101_700;
+    const SETUP_BYTES: u64 = 100_982;
+
+    /// r6914: the graph edges are exact and follow the cohorts and the repeated landings. A
+    /// small cohort adds the same edges at the first, the second and the third (they sum:
+    /// each is a document of its own), a repeated landing adds 95 whatever the cohorts before
+    /// it, and the release shape's model (79 + 3,228 K + 95 R) stays inside the budget at the
+    /// release's K and any R its stop allows.
+    #[test]
+    fn r6914_edges_per_cohort_and_repeat_are_pinned() {
+        let _ids = SeededIds::new();
+        let _clock = pin_clock(CLOCK_MS);
+        for (shape, per_cohort) in [
+            (&SMALL_SHAPE, 146u64),
+            (&FANOUT_SHAPE, 170),
+            (&LONG_SHAPE, 188),
+        ] {
+            let (dir, mut r) = crate::fixtures::project();
+            let setup = land_setup(&mut r, &mut |_| {}).unwrap();
+            let mut edges = vec![log_and_history(dir.path(), &r).1.edges];
+            for cohort in 0..3 {
+                land_cohort(&mut r, cohort, shape, &mut |_| {}).unwrap();
+                edges.push(log_and_history(dir.path(), &r).1.edges);
+            }
+            assert_eq!(edges[0], SETUP_EDGES);
+            for k in 1..4 {
+                assert_eq!(edges[k] - edges[k - 1], per_cohort, "{shape:?}: cohort {k}");
+            }
+            // a repeated landing, after the cohorts
+            for l in 1..=3 {
+                repeated_landing(&mut r, &setup.ids, l, &mut |_| {}).unwrap();
+                let now = log_and_history(dir.path(), &r).1.edges;
+                assert_eq!(
+                    now - edges.last().unwrap(),
+                    REPEATED_EDGES,
+                    "{shape:?}: landing {l}"
+                );
+                edges.push(now);
+            }
+            r.close().unwrap();
+        }
+
+        // the release model (79 + 3,228 K + 95 R edges; 100,982 + 10,995,006 K + 101,700 R bytes,
+        // the cohort at its first, about 170 bytes more for each later one) against the stop
+        // range and the budget. The stop rule runs repeated landings until the log reaches
+        // 500,000,000 (at least one), and refuses a log past 516,777,216.
+        let model_edges =
+            |k: u64, r: u64| SETUP_EDGES + RELEASE_COHORT_EDGES * k + REPEATED_EDGES * r;
+        let model_bytes =
+            |k: u64, r: u64| SETUP_BYTES + RELEASE_COHORT_BYTES * k + REPEATED_BYTES * r;
+        let repeats = |k: u64| {
+            LOG_LOW
+                .saturating_sub(model_bytes(k, 0))
+                .div_ceil(REPEATED_BYTES)
+                .max(1)
+        };
+        // a K meets both limits when its stop lands in the range with the edges inside the
+        // budget, and its repeated landings are the few hundred (at most 1,400, the share of the
+        // 250 cohorts the earlier model took to its end) that leave the ratios near production's
+        let fits = |k: u64| {
+            let r = repeats(k);
+            (LOG_LOW..=LOG_HIGH).contains(&model_bytes(k, r))
+                && model_edges(k, r) <= EDGE_BUDGET
+                && r <= 1_400
+        };
+        let range: Vec<u64> = (0..=400).filter(|k| fits(*k)).collect();
+        assert_eq!(
+            (range.first(), range.last()),
+            (Some(&33), Some(&46)),
+            "{range:?}"
+        );
+        assert_eq!(range.len(), 14, "one run of consecutive Ks");
+        assert!(range.contains(&RELEASE_COHORTS));
+        // the release's K: 51 repeated landings, about 150,000 edges, a log of 500.0 MB
+        let (k, r) = (RELEASE_COHORTS, repeats(RELEASE_COHORTS));
+        assert_eq!(r, 51);
+        assert_eq!(model_edges(k, r), 150_184);
+        // the edges are far from the budget at any K of the range
+        assert!(model_edges(46, repeats(46)) * 3 < EDGE_BUDGET);
+        // the earlier text (1,429,250 bytes a cohort) needed 340 cohorts for the same log, 1.1
+        // million edges: the failed run, past the stream's limit
+        assert_eq!(model_edges(340, 140), 1_110_899);
+        assert!(model_edges(340, 140) > MAX_EDGES);
+    }
+
+    /// r6914: the writer counts the canon history's graph edges once the cohorts are landed,
+    /// and refuses at once past its budget, naming the edges counted, before any repeated
+    /// landing. At the budget it goes on.
+    #[test]
+    fn r6914_writer_refuses_over_the_edge_budget_before_repeats() {
+        let counted = |b: &Bounds| {
+            let _ids = SeededIds::new();
+            let _clock = pin_clock(CLOCK_MS);
+            let (dir, mut r) = crate::fixtures::project();
+            land_setup(&mut r, &mut |_| {}).unwrap();
+            for cohort in 0..b.cohorts {
+                land_cohort(&mut r, cohort, &b.shape, &mut |_| {}).unwrap();
+            }
+            let edges = log_and_history(dir.path(), &r).1.edges;
+            r.close().unwrap();
+            edges
+        };
+        let b = Bounds {
+            cohorts: 2,
+            controls: 0,
+            ..TINY
+        };
+        let edges = counted(&b);
+        assert!(edges > SETUP_EDGES);
+
+        // one edge under what the cohorts hold: refused after the cohorts, none after
+        let dir = tempfile::tempdir().unwrap();
+        let (full, genesis) = (dir.path().join("f"), dir.path().join("g"));
+        let mut events = Vec::new();
+        let over = Bounds {
+            edge_budget: edges - 1,
+            ..b
+        };
+        let err = generate(&full, &genesis, &over, |e| events.push(e)).unwrap_err();
+        assert_eq!(
+            err,
+            format!(
+                "sync perf input: the canon history holds {edges} graph edges after the cohorts, past the budget of {} (the stream limit is {MAX_EDGES}); use fewer cohorts",
+                edges - 1
+            )
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Event::Write { .. } | Event::Propose { .. })),
+            "no repeated landing was made"
+        );
+        let cohort_lands = events
+            .iter()
+            .filter(|e| matches!(e, Event::Land { .. }))
+            .count() as u64;
+        assert_eq!(
+            cohort_lands,
+            1 + 2 * SMALL_SHAPE.landings(),
+            "the setup and the cohorts"
+        );
+        assert!(!full.exists(), "no full dump was written");
+
+        // the budget itself passes the count after the cohorts, and the run is made
+        let dir = tempfile::tempdir().unwrap();
+        let (full, genesis) = (dir.path().join("f"), dir.path().join("g"));
+        let at = Bounds {
+            edge_budget: edges + REPEATED_EDGES * 20,
+            ..b
+        };
+        let facts = generate(&full, &genesis, &at, |_| {}).unwrap();
+        assert!(facts.repeated_landings >= 1);
+        assert!(full.exists());
+        assert_eq!(
+            facts.history_edges,
+            edges + REPEATED_EDGES * facts.repeated_landings,
+            "the facts carry the edges counted"
+        );
+        assert_eq!(facts.json()["history_edges"], facts.history_edges);
+
+        // the budget holds at the end too: past it after the repeated landings, refused before
+        // the dump is written
+        let dir = tempfile::tempdir().unwrap();
+        let (full, genesis) = (dir.path().join("f"), dir.path().join("g"));
+        let tight = Bounds {
+            edge_budget: edges,
+            ..b
+        };
+        let err = generate(&full, &genesis, &tight, |_| {}).unwrap_err();
+        assert!(
+            err.contains("graph edges after the repeated landings, past the budget"),
+            "{err}"
+        );
+        assert!(!full.exists());
+
+        // the log passing its upper bound with the cohorts alone is refused before any repeat
+        let dir = tempfile::tempdir().unwrap();
+        let (full, genesis) = (dir.path().join("f"), dir.path().join("g"));
+        let mut events = Vec::new();
+        let heavy = Bounds { high: 1_000, ..b };
+        let err = generate(&full, &genesis, &heavy, |e| events.push(e)).unwrap_err();
+        assert!(
+            err.starts_with("sync perf input ended past 1000 log bytes with its cohorts alone"),
+            "{err}"
+        );
+        assert!(!events.iter().any(|e| matches!(e, Event::Write { .. })));
     }
 
     /// The census of the frozen input, for the orchestrator to run on the bench after it has
