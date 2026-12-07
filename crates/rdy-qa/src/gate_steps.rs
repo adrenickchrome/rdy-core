@@ -1427,14 +1427,18 @@ pub const HEAVY_JOBS: usize = if cfg!(windows) {
     BINARY_JOBS
 };
 
-/// The Windows arm of [`HEAVY_JOBS`]: 2. Each area binary runs its tests on all 16 threads of the
-/// gate machine and starts rdy processes, so one alone keeps the machine busy: alone, cli took
-/// 95 s, io 137 s and release 43 s; with three or four areas at once they took 494 s, 624 s and
-/// 292 s, the light binaries beside them two to three times their time, and daemons missed their
-/// 30 s start. The cli and io areas are two binaries each now (`cli` + `cli_extra`, `io` +
-/// `io_more`), so ten heavy binaries share these lanes. A capacity run of 3 and of 4 at once,
-/// on the gate machine, decides whether this changes.
-pub const WINDOWS_HEAVY_JOBS: usize = 2;
+/// The Windows arm of [`HEAVY_JOBS`]: 3. Each area binary runs its tests on every thread of the
+/// gate machine and starts rdy processes, so one alone keeps the machine busy. On the earlier
+/// 16-thread gate machine, alone, cli took 95 s, io 137 s and release 43 s; with three or four
+/// areas at once they took 494 s, 624 s and 292 s, the light binaries beside them two to three
+/// times their time, and daemons missed their 30 s start. The cli and io areas are two binaries
+/// each now (`cli` + `cli_extra`, `io` + `io_more`), so ten heavy binaries share these lanes.
+/// Capacity runs on the current 12-thread, 32 GiB gate machine, one at each cap on the same
+/// tree (2,124 passed, 0 failed, 31 ignored, 0 skipped each time, no daemon start missed):
+/// 2 at once, pool 487 s and job 1,055 s; 3 at once, pool 444 s and job 1,004 s; 4 at once,
+/// pool 478 s and job 1,056 s. Memory stayed under 11 GiB at its peak each time. 3 is the
+/// fastest.
+pub const WINDOWS_HEAVY_JOBS: usize = 3;
 
 /// How many heavy test binaries run at once when their temporary files are on the real disk
 /// (a run with no `--tmp-root`, as the nightly tier runs). Every area writes and flushes its
