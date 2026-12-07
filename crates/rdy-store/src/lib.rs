@@ -48,6 +48,7 @@ pub mod redaction;
 pub mod redaction_carried;
 pub mod redaction_import;
 pub mod redaction_io;
+mod retained;
 pub mod review;
 pub mod segment;
 pub mod signature;

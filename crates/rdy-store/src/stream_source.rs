@@ -55,9 +55,12 @@ pub const OPEN_CACHE_ENTRIES: usize = 4096;
 /// [`OPEN_CACHE_ENTRY_BYTES`].
 pub const OPEN_CACHE_BYTES: usize = 8 * 1024 * 1024;
 
-/// The bytes one kept record is accounted beyond its payload: its key, its slot and its
-/// buffer's header.
-pub const OPEN_CACHE_ENTRY_BYTES: usize = 96;
+/// The bytes one kept record is accounted beyond its payload: its key and entry in the cache's
+/// hash table at up to four slots a record, each with its control byte (a table of at most
+/// three records has four slots, and a larger one keeps at least seven sixteenths of its slots
+/// full), the table's trailing control group and allocation, and its payload's allocation.
+pub const OPEN_CACHE_ENTRY_BYTES: usize =
+    4 * (std::mem::size_of::<(ObjectKey, Kept)>() + 1) + 3 * crate::retained::ALLOCATION;
 
 /// The kinds whose records a later check of the same open reads again, so the record cache
 /// keeps them: the attachments, which the closure walk links and decodes and the delta,
@@ -361,319 +364,23 @@ impl RecordCache {
     }
 }
 
-/// The bytes a kept decoded value is charged: a conservative estimate of the allocation it
-/// retains while kept, the shared allocation that holds the record (its counts and the
-/// [`DecodedRecord`]), the boxed value's inline size, and its nested storage
-/// ([`Charge`]). None for a value the cache does not keep (a kind outside [`CACHED_KINDS`]).
+/// The bytes a kept decoded value is charged: an upper bound on the allocation it retains while
+/// kept. That is the shared allocation that holds the record (its two counts and the
+/// [`DecodedRecord`]) and what the record owns by its own types (`crate::retained`): its boxed
+/// value and the value's strings, vectors and B-tree nodes at their capacities. None for a
+/// record with no such bound, whose value the cache does not keep.
 fn value_charge(d: &DecodedRecord) -> Option<usize> {
-    fn walk<T: serde::Serialize>(v: &T) -> Option<usize> {
-        let mut c = Charge { bytes: 0 };
-        serde::Serialize::serialize(v, &mut c).ok()?;
-        Some(
-            c.bytes
-                .saturating_add(std::mem::size_of::<T>())
-                .saturating_add(std::mem::size_of::<DecodedRecord>())
-                .saturating_add(2 * CHARGE_ALLOCATION),
-        )
-    }
-    use crate::plan_record::PlanRecord;
-    match d {
-        DecodedRecord::Tag(v) => walk(&**v),
-        DecodedRecord::Answer(v) => walk(&**v),
-        DecodedRecord::Signature(v) => walk(&**v),
-        DecodedRecord::Redaction(v) => walk(&**v),
-        DecodedRecord::RedactionApply(v) => walk(&**v),
-        DecodedRecord::RedactionResidue(v) => walk(&**v),
-        DecodedRecord::Plan(v) => match &**v {
-            // the record's own enum around its version or delta
-            PlanRecord::Full(p) => walk(p),
-            PlanRecord::Delta(p) => walk(p),
-        }
-        .map(|n| n.saturating_add(std::mem::size_of::<PlanRecord>())),
-        DecodedRecord::Dispute(v) => walk(&**v),
-        DecodedRecord::DisputeResolution(v) => walk(&**v),
-        DecodedRecord::CheckRequest(v) => walk(&**v),
-        DecodedRecord::Review(v) => walk(&**v),
-        DecodedRecord::SnapshotDelta(v) => walk(&**v),
-        DecodedRecord::Change(v) => walk(&**v),
-        DecodedRecord::Landing(v) => walk(&**v),
-        _ => None,
-    }
+    let shared = 2 * std::mem::size_of::<usize>()
+        + std::mem::size_of::<DecodedRecord>()
+        + crate::retained::ALLOCATION;
+    crate::retained::value_owned(d).map(|owned| owned.saturating_add(shared))
 }
 
-/// The charge of one heap allocation beyond its contents: the allocator's header and rounding.
-const CHARGE_ALLOCATION: usize = 16;
-
-/// The charge of one element of a sequence or map, as a multiple of its inline size: a vector
-/// that grew by doubling holds up to twice its elements, and a B-tree node at its least
-/// occupancy holds a little over twice its entries' size, with its child pointers on top.
-const CHARGE_ELEMENT: usize = 3;
-
-/// A walk of a decoded value through its own `Serialize` that adds up the storage it owns
-/// beyond its inline size: each string or byte string its length and an allocation, each
-/// sequence or map an allocation and [`CHARGE_ELEMENT`] times each element's or entry's inline
-/// size. Struct fields, tuple items, options, newtypes and enum payloads are inline in what
-/// holds them and add only their own nested storage; scalars add nothing. The rdy model's
-/// stored types own their storage through these alone (no boxed or shared field), and a field
-/// a type does not serialize (a read identity) holds no allocation, so the walk misses no
-/// storage. It writes nothing.
-struct Charge {
-    bytes: usize,
-}
-
-/// A [`Charge`] walk never fails; this is the error type `Serialize` asks for.
-#[derive(Debug)]
-struct ChargeError;
-
-impl std::fmt::Display for ChargeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("charge walk failed")
-    }
-}
-
-impl std::error::Error for ChargeError {}
-
-impl serde::ser::Error for ChargeError {
-    fn custom<T: std::fmt::Display>(_: T) -> Self {
-        ChargeError
-    }
-}
-
-impl Charge {
-    fn add(&mut self, n: usize) {
-        self.bytes = self.bytes.saturating_add(n);
-    }
-
-    /// One element or entry part of inline type `T`, then its own storage.
-    fn element<T: serde::Serialize + ?Sized>(&mut self, v: &T) -> Result<(), ChargeError> {
-        self.add(CHARGE_ELEMENT.saturating_mul(std::mem::size_of_val(v)));
-        v.serialize(self)
-    }
-}
-
-impl serde::Serializer for &mut Charge {
-    type Ok = ();
-    type Error = ChargeError;
-    type SerializeSeq = Self;
-    type SerializeTuple = Self;
-    type SerializeTupleStruct = Self;
-    type SerializeTupleVariant = Self;
-    type SerializeMap = Self;
-    type SerializeStruct = Self;
-    type SerializeStructVariant = Self;
-
-    fn is_human_readable(&self) -> bool {
-        false
-    }
-    fn serialize_bool(self, _: bool) -> Result<(), ChargeError> {
-        Ok(())
-    }
-    fn serialize_i8(self, _: i8) -> Result<(), ChargeError> {
-        Ok(())
-    }
-    fn serialize_i16(self, _: i16) -> Result<(), ChargeError> {
-        Ok(())
-    }
-    fn serialize_i32(self, _: i32) -> Result<(), ChargeError> {
-        Ok(())
-    }
-    fn serialize_i64(self, _: i64) -> Result<(), ChargeError> {
-        Ok(())
-    }
-    fn serialize_u8(self, _: u8) -> Result<(), ChargeError> {
-        Ok(())
-    }
-    fn serialize_u16(self, _: u16) -> Result<(), ChargeError> {
-        Ok(())
-    }
-    fn serialize_u32(self, _: u32) -> Result<(), ChargeError> {
-        Ok(())
-    }
-    fn serialize_u64(self, _: u64) -> Result<(), ChargeError> {
-        Ok(())
-    }
-    fn serialize_f32(self, _: f32) -> Result<(), ChargeError> {
-        Ok(())
-    }
-    fn serialize_f64(self, _: f64) -> Result<(), ChargeError> {
-        Ok(())
-    }
-    fn serialize_char(self, _: char) -> Result<(), ChargeError> {
-        Ok(())
-    }
-    fn serialize_str(self, v: &str) -> Result<(), ChargeError> {
-        self.add(v.len().saturating_add(CHARGE_ALLOCATION));
-        Ok(())
-    }
-    fn serialize_bytes(self, v: &[u8]) -> Result<(), ChargeError> {
-        self.add(v.len().saturating_add(CHARGE_ALLOCATION));
-        Ok(())
-    }
-    fn serialize_none(self) -> Result<(), ChargeError> {
-        Ok(())
-    }
-    fn serialize_some<T: serde::Serialize + ?Sized>(self, v: &T) -> Result<(), ChargeError> {
-        v.serialize(self)
-    }
-    fn serialize_unit(self) -> Result<(), ChargeError> {
-        Ok(())
-    }
-    fn serialize_unit_struct(self, _: &'static str) -> Result<(), ChargeError> {
-        Ok(())
-    }
-    fn serialize_unit_variant(
-        self,
-        _: &'static str,
-        _: u32,
-        _: &'static str,
-    ) -> Result<(), ChargeError> {
-        Ok(())
-    }
-    fn serialize_newtype_struct<T: serde::Serialize + ?Sized>(
-        self,
-        _: &'static str,
-        v: &T,
-    ) -> Result<(), ChargeError> {
-        v.serialize(self)
-    }
-    fn serialize_newtype_variant<T: serde::Serialize + ?Sized>(
-        self,
-        _: &'static str,
-        _: u32,
-        _: &'static str,
-        v: &T,
-    ) -> Result<(), ChargeError> {
-        v.serialize(self)
-    }
-    fn serialize_seq(self, _: Option<usize>) -> Result<Self, ChargeError> {
-        self.add(CHARGE_ALLOCATION);
-        Ok(self)
-    }
-    fn serialize_tuple(self, _: usize) -> Result<Self, ChargeError> {
-        Ok(self)
-    }
-    fn serialize_tuple_struct(self, _: &'static str, _: usize) -> Result<Self, ChargeError> {
-        Ok(self)
-    }
-    fn serialize_tuple_variant(
-        self,
-        _: &'static str,
-        _: u32,
-        _: &'static str,
-        _: usize,
-    ) -> Result<Self, ChargeError> {
-        Ok(self)
-    }
-    fn serialize_map(self, _: Option<usize>) -> Result<Self, ChargeError> {
-        self.add(CHARGE_ALLOCATION);
-        Ok(self)
-    }
-    fn serialize_struct(self, _: &'static str, _: usize) -> Result<Self, ChargeError> {
-        Ok(self)
-    }
-    fn serialize_struct_variant(
-        self,
-        _: &'static str,
-        _: u32,
-        _: &'static str,
-        _: usize,
-    ) -> Result<Self, ChargeError> {
-        Ok(self)
-    }
-}
-
-impl serde::ser::SerializeSeq for &mut Charge {
-    type Ok = ();
-    type Error = ChargeError;
-    fn serialize_element<T: serde::Serialize + ?Sized>(
-        &mut self,
-        v: &T,
-    ) -> Result<(), ChargeError> {
-        self.element(v)
-    }
-    fn end(self) -> Result<(), ChargeError> {
-        Ok(())
-    }
-}
-
-impl serde::ser::SerializeMap for &mut Charge {
-    type Ok = ();
-    type Error = ChargeError;
-    fn serialize_key<T: serde::Serialize + ?Sized>(&mut self, v: &T) -> Result<(), ChargeError> {
-        self.element(v)
-    }
-    fn serialize_value<T: serde::Serialize + ?Sized>(&mut self, v: &T) -> Result<(), ChargeError> {
-        self.element(v)
-    }
-    fn end(self) -> Result<(), ChargeError> {
-        Ok(())
-    }
-}
-
-impl serde::ser::SerializeTuple for &mut Charge {
-    type Ok = ();
-    type Error = ChargeError;
-    fn serialize_element<T: serde::Serialize + ?Sized>(
-        &mut self,
-        v: &T,
-    ) -> Result<(), ChargeError> {
-        v.serialize(&mut **self)
-    }
-    fn end(self) -> Result<(), ChargeError> {
-        Ok(())
-    }
-}
-
-impl serde::ser::SerializeTupleStruct for &mut Charge {
-    type Ok = ();
-    type Error = ChargeError;
-    fn serialize_field<T: serde::Serialize + ?Sized>(&mut self, v: &T) -> Result<(), ChargeError> {
-        v.serialize(&mut **self)
-    }
-    fn end(self) -> Result<(), ChargeError> {
-        Ok(())
-    }
-}
-
-impl serde::ser::SerializeTupleVariant for &mut Charge {
-    type Ok = ();
-    type Error = ChargeError;
-    fn serialize_field<T: serde::Serialize + ?Sized>(&mut self, v: &T) -> Result<(), ChargeError> {
-        v.serialize(&mut **self)
-    }
-    fn end(self) -> Result<(), ChargeError> {
-        Ok(())
-    }
-}
-
-impl serde::ser::SerializeStruct for &mut Charge {
-    type Ok = ();
-    type Error = ChargeError;
-    fn serialize_field<T: serde::Serialize + ?Sized>(
-        &mut self,
-        _: &'static str,
-        v: &T,
-    ) -> Result<(), ChargeError> {
-        v.serialize(&mut **self)
-    }
-    fn end(self) -> Result<(), ChargeError> {
-        Ok(())
-    }
-}
-
-impl serde::ser::SerializeStructVariant for &mut Charge {
-    type Ok = ();
-    type Error = ChargeError;
-    fn serialize_field<T: serde::Serialize + ?Sized>(
-        &mut self,
-        _: &'static str,
-        v: &T,
-    ) -> Result<(), ChargeError> {
-        v.serialize(&mut **self)
-    }
-    fn end(self) -> Result<(), ChargeError> {
-        Ok(())
-    }
+/// Tests only: what the record cache of an open charges for keeping `d`'s decoded value, or None
+/// when it keeps no value of `d`.
+#[doc(hidden)]
+pub fn value_charge_for_tests(d: &DecodedRecord) -> Option<usize> {
+    value_charge(d)
 }
 
 /// The refusal of a prerequisite that neither the incoming records nor the receiver holds.

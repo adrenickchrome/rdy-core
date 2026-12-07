@@ -524,7 +524,7 @@ fn hpb5_checked_stream_reads_each_record_again() {
 use rdy_store::closure::history_closure_before;
 use rdy_store::stream_source::{
     OPEN_CACHE_BYTES, OPEN_CACHE_ENTRIES, OPEN_CACHE_ENTRY_BYTES, OpenCounts,
-    open_cache_caps_for_tests, take_open_counts_for_tests,
+    open_cache_caps_for_tests, take_open_counts_for_tests, value_charge_for_tests,
 };
 use rdy_store::sync_stream::StreamPurpose;
 
@@ -547,22 +547,22 @@ fn with_caps<T>(caps: Option<(usize, usize)>, f: impl FnOnce() -> T) -> (T, Open
 /// A project of `n` landings on canon, each one creating a block and signed, as a canon
 /// history rooted at its head: the store directory guard, the head and the stream.
 fn canon_history(n: usize) -> (tempfile::TempDir, Hash, Vec<u8>) {
+    canon_history_of(
+        (0..n)
+            .map(|i| block(&format!("b-{:05}", i + 1), &format!("body {i}")))
+            .collect(),
+    )
+}
+
+/// [`canon_history`] with one landing creating each of `blocks`.
+fn canon_history_of(blocks: Vec<Block>) -> (tempfile::TempDir, Hash, Vec<u8>) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("src");
     let mut s = Store::create(&path).unwrap();
     let mut head = None;
-    for i in 0..n {
-        let id = format!("b-{:05}", i + 1);
-        s.commit_to_view(
-            "work",
-            change(
-                "work",
-                vec![Op::Create {
-                    block: block(&id, &format!("body {i}")),
-                }],
-            ),
-        )
-        .unwrap();
+    for (i, block) in blocks.into_iter().enumerate() {
+        s.commit_to_view("work", change("work", vec![Op::Create { block }]))
+            .unwrap();
         let p = s
             .propose("work", "next", prov("agent:w", Role::Writer))
             .unwrap();
@@ -761,6 +761,53 @@ fn r6903_rooted_checks_share_only_bounded_decodes() {
         kept.open_reads() + kept.hits + kept.decoded_hits,
         none.open_reads()
     );
+}
+
+/// A decoded value is kept only when what it holds fits the byte cap, whatever its record's
+/// size. A change of 15,000 one-entry maps is a 75 KB record whose value holds about 10 MB (a
+/// B-tree node per map; `map_cache_alloc` measures it by the allocator): its value is charged
+/// over the cap and never kept, while its payload, which fits, is. The open's facts are the
+/// ones it gives with no cache.
+#[test]
+fn r6903_a_value_over_the_byte_cap_is_never_kept() {
+    let one = FieldValue::Map(BTreeMap::from([("k".to_string(), FieldValue::Null)]));
+    let mut wide = block("b-00001", "wide");
+    wide.fields = BTreeMap::from([("rows".to_string(), FieldValue::List(vec![one; 15_000]))]);
+    let blocks = vec![wide, block("b-00002", "next"), block("b-00003", "last")];
+    let (_dir, head, bytes) = canon_history_of(blocks);
+
+    // the wide change's record and the charge of its decoded value
+    let (mut r, _) = StreamReader::open(Cursor::new(bytes.clone())).unwrap();
+    let mut wide_change = None;
+    while let Some(rec) = r.next().unwrap() {
+        if let StreamRecord::Present { payload, .. } = &rec
+            && rec.key().kind == kinds::CHANGE
+            && payload.len() > 50_000
+        {
+            let value = rdy_store::decoded_record::DecodedRecord::decode(&rec).unwrap();
+            wide_change = Some((payload.len(), value_charge_for_tests(&value).unwrap()));
+        }
+    }
+    let (payload, charge) = wide_change.expect("the wide change");
+    eprintln!("r6903 wide change: payload {payload} B, value charged {charge} B");
+    assert!(payload + OPEN_CACHE_ENTRY_BYTES < OPEN_CACHE_BYTES);
+    assert!(charge > OPEN_CACHE_BYTES, "charged {charge}");
+
+    let (plain, none) = with_caps(Some((0, 0)), || rooted(&bytes, head));
+    let (cached, kept) = with_caps(None, || rooted(&bytes, head));
+    eprintln!("r6903 wide open counts, cache: {kept:?}");
+    assert_eq!(cached.unwrap(), plain.unwrap());
+    assert_eq!(
+        kept.open_reads() + kept.hits + kept.decoded_hits,
+        none.open_reads()
+    );
+    // the closure walk decodes each record once and offers each value to the cache: the wide
+    // change's payload is kept, its value never is, and the other values are
+    assert_eq!(kept.closure_decodes, kept.batch_decodes, "{kept:?}");
+    assert!(kept.kept_bytes as usize > payload, "{kept:?}");
+    assert!((kept.kept_bytes as usize) < charge, "{kept:?}");
+    assert!(kept.kept_bytes as usize <= OPEN_CACHE_BYTES, "{kept:?}");
+    assert!(kept.decoded_hits > 0, "{kept:?}");
 }
 
 /// Streams with several faults at once are refused with the same first error whatever the
