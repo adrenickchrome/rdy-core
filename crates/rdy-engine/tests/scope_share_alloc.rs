@@ -1055,61 +1055,205 @@ impl Released {
     }
 }
 
-/// The owner of an allocation that stays live after every release: the innermost frame of a
-/// named owner's code, read from the innermost frame out (`None`: no named owner). Frames are
-/// read by their function names, which every build profile keeps (the gate's has no line
-/// tables). A frame of this test is its own names only when no frame of rdy's code (but
-/// rdy-model's types) is inside it.
-fn owner_of(bt: &str) -> Option<&'static str> {
-    let mut in_rdy = false;
+/// One frame of a backtrace as [`std::backtrace::Backtrace`] prints it, by its function's path.
+/// A build whose frames carry their symbols' full paths (Linux's, and the gate's, which has no
+/// line tables) prints the path itself. A build that reads its frames' names from line tables
+/// (macOS's debug builds) prints a function's name alone (`flush`, `set_at`,
+/// `{closure#0}`), with its source file on the next line: the path is then read from that file,
+/// its package's directory and its module's file (`.../crates/rdy-store/src/store.rs` gives
+/// `rdy_store::store`, `.../redb-4.3.0/src/db.rs` gives `redb::db`, `./tests/<name>.rs` this
+/// test's own crate). Such a path holds no type: a method has its file's module, not its type's.
+struct Frame {
+    /// The function's path, without a leading `<`.
+    path: String,
+    /// Whether the path was read from the frame's source file (the printed name was bare).
+    bare: bool,
+}
+
+/// The frames of `bt`, innermost first.
+fn frames(bt: &str) -> Vec<Frame> {
+    let mut named: Vec<(&str, Option<&str>)> = vec![];
     for line in bt.lines().map(str::trim) {
-        let Some((n, name)) = line.split_once(": ") else {
-            continue;
-        };
-        if n.parse::<usize>().is_err() {
-            continue;
+        if let Some(at) = line.strip_prefix("at ") {
+            if let Some(last) = named.last_mut() {
+                last.1.get_or_insert(at);
+            }
+        } else if let Some((n, name)) = line.split_once(": ")
+            && n.parse::<usize>().is_ok()
+        {
+            named.push((name.trim_start_matches('<'), None));
         }
-        let name = name.trim_start_matches('<');
+    }
+    named
+        .into_iter()
+        .map(|(name, at)| {
+            let head = name.split(['<', ' ']).next().unwrap_or(name);
+            match at.and_then(module_of) {
+                Some(module) if !head.contains("::") => Frame {
+                    path: format!("{module}::{name}"),
+                    bare: true,
+                },
+                _ => Frame {
+                    path: name.to_string(),
+                    bare: false,
+                },
+            }
+        })
+        .collect()
+}
+
+/// The module of the source file a frame prints (`<file>:<line>:<column>`): the crate is the
+/// package directory before the last `src/` (its version cut off, `-` read as `_`; none: this
+/// test's package) or the test named after the last `tests/`, whichever comes later.
+fn module_of(at: &str) -> Option<String> {
+    let file = at.rsplitn(3, ':').nth(2).unwrap_or(at).replace('\\', "/");
+    let file = format!("/{}", file.strip_suffix(".rs")?.trim_start_matches("./"));
+    let (src, tests) = (file.rfind("/src/"), file.rfind("/tests/"));
+    let mut parts: Vec<&str> = match (src, tests) {
+        (Some(s), t) if t.is_none_or(|t| t < s) => {
+            let package = file[..s].rsplit('/').next().unwrap_or("");
+            let package = match package.rsplit_once('-') {
+                Some((name, version)) if version.starts_with(|c: char| c.is_ascii_digit()) => name,
+                _ if package.is_empty() => env!("CARGO_PKG_NAME"),
+                _ => package,
+            };
+            std::iter::once(package)
+                .chain(file[s + "/src/".len()..].split('/'))
+                .collect()
+        }
+        (_, Some(t)) => file[t + "/tests/".len()..].split('/').collect(),
+        _ => return None,
+    };
+    if parts.len() > 1 && ["mod", "lib", "main"].contains(parts.last()?) {
+        parts.pop();
+    }
+    Some(parts.join("::").replace('-', "_"))
+}
+
+/// The global allocator's entry points: the frames above the innermost of them are the
+/// recorder's own.
+const ALLOC_SHIMS: &[&str] = &[
+    "__rust_alloc",
+    "__rust_alloc_zeroed",
+    "__rust_realloc",
+    "__rg_alloc",
+    "__rg_alloc_zeroed",
+    "__rg_realloc",
+];
+
+/// The named owners of retained allocations: a frame is the owner's when its path is in the
+/// module and, if names are given, a segment of the path after the module is one of them (a
+/// type, a function or a method). `but` names the functions of the module's file that belong to
+/// another type's impl, which a bare frame cannot tell apart (its path holds no type).
+struct Owner {
+    module: &'static str,
+    names: &'static [&'static str],
+    but: &'static [&'static str],
+    owner: &'static str,
+}
+
+const OWNERS: &[Owner] = &[
+    // `MapCache`'s tables: emptied, they keep their capacity, bounded by the most entries its
+    // byte budget held at once
+    Owner {
+        module: "rdy_store::snapshot",
+        names: &[],
+        but: &[],
+        owner: "store's landing snapshot maps (table capacity)",
+    },
+    // the included set the store's readers cache per view name (`ReaderShared::sets`), each set
+    // shared with the state's view entry: a reindex clears it, and its table keeps its capacity
+    // (an optimized build inlines the first two into `set_at`, which reads a set to cache it).
+    // `included_at` and `set_at` are `StoreReader`'s, written in `rdy_store::view`.
+    Owner {
+        module: "rdy_store::store",
+        names: &["cache_set", "IncludedSets", "included_at", "set_at"],
+        but: &[],
+        owner: "store's included sets by view name",
+    },
+    Owner {
+        module: "rdy_store::view",
+        names: &["included_at", "set_at"],
+        but: &[],
+        owner: "store's included sets by view name",
+    },
+    // the index database's own: its page cache and the state of its open file
+    Owner {
+        module: "redb",
+        names: &[],
+        but: &[],
+        owner: "index database (redb)",
+    },
+    // the features the store records once, when a write first uses one: a closed set
+    // (`rdy_store::format`), kept for the store's life
+    Owner {
+        module: "rdy_store::format",
+        names: &["merged"],
+        but: &[],
+        owner: "store's features (recorded on first use)",
+    },
+    Owner {
+        module: "rdy_store::store",
+        names: &["first_use_items", "first_use"],
+        but: &[],
+        owner: "store's features (recorded on first use)",
+    },
+    // a held batch's frames, kept by the store as its last batch once sealed
+    // (`Store::last_batch`): one batch's
+    Owner {
+        module: "rdy_store::store",
+        names: &["append_held"],
+        but: &[],
+        owner: "store's last batch (its frames)",
+    },
+    // the records of created blocks each write registers (`Rdy::briefs`); the briefing reads
+    // written in the same file are `ReadState`'s
+    Owner {
+        module: "rdy_engine::brief",
+        names: &[],
+        but: &["brief", "brief_ids", "brief_page", "brief_coverage"],
+        owner: "brief registry",
+    },
+];
+
+impl Owner {
+    fn holds(&self, f: &Frame) -> bool {
+        let Some(rest) = f.path.strip_prefix(self.module) else {
+            return false;
+        };
+        let Some(rest) = rest.strip_prefix("::") else {
+            return rest.is_empty() && self.names.is_empty();
+        };
+        let segment = |s: &str| s.split(['<', '>', ' ']).next().unwrap_or("").to_owned();
+        let mut segments = rest.split("::").map(segment);
+        if f.bare && (rest.starts_with('{') || self.but.contains(&segment(rest).as_str())) {
+            // a bare closure's path holds neither its type nor its function: the function's
+            // frame, outward, decides
+            return false;
+        }
+        self.names.is_empty() || segments.any(|s| self.names.contains(&s.as_str()))
+    }
+}
+
+/// The owner of an allocation that stays live after every release: the innermost frame of a
+/// named owner's code ([`OWNERS`]), read from the innermost frame out (`None`: no named owner),
+/// past the recorder's own frames. Frames are read by their paths ([`Frame`]), which every
+/// build profile and platform prints. A frame of this test is its own names only when no frame
+/// of rdy's code (but rdy-model's types) is inside it.
+fn owner_of(bt: &str) -> Option<&'static str> {
+    let frames = frames(bt);
+    let shim = frames
+        .iter()
+        .position(|f| ALLOC_SHIMS.contains(&f.path.rsplit("::").next().unwrap_or(&f.path)));
+    let mut in_rdy = false;
+    for f in &frames[shim.map_or(0, |i| i + 1)..] {
+        let name = f.path.as_str();
         if name.starts_with("scope_share_alloc::live_alloc") {
             // the recorder itself, innermost
             continue;
         }
-        if name.starts_with("rdy_store::snapshot::") {
-            // `MapCache`'s tables: emptied, they keep their capacity, bounded by the most
-            // entries its byte budget held at once
-            return Some("store's landing snapshot maps (table capacity)");
-        }
-        if name.starts_with("rdy_store::store::StoreReader>::cache_set")
-            || name.starts_with("rdy_store::store::IncludedSets>::")
-            || name.starts_with("rdy_store::store::StoreReader>::included_at")
-            || name.starts_with("rdy_store::store::StoreReader>::set_at")
-        {
-            // the included set the store's readers cache per view name (`ReaderShared::sets`),
-            // each set shared with the state's view entry: a reindex clears it, and its table
-            // keeps its capacity (an optimized build inlines the first two into `set_at`, which
-            // reads a set to cache it)
-            return Some("store's included sets by view name");
-        }
-        if name.starts_with("redb::") {
-            // the index database's own: its page cache and the state of its open file
-            return Some("index database (redb)");
-        }
-        if name.starts_with("rdy_store::format::StoreFeatures>::merged")
-            || name.starts_with("rdy_store::store::first_use_items")
-            || name.starts_with("rdy_store::store::Store>::first_use")
-        {
-            // the features the store records once, when a write first uses one: a closed set
-            // (`rdy_store::format`), kept for the store's life
-            return Some("store's features (recorded on first use)");
-        }
-        if name.starts_with("rdy_store::store::Store>::append_held") {
-            // a held batch's frames, kept by the store as its last batch once sealed
-            // (`Store::last_batch`): one batch's
-            return Some("store's last batch (its frames)");
-        }
-        if name.starts_with("rdy_engine::brief::") {
-            // the records of created blocks each write registers (`Rdy::briefs`)
-            return Some("brief registry");
+        if let Some(o) = OWNERS.iter().find(|o| o.holds(f)) {
+            return Some(o.owner);
         }
         if name.starts_with("scope_share_alloc::") {
             // the landing and version names the test keeps ([`Census::own_bytes`])
@@ -1122,20 +1266,17 @@ fn owner_of(bt: &str) -> Option<&'static str> {
     None
 }
 
-/// The innermost frame of rdy's code or of the index database's, by function name: how the
-/// census prints an allocation of no named owner.
-fn first_frame(bt: &str) -> &str {
-    bt.lines()
-        .map(str::trim)
-        .filter_map(|l| l.split_once(": "))
-        .filter(|(n, _)| n.parse::<usize>().is_ok())
-        .map(|(_, name)| name)
+/// The innermost frame of rdy's code or of the index database's, by its path ([`Frame`]): how
+/// the census prints an allocation of no named owner.
+fn first_frame(bt: &str) -> String {
+    frames(bt)
+        .into_iter()
+        .map(|f| f.path)
         .find(|name| {
-            let name = name.trim_start_matches('<');
             (name.starts_with("rdy_") || name.starts_with("redb::"))
                 && !name.starts_with("rdy_model::")
         })
-        .unwrap_or("(no frame of rdy's)")
+        .unwrap_or_else(|| "(no frame of rdy's)".into())
 }
 
 /// Sorts what the window left live by owner: (owner, bytes, allocations), and those of no
@@ -1506,7 +1647,7 @@ fn r6901_retained_bytes_census() {
                         rel.at
                     );
                 }
-                let mut by: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+                let mut by: BTreeMap<String, (usize, usize)> = BTreeMap::new();
                 for (size, bt) in unnamed {
                     let e = by.entry(first_frame(bt)).or_default();
                     e.0 += size;
@@ -1702,7 +1843,7 @@ fn r6913_reader_release_reconciles_at_one_checkpoint() {
     for (owner, bytes, n) in &dropped {
         eprintln!("reader 96: the drop freed from landings 1 to 5: {owner}: {bytes} B in {n}");
     }
-    let mut by: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+    let mut by: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     for (size, bt) in &unnamed {
         let e = by.entry(first_frame(bt)).or_default();
         e.0 += size;
@@ -1746,5 +1887,170 @@ fn r6913_reader_release_reconciles_at_one_checkpoint() {
     assert_eq!(
         wn, won,
         "reader 96: what landings 1 to 5 leave live, with the reader and without it"
+    );
+}
+
+/// The census reads an allocation's owner off the backtrace its platform prints: full paths
+/// (Linux, and the gate's symbols with no line tables), or bare names with their source files
+/// (macOS's debug line tables, [`Frame`]).
+/// - Recorded for real here: opening a project and writing to it leaves live allocations of the
+///   index database's (redb) and of the brief registry's, and each is read as its owner's.
+/// - The same allocation printed both ways has the same owner, past the recorder's frames.
+/// - A frame of rdy's code that no owner names is no owner's, a bare frame of a function written
+///   in an owner's file for another type is not the owner's, and the test's own frames name
+///   nothing once a frame of rdy's code is inside them.
+#[test]
+fn r6913_owner_of_reads_native_backtraces() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    live_alloc::sites::open();
+    let mut r = Rdy::init(dir.path(), "rdy-standard").unwrap();
+    write(&mut r, "work", doc_ops(0, 2));
+    live_alloc::sites::close();
+    let (named, unnamed) = live_alloc::sites::take(attribute).unwrap();
+    let (owners, unnamed_n) = (named.clone(), unnamed.len());
+    live_alloc::sites::drop_uncounted((named, unnamed));
+    eprintln!("init and one write leave live: {owners:?}, and {unnamed_n} of no named owner");
+    for owner in ["index database (redb)", "brief registry"] {
+        assert!(
+            owners
+                .iter()
+                .any(|(o, b, n)| *o == owner && *b > 0 && *n > 0),
+            "no live allocation read as {owner:?}: {owners:?}"
+        );
+    }
+    drop(r);
+
+    let recorder_linux = "   0: std::backtrace::Backtrace::create
+   1: scope_share_alloc::live_alloc::sites::born
+   2: <scope_share_alloc::live_alloc::Live as core::alloc::global::GlobalAlloc>::alloc
+   3: __rust_alloc
+   4: alloc::raw_vec::RawVecInner<A>::finish_grow
+";
+    let recorder_mac = "   0: <std::backtrace::Backtrace>::create
+             at /rustc/0/library/std/src/backtrace.rs:331:13
+   1: {closure#0}
+             at ./tests/scope_share_alloc.rs:126:26
+   2: guarded<scope_share_alloc::live_alloc::sites::born::{closure_env#0}>
+             at ./tests/scope_share_alloc.rs:116:17
+   3: born
+             at ./tests/scope_share_alloc.rs:125:13
+   4: alloc
+             at ./tests/scope_share_alloc.rs:44:13
+   5: __rust_alloc
+             at ./tests/scope_share_alloc.rs:262:15
+   6: <alloc::raw_vec::RawVecInner>::finish_grow
+   7: grow_one<redb::tree_store::page_store::bitmap::U64GroupedBitmap, alloc::alloc::Global>
+             at /h/.rustup/toolchains/x/lib/rustlib/src/rust/library/alloc/src/raw_vec/mod.rs:188:29
+";
+    let cases: &[(&str, &str, &str, Option<&str>)] = &[
+        (
+            "the index database's",
+            "   5: redb::tree_store::page_store::cached_file::PagedCachedFile::flush_write_buffer
+   6: redb::db::Database::new
+   7: rdy_store::index::Index::open_checked_or_outdated
+",
+            "   8: flush_write_buffer
+             at /h/.cargo/registry/src/index.crates.io-1/redb-4.3.0/src/tree_store/page_store/cached_file.rs:310:9
+   9: new
+             at /h/.cargo/registry/src/index.crates.io-1/redb-4.3.0/src/db.rs:1100:20
+  10: open_checked_or_outdated
+             at /w/src/rdy/crates/rdy-store/src/index.rs:1876:30
+",
+            Some("index database (redb)"),
+        ),
+        (
+            "an included set",
+            "   5: hashbrown::raw::RawTable<T>::reserve_rehash
+   6: rdy_store::store::IncludedSets::put
+   7: <rdy_store::store::StoreReader>::cache_set
+   8: <rdy_store::store::StoreReader>::set_at
+",
+            "   8: reserve_rehash<(alloc::string::String, rdy_store::store::CachedSet)>
+             at /h/.cargo/registry/src/index.crates.io-1/hashbrown-0.15.0/src/raw/mod.rs:900:5
+   9: put
+             at /w/crates/rdy-store/src/store.rs:530:9
+  10: cache_set
+             at /w/crates/rdy-store/src/store.rs:4910:9
+  11: set_at
+             at /w/crates/rdy-store/src/view.rs:580:13
+",
+            Some("store's included sets by view name"),
+        ),
+        (
+            "a brief record",
+            "   5: <rdy_engine::brief::BriefRegistry>::record
+   6: <rdy_engine::handle::Rdy>::write_briefed
+",
+            "   8: record
+             at ./src/brief.rs:600:9
+   9: write_briefed
+             at ./src/handle.rs:900:9
+",
+            Some("brief registry"),
+        ),
+        (
+            "a briefing's read",
+            "   5: <rdy_engine::read_state::ReadState>::brief
+   6: <rdy_engine::handle::Rdy>::brief
+",
+            "   8: brief
+             at ./src/brief.rs:1600:9
+   9: brief
+             at ./src/handle.rs:700:9
+",
+            None,
+        ),
+        (
+            "a closure of a briefing's read",
+            "   5: <rdy_engine::read_state::ReadState>::brief::{{closure}}
+   6: core::iter::adapters::map::map_fold
+   7: <rdy_engine::read_state::ReadState>::brief
+",
+            "   8: {closure#2}
+             at ./src/brief.rs:1620:30
+   9: map_fold
+             at /rustc/0/library/core/src/iter/adapters/map.rs:88:21
+  10: brief
+             at ./src/brief.rs:1600:9
+",
+            None,
+        ),
+        (
+            "the engine's state",
+            "   5: <rdy_engine::read_state::ReadState>::materialized
+   6: scope_share_alloc::Census::land_one
+",
+            "   8: materialized
+             at /w/crates/rdy-engine/src/read_state.rs:400:9
+   9: land_one
+             at ./tests/scope_share_alloc.rs:840:9
+",
+            None,
+        ),
+        (
+            "the test's own names",
+            "   5: <alloc::string::String as core::clone::Clone>::clone
+   6: scope_share_alloc::Census::land_one
+",
+            "   8: clone
+             at /rustc/0/library/alloc/src/string.rs:2100:9
+   9: land_one
+             at ./tests/scope_share_alloc.rs:840:9
+",
+            Some("the test's own names"),
+        ),
+    ];
+    for (what, linux, mac, owner) in cases {
+        let linux = format!("{recorder_linux}{linux}");
+        let mac = format!("{recorder_mac}{mac}");
+        assert_eq!(owner_of(&linux), *owner, "{what}, printed with full paths");
+        assert_eq!(owner_of(&mac), *owner, "{what}, printed with bare names");
+    }
+    assert_eq!(
+        first_frame(&format!(
+            "{recorder_mac}   8: flush\n             at /h/redb-4.3.0/src/db.rs:1:1\n"
+        )),
+        "redb::db::flush"
     );
 }
