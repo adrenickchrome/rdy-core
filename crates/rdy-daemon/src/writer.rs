@@ -11,6 +11,12 @@
 //! of the connected sessions, read from the published state while no batch is open (ruling
 //! task-11.1). The notifier reads a state that holds them. A write message forwards a pack
 //! reload's batch before the write runs, so a write that fails its seal never decides it.
+//!
+//! Every message publishes but two. The acknowledgement (`WriterHandle::acknowledge`, a test
+//! hook) runs nothing. The reconcile after ready publishes only when readers may see something
+//! new: a move it logged, a failure, or a recovery. One that logs no move and leaves the
+//! published state as it read stores nothing and wakes no site worker, whose builds would come
+//! out the same.
 use crate::E_DAEMON_GONE;
 use crate::daemon::log;
 use crate::notify::{INBOX_URI, InboxSubs, NotifyMsg, inbox_subs};
@@ -20,7 +26,7 @@ use rdy_engine::{E_INTERNAL, Event, Rdy, RdyError, ReloadOutcome};
 use serde_json::Value;
 use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
@@ -34,6 +40,10 @@ const QUEUE_BOUND: usize = 64;
 
 type Reply<T> = SyncSender<Result<T, RdyError>>;
 
+/// Test hook: gets each batch of events the writer forwards, before it is sent to the notifier,
+/// with the writer's publishes so far ([`WriterHandle::set_before_forward`]).
+pub type ForwardHook = Box<dyn Fn(&[Arc<Event>], u64) + Send>;
+
 enum Msg {
     Run(WriteFn, Reply<Value>),
     /// A serialized read (`Engine::read_serialized`): no write gate, no reload, no seal.
@@ -41,11 +51,15 @@ enum Msg {
     /// A clean republish after a panic elsewhere (`Engine::republish`): no write gate.
     Republish(Reply<()>),
     Reload(Reply<ReloadOutcome>),
-    /// Logs what moved while no daemon ran (`Rdy::reconcile_transitions`); no reply.
+    /// Logs what moved while no daemon ran (`Rdy::reconcile_transitions`); no reply. Publishes
+    /// unless it changed nothing a reader sees (`Writer::reconciled_unchanged`).
     Reconcile,
     Shutdown(Reply<()>),
     /// Ends the thread without closing the store (`WriterHandle::abandon`).
     Abandon(SyncSender<()>),
+    /// Answers with the writer's publishes so far; runs, publishes and reloads nothing
+    /// (`WriterHandle::acknowledge`).
+    Ack(SyncSender<u64>),
 }
 
 /// The writer thread's state: the project, the state it publishes into, and its queue.
@@ -63,6 +77,10 @@ pub struct Writer {
     /// A clean republish after a panic panicked too, and the failure was logged: the published
     /// state may be stale, so the next message retries it first. Cleared by a success.
     republish_pending: bool,
+    /// The publishes so far: each store into the shared state that woke the site worker.
+    publications: Arc<AtomicU64>,
+    /// Test hook: see [`ForwardHook`].
+    before_forward: Arc<Mutex<Option<ForwardHook>>>,
 }
 
 /// A handle on the writer thread: send it writes, reloads and the shutdown.
@@ -71,6 +89,8 @@ pub struct WriterHandle {
     tx: SyncSender<Msg>,
     queued: Arc<AtomicUsize>,
     thread: Arc<Mutex<Option<JoinHandle<()>>>>,
+    publications: Arc<AtomicU64>,
+    before_forward: Arc<Mutex<Option<ForwardHook>>>,
 }
 
 /// Whether `e` is a landing's event.
@@ -104,6 +124,8 @@ impl Writer {
     pub fn spawn(rdy: Rdy, events: Receiver<Arc<Event>>, shared: Weak<Shared>) -> WriterHandle {
         let (tx, rx) = mpsc::sync_channel(QUEUE_BOUND);
         let queued = Arc::new(AtomicUsize::new(0));
+        let publications = Arc::new(AtomicU64::new(0));
+        let before_forward = Arc::new(Mutex::new(None));
         let writer = Writer {
             shared,
             rx,
@@ -112,6 +134,8 @@ impl Writer {
             checkpoint_failing: false,
             transitions_failing: false,
             republish_pending: false,
+            publications: Arc::clone(&publications),
+            before_forward: Arc::clone(&before_forward),
         };
         let thread = std::thread::Builder::new()
             .name("rdy-writer".into())
@@ -121,6 +145,8 @@ impl Writer {
             tx,
             queued,
             thread: Arc::new(Mutex::new(Some(thread))),
+            publications,
+            before_forward,
         }
     }
 
@@ -158,6 +184,13 @@ impl Writer {
                 .unwrap_or_default(),
         );
         let send = |events: Vec<Arc<Event>>| {
+            if let Some(hook) = &*self
+                .before_forward
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+            {
+                hook(&events, self.publications.load(Ordering::SeqCst));
+            }
             if let Some(sh) = &sh {
                 let subs = Arc::clone(&subs);
                 let _ = sh.notify.send(NotifyMsg::Events { events, subs });
@@ -190,11 +223,17 @@ impl Writer {
             Some(sh) => {
                 sh.state.store(rdy.read());
                 // after the store: the site worker reads a state that holds this publish
-                sh.site.published();
+                self.wake_site(&sh);
                 true
             }
             None => false,
         }
+    }
+
+    /// Tells the site worker a state was stored into `sh` (after the store), and counts it.
+    fn wake_site(&self, sh: &Shared) {
+        sh.site.published();
+        self.publications.fetch_add(1, Ordering::SeqCst);
     }
 
     /// After a panic the caches may be half-updated: republishes a clean state (`invalidate`). A
@@ -269,7 +308,7 @@ impl Writer {
                     if new {
                         sh.pack_gen.fetch_add(1, Ordering::SeqCst);
                     }
-                    sh.site.published();
+                    self.wake_site(&sh);
                     if new {
                         log(&text);
                     }
@@ -356,13 +395,30 @@ impl Writer {
                 ),
             });
         }
-        sh.site.published();
+        self.wake_site(&sh);
         if matches!(out, Ok(ReloadOutcome::Reloaded)) {
             // after the publish: the notifier tells the sessions subscribed to rdy://pack and
             // rdy://project; the reply notice (`pack_changed`) stays as it is
             let _ = sh.notify.send(NotifyMsg::PackReloaded);
         }
         out
+    }
+
+    /// Whether a reconcile after ready that logged no move (from the state `from`) left what
+    /// readers see as published: no transition failed, the published state is `from`, the log
+    /// did not grow, and the published state reads its tension set (the reconcile built it, and
+    /// a state that carries only the seq shares it) without an error. A state that holds an
+    /// error (a failed publish) answers with it: the reconcile rebuilt it in full, and the
+    /// rebuild may read otherwise. Anything else, or a panic of the check, is a change.
+    fn reconciled_unchanged(&self, rdy: &Rdy, from: &Arc<rdy_engine::ReadState>) -> bool {
+        let Some(sh) = self.shared.upgrade() else {
+            return false;
+        };
+        let published = sh.state.load_full();
+        rdy.last_transition_error().is_none()
+            && Arc::ptr_eq(&published, from)
+            && rdy.read().seq() == from.seq()
+            && catch_unwind(AssertUnwindSafe(|| published.tensions().is_ok())).unwrap_or(false)
     }
 
     fn idle_tick(&mut self, rdy: &mut Rdy) {
@@ -522,19 +578,40 @@ impl Writer {
                     published
                 }
                 Msg::Reconcile => {
+                    // a clean republish retried here, or a transition error that stood, may
+                    // change what readers see even when no move is logged
+                    let recovering =
+                        self.republish_pending || rdy.last_transition_error().is_some();
                     self.retry_republish(&mut rdy);
-                    match catch_unwind(AssertUnwindSafe(|| rdy.reconcile_transitions())) {
-                        Ok(Ok(_)) => {}
-                        Ok(Err(e)) => log(&format!(
-                            "logging tension moves failed ({e}); the next write logs them"
-                        )),
-                        Err(p) => self.invalidate_after_panic(
-                            &mut rdy,
-                            &format!("the reconcile of tension moves ({})", panic_text(&*p)),
-                        ),
-                    }
+                    let from = rdy.read();
+                    let moved = match catch_unwind(AssertUnwindSafe(|| rdy.reconcile_transitions()))
+                    {
+                        Ok(Ok(n)) => Some(n),
+                        Ok(Err(e)) => {
+                            log(&format!(
+                                "logging tension moves failed ({e}); the next write logs them"
+                            ));
+                            None
+                        }
+                        Err(p) => {
+                            self.invalidate_after_panic(
+                                &mut rdy,
+                                &format!("the reconcile of tension moves ({})", panic_text(&*p)),
+                            );
+                            None
+                        }
+                    };
                     build_tensions(&rdy);
-                    let published = self.publish(&rdy);
+                    let published = if moved == Some(0)
+                        && !recovering
+                        && self.reconciled_unchanged(&rdy, &from)
+                    {
+                        // nothing a reader sees moved: no publish, so no site build. The loop
+                        // goes on while a `Shared` lives, as after a publish
+                        self.shared.strong_count() > 0
+                    } else {
+                        self.publish(&rdy)
+                    };
                     self.forward();
                     self.log_transition_error(&rdy);
                     published
@@ -543,6 +620,11 @@ impl Writer {
                     self.publish(&rdy);
                     let _ = reply.send(rdy.close());
                     return;
+                }
+                Msg::Ack(reply) => {
+                    let _ = reply.send(self.publications.load(Ordering::SeqCst));
+                    // nothing published: the loop goes on while a `Shared` lives
+                    self.shared.strong_count() > 0
                 }
                 Msg::Abandon(reply) => {
                     // no close and no drop: either would write to the store's files, whose path
@@ -657,6 +739,33 @@ impl WriterHandle {
             let _ = rx.recv();
         }
         let _ = handle.join();
+    }
+
+    /// Test hook: the writer's publishes so far (each store into the shared state that woke the
+    /// site worker), read now.
+    #[doc(hidden)]
+    pub fn publications(&self) -> u64 {
+        self.publications.load(Ordering::SeqCst)
+    }
+
+    /// Test hook: once every message sent before it has run (its publish and its forward
+    /// included), the writer's publishes so far. It publishes, reloads and retries nothing, so a
+    /// count read through it moves only with the messages before it. Blocks.
+    #[doc(hidden)]
+    pub fn acknowledge(&self) -> Result<u64, RdyError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Msg::Ack(tx))?;
+        rx.recv().map_err(|_| gone())
+    }
+
+    /// Test hook: `f` gets each batch of events the writer forwards from now on, before the
+    /// notifier does (`None` removes it).
+    #[doc(hidden)]
+    pub fn set_before_forward(&self, f: Option<ForwardHook>) {
+        *self
+            .before_forward
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = f;
     }
 
     /// Messages sent and not yet taken by the writer.

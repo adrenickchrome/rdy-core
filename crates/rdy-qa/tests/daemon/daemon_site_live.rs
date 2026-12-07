@@ -547,8 +547,9 @@ fn figures_host() -> Hosted {
     host(dir, r)
 }
 
-/// [`figures_host`], returned once its reconcile after ready has ended. That reconcile publishes,
-/// and a publish wakes the site worker, which builds again each open target whose build the cap
+/// [`figures_host`], returned once its reconcile after ready has ended. That reconcile publishes
+/// when it logs a move, fails or recovers (one that changes nothing publishes nothing), and a
+/// publish wakes the site worker, which builds again each open target whose build the cap
 /// dropped: a test that counts builds must not meet it part way. The record write the reconcile
 /// ends with is held (a test hook, no sleep) until it is reached.
 fn figures_host_settled() -> Hosted {
@@ -880,4 +881,113 @@ fn slb1_closing_the_last_streams_enforces_the_byte_cap() {
         sh.site.held_builds()
     );
     assert_eq!(sh.site.held_bytes(), sh.site.held_inactive_bytes());
+}
+
+/// r69011: one start of the closed project in `dir` whose reconcile after ready takes `path`
+/// and logs no move. Its record write is held while canon and tag `v1.0.0` are opened, under a
+/// cap with room for one of their builds: canon's build is dropped with its page still open, so
+/// a wake of the site worker would build it again. The reconcile publishes nothing, so the
+/// worker, which no publish has woken since the start, builds nothing. A publish after it
+/// (the control) does build canon again. Returns `dir` once the host stopped.
+fn r69011_unchanged_reconcile_case(
+    dir: tempfile::TempDir,
+    path: rdy_engine::transition_cache::FirstBatchPath,
+) -> tempfile::TempDir {
+    use rdy_engine::transition_cache::{
+        first_batch_for_tests, hold_record_write, watch_first_batch_for_tests,
+    };
+    // the engine keys its report by the root it opened: the path as given, or its real path
+    let roots = [
+        dir.path().to_path_buf(),
+        std::fs::canonicalize(dir.path()).unwrap(),
+    ];
+    for root in &roots {
+        watch_first_batch_for_tests(root, false);
+    }
+    let (reached, release) = hold_record_write(dir.path());
+    let mut h = Hosted::start_in(dir);
+    reached
+        .recv_timeout(Duration::from_secs(120))
+        .expect("the reconcile after ready writes its record");
+    let sh = shared(&h);
+    // the writer is in the reconcile, before its publish: nothing else publishes meanwhile, and
+    // nothing published since the start, so the worker never stepped
+    assert_eq!(
+        sh.writer.publications(),
+        0,
+        "{path:?}: a publish before the reconcile"
+    );
+    let canon = sh.site.refresh(&sh, &C).unwrap();
+    let size = counted(&canon);
+    let canon_page = sub(&sh, &C, "index.html", &canon);
+    drop(canon);
+    sh.site.set_inactive_build_cap(Some(size * 3 / 2));
+    let tagged = sh.site.refresh(&sh, &tag(0)).unwrap();
+    let tag_page = sub(&sh, &tag(0), "index.html", &tagged);
+    drop(tagged);
+    assert_eq!(
+        sh.site.held_builds(),
+        1,
+        "{path:?}: canon's build was dropped"
+    );
+    assert_eq!(sh.site.streams(), 2, "{path:?}: canon's page is still open");
+    let builds = sh.site.builds();
+    drop(release);
+    // the writer acknowledges after the reconcile and its forward, and publishes nothing
+    let published = sh.writer.acknowledge().unwrap();
+    let rep = roots
+        .iter()
+        .find_map(|root| first_batch_for_tests(root))
+        .expect("the reconcile's batch");
+    assert_eq!(rep.path, path);
+    assert!(rep.logged.is_empty(), "{path:?}: {:?}", rep.logged);
+    assert_eq!(
+        published, 0,
+        "{path:?}: an unchanged reconcile woke the site worker"
+    );
+    // no publish has woken the worker since the start: its builds are all counted here
+    assert_eq!(
+        sh.site.builds(),
+        builds,
+        "{path:?}: an unchanged reconcile built"
+    );
+    assert_eq!(sh.site.held_builds(), 1, "{path:?}");
+    // the control: a publish wakes the worker, which builds canon's open target again
+    let (built, rx) = std::sync::mpsc::channel();
+    sh.site
+        .set_before_publish(Some(Box::new(move |t: &SiteTarget| {
+            let _ = built.send(t.clone());
+        })));
+    sh.writer.republish().unwrap();
+    assert_eq!(sh.writer.acknowledge().unwrap(), 1, "{path:?}");
+    loop {
+        let t = rx
+            .recv_timeout(Duration::from_secs(120))
+            .unwrap_or_else(|e| panic!("{path:?}: the publish built no canon: {e}"));
+        if t == C {
+            break;
+        }
+    }
+    assert!(sh.site.builds() > builds, "{path:?}");
+    sh.site.set_before_publish(None);
+    drop((canon_page, tag_page, sh));
+    h.stop();
+    std::mem::replace(&mut h.dir, tempfile::tempdir().unwrap())
+}
+
+/// r69011: a reconcile after ready that moves nothing adds no site build, whether it reuses the
+/// open-move tables or, with the record missing or empty, reconciles in full; even for an open
+/// target whose build the cap dropped, which a wake of the worker would build again.
+#[test]
+fn r69011_unchanged_reconcile_adds_no_site_build() {
+    use rdy_engine::transition_cache::{FirstBatchPath, set_record_bytes_for_tests};
+    let (dir, r) = figures_project();
+    drop(r);
+    // no record file: the start makes it, empty
+    set_record_bytes_for_tests(dir.path(), None).unwrap();
+    let dir = r69011_unchanged_reconcile_case(dir, FirstBatchPath::Full("no_record"));
+    // the record the last start wrote holds
+    let dir = r69011_unchanged_reconcile_case(dir, FirstBatchPath::Reused);
+    set_record_bytes_for_tests(dir.path(), Some(b"")).unwrap();
+    r69011_unchanged_reconcile_case(dir, FirstBatchPath::Full("no_record"));
 }

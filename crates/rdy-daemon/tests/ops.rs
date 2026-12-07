@@ -2771,3 +2771,378 @@ mod r6904 {
         assert_eq!(names(dir), before);
     }
 }
+
+mod r69011 {
+    //! The daemon's reconcile after ready publishes only what it changed: one that logs no move,
+    //! fails nothing and recovers nothing stores no state and wakes no site worker; one that
+    //! logs moves, fails or recovers publishes before its events are forwarded. Counts are the
+    //! writer's publishes, read through its acknowledgement, which publishes nothing.
+    use rdy_daemon::Shared;
+    use rdy_engine::tensions::{DETECTORS, DetectCx, Detector, Found, TensionKind};
+    use rdy_engine::transition_cache::{
+        FirstBatchPath, first_batch_for_tests, watch_first_batch_for_tests,
+    };
+    use rdy_engine::{Event, Rdy, Scope, Session, WriteRequest};
+    use rdy_model::{BlockId, Role};
+    use rdy_store::transition::TransitionsV1;
+    use serde_json::{Value, json};
+    use std::collections::BTreeSet;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    fn writer(view: &str) -> Session {
+        Session::human(format!("human:{view}"), Role::Writer).unwrap()
+    }
+
+    fn put(r: &mut Rdy, view: &str, ops: Value) -> rdy_engine::WriteResult {
+        r.write(
+            &writer(view),
+            WriteRequest {
+                view: view.into(),
+                ops: serde_json::from_value(ops).unwrap(),
+                justification: None,
+                message: String::new(),
+            },
+        )
+        .unwrap_or_else(|e| panic!("write to {view}: {e}"))
+    }
+
+    fn upd(r: &mut Rdy, view: &str, id: &BlockId, body: &str) {
+        put(
+            r,
+            view,
+            json!([{"op": "update", "id": id.to_string(), "body": body}]),
+        );
+    }
+
+    /// A landed claim, `refunds`, with an open edit collision (views `x` and `y`), in the run
+    /// state a daemon's start leaves, with a record that holds. Returns `refunds`.
+    fn fixture() -> (tempfile::TempDir, BlockId) {
+        let d = tempfile::tempdir().unwrap();
+        let mut r = Rdy::init(d.path(), "rdy-standard").unwrap();
+        std::fs::create_dir(d.path().join(".rdy/run")).unwrap();
+        std::fs::write(d.path().join(".rdy/run/start.lock"), b"").unwrap();
+        std::fs::write(d.path().join(".rdy/run/transition-baseline.json"), b"").unwrap();
+        let w = put(
+            &mut r,
+            "base",
+            json!([
+                {"op": "create", "type": "doc", "id": "$d", "fields": {"name": "spec", "title": "Spec", "doc_type": "page"}},
+                {"op": "create", "type": "claim", "id": "$r", "parent": "$d", "body": "Refunds take a week."}
+            ]),
+        );
+        let refunds = BlockId::parse(&w.created["$r"]).unwrap();
+        let p = r
+            .propose(&writer("base"), "base", "base", Some("test summary"))
+            .unwrap();
+        let approver = Session::human("human:founder".into(), Role::Approver).unwrap();
+        r.land(&approver, &p.id).unwrap();
+        upd(&mut r, "x", &refunds, "Refunds take a week, by x.");
+        upd(&mut r, "y", &refunds, "Refunds take a week, by y.");
+        r.close().unwrap();
+        (d, refunds)
+    }
+
+    /// Serves the project at `dir` (after `before`), with no reconcile yet.
+    fn serve(dir: &Path, before: impl FnOnce(&mut Rdy)) -> Arc<Shared> {
+        let mut r = Rdy::open(dir).unwrap();
+        before(&mut r);
+        Shared::new(r)
+    }
+
+    /// The writer's publishes so far, read on the writer after every message sent before.
+    fn publications(sh: &Shared) -> u64 {
+        sh.writer.acknowledge().unwrap()
+    }
+
+    /// Runs the reconcile after ready and returns the publishes it made.
+    fn reconcile(sh: &Shared) -> u64 {
+        let before = publications(sh);
+        sh.writer.reconcile_soon();
+        publications(sh) - before
+    }
+
+    /// The open tensions of the published state: id, version key and severity of each.
+    fn open_set(sh: &Shared) -> BTreeSet<String> {
+        let set = sh.state.load().tensions().unwrap();
+        set.iter()
+            .map(|t| format!("{} {} {:?}", t.id, t.vkey, t.severity))
+            .collect()
+    }
+
+    /// The open tensions of the closed project at `dir`, as a fresh open reads them.
+    fn reopened_set(dir: &Path) -> (BTreeSet<String>, String) {
+        let r = Rdy::open(dir).unwrap();
+        let set = r
+            .read()
+            .tensions()
+            .unwrap()
+            .iter()
+            .map(|t| format!("{} {} {:?}", t.id, t.vkey, t.severity))
+            .collect();
+        let end = format!("{:?}", r.store().log_end());
+        r.close().unwrap();
+        (set, end)
+    }
+
+    /// A detector that panics while `BOOM` is set, and finds nothing otherwise.
+    static BOOM: AtomicBool = AtomicBool::new(false);
+    struct Boom;
+
+    impl Detector for Boom {
+        fn kind(&self) -> TensionKind {
+            TensionKind::EditCollision
+        }
+        fn detect(
+            &self,
+            _cx: &DetectCx<'_>,
+            _seeds: Option<&BTreeSet<BlockId>>,
+            _out: &mut Vec<Found>,
+        ) -> Result<(), rdy_engine::RdyError> {
+            assert!(!BOOM.load(Ordering::SeqCst), "moves boom");
+            Ok(())
+        }
+    }
+
+    /// rdy's own detectors and [`Boom`]: with `BOOM` unset they find what rdy's own find.
+    fn boom_detectors() -> &'static [&'static dyn Detector] {
+        static SET: std::sync::OnceLock<Vec<&'static dyn Detector>> = std::sync::OnceLock::new();
+        SET.get_or_init(|| {
+            let mut v: Vec<&'static dyn Detector> = DETECTORS.to_vec();
+            v.push(&Boom);
+            v
+        })
+    }
+
+    /// r69011: a reconcile that logs no move, with a record that holds or none, publishes
+    /// nothing; the writer then serves a later write, a read and the shutdown as before.
+    #[test]
+    fn r69011_unchanged_reconcile_keeps_writer_alive() {
+        let (d, refunds) = fixture();
+        let dir = d.path();
+        for record in [None, Some(&b""[..])] {
+            if let Some(bytes) = record {
+                rdy_engine::transition_cache::set_record_bytes_for_tests(dir, Some(bytes)).unwrap();
+            }
+            let sh = serve(dir, |_| {});
+            let root = sh.root.clone();
+            watch_first_batch_for_tests(&root, false);
+            assert_eq!(
+                reconcile(&sh),
+                0,
+                "{record:?}: an unchanged reconcile publishes"
+            );
+            let rep = first_batch_for_tests(&root).expect("the reconcile's batch");
+            assert!(rep.logged.is_empty(), "{record:?}: {:?}", rep.logged);
+            let expected = match record {
+                None => FirstBatchPath::Reused,
+                Some(_) => FirstBatchPath::Full("no_record"),
+            };
+            assert_eq!(rep.path, expected);
+            assert!(sh.writer.is_alive(), "{record:?}");
+            // a later write runs, and its publish holds it
+            let before = publications(&sh);
+            let body = format!("Refunds take a week, by x, later ({record:?}).");
+            let (wrote, id) = (body.clone(), refunds.clone());
+            sh.writer
+                .run(Box::new(move |r: &mut Rdy| {
+                    upd(r, "x", &id, &wrote);
+                    Ok(Value::Null)
+                }))
+                .unwrap();
+            assert_eq!(publications(&sh), before + 1, "{record:?}");
+            let m = sh
+                .state
+                .load()
+                .materialized(&Scope::View("x".into()))
+                .unwrap();
+            assert_eq!(m.get(&refunds).unwrap().body, body, "{record:?}");
+            // a read, then the shutdown
+            let end = sh
+                .writer
+                .read(Box::new(|r: &Rdy| {
+                    Ok(json!(format!("{:?}", r.store().log_end())))
+                }))
+                .unwrap();
+            assert_eq!(end, json!(format!("{:?}", sh.state.load().seq())));
+            sh.shutdown().unwrap();
+            assert!(!sh.writer.is_alive(), "{record:?}");
+        }
+    }
+
+    /// r69011: a reconcile that logs moves (a pack change while no rdy ran re-keys the
+    /// collision) publishes once, and each of its batches is forwarded only after that publish:
+    /// the forward sees the state that holds the batch. It logs what the full reconcile gives,
+    /// and the published state reads what a fresh open of the store reads.
+    #[test]
+    fn r69011_moving_reconcile_publishes_before_events() {
+        let (d, _) = fixture();
+        let dir = d.path();
+        std::fs::write(
+            dir.join(".rdy/packs/soft.yaml"),
+            "name: soft\nversion: \"1\"\nextends: rdy-standard\ntensions:\n  edit_collision: advisory\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join(".rdy.yaml"), "pack: soft\n").unwrap();
+        let sh = serve(dir, |_| {});
+        let root = sh.root.clone();
+        watch_first_batch_for_tests(&root, true);
+        // each forwarded batch: its events' seq, the published state's seq and the publishes,
+        // as the forward meets them
+        type Seen = Vec<(String, String, usize, u64)>;
+        let seen: Arc<Mutex<Seen>> = Arc::default();
+        let (into, weak) = (Arc::clone(&seen), Arc::downgrade(&sh));
+        sh.writer
+            .set_before_forward(Some(Box::new(move |events: &[Arc<Event>], n: u64| {
+                let sh = weak.upgrade().expect("the Shared");
+                into.lock().unwrap().push((
+                    format!("{:?}", events[0].seq),
+                    format!("{:?}", sh.state.load().seq()),
+                    events.len(),
+                    n,
+                ));
+            })));
+        let before = publications(&sh);
+        assert_eq!(
+            reconcile(&sh),
+            1,
+            "a reconcile that logs moves publishes once"
+        );
+        let rep = first_batch_for_tests(&root).expect("the reconcile's batch");
+        assert_eq!(rep.path, FirstBatchPath::Full("pack"));
+        let moves = rep.logged.opened.len()
+            + rep.logged.resolved.len()
+            + rep.logged.gone.len()
+            + rep.logged.new.len();
+        assert!(moves > 0, "{:?}", rep.logged);
+        let plain = |rec: &TransitionsV1| {
+            let mut rec = rec.clone();
+            rec.at_ms = 0;
+            rec
+        };
+        assert_eq!(
+            plain(&rep.logged),
+            plain(&rep.full.clone().expect("the shadow reconcile")),
+            "the reconcile logs what the full reconcile gives"
+        );
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "one batch: {seen:?}");
+        let (events_seq, published_seq, events, n) = &seen[0];
+        assert_eq!(
+            events_seq, published_seq,
+            "the forward reads the state that holds its batch"
+        );
+        assert_eq!(*n, before + 1, "the publish came before the forward");
+        assert_eq!(*events, moves, "one event per move");
+        let published = open_set(&sh);
+        let at = format!("{:?}", sh.state.load().seq());
+        assert_eq!(&at, events_seq);
+        sh.writer.set_before_forward(None);
+        sh.shutdown().unwrap();
+        drop(sh);
+        assert_eq!(
+            reopened_set(dir),
+            (published, at),
+            "the published state reads what the store holds"
+        );
+    }
+
+    /// r69011: a reconcile that logs no move still publishes what it changed or recovered: a
+    /// failed transition (detectors that panic, so its moves were never computed), a transition
+    /// error it clears, and a clean republish it retries after a panic. A pack change while no
+    /// rdy ran that moves nothing reaches readers through the open's own publish, and the
+    /// reconcile adds none.
+    #[test]
+    fn r69011_zero_moves_keeps_error_and_recovery_publication() {
+        let (d, _) = fixture();
+        let dir = d.path();
+        let root_of = |sh: &Shared| sh.root.clone();
+
+        // a detector failure: the batch is sealed without its moves, and the error stands
+        let sh = serve(dir, |r| r.set_detectors_for_tests(boom_detectors()));
+        let root = root_of(&sh);
+        watch_first_batch_for_tests(&root, false);
+        BOOM.store(true, Ordering::SeqCst);
+        let published = reconcile(&sh);
+        BOOM.store(false, Ordering::SeqCst);
+        assert_eq!(published, 1, "a failed transition publishes");
+        assert!(
+            first_batch_for_tests(&root).is_none(),
+            "no moves were computed"
+        );
+        let failed = sh
+            .writer
+            .run(Box::new(|r: &mut Rdy| {
+                Ok(json!(r.last_transition_error().is_some()))
+            }))
+            .unwrap();
+        assert_eq!(failed, json!(true), "the transition error stands");
+        sh.shutdown().unwrap();
+        drop(sh);
+
+        // a transition error that the reconcile clears, with no move: a write's moves failed,
+        // and the reconcile computes every move since open, which are none
+        let sh = serve(dir, |r| r.set_detectors_for_tests(boom_detectors()));
+        BOOM.store(true, Ordering::SeqCst);
+        let wrote = sh.writer.run(Box::new(|r: &mut Rdy| {
+            put(
+                r,
+                "z",
+                json!([{"op": "create", "type": "doc", "fields": {"name": "z", "title": "Z", "doc_type": "page"}}]),
+            );
+            Ok(json!(r.last_transition_error().is_some()))
+        }));
+        BOOM.store(false, Ordering::SeqCst);
+        assert_eq!(wrote.unwrap(), json!(true), "the write's moves failed");
+        let root = root_of(&sh);
+        watch_first_batch_for_tests(&root, false);
+        assert_eq!(reconcile(&sh), 1, "a cleared transition error publishes");
+        let rep = first_batch_for_tests(&root).expect("the reconcile's batch");
+        assert!(rep.logged.is_empty(), "{:?}", rep.logged);
+        let cleared = sh
+            .writer
+            .run(Box::new(|r: &mut Rdy| {
+                Ok(json!(r.last_transition_error().is_none()))
+            }))
+            .unwrap();
+        assert_eq!(cleared, json!(true));
+        sh.shutdown().unwrap();
+        drop(sh);
+
+        // a clean republish that panicked after a write's panic: the reconcile retries it first
+        let sh = serve(dir, |_| {});
+        let out = sh.writer.run(Box::new(|r: &mut Rdy| {
+            r.panic_full_publishes_for_tests(1);
+            panic!("write test panic")
+        }));
+        assert!(out.is_err());
+        let root = root_of(&sh);
+        watch_first_batch_for_tests(&root, false);
+        assert_eq!(reconcile(&sh), 1, "a recovered clean republish publishes");
+        assert!(sh.writer.is_alive());
+        sh.shutdown().unwrap();
+        drop(sh);
+
+        // a pack change that moves nothing: readers have it from the open
+        std::fs::write(
+            dir.join(".rdy/packs/quiet.yaml"),
+            "name: quiet\nversion: \"1\"\nextends: rdy-standard\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join(".rdy.yaml"), "pack: quiet\n").unwrap();
+        let sh = serve(dir, |_| {});
+        let root = root_of(&sh);
+        watch_first_batch_for_tests(&root, false);
+        assert_eq!(reconcile(&sh), 0, "nothing changed at the reconcile");
+        let rep = first_batch_for_tests(&root).expect("the reconcile's batch");
+        assert_eq!(rep.path, FirstBatchPath::Full("pack"));
+        assert!(rep.logged.is_empty(), "{:?}", rep.logged);
+        assert_eq!(
+            sh.state.load().pack().name,
+            "quiet",
+            "readers have the pack"
+        );
+        sh.shutdown().unwrap();
+    }
+}
