@@ -1,9 +1,12 @@
 """The gate's clean-target launch (scripts/ci/gate_build.py).
 
-Every gate launch builds in a new, empty target directory that the launch creates itself: no compiled
-output survives from an earlier run, so no mtime, size or Cargo freshness bit can make an old binary
-pass for the current source. The tests build a small real Cargo fixture; they never mock Cargo to show
-that the new source runs. The control-flow cases use a stand-in `cargo` and `rustc` on PATH.
+Every gate job's first launch builds in a new, empty target directory that the launch creates itself: no
+compiled output survives from an earlier job, run or attempt, so no mtime, size or Cargo freshness bit can
+make an old binary pass for the current source. The job's one retry of its failed binaries reuses only
+that job's target, after the helper checks the job, the source content, the toolchain, the flags, the
+selection and the first report. The tests build a small real Cargo fixture; they never mock Cargo to show
+that the new source runs or that a changed source refuses the retry. The control-flow cases use a stand-in
+`cargo` and `rustc` on PATH.
 
 The helper has no bootstrap build: the optional shared-graph cut is not selected, so its on-path case is
 inapplicable and only the off path is pinned here.
@@ -29,7 +32,7 @@ WINDOWS = os.name == 'nt'
 EXE = '.exe' if WINDOWS else ''
 
 # The variables that would move the build's outputs, wrap the compiler or change the gate profile.
-LEAKS = ('CARGO_TARGET_DIR', 'CARGO_BUILD_TARGET_DIR', 'CARGO_BUILD_TARGET', 'RUSTC_WRAPPER',
+LEAKS = ('CARGO_TARGET_DIR', 'CARGO_BUILD_TARGET_DIR', 'CARGO_BUILD_BUILD_DIR', 'CARGO_BUILD_TARGET', 'RUSTC_WRAPPER',
          'RUSTC_WORKSPACE_WRAPPER', 'CARGO_BUILD_RUSTC_WRAPPER', 'CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER')
 
 
@@ -92,7 +95,29 @@ fn main() {
 '''
 
 
-def make_fixture(root, behavior='old'):
+# A gate that fails its first run with one failed binary in target/qa/report.json, and passes its retry,
+# printing the report the retry read.
+RETRY_MAIN = '''const BEHAVIOR: &str = "%s";
+
+fn main() {
+    let exe = std::env::current_exe().expect("current exe");
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    println!("behavior={BEHAVIOR}");
+    println!("exe={}", exe.display());
+    if let Some(i) = args.iter().position(|a| a == "--retry-failed") {
+        let report = std::fs::read_to_string(&args[i + 1]).expect("the first report");
+        println!("retried={}", report.trim());
+        return;
+    }
+    std::fs::create_dir_all("target/qa").expect("the report directory");
+    std::fs::write("target/qa/report.json", "{\\"failed_binaries\\": [\\"rdy-qa/test/io_more\\"]}")
+        .expect("the report");
+    std::process::exit(1);
+}
+'''
+
+
+def make_fixture(root, behavior='old', main=FIXTURE_MAIN):
     """A committed Cargo package whose `cargo qa` alias runs its normal `qa-gate` executable in the
     gate profile, as the repository's alias does. Its toolchain is the repository's channel."""
     work = Path(root) / 'work'
@@ -103,7 +128,7 @@ def make_fixture(root, behavior='old'):
     (work / 'rust-toolchain.toml').write_text('[toolchain]\nchannel = "%s"\nprofile = "minimal"\n'
                                               % toolchain_channel())
     (work / '.gitignore').write_text('/target\n')
-    (work / 'src/main.rs').write_text(FIXTURE_MAIN % behavior)
+    (work / 'src/main.rs').write_text(main % behavior)
     git(work, 'init', '-q')
     subprocess.run(['cargo', 'generate-lockfile', '--offline'], cwd=work, env=clean_env(),
                    check=True, capture_output=True)
@@ -141,7 +166,8 @@ with open(log, 'a') as f:
                         'wrapper': os.environ.get('RUSTC_WRAPPER'),
                         'workspace_wrapper': os.environ.get('RUSTC_WORKSPACE_WRAPPER')}) + '\n')
 if os.environ['FAKE_TOOL'] == 'rustc':
-    print('rustc 0.0.0-fake\nbinary: rustc\nhost: fake-host-triple\nrelease: 0.0.0')
+    version = os.environ.get('FAKE_RUSTC_VERSION', '0.0.0-fake')
+    print('rustc %s\nbinary: rustc\nhost: fake-host-triple\nrelease: %s' % (version, version))
     sys.exit(0)
 if args[:1] == ['-V']:
     print('cargo 0.0.0-fake')
@@ -150,6 +176,10 @@ if args[:1] == ['metadata']:
     target = os.environ.get('FAKE_METADATA_TARGET') or os.environ.get('CARGO_TARGET_DIR') or 'unset'
     print(json.dumps({'target_directory': target, 'workspace_root': os.getcwd()}))
     sys.exit(0)
+if 'FAKE_FAILED' in os.environ and '--retry-failed' not in args:
+    os.makedirs(os.path.join('target', 'qa'), exist_ok=True)
+    with open(os.path.join('target', 'qa', 'report.json'), 'w') as f:
+        json.dump({'failed_binaries': [b for b in os.environ['FAKE_FAILED'].split(',') if b]}, f)
 sys.exit(int(os.environ.get('FAKE_STATUS', '0')))
 '''
 
@@ -281,6 +311,7 @@ class GateBuild(unittest.TestCase):
         python = {'linux': 'python3 -B scripts/ci/gate_build.py --target-dir ',
                   'macos': 'python3 -B scripts/ci/gate_build.py --target-dir ',
                   'windows': 'python -B scripts/ci/gate_build.py --target-dir '}
+        job_target = {'linux': '"$GATE_TARGET"', 'macos': '"$GATE_TARGET"', 'windows': '$env:GATE_TARGET'}
         for name, job in doc['jobs'].items():
             with self.subTest(job=name):
                 targets = []
@@ -295,15 +326,23 @@ class GateBuild(unittest.TestCase):
                     # the interpreter is checked before the launch, so a missing one fails first
                     check = next(i for i, l in enumerate(lines) if 'gate_build.py needs' in l)
                     self.assertLess(check, next(i for i, l in enumerate(lines) if 'cargo qa' in l))
-                    targets.append(re.search(r'--target-dir (\S+) cargo qa', line).group(1))
-                    setting = next(l for l in lines if l.strip().startswith(('target=', '$target =')))
-                    for word in ('RUNNER_TEMP', 'GITHUB_RUN_ID', 'GITHUB_RUN_ATTEMPT', 'gate-build-'):
-                        self.assertIn(word, setting)
-                self.assertEqual(len(targets), 2)
+                    targets.append(re.search(r'--target-dir (\S+)( --retry-job-target)? cargo qa', line).groups())
                 gate, retry = (step_named(job, 'Release gate (Windows tier)' if name == 'windows' else 'Release gate'),
                                step_named(job, 'Retry failed binaries once'))
-                self.assertIn('-retry', retry['run'])
-                self.assertNotIn('-retry', gate['run'])
+                # the first launch claims a new target named for this run, attempt and job, and keeps its path
+                # for the retry; the retry reuses that one target, through the checked mode, and makes none
+                self.assertEqual(targets, [('$target' if name == 'windows' else '"$target"', None),
+                                           (job_target[name], ' --retry-job-target')])
+                lines = [l.strip() for l in gate['run'].splitlines()]
+                setting = next(i for i, l in enumerate(lines) if l.startswith(('target=', '$target =')))
+                for word in ('RUNNER_TEMP', 'GITHUB_RUN_ID', 'GITHUB_RUN_ATTEMPT', 'GITHUB_JOB', 'gate-build-'):
+                    self.assertIn(word, lines[setting])
+                keep = next(i for i, l in enumerate(lines) if 'GATE_TARGET=$target' in l and 'GITHUB_ENV' in l)
+                self.assertLess(setting, keep)
+                self.assertLess(keep, next(i for i, l in enumerate(lines) if 'cargo qa' in l))
+                self.assertNotIn('-retry', gate['run'].replace('--retry-', ''))
+                self.assertNotIn('gate-build-', retry['run'])
+                self.assertNotIn('target=', retry['run'])
                 # the report and the launch receipts stay in the workspace, outside the compiled outputs
                 uploads = [s for s in job['steps'] if str(s.get('uses', '')).startswith('actions/upload-artifact@')]
                 self.assertIn('target/qa/gate-launch.json', uploads[-1]['with']['path'])
@@ -349,6 +388,7 @@ class GateBuild(unittest.TestCase):
 
         for variable, value in (('RUSTC_WRAPPER', 'sccache'), ('RUSTC_WORKSPACE_WRAPPER', 'wrap'),
                                 ('CARGO_BUILD_RUSTC_WRAPPER', 'sccache'), ('CARGO_BUILD_TARGET_DIR', 'elsewhere'),
+                                ('CARGO_BUILD_BUILD_DIR', 'elsewhere'),
                                 ('CARGO_BUILD_TARGET', 'x86_64-unknown-linux-gnu'),
                                 ('CARGO_PROFILE_GATE_OPT_LEVEL', '0'), ('CARGO_PROFILE_RELEASE_LTO', 'true')):
             with self.subTest(variable=variable):
@@ -373,18 +413,27 @@ class GateBuild(unittest.TestCase):
         self.assertEqual(stand.launched(), [])
         git(stand.work, 'checkout', '--', 'Cargo.lock')
 
-        # The first run and the retry each get a new empty target; the gate's status passes through.
-        for status, target in ((0, 'first'), (1, 'retry'), (30, 'ceiling')):
+        # Each first launch gets a new empty target; a failed one's retry reuses that target and makes no
+        # other; the gate's status passes through.
+        for status, target in ((0, 'first'), (1, 'failing'), (30, 'ceiling')):
             with self.subTest(status=status):
-                out = launch(self.tmp / 'runs' / target, stand.env(FAKE_STATUS=str(status)))
+                out = launch(self.tmp / 'runs' / target, stand.env(FAKE_STATUS=str(status), FAKE_FAILED='rdy-qa/test/io'))
                 self.assertEqual(out.returncode, status, out.stderr)
+                if target == 'failing':
+                    out = run_helper(stand.work, ['--target-dir', str(self.tmp / 'runs' / target), '--retry-job-target',
+                                                  '--receipt', str(receipt), 'cargo', 'qa', '--tier', 'release',
+                                                  '--retry-failed', 'target/qa/report.json'], stand.env(FAKE_STATUS='0'))
+                    self.assertEqual(out.returncode, 0, out.stderr)
         runs = stand.launched()
-        self.assertEqual([Path(r['target']).name for r in runs], ['first', 'retry', 'ceiling'])
+        self.assertEqual([Path(r['target']).name for r in runs], ['first', 'failing', 'failing', 'ceiling'])
+        self.assertEqual(sorted(p.name for p in (self.tmp / 'runs').iterdir() if p.is_dir()),
+                         ['ceiling', 'failing', 'first'])
         for row in runs:
             self.assertEqual((row['wrapper'], row['workspace_wrapper']), ('', ''))
         rows = launches(receipt)
-        self.assertEqual([row['status'] for row in rows if row['refusal'] is None], [0, 1, 30])
-        self.assertEqual(len([row for row in rows if row['refusal'] is not None]), 11)
+        self.assertEqual([(row['mode'], row['status']) for row in rows if row['refusal'] is None],
+                         [('first', 0), ('first', 1), ('retry', 0), ('first', 30)])
+        self.assertEqual(len([row for row in rows if row['refusal'] is not None]), 12)
 
     def test_r700g_build_keeps_every_selected_identity(self):
         # The launch changes where the gate builds, never what it selects: the same alias, so the same
@@ -411,19 +460,31 @@ class GateBuild(unittest.TestCase):
                      'cargo qa --tier nightly --skip-perf --require-all', 'cargo qa --skip-perf --require-all'):
             self.assertIn('--target-dir $target ' + args + '\n', inner.replace('\r\n', '\n'))
 
-        # The helper passes every argument to `cargo qa` unchanged and in order.
+        # The helper passes every argument to `cargo qa` unchanged and in order: the first launch's, and
+        # its retry's, which reuses the first launch's target through the checked mode.
         stand = StandIn(self.tmp / 'stand')
         command = ['cargo', 'qa', '--tier', 'release', '--platform-tier', 'windows', '--budget-secs', '17',
-                   '--require-all', '--tmp-root', 'a b', '--retry-failed', 'target/qa/report.json',
-                   '--flake-links', 'x=https://example.invalid/1']
+                   '--require-all', '--tmp-root', 'a b']
+        retry = command + ['--retry-failed', 'target/qa/report.json', '--flake-links', 'x=https://example.invalid/1']
         receipt = self.tmp / 'receipt.json'
         out = run_helper(stand.work, ['--target-dir', str(self.tmp / 't'), '--receipt', str(receipt)] + command,
-                         stand.env())
+                         stand.env(FAKE_STATUS='1', FAKE_FAILED='rdy-qa/test/cli'))
+        self.assertEqual(out.returncode, 1, out.stderr)
+        out = run_helper(stand.work, ['--target-dir', str(self.tmp / 't'), '--retry-job-target',
+                                      '--receipt', str(receipt)] + retry, stand.env())
         self.assertEqual(out.returncode, 0, out.stderr)
-        [run] = stand.launched()
-        self.assertEqual(run['args'], command[1:])
-        [row] = launches(receipt)
-        self.assertEqual(row['command'], command)
+        first, again = stand.launched()
+        self.assertEqual((first['args'], again['args']), (command[1:], retry[1:]))
+        self.assertEqual(first['target'], again['target'])
+        row, retried = launches(receipt)
+        self.assertEqual((row['command'], retried['command']), (command, retry))
+        self.assertEqual(retried['retried_binaries'], ['rdy-qa/test/cli'])
+        # a retry's arguments never run in a new target: --retry-failed needs the checked mode
+        out = run_helper(stand.work, ['--target-dir', str(self.tmp / 't2'), '--receipt', str(receipt)] + retry,
+                         stand.env())
+        self.assertEqual(out.returncode, self.helper.REFUSED, out.stderr)
+        self.assertIn('--retry-job-target', out.stderr)
+        self.assertFalse((self.tmp / 't2').exists())
         self.assertEqual(row['qa_alias'], 'run -p rdy-qa --features gate-graph --profile gate --bin qa-gate --')
         self.assertEqual((row['profile'], row['features']), ('gate', ['gate-graph']))
         self.assertEqual(row['host'], 'fake-host-triple')
@@ -438,14 +499,14 @@ class GateBuild(unittest.TestCase):
                                  stand.env())
                 self.assertEqual(out.returncode, self.helper.REFUSED, out.stderr)
                 self.assertFalse(target.exists())
-        self.assertEqual(len(stand.launched()), 1)
+        self.assertEqual(len(stand.launched()), 2)
 
         # The receipt never sits inside the compiled outputs.
         target = self.tmp / 'own'
         out = run_helper(stand.work, ['--target-dir', str(target), '--receipt', str(target / 'qa/gate-launch.json'),
                                       'cargo', 'qa'], stand.env())
         self.assertEqual(out.returncode, self.helper.REFUSED, out.stderr)
-        self.assertEqual(len(stand.launched()), 1)
+        self.assertEqual(len(stand.launched()), 2)
 
         # In a real build the gate is the normal executable in the profile directory, not a test harness.
         self.assertIsNotNone(shutil.which('cargo'), 'the fixture needs cargo on PATH')
@@ -455,6 +516,185 @@ class GateBuild(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         exe = Path(re.search(r'^exe=(.*)$', out.stdout, re.M).group(1).strip())
         self.assertEqual(exe, Path(os.path.realpath(fresh)) / 'gate' / ('qa-gate' + EXE))
+
+
+    def test_r700g_retry_reuses_only_this_jobs_first_target(self):
+        # A real Cargo fixture: the first launch builds in a new target and fails one binary; its one retry
+        # runs in that same target, with no second directory and no second claim, and reads the failed
+        # binary from the first report. A same-length source change with its old mtime restored, which
+        # Git's stat cache misses, refuses the retry before Cargo runs.
+        self.assertIsNotNone(shutil.which('cargo'), 'the fixture needs cargo on PATH')
+        work = make_fixture(self.tmp, 'old', RETRY_MAIN)
+        git(work, 'config', 'core.trustctime', 'false')
+        # The source is older than the index, so Git trusts its stat cache and does not reread a file whose
+        # size and mtime match (a file as new as the index is racily clean, and Git reads its content).
+        source = work / 'src/main.rs'
+        stamp = source.stat().st_mtime_ns - 3600 * 10**9
+        os.utime(source, ns=(stamp, stamp))
+        git(work, 'update-index', '--refresh')
+        temp = self.tmp / 'runner-temp'
+        temp.mkdir()
+        target = temp / 'gate-build-7-1-linux'
+        owner_file = Path(str(Path(os.path.realpath(temp)) / target.name) + '.owner.json')
+        receipt = self.tmp / 'qa/gate-launch.json'
+        job = dict(GITHUB_REPOSITORY='owner/repo', GITHUB_WORKSPACE=str(work), GITHUB_RUN_ID='7',
+                   GITHUB_RUN_ATTEMPT='1', GITHUB_JOB='linux')
+        env = clean_env(**job)
+        first = ['cargo', 'qa', '--tier', 'release', '--budget-secs', '100', '--require-all']
+        retry = ['cargo', 'qa', '--tier', 'release', '--budget-secs', '40', '--require-all',
+                 '--retry-failed', 'target/qa/report.json']
+
+        def again(env=env, command=retry, where=target):
+            return run_helper(work, ['--target-dir', str(where), '--retry-job-target', '--receipt', str(receipt)]
+                              + command, env)
+
+        out = run_helper(work, ['--target-dir', str(target), '--receipt', str(receipt)] + first, env)
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertIn('behavior=old', out.stdout)
+        owner = json.loads(owner_file.read_text())
+        self.assertEqual((owner['state'], owner['status'], owner['retries']), ('completed', 1, 0))
+        self.assertEqual(owner['job'], job)
+        self.assertTrue(owner['report_sha256'])
+        built = listing(target)
+        self.assertTrue(built)
+        claimed = sorted(os.listdir(temp))
+        self.assertEqual(claimed, [target.name, owner_file.name])
+
+        def refused(out, why):
+            self.assertEqual(out.returncode, self.helper.REFUSED, out.stdout + out.stderr)
+            self.assertIn(why, out.stderr)
+            self.assertNotIn('behavior=', out.stdout)
+            self.assertEqual(listing(target), built)
+            self.assertEqual(sorted(os.listdir(temp)), claimed)
+            self.assertEqual(json.loads(owner_file.read_text()), owner)
+
+        # A same-length source change with the earlier mtime restored: Git still calls the checkout clean,
+        # and the content digest refuses the retry.
+        old_stat, old_text = source.stat(), source.read_text()
+        source.write_text(RETRY_MAIN % 'new')
+        self.assertEqual(source.stat().st_size, old_stat.st_size)
+        os.utime(source, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns))
+        self.assertEqual(git(work, 'status', '--porcelain', '--untracked-files=no'), '')
+        refused(again(), 'source_digest')
+        source.write_text(old_text)
+        os.utime(source, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns))
+        # A new untracked file is a source input too.
+        (work / 'src/extra.rs').write_text('// new\n')
+        refused(again(), 'source_digest')
+        (work / 'src/extra.rs').unlink()
+        # Another run, attempt or job.
+        for name, value in (('GITHUB_RUN_ID', '8'), ('GITHUB_RUN_ATTEMPT', '2'), ('GITHUB_JOB', 'macos'),
+                            ('GITHUB_REPOSITORY', 'other/repo')):
+            with self.subTest(job=name):
+                refused(again(clean_env(**dict(job, **{name: value}))), 'job')
+        # Other flags or another selection.
+        refused(again(clean_env(RUSTFLAGS='-C debuginfo=0', **job)), 'build_env')
+        refused(again(command=retry[:3] + ['--platform-tier', 'windows'] + retry[3:]), 'selection')
+        # Another report, or a changed one.
+        refused(again(command=retry[:-1] + [str(self.tmp / 'qa/report.json')]), 'report')
+        report = work / 'target/qa/report.json'
+        report_text = report.read_text()
+        report.write_text(report_text.replace('io_more', 'io_moor'))
+        refused(again(), 'not the one the first launch wrote')
+        report.write_text(report_text)
+        # A replaced target directory at the same path.
+        aside = temp / 'aside'
+        os.rename(target, aside)
+        target.mkdir()
+        refused_replaced = again()
+        self.assertEqual(refused_replaced.returncode, self.helper.REFUSED, refused_replaced.stderr)
+        self.assertIn('replaced', refused_replaced.stderr)
+        target.rmdir()
+        os.rename(aside, target)
+        # No retry without the failed binaries' report, and none without the record.
+        refused(again(command=retry[:-2]), '--retry-failed')
+        os.rename(owner_file, str(owner_file) + '.away')
+        out = again()
+        self.assertEqual(out.returncode, self.helper.REFUSED, out.stderr)
+        self.assertIn('no job-ownership record', out.stderr)
+        os.rename(str(owner_file) + '.away', owner_file)
+
+        # The one retry: the same target, the same executable, the first report's failed binary.
+        out = again()
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn('behavior=old', out.stdout)
+        self.assertIn('retried={"failed_binaries": ["rdy-qa/test/io_more"]}', out.stdout)
+        exe = Path(re.search(r'^exe=(.*)$', out.stdout, re.M).group(1).strip())
+        self.assertEqual(exe, Path(os.path.realpath(target)) / 'gate' / ('qa-gate' + EXE))
+        self.assertEqual(sorted(os.listdir(temp)), claimed)
+        done = json.loads(owner_file.read_text())
+        self.assertEqual((done['state'], done['retries'], done['retry_status']), ('retried', 1, 0))
+        rows = [row for row in launches(receipt) if row['refusal'] is None]
+        self.assertEqual([row['mode'] for row in rows], ['first', 'retry'])
+        self.assertEqual(rows[0]['target_identity'], rows[1]['target_identity'])
+        self.assertEqual(rows[1]['retried_binaries'], ['rdy-qa/test/io_more'])
+        self.assertEqual({row['owner_record'] for row in rows}, {str(owner_file)})
+        # A second retry is refused, and never falls back to a new target.
+        out = again()
+        self.assertEqual(out.returncode, self.helper.REFUSED, out.stderr)
+        self.assertIn('retries', out.stderr)
+        self.assertNotIn('behavior=', out.stdout)
+        self.assertEqual(sorted(os.listdir(temp)), claimed)
+
+        # Mocked controls for the other refusals: another toolchain, another workspace, a first launch that
+        # passed or named no failed binary, and a record that could not be written.
+        stand = StandIn(self.tmp / 'stand')
+        sreceipt = self.tmp / 'stand-receipt.json'
+
+        def stand_first(name, **extra):
+            where = self.tmp / 'stand-runs' / name
+            out = run_helper(stand.work, ['--target-dir', str(where), '--receipt', str(sreceipt), 'cargo', 'qa',
+                                          '--tier', 'release'], stand.env(**extra))
+            return where, out
+
+        def stand_retry(where, cwd=None, **extra):
+            return run_helper(cwd or stand.work, ['--target-dir', str(where), '--retry-job-target', '--receipt',
+                                                  str(sreceipt), 'cargo', 'qa', '--tier', 'release',
+                                                  '--retry-failed', 'target/qa/report.json'], stand.env(**extra))
+
+        where, out = stand_first('toolchain', FAKE_STATUS='1', FAKE_FAILED='rdy-qa/test/io')
+        self.assertEqual(out.returncode, 1, out.stderr)
+        launched = len(stand.launched())
+        out = stand_retry(where, FAKE_RUSTC_VERSION='9.9.9')
+        self.assertEqual(out.returncode, self.helper.REFUSED, out.stderr)
+        self.assertIn('toolchain', out.stderr)
+        other = self.tmp / 'stand-other'
+        shutil.copytree(stand.work, other)
+        out = stand_retry(where, cwd=other)
+        self.assertEqual(out.returncode, self.helper.REFUSED, out.stderr)
+        self.assertIn('workspace', out.stderr)
+        self.assertEqual(len(stand.launched()), launched)
+        for name, extra, why in (('passed', dict(FAKE_STATUS='0', FAKE_FAILED='rdy-qa/test/io'), 'only a failed launch'),
+                                 ('none', dict(FAKE_STATUS='1', FAKE_FAILED=''), 'names no failed binary')):
+            with self.subTest(first=name):
+                where, out = stand_first(name, **extra)
+                launched = len(stand.launched())
+                out = stand_retry(where)
+                self.assertEqual(out.returncode, self.helper.REFUSED, out.stderr)
+                self.assertIn(why, out.stderr)
+                self.assertEqual(len(stand.launched()), launched)
+        # A record that cannot be written: the gate still runs, and its retry is refused.
+        args = self.helper.parse(['--target-dir', str(self.tmp / 'stand-runs' / 'unrecorded'), '--receipt',
+                                  str(sreceipt), 'cargo', 'qa', '--tier', 'release'])
+        real = self.helper.write_owner
+
+        def failing(path, record, create):
+            if create:
+                raise OSError('disk full')
+            return real(path, record, create)
+
+        self.helper.write_owner = failing
+        try:
+            status = self.helper.launch(args, env=stand.env(FAKE_STATUS='1', FAKE_FAILED='rdy-qa/test/io'),
+                                        cwd=str(stand.work))
+        finally:
+            self.helper.write_owner = real
+        self.assertEqual(status, 1)
+        launched = len(stand.launched())
+        out = stand_retry(self.tmp / 'stand-runs' / 'unrecorded')
+        self.assertEqual(out.returncode, self.helper.REFUSED, out.stderr)
+        self.assertIn('no job-ownership record', out.stderr)
+        self.assertEqual(len(stand.launched()), launched)
 
 
 def step_named(job, name):

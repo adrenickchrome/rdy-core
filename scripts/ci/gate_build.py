@@ -2,13 +2,15 @@
 """Launches the gate (`cargo qa ...`) in a new, empty target directory of its own.
 
 usage: gate_build.py --target-dir <new dir> [--receipt <file>] cargo qa <gate arguments...>
+       gate_build.py --target-dir <the first launch's dir> --retry-job-target cargo qa ... --retry-failed <report>
+       gate_build.py capacity-summary --samples <csv> [--pool <json>] [--report <json>] [--out <json>]
 
-Every gate launch, the first run and each retry, builds from nothing: no compiled output survives from
-an earlier run. Cargo trusts a file's mtime, so an old executable beside a same-length source change with
-an old mtime would pass for the new source. This script never reuses outputs, and so never has to decide
-whether they are current.
+The first launch of a gate job builds from nothing: no compiled output survives from an earlier job,
+workflow run or run attempt. Cargo trusts a file's mtime, so an old executable beside a same-length
+source change with an old mtime would pass for the new source. This script never reuses another job's
+outputs, and so never has to decide whether they are current.
 
-Before Cargo or the gate runs, the script:
+Before Cargo or the gate runs, the first launch:
   - refuses a target directory that already exists, empty or not, or that is a link or a reparse point;
   - creates the directory itself (an exclusive create), and checks that it is a plain, empty directory;
   - refuses a variable that moves the build's outputs, wraps the compiler, picks another target triple
@@ -16,17 +18,37 @@ Before Cargo or the gate runs, the script:
   - refuses a command other than `cargo qa`: no other Cargo command, toolchain or Cargo option;
   - refuses a checkout with a changed tracked file, so its commit names the source;
   - refuses a receipt path inside the target directory: the reports stay outside the compiled outputs.
-Then it asks Cargo for its effective target directory (`cargo metadata`, which builds nothing) and
-refuses any other one. The gate, its CLI, the discovery build, the env probe and the fresh check all
-inherit CARGO_TARGET_DIR from here.
+Then it asks Cargo for its effective target and build directories (`cargo metadata`, which builds
+nothing) and refuses any other one. The gate, its CLI, the discovery build, the env probe and the fresh
+check all inherit CARGO_TARGET_DIR from here.
+
+The first launch also creates a job-ownership record beside the target (`<target>.owner.json`, outside
+the compiled outputs, created exclusively and replaced atomically). It binds the new directory to this
+job (repository, workspace, run, attempt and job), the content of every source file, the toolchain, the
+Cargo flags and the gate's selection, and, once the gate ends, its status and the digest of its report.
+A record that cannot be written leaves the gate running and its retry refused.
+
+`--retry-job-target` is the one same-job retry of the failed binaries (`--retry-failed`): it reuses the
+first launch's target, and only that. Before Cargo runs it refuses a missing or changed record, another
+repository, workspace, run, attempt or job, a replaced or linked directory, a source file whose content
+changed (whatever its mtime or size), another toolchain, flags or selection, a report that is not the
+first launch's, a first launch that passed or named no failed binary, and a second retry. A refusal
+never falls back to a new target. The record allows that one retry, never a later launch.
 
 Each launch and each refusal appends a record to the receipt (default target/qa/gate-launch.json): the
 checkout commit and tree, the lockfile hash, the toolchain, the profile, features and flags, the host and
-target, the target directory and the command. The receipt is a diagnostic. It never allows a reuse.
+target, the target directory, its identity, the ownership record and the command. The receipt is a
+diagnostic. It never allows a reuse.
+
+`capacity-summary` reads the CPU and memory samples that the Windows gate step takes beside the gate
+(one CSV row a second) and the test pool's interval (target/qa/pool-interval.json), and prints their
+summary: the whole gate and the pool. Missing or failed samples are named, never hidden. It always exits 0,
+so the gate's own status stays the step's.
 
 Exit status: the gate's own status, or 2 for a refusal (the gate's status for a usage error).
 """
 import argparse
+import csv
 import datetime
 import hashlib
 import json
@@ -41,13 +63,27 @@ REFUSED = 2
 
 # Variables that would put the outputs elsewhere, run a compiler wrapper or cache, or build for another
 # triple than the host.
-REFUSED_VARS = ('CARGO_BUILD_TARGET_DIR', 'CARGO_BUILD_TARGET', 'RUSTC_WRAPPER', 'RUSTC_WORKSPACE_WRAPPER',
-                'CARGO_BUILD_RUSTC_WRAPPER', 'CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER')
+REFUSED_VARS = ('CARGO_BUILD_TARGET_DIR', 'CARGO_BUILD_BUILD_DIR', 'CARGO_BUILD_TARGET', 'RUSTC_WRAPPER',
+                'RUSTC_WORKSPACE_WRAPPER', 'CARGO_BUILD_RUSTC_WRAPPER', 'CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER')
 # The gate profile inherits the release profile: an override of either changes the gate's build.
 REFUSED_PREFIXES = ('CARGO_PROFILE_GATE_', 'CARGO_PROFILE_RELEASE_')
 # The flags the receipt records.
 FLAG_VARS = ('RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS', 'CARGO_BUILD_RUSTFLAGS', 'RUSTDOCFLAGS', 'CARGO_INCREMENTAL',
              'CARGO_NET_OFFLINE', 'RUSTUP_TOOLCHAIN', 'CARGO_PROFILE_DEV_DEBUG', 'CARGO_PROFILE_TEST_DEBUG')
+
+
+# The job-ownership record beside a first launch's target, and its format.
+OWNER_SUFFIX = '.owner.json'
+OWNER_SCHEMA = 1
+# The variables of the build's environment that a retry must find unchanged: Cargo's and rustc's, and
+# the C compilers and flags that build scripts read. CARGO_TARGET_DIR is the helper's own.
+BUILD_ENV = re.compile(r'^(CARGO_|RUST|CC$|CC_|CXX$|CXX_|CFLAGS|CXXFLAGS|LDFLAGS|AR$|AR_)')
+# The gate arguments that select what it builds and runs; a retry must name the same ones. The budget,
+# the ceiling and the retry's own arguments may differ.
+SELECTION_OPTIONS = ('--tier', '--platform-tier', '--only', '--focus', '--tmp-root')
+SELECTION_SWITCHES = ('--deep', '--skip-perf', '--rebaseline', '--require-all', '--all-stages')
+# The GitHub job identity that a retry must share with its first launch.
+JOB_VARS = ('GITHUB_REPOSITORY', 'GITHUB_WORKSPACE', 'GITHUB_RUN_ID', 'GITHUB_RUN_ATTEMPT', 'GITHUB_JOB')
 
 
 class Refusal(Exception):
@@ -59,11 +95,37 @@ def parse(argv):
     parser.add_argument('--target-dir', required=True, help='the new target directory; it must not exist')
     parser.add_argument('--receipt', default=os.path.join('target', 'qa', 'gate-launch.json'),
                         help='the launch receipt, appended to (default target/qa/gate-launch.json)')
+    parser.add_argument('--retry-job-target', action='store_true',
+                        help="the one retry of this job's failed binaries, in its first launch's target")
     parser.add_argument('command', nargs=argparse.REMAINDER, help='cargo qa <gate arguments...>')
     args = parser.parse_args(argv)
     if args.command[:1] == ['--']:
         args.command = args.command[1:]
     return args
+
+
+def option_values(command, name):
+    """The values of `name` in `command` (`--name value` or `--name=value`)."""
+    values = []
+    for i, word in enumerate(command):
+        if word == name and i + 1 < len(command):
+            values.append(command[i + 1])
+        elif word.startswith(name + '='):
+            values.append(word[len(name) + 1:])
+    return values
+
+
+def selection(command):
+    """What the gate arguments select: every option and switch but the budget and the retry's own."""
+    picked = {name: option_values(command, name) for name in SELECTION_OPTIONS}
+    picked.update({name: name in command for name in SELECTION_SWITCHES})
+    return picked
+
+
+def retry_report(command):
+    """The report that `--retry-failed` names, or None."""
+    values = option_values(command, '--retry-failed')
+    return values[-1] if values else None
 
 
 def env_refusals(env):
@@ -73,9 +135,14 @@ def env_refusals(env):
     return sorted(set(found))
 
 
-def check_command(command):
+def check_command(command, retry):
     if command[:2] != ['cargo', 'qa']:
         raise Refusal('only `cargo qa <gate arguments>` launches here, not `%s`' % ' '.join(command))
+    named = retry_report(command) is not None or '--retry-failed' in command
+    if retry and not named:
+        raise Refusal('--retry-job-target is the retry of failed binaries: the command needs --retry-failed')
+    if named and not retry:
+        raise Refusal('--retry-failed runs only in its first launch\'s target: add --retry-job-target')
 
 
 def is_link(path):
@@ -143,6 +210,81 @@ def checkout(cwd, env):
     return sha, tree, dirty, untracked
 
 
+def identity(path):
+    """The directory's device and file number: another directory at the same path has another."""
+    st = os.stat(path)
+    return [st.st_dev, st.st_ino]
+
+
+def source_digest(cwd, env, exclude):
+    """The sha256 of the content of every tracked and untracked (not ignored) file of the checkout, by
+    path: Git's cached stat information, mtimes and sizes play no part. Files under `exclude` (the owned
+    target, reports and temporary outputs) are left out."""
+    git = shutil.which('git', path=env.get('PATH'))
+    if git is None:
+        raise Refusal('git is missing: the launch records the source it builds')
+    listed = subprocess.run([git, 'ls-files', '-z', '--cached', '--others', '--exclude-standard'], cwd=cwd,
+                            env=env, capture_output=True)
+    if listed.returncode != 0:
+        raise Refusal('`git ls-files` exited with %d' % listed.returncode)
+    digest = hashlib.sha256()
+    for name in sorted(set(p for p in listed.stdout.split(b'\0') if p)):
+        path = os.path.join(cwd, os.fsdecode(name))
+        if any(inside(path, root) for root in exclude):
+            continue
+        digest.update(name + b'\0')
+        if os.path.islink(path):
+            digest.update(b'link\0' + os.fsencode(os.readlink(path)))
+        elif os.path.isfile(path):
+            with open(path, 'rb') as f:
+                digest.update(b'file\0' + hashlib.sha256(f.read()).digest())
+        else:
+            digest.update(b'missing')
+        digest.update(b'\n')
+    return digest.hexdigest()
+
+
+def build_env(env):
+    return {name: env[name] for name in sorted(env) if BUILD_ENV.match(name) and name != 'CARGO_TARGET_DIR'}
+
+
+def owner_path(target):
+    return target + OWNER_SUFFIX
+
+
+def write_owner(path, record, create):
+    """Creates the ownership record exclusively, or replaces it atomically."""
+    text = json.dumps(record, indent=2, sort_keys=True) + '\n'
+    if create:
+        with open(path, 'x', encoding='utf-8') as f:
+            f.write(text)
+        return
+    tmp = path + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def read_owner(path):
+    try:
+        with open(path, encoding='utf-8') as f:
+            record = json.load(f)
+    except FileNotFoundError:
+        raise Refusal('no job-ownership record %s: only the first launch of this job may be retried in '
+                      'its target' % path)
+    except (OSError, ValueError) as e:
+        raise Refusal('the job-ownership record %s cannot be read: %s' % (path, e))
+    if not isinstance(record, dict) or record.get('schema') != OWNER_SCHEMA:
+        raise Refusal('the job-ownership record %s is not a schema %d record' % (path, OWNER_SCHEMA))
+    return record
+
+
+def failed_binaries(report):
+    with open(report, encoding='utf-8') as f:
+        names = json.load(f).get('failed_binaries')
+    return names if isinstance(names, list) else []
+
+
 def host_of(rustc_vv):
     match = re.search(r'^host: (\S+)$', rustc_vv, re.M)
     return match.group(1) if match else None
@@ -198,18 +340,61 @@ def write_receipt(path, record, index=None):
     return index
 
 
+def now_text():
+    return datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+# The fields of the ownership record that a retry recomputes and must find unchanged.
+OWNED_FIELDS = ('target_dir', 'workspace', 'job', 'checkout_sha', 'source_tree', 'source_digest', 'toolchain',
+                'host', 'qa_alias', 'build_env', 'selection', 'lockfile_sha256')
+
+
+def check_retry(owner, current, report):
+    """Refuses a retry that is not the one retry of this job's failed first launch."""
+    for field in OWNED_FIELDS:
+        if owner.get(field) != current.get(field):
+            raise Refusal('the retry\'s %s is not its first launch\'s: %s, not %s'
+                          % (field, json.dumps(current.get(field), sort_keys=True)[:300],
+                             json.dumps(owner.get(field), sort_keys=True)[:300]))
+    if owner.get('retries') != 0 or owner.get('state') != 'completed':
+        raise Refusal('the first launch is %s with %s retries: a job retries once, after its first launch ends'
+                      % (owner.get('state'), owner.get('retries')))
+    if not isinstance(owner.get('status'), int) or owner['status'] == 0:
+        raise Refusal('the first launch ended with status %s: only a failed launch is retried' % owner.get('status'))
+    if report is None or not same_dir(report, owner.get('report') or ''):
+        raise Refusal('--retry-failed names %s, not the first launch\'s report %s' % (report, owner.get('report')))
+    digest = sha256_of(report)
+    if digest is None or digest != owner.get('report_sha256'):
+        raise Refusal('the report %s is not the one the first launch wrote' % report)
+    try:
+        failed = failed_binaries(report)
+    except (OSError, ValueError, AttributeError) as e:
+        raise Refusal('the report %s cannot be read: %s' % (report, e))
+    if not failed:
+        raise Refusal('the report %s names no failed binary to retry' % report)
+    return failed
+
+
 def launch(args, env=None, cwd=None):
     env = dict(os.environ if env is None else env)
     cwd = os.getcwd() if cwd is None else cwd
+    retry = bool(getattr(args, 'retry_job_target', False))
     receipt = os.path.abspath(os.path.join(cwd, args.receipt))
-    record = {'started_at': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
-              'cwd': cwd, 'command': list(args.command), 'requested_target_dir': args.target_dir,
+    command = list(args.command)
+    record = {'started_at': now_text(), 'mode': 'retry' if retry else 'first',
+              'cwd': cwd, 'command': command, 'requested_target_dir': args.target_dir,
               'inherited_target_dir': env.get('CARGO_TARGET_DIR'), 'refusal': None, 'status': None}
+    owner = None
     try:
         target = target_path(os.path.join(cwd, args.target_dir))
-        record['target_dir'] = target
-        refuse_existing(target)
-        check_command(list(args.command))
+        owner_file = owner_path(target)
+        record.update(target_dir=target, owner_record=owner_file)
+        if not retry:
+            refuse_existing(target)
+            if os.path.lexists(owner_file):
+                raise Refusal('the job-ownership record %s already exists: every first launch claims a new '
+                              'target' % owner_file)
+        check_command(command, retry)
         leaks = env_refusals(env)
         if leaks:
             raise Refusal('%s would move, wrap or re-profile the gate build: unset %s'
@@ -220,7 +405,15 @@ def launch(args, env=None, cwd=None):
         rustc = shutil.which('rustc', path=env.get('PATH'))
         if cargo is None or rustc is None:
             raise Refusal('cargo or rustc is missing from PATH')
-        claim(target)
+        if retry:
+            owner = read_owner(owner_file)
+            if not os.path.lexists(target) or is_link(target) or not os.path.isdir(target):
+                raise Refusal('the target directory %s is gone or not a plain directory' % target)
+            if identity(target) != owner.get('target_identity'):
+                raise Refusal('the target directory %s was replaced since its first launch' % target)
+        else:
+            claim(target)
+        record['target_identity'] = identity(target)
         # Cargo reads CARGO_TARGET_DIR before any config's build.target-dir, and an empty wrapper
         # variable switches off a wrapper that a config names.
         env['CARGO_TARGET_DIR'] = target
@@ -234,39 +427,213 @@ def launch(args, env=None, cwd=None):
         rustc_vv = output([rustc, '-vV'], cwd, env)
         alias = qa_alias(cwd)
         host = host_of(rustc_vv)
-        record.update(toolchain={'rustc': rustc_vv.strip(), 'cargo': output([cargo, '-V'], cwd, env).strip()},
-                      host=host, target=host, qa_alias=alias,
+        report = os.path.join(os.path.realpath(cwd), 'target', 'qa', 'report.json')
+        current = {'target_dir': target, 'workspace': os.path.realpath(cwd),
+                   'job': {name: env.get(name) for name in JOB_VARS}, 'checkout_sha': sha, 'source_tree': tree,
+                   'source_digest': source_digest(cwd, env, [target, os.path.join(cwd, 'target')]),
+                   'toolchain': {'rustc': rustc_vv.strip(), 'cargo': output([cargo, '-V'], cwd, env).strip()},
+                   'host': host, 'qa_alias': alias, 'build_env': build_env(env), 'selection': selection(command),
+                   'lockfile_sha256': sha256_of(os.path.join(cwd, 'Cargo.lock'))}
+        record.update(toolchain=current['toolchain'], host=host, target=host, qa_alias=alias,
                       profile=(alias_option(alias, '--profile') or [None])[-1],
                       features=alias_option(alias, '--features'),
                       flags={name: env[name] for name in FLAG_VARS if name in env},
-                      lockfile_sha256=sha256_of(os.path.join(cwd, 'Cargo.lock')))
+                      lockfile_sha256=current['lockfile_sha256'], source_digest=current['source_digest'],
+                      job=current['job'])
         metadata = output([cargo, 'metadata', '--format-version', '1', '--no-deps', '--offline'], cwd, env)
         try:
-            effective = json.loads(metadata)['target_directory']
+            meta = json.loads(metadata)
+            effective = meta['target_directory']
         except (ValueError, KeyError, TypeError):
             raise Refusal('`cargo metadata` gave no target directory')
         record['effective_target_dir'] = effective
         if not same_dir(effective, target):
             raise Refusal('Cargo\'s effective target directory is %s, not the new %s' % (effective, target))
-        if os.listdir(target):
+        build_dir = meta.get('build_directory')
+        record['effective_build_dir'] = build_dir
+        if build_dir and not inside(build_dir, target):
+            raise Refusal('Cargo\'s build directory is %s, outside the target %s' % (build_dir, target))
+        if retry:
+            named = retry_report(command)
+            failed = check_retry(owner, current, None if named is None else os.path.join(cwd, named))
+            record['retried_binaries'] = failed
+            # The one retry is spent before Cargo starts, so no second retry can follow this one.
+            owner.update(retries=1, state='retrying', retry_started_at=now_text())
+            try:
+                write_owner(owner_file, owner, create=False)
+            except OSError as e:
+                raise Refusal('the job-ownership record %s cannot be updated: %s' % (owner_file, e))
+        elif os.listdir(target):
             raise Refusal('the target directory %s is not empty before the launch' % target)
     except Refusal as e:
         record['refusal'] = str(e)
         write_receipt(receipt, record)
         print('gate_build: refused: %s' % e, file=sys.stderr)
         return REFUSED
+    if not retry:
+        owner = dict(current, schema=OWNER_SCHEMA, target_identity=record['target_identity'], command=command,
+                     state='claimed', status=None, report=report, report_sha256=None, retries=0,
+                     claimed_at=record['started_at'])
+        try:
+            write_owner(owner_file, owner, create=True)
+        except OSError as e:
+            # Fail closed: the gate runs, and its retry is refused for want of the record.
+            print('gate_build: no job-ownership record %s (%s): this launch cannot be retried in its target'
+                  % (owner_file, e), file=sys.stderr)
+            owner = None
+            record['owner_record'] = None
     index = write_receipt(receipt, record)
-    print('gate_build: %s in the new empty target %s, at %s' % (' '.join(args.command), target, sha), flush=True)
-    status = subprocess.call([cargo] + list(args.command[1:]), cwd=cwd, env=env)
+    where = 'its first launch\'s target' if retry else 'the new empty target'
+    print('gate_build: %s in %s %s, at %s' % (' '.join(command), where, target, sha), flush=True)
+    status = subprocess.call([cargo] + command[1:], cwd=cwd, env=env)
     if status < 0:
         status = 128 - status
     record['status'] = status
     write_receipt(receipt, record, index)
+    if owner is not None:
+        if retry:
+            owner.update(state='retried', retry_status=status, retry_ended_at=now_text())
+        else:
+            owner.update(state='completed', status=status, report_sha256=sha256_of(report), ended_at=now_text())
+        try:
+            write_owner(owner_file, owner, create=False)
+        except OSError as e:
+            print('gate_build: could not update the job-ownership record %s: %s' % (owner_file, e), file=sys.stderr)
     return status
 
 
+# The columns of a capacity sample row: the time, the total CPU busy percent, physical memory used,
+# total and free (bytes), the paging file's use (percent), the disks' queue, and an error text.
+SAMPLE_COLUMNS = ('unix', 'cpu_percent', 'used_bytes', 'total_bytes', 'free_bytes', 'pagefile_percent',
+                  'disk_queue', 'error')
+
+
+def read_samples(path):
+    """The good sample rows of the CSV at `path` and the sampling failures, each named."""
+    rows, failures = [], []
+    try:
+        with open(path, newline='', encoding='utf-8-sig') as f:
+            reader = csv.DictReader(f)
+            if reader.fieldnames is None or [c for c in SAMPLE_COLUMNS if c not in reader.fieldnames]:
+                return [], ['the samples %s have no header %s' % (path, ','.join(SAMPLE_COLUMNS))]
+            for n, row in enumerate(reader, start=2):
+                if (row.get('error') or '').strip():
+                    failures.append('line %d: %s' % (n, row['error'].strip()))
+                    continue
+                try:
+                    sample = {c: float(row[c]) for c in SAMPLE_COLUMNS[:-1] if (row.get(c) or '').strip()}
+                except ValueError:
+                    failures.append('line %d: not a number: %s'
+                                    % (n, ','.join(row.get(c) or '' for c in SAMPLE_COLUMNS)))
+                    continue
+                sample['line'] = n
+                rows.append(sample)
+    except OSError as e:
+        return [], ['the samples %s cannot be read: %s' % (path, e)]
+    for row in rows:
+        missing = [c for c in ('unix', 'cpu_percent', 'used_bytes', 'total_bytes') if c not in row]
+        if missing:
+            failures.append('line %d: no %s' % (row['line'], ', '.join(missing)))
+    return [r for r in rows if all(c in r for c in ('unix', 'cpu_percent', 'used_bytes', 'total_bytes'))], failures
+
+
+def summarize(rows):
+    if not rows:
+        return None
+    cpu = [r['cpu_percent'] for r in rows]
+    used = [r['used_bytes'] for r in rows]
+    total = max(r['total_bytes'] for r in rows)
+    free = [r['free_bytes'] for r in rows if 'free_bytes' in r]
+    page = [r['pagefile_percent'] for r in rows if 'pagefile_percent' in r]
+    disk = [r['disk_queue'] for r in rows if 'disk_queue' in r]
+    return {'samples': len(rows), 'first_unix': rows[0]['unix'], 'last_unix': rows[-1]['unix'],
+            'cpu_mean_percent': round(sum(cpu) / len(cpu), 1), 'cpu_peak_percent': round(max(cpu), 1),
+            'memory_peak_used_bytes': int(max(used)), 'memory_total_bytes': int(total),
+            'memory_peak_used_percent': round(100.0 * max(used) / total, 1) if total else None,
+            'memory_min_available_bytes': int(min(free)) if free else None,
+            'pagefile_peak_percent': round(max(page), 1) if page else None,
+            'disk_queue_peak': round(max(disk), 1) if disk else None}
+
+
+def capacity_summary(samples, pool=None, report=None):
+    """The summary of the capacity samples: the whole gate's and the test pool's (the samples whose time
+    is inside the pool's interval), and every sampling failure. Returns (lines, data)."""
+    rows, failures = read_samples(samples)
+    rows.sort(key=lambda r: r['unix'])
+    data = {'samples_file': samples, 'failures': failures, 'gate': summarize(rows), 'pool': None,
+            'pool_interval': None, 'heavy_areas': None}
+    if pool:
+        try:
+            with open(pool, encoding='utf-8') as f:
+                interval = json.load(f)
+            start, end = float(interval['start_unix']), float(interval['end_unix'])
+            data['pool_interval'] = interval
+            data['pool'] = summarize([r for r in rows if start <= r['unix'] <= end])
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            failures.append('the pool interval %s cannot be read: %s' % (pool, e))
+    if report:
+        try:
+            with open(report, encoding='utf-8') as f:
+                binaries = json.load(f)['timing']['binaries']
+            data['heavy_areas'] = {key: secs for key, secs in binaries if key.startswith('rdy-qa/test/')}
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            failures.append('the report %s has no binary times: %s' % (report, e))
+
+    def text(name, summary):
+        if summary is None:
+            return 'capacity: %s: no samples' % name
+        mem = summary['memory_min_available_bytes']
+        return ('capacity: %s: %d samples, CPU mean %.1f %% peak %.1f %%, memory peak %d of %d bytes (%s %%), '
+                'least available %s bytes, paging file peak %s %%, disk queue peak %s'
+                % (name, summary['samples'], summary['cpu_mean_percent'], summary['cpu_peak_percent'],
+                   summary['memory_peak_used_bytes'], summary['memory_total_bytes'],
+                   summary['memory_peak_used_percent'], 'unknown' if mem is None else mem,
+                   summary['pagefile_peak_percent'], summary['disk_queue_peak']))
+
+    lines = [text('whole gate', data['gate'])]
+    if data['pool_interval'] is not None:
+        i = data['pool_interval']
+        lines.append('capacity: test pool %.1f s, %s binaries, %s rdy-qa areas at once'
+                     % (float(i['end_unix']) - float(i['start_unix']), i.get('binaries'), i.get('heavy_cap')))
+        lines.append(text('test pool', data['pool']))
+    else:
+        lines.append('capacity: test pool: no interval')
+    for key, secs in sorted((data['heavy_areas'] or {}).items(), key=lambda kv: -kv[1]):
+        lines.append('capacity: %s %.1f s' % (key, secs))
+    lines.append('capacity: %d sampling failures%s' % (len(failures), ''.join('\n  ' + f for f in failures)))
+    return lines, data
+
+
+def capacity_main(argv):
+    parser = argparse.ArgumentParser(prog='gate_build.py capacity-summary',
+                                     description='Summarize the Windows gate\'s capacity samples.')
+    parser.add_argument('--samples', required=True)
+    parser.add_argument('--pool')
+    parser.add_argument('--report')
+    parser.add_argument('--out')
+    args = parser.parse_args(argv)
+    try:
+        lines, data = capacity_summary(args.samples, args.pool, args.report)
+    except Exception as e:  # the summary never changes the gate's status
+        print('capacity: the summary failed: %s' % e, flush=True)
+        return 0
+    print('\n'.join(lines), flush=True)
+    if args.out:
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+            with open(args.out, 'w', encoding='utf-8') as f:
+                json.dump(data, f, indent=2, sort_keys=True)
+                f.write('\n')
+        except OSError as e:
+            print('capacity: %s not written: %s' % (args.out, e), flush=True)
+    return 0
+
+
 def main(argv=None):
-    return launch(parse(sys.argv[1:] if argv is None else argv))
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ['capacity-summary']:
+        return capacity_main(argv[1:])
+    return launch(parse(argv))
 
 
 if __name__ == '__main__':

@@ -3740,6 +3740,139 @@ not json
         }
     }
 
+    /// The native listings of the 0.70.0 split, frozen in `fixtures/gate-split`: each file is
+    /// `cargo test -p rdy-qa --release --features gate-graph [--features nightly-tests]
+    /// --test cli --test cli_more --test io [--test cli_extra --test io_more] -- --list
+    /// [--ignored] --format terse`, run on Linux, macOS and Windows before the split (`pre`, at
+    /// the split's base) and after it (`post`), one line `<area> <identity>: test` per test.
+    fn split_listing(phase: &str, platform: &str, variant: &str) -> BTreeSet<(String, String)> {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/gate-split")
+            .join(format!("{phase}-{platform}-{variant}.txt"));
+        let text = std::fs::read_to_string(&file).unwrap_or_else(|e| panic!("{file:?}: {e}"));
+        let mut out = BTreeSet::new();
+        for line in text.lines() {
+            let (area, id) = line
+                .split_once(' ')
+                .unwrap_or_else(|| panic!("{file:?}: {line:?}"));
+            assert!(
+                out.insert((area.to_string(), id.to_string())),
+                "{file:?}: {line:?} twice"
+            );
+        }
+        out
+    }
+
+    /// The 0.70.0 split cut `cli` into `cli` and `cli_extra` and `io` into `io` and `io_more`, whole
+    /// modules each. On every gate platform, in the release and the nightly tier, and among the
+    /// ignored tests, the two halves of an area list exactly the tests that the one binary
+    /// listed, each once, and `cli_more` lists what it did. The tests that only the nightly tier
+    /// builds are the ones `nightly_only` counts under the halves that hold them now.
+    #[test]
+    fn r700g_split_area_unions_match_original_listings() {
+        let half_of = |area: &str| match area {
+            "cli_extra" => "cli".to_string(),
+            "io_more" => "io".to_string(),
+            other => other.to_string(),
+        };
+        let allowances = Allowances::parse(include_str!("../gate-allowances.json")).expect("ours");
+        let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+        let declared: BTreeMap<&str, BTreeSet<String>> =
+            ["cli", "cli_extra", "cli_more", "io", "io_more"]
+                .into_iter()
+                .map(|area| {
+                    let main = std::fs::read_to_string(tests.join(area).join("main.rs")).unwrap();
+                    let mods = main
+                        .lines()
+                        .filter_map(|l| l.strip_prefix("mod ")?.strip_suffix(';'))
+                        .map(String::from)
+                        .collect();
+                    (area, mods)
+                })
+                .collect();
+        let frozen_cli: BTreeSet<String> =
+            include_str!("../fixtures/cli-split/pre-split-identities.txt")
+                .lines()
+                .map(String::from)
+                .collect();
+        for platform in ["linux", "macos", "windows"] {
+            let mut listed = BTreeMap::new();
+            for variant in ["release", "nightly", "release-ignored", "nightly-ignored"] {
+                let pre = split_listing("pre", platform, variant);
+                let post = split_listing("post", platform, variant);
+                let at = format!("{platform} {variant}");
+                if !variant.ends_with("ignored") {
+                    let areas = |l: &BTreeSet<(String, String)>| {
+                        l.iter().map(|(a, _)| a.clone()).collect::<BTreeSet<_>>()
+                    };
+                    assert_eq!(areas(&pre), keys_of(&["cli", "cli_more", "io"]), "{at}");
+                    assert_eq!(
+                        areas(&post),
+                        keys_of(&["cli", "cli_extra", "cli_more", "io", "io_more"]),
+                        "{at}"
+                    );
+                }
+                // each post test sits in a module its binary declares, and in one binary only
+                let mut seen = BTreeSet::new();
+                for (area, id) in &post {
+                    let module = id.split("::").next().unwrap();
+                    assert!(
+                        declared[area.as_str()].contains(module),
+                        "{at}: {area} {id}"
+                    );
+                    assert!(seen.insert((half_of(area), id.clone())), "{at}: {id} twice");
+                }
+                // the halves rejoin into the one binary's listing, test for test
+                let rejoined: BTreeSet<(String, String)> = post
+                    .iter()
+                    .map(|(a, id)| (half_of(a), id.clone()))
+                    .collect();
+                assert_eq!(
+                    pre.difference(&rejoined).collect::<Vec<_>>(),
+                    Vec::<&(String, String)>::new(),
+                    "{at}: tests the split lost"
+                );
+                assert_eq!(
+                    rejoined.difference(&pre).collect::<Vec<_>>(),
+                    Vec::<&(String, String)>::new(),
+                    "{at}: tests the split added"
+                );
+                listed.insert(variant, post);
+            }
+            // the nightly tier adds what `nightly_only` counts, under the halves' keys
+            let (release, nightly) = (&listed["release"], &listed["nightly"]);
+            assert!(release.is_subset(nightly), "{platform}");
+            let mut added: BTreeMap<String, usize> = BTreeMap::new();
+            for (area, _) in nightly.difference(release) {
+                *added.entry(format!("rdy-qa/test/{area}")).or_default() += 1;
+            }
+            let filed: BTreeMap<String, usize> = allowances
+                .nightly_only
+                .iter()
+                .filter(|(k, _)| declared.keys().any(|a| **k == format!("rdy-qa/test/{a}")))
+                .map(|(k, n)| (k.clone(), *n))
+                .collect();
+            assert_eq!(added, filed, "{platform}");
+            // the ignored listings are subsets of their tiers
+            assert!(listed["release-ignored"].is_subset(release), "{platform}");
+            assert!(listed["nightly-ignored"].is_subset(nightly), "{platform}");
+        }
+        // Linux and macOS list the same tests, and their `cli` and `cli_more` before the split
+        // are the 460 that the 0.69.0 split froze
+        for platform in ["linux", "macos"] {
+            let pre: BTreeSet<String> = split_listing("pre", platform, "release")
+                .into_iter()
+                .filter(|(a, _)| a == "cli" || a == "cli_more")
+                .map(|(_, id)| id)
+                .collect();
+            assert_eq!(pre, frozen_cli, "{platform}");
+        }
+        assert_eq!(
+            split_listing("post", "linux", "nightly"),
+            split_listing("post", "macos", "nightly")
+        );
+    }
+
     #[test]
     fn r6801_a_check_that_panics_refuses_its_items_and_panics_after_the_pool() {
         use std::sync::Mutex;

@@ -9,9 +9,12 @@
 # hangs; the release ceiling (2,700 s over every run) is the budget job's. A failed run may retry its failed test binaries once, in the
 # time left before the ceiling.
 #
-# Every launch, the first run and the retry, builds in a new empty target directory of its own
-# (scripts/ci/gate_build.py): no compiled output survives from an earlier run, so the gate never has to
-# decide whether an old binary is current. The reports and the launch receipts stay in target/qa.
+# The first launch of each job builds in a new empty target directory of its own
+# (scripts/ci/gate_build.py): no compiled output survives from an earlier job, run or attempt, so the
+# gate never has to decide whether an old binary is current. The one retry of the failed binaries
+# reuses that job's own target (GATE_TARGET), only after the helper checks that the job, its source,
+# toolchain, flags and selection, and the first launch's report are unchanged. The reports and the
+# launch receipts stay in target/qa.
 #
 # Before the founder registers the runners, a manual run with `hosted: true` proves the workflow on
 # GitHub-hosted runners. That run has a longer limit, because hosted runners are slower. It is never
@@ -89,13 +92,15 @@ jobs:
         run: |
           echo "GATE_START=$(date +%s)" >> "$GITHUB_ENV"
           command -v python3 > /dev/null || { echo "python3 is missing: gate_build.py needs it"; exit 1; }
-          target="$RUNNER_TEMP/gate-build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          target="$RUNNER_TEMP/gate-build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB"
+          echo "GATE_TARGET=$target" >> "$GITHUB_ENV"
           status=0
           python3 -B scripts/ci/gate_build.py --target-dir "$target" cargo qa --tier release --budget-secs "$GATE_BUDGET_SECS" --ceiling-secs "$GATE_CEILING_SECS" --require-all --tmp-root "$GATE_TMP" || status=$?
           echo "status=$status" >> "$GITHUB_OUTPUT"
       - name: Retry failed binaries once
-        # Only the failed binaries, one at a time, in the time left on the clock. The gate refuses a run
-        # with more than three failed binaries or a failed build. The report keeps both results.
+        # Only the failed binaries, one at a time, in the time left on the clock, in the first launch's
+        # target. The gate refuses a run with more than three failed binaries or a failed build. The
+        # report keeps both results.
         if: steps.gate.outputs.status != '0'
         env:
           CARGO_NET_OFFLINE: "true"
@@ -104,8 +109,7 @@ jobs:
           left=$(( GATE_CEILING_SECS - ($(date +%s) - GATE_START) ))
           if [ "$left" -le 0 ]; then echo "No time is left on the gate clock for a retry"; exit 1; fi
           command -v python3 > /dev/null || { echo "python3 is missing: gate_build.py needs it"; exit 1; }
-          target="$RUNNER_TEMP/gate-build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-retry"
-          python3 -B scripts/ci/gate_build.py --target-dir "$target" cargo qa --tier release --budget-secs "$left" --ceiling-secs "$left" --require-all --tmp-root "$GATE_TMP" --retry-failed target/qa/report.json ${GATE_FLAKE_LINKS:+--flake-links "$GATE_FLAKE_LINKS"}
+          python3 -B scripts/ci/gate_build.py --target-dir "$GATE_TARGET" --retry-job-target cargo qa --tier release --budget-secs "$left" --ceiling-secs "$left" --require-all --tmp-root "$GATE_TMP" --retry-failed target/qa/report.json ${GATE_FLAKE_LINKS:+--flake-links "$GATE_FLAKE_LINKS"}
       - name: Failing tests
         if: always() && steps.gate.outputs.status != '0'
         run: |
@@ -190,13 +194,15 @@ jobs:
         run: |
           echo "GATE_START=$(date +%s)" >> "$GITHUB_ENV"
           command -v python3 > /dev/null || { echo "python3 is missing: gate_build.py needs it"; exit 1; }
-          target="$RUNNER_TEMP/gate-build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          target="$RUNNER_TEMP/gate-build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB"
+          echo "GATE_TARGET=$target" >> "$GITHUB_ENV"
           status=0
           python3 -B scripts/ci/gate_build.py --target-dir "$target" cargo qa --tier release --budget-secs "$GATE_BUDGET_SECS" --ceiling-secs "$GATE_CEILING_SECS" --require-all --tmp-root "$GATE_TMP" || status=$?
           echo "status=$status" >> "$GITHUB_OUTPUT"
       - name: Retry failed binaries once
-        # Only the failed binaries, one at a time, in the time left on the clock. The gate refuses a run
-        # with more than three failed binaries or a failed build. The report keeps both results.
+        # Only the failed binaries, one at a time, in the time left on the clock, in the first launch's
+        # target. The gate refuses a run with more than three failed binaries or a failed build. The
+        # report keeps both results.
         if: steps.gate.outputs.status != '0'
         env:
           CARGO_NET_OFFLINE: "true"
@@ -205,8 +211,7 @@ jobs:
           left=$(( GATE_CEILING_SECS - ($(date +%s) - GATE_START) ))
           if [ "$left" -le 0 ]; then echo "No time is left on the gate clock for a retry"; exit 1; fi
           command -v python3 > /dev/null || { echo "python3 is missing: gate_build.py needs it"; exit 1; }
-          target="$RUNNER_TEMP/gate-build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-retry"
-          python3 -B scripts/ci/gate_build.py --target-dir "$target" cargo qa --tier release --budget-secs "$left" --ceiling-secs "$left" --require-all --tmp-root "$GATE_TMP" --retry-failed target/qa/report.json ${GATE_FLAKE_LINKS:+--flake-links "$GATE_FLAKE_LINKS"}
+          python3 -B scripts/ci/gate_build.py --target-dir "$GATE_TARGET" --retry-job-target cargo qa --tier release --budget-secs "$left" --ceiling-secs "$left" --require-all --tmp-root "$GATE_TMP" --retry-failed target/qa/report.json ${GATE_FLAKE_LINKS:+--flake-links "$GATE_FLAKE_LINKS"}
       - name: Failing tests
         if: always() && steps.gate.outputs.status != '0'
         run: |
@@ -323,17 +328,64 @@ jobs:
         shell: powershell -NoProfile -ExecutionPolicy Bypass -Command ". '{0}'"
         env:
           CARGO_NET_OFFLINE: "true"
+        # A background job samples CPU, physical memory, the paging file and the disk queue once a
+        # second beside the gate (target/qa/capacity-samples.csv); the summary of the whole gate and of
+        # the test pool goes to the log and target/qa/capacity.json. The step's status is the gate's.
         run: |
-          Add-Content -Path $env:GITHUB_ENV -Value "GATE_START=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())"
+          $gateStart = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+          Add-Content -Path $env:GITHUB_ENV -Value "GATE_START=$gateStart"
           if (-not (Get-Command python -ErrorAction SilentlyContinue)) { Write-Output 'python is missing: gate_build.py needs it'; exit 1 }
-          $target = Join-Path $env:RUNNER_TEMP "gate-build-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
-          python -B scripts/ci/gate_build.py --target-dir $target cargo qa --tier release --platform-tier windows --budget-secs $env:GATE_BUDGET_SECS --ceiling-secs $env:GATE_CEILING_SECS --require-all --tmp-root $env:GATE_TMP
-          Add-Content -Path $env:GITHUB_OUTPUT -Value "status=$LASTEXITCODE"
+          $target = Join-Path $env:RUNNER_TEMP "gate-build-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT-$env:GITHUB_JOB"
+          Add-Content -Path $env:GITHUB_ENV -Value "GATE_TARGET=$target"
+          $samples = Join-Path $env:RUNNER_TEMP 'capacity-samples.csv'
+          $sampler = $null
+          try {
+            $sampler = Start-Job -ArgumentList $samples -ScriptBlock {
+              param($out)
+              Set-Content -Path $out -Value 'unix,cpu_percent,used_bytes,total_bytes,free_bytes,pagefile_percent,disk_queue,error' -Encoding ascii
+              while ($true) {
+                $t = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+                try {
+                  $os = Get-CimInstance Win32_OperatingSystem
+                  $cpu = (Get-CimInstance Win32_PerfFormattedData_PerfOS_Processor -Filter "Name='_Total'").PercentProcessorTime
+                  $page = (Get-CimInstance Win32_PerfFormattedData_PerfOS_PagingFile -Filter "Name='_Total'").PercentUsage
+                  $disk = (Get-CimInstance Win32_PerfFormattedData_PerfDisk_PhysicalDisk -Filter "Name='_Total'").CurrentDiskQueueLength
+                  $total = [int64]$os.TotalVisibleMemorySize * 1024
+                  $free = [int64]$os.FreePhysicalMemory * 1024
+                  $line = "$t,$cpu,$($total - $free),$total,$free,$page,$disk,"
+                } catch {
+                  $line = "$t,,,,,,," + ($_.Exception.Message -replace '[,\r\n]', ' ')
+                }
+                Add-Content -Path $out -Value $line -Encoding ascii
+                Start-Sleep -Seconds 1
+              }
+            }
+          } catch {
+            Write-Output "capacity: the sampler did not start: $_"
+          }
+          $status = 1
+          try {
+            python -B scripts/ci/gate_build.py --target-dir $target cargo qa --tier release --platform-tier windows --budget-secs $env:GATE_BUDGET_SECS --ceiling-secs $env:GATE_CEILING_SECS --require-all --tmp-root $env:GATE_TMP
+            $status = $LASTEXITCODE
+          } finally {
+            if ($sampler) {
+              Stop-Job -Job $sampler
+              Receive-Job -Job $sampler -ErrorAction SilentlyContinue | Out-Null
+              Remove-Job -Job $sampler -Force
+            }
+            $machine = Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue
+            Write-Output "capacity: $env:GITHUB_SHA, gate status $status, job $([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - $gateStart) s so far, $($machine.NumberOfLogicalProcessors) logical processors, $($machine.TotalPhysicalMemory) bytes of memory"
+            New-Item -ItemType Directory -Force -Path target\qa | Out-Null
+            Copy-Item -Path $samples -Destination target\qa\capacity-samples.csv -ErrorAction SilentlyContinue
+            python -B scripts/ci/gate_build.py capacity-summary --samples $samples --pool target\qa\pool-interval.json --report target\qa\report.json --out target\qa\capacity.json
+          }
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "status=$status"
           Add-Content -Path $env:GITHUB_ENV -Value "GATE_REPORT=target\qa\report.json"
           exit 0
       - name: Retry failed binaries once
-        # Only the failed binaries, one at a time, in the time left on the clock. The gate refuses a run
-        # with more than three failed binaries or a failed build. The report keeps both results.
+        # Only the failed binaries, one at a time, in the time left on the clock, in the first launch's
+        # target. The gate refuses a run with more than three failed binaries or a failed build. The
+        # report keeps both results.
         if: ${{ !inputs.hosted && steps.gate.outputs.status != '0' }}
         shell: powershell -NoProfile -ExecutionPolicy Bypass -Command ". '{0}'"
         env:
@@ -345,8 +397,7 @@ jobs:
           $flake = @()
           if ($env:GATE_FLAKE_LINKS) { $flake = @('--flake-links', $env:GATE_FLAKE_LINKS) }
           if (-not (Get-Command python -ErrorAction SilentlyContinue)) { Write-Output 'python is missing: gate_build.py needs it'; exit 1 }
-          $target = Join-Path $env:RUNNER_TEMP "gate-build-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT-retry"
-          python -B scripts/ci/gate_build.py --target-dir $target cargo qa --tier release --platform-tier windows --budget-secs $left --ceiling-secs $left --require-all --tmp-root $env:GATE_TMP --retry-failed target\qa\report.json @flake
+          python -B scripts/ci/gate_build.py --target-dir $env:GATE_TARGET --retry-job-target cargo qa --tier release --platform-tier windows --budget-secs $left --ceiling-secs $left --require-all --tmp-root $env:GATE_TMP --retry-failed target\qa\report.json @flake
           exit $LASTEXITCODE
       - name: Hosted proof under a standard account (Windows tier)
         # The hosted runner only: a temporary standard account, a private checkout and
@@ -365,7 +416,7 @@ jobs:
           Add-Content -Path $env:GITHUB_ENV -Value "GATE_REPORT=$env:RDY_CI_ROOT\work\target\qa\report.json"
           # The upload step reads the workspace only.
           New-Item -ItemType Directory -Force -Path target\qa | Out-Null
-          Copy-Item -Path "$env:RDY_CI_ROOT\work\target\qa\report.*", "$env:RDY_CI_ROOT\logs\gate.*" -Destination target\qa -ErrorAction SilentlyContinue
+          Copy-Item -Path "$env:RDY_CI_ROOT\work\target\qa\report.*", "$env:RDY_CI_ROOT\work\target\qa\gate-launch.json", "$env:RDY_CI_ROOT\logs\gate.*" -Destination target\qa -ErrorAction SilentlyContinue
           exit $status
       - name: Failing tests
         if: always() && (steps.gate.outputs.status != '0' || steps.hosted.outcome == 'failure')
@@ -396,6 +447,9 @@ jobs:
             target/qa/report.*
             target/qa/gate.*
             target/qa/gate-launch.json
+            target/qa/pool-interval.json
+            target/qa/capacity.json
+            target/qa/capacity-samples.csv
           if-no-files-found: warn
           retention-days: 90
       - name: Remove the temporary account

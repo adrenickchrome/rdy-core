@@ -1638,6 +1638,14 @@ GATE_TARGETS = {'linux': 'x86_64-unknown-linux-gnu', 'macos': 'aarch64-apple-dar
 GATE_HOSTED = {'linux': 'ubuntu-26.04', 'macos': 'macos-26', 'windows': 'windows-2025'}
 
 
+def load_gate_build():
+    """The gate's launch helper (scripts/ci/gate_build.py), loaded as a module."""
+    spec = importlib.util.spec_from_file_location('gate_build', ROOT / 'scripts/ci/gate_build.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 class GateWorkflowPolicy(unittest.TestCase):
     """What .github/workflows/gate.yml must do (the release gate, plan Task 6), read from the parsed workflow."""
 
@@ -1808,6 +1816,93 @@ class GateWorkflowPolicy(unittest.TestCase):
         for word in ('cargo test', 'cargo qa', 'nextest', '--no-run'):
             self.assertNotIn(word, candidate, word)
 
+    def test_r700g_capacity_log_keeps_status(self):
+        """The Windows gate step samples CPU, memory, the paging file and the disk queue once a second in a
+        background job beside the gate, stops and removes the job in `finally`, prints the summary of the
+        whole gate and of the test pool, and keeps the gate's own status. Synthetic samples drive the
+        summary; no test asserts a time."""
+        gate = step_named({'jobs': {'windows': self.jobs['windows']}}, 'Release gate (Windows tier)')
+        lines = [line.strip() for line in gate['run'].splitlines()]
+
+        def at(text):
+            [i] = [i for i, line in enumerate(lines) if line.startswith(text)]
+            return i
+
+        sampler, launch = at('$sampler = Start-Job '), at('python -B scripts/ci/gate_build.py --target-dir $target cargo qa ')
+        # a launch that never reports a status is a failure
+        self.assertLess(at('$status = 1'), launch)
+        self.assertEqual(lines[launch + 1], '$status = $LASTEXITCODE')
+        cleanup = [at('} finally {'), at('Stop-Job -Job $sampler'), at('Remove-Job -Job $sampler -Force'),
+                   at('python -B scripts/ci/gate_build.py capacity-summary --samples $samples --pool '
+                      'target\\qa\\pool-interval.json --report target\\qa\\report.json --out target\\qa\\capacity.json'),
+                   at('Add-Content -Path $env:GITHUB_OUTPUT -Value "status=$status"')]
+        self.assertLess(sampler, launch)
+        self.assertEqual(sorted(cleanup), cleanup)
+        self.assertLess(launch, cleanup[0])
+        self.assertEqual(lines[-1], 'exit 0')
+        self.assertIn('if ($sampler) {', lines[cleanup[0] + 1])
+        for word in ('Get-CimInstance Win32_OperatingSystem', 'TotalVisibleMemorySize', 'FreePhysicalMemory',
+                     "Win32_PerfFormattedData_PerfOS_Processor -Filter \"Name='_Total'\"", 'PercentProcessorTime',
+                     "Win32_PerfFormattedData_PerfOS_PagingFile -Filter \"Name='_Total'\"",
+                     "Win32_PerfFormattedData_PerfDisk_PhysicalDisk -Filter \"Name='_Total'\"",
+                     'Start-Sleep -Seconds 1', 'Win32_ComputerSystem', 'NumberOfLogicalProcessors', '$env:GITHUB_SHA'):
+            self.assertIn(word, gate['run'], word)
+        helper = load_gate_build()
+        self.assertIn("-Value '%s'" % ','.join(helper.SAMPLE_COLUMNS), gate['run'])
+        # only the first launch samples: the retry is no capacity proof, and the other jobs run no sampler
+        for name, job in self.jobs.items():
+            for step in job['steps']:
+                if step is not gate:
+                    self.assertNotIn('Start-Job', step.get('run', ''), (name, step.get('name')))
+        upload = step_named({'jobs': {'windows': self.jobs['windows']}}, 'Upload the qa report')
+        for path in ('target/qa/capacity.json', 'target/qa/capacity-samples.csv', 'target/qa/pool-interval.json'):
+            self.assertIn(path, upload['with']['path'])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            samples, pool, report, out = (tmp / 'samples.csv', tmp / 'pool.json', tmp / 'report.json',
+                                          tmp / 'qa' / 'capacity.json')
+            rows = [','.join(helper.SAMPLE_COLUMNS)]
+            for t in range(100, 110):
+                rows.append('%d,%d,%d,%d,%d,%d,%d,' % (t, 10 * (t - 99), 1000 + t, 4000, 3000 - t, t - 90, t % 3))
+            rows.append('110,,,,,,,Get-CimInstance failed')
+            rows.append('111,x,1,2,3,4,5,')
+            samples.write_text('\n'.join(rows) + '\n')
+            pool.write_text(json.dumps({'start_unix': 103, 'end_unix': 106.5, 'secs': 3.5, 'binaries': 58,
+                                        'heavy_cap': 2}))
+            report.write_text(json.dumps({'timing': {'binaries': [['rdy-qa/test/io', 172.5],
+                                                                  ['rdy-store/test/durability', 300.0],
+                                                                  ['rdy-qa/test/io_more', 160.0]]}}))
+            text, data = helper.capacity_summary(str(samples), str(pool), str(report))
+            self.assertEqual(data['gate']['samples'], 10)
+            self.assertEqual((data['gate']['cpu_mean_percent'], data['gate']['cpu_peak_percent']), (55.0, 100.0))
+            self.assertEqual((data['gate']['memory_peak_used_bytes'], data['gate']['memory_total_bytes']), (1109, 4000))
+            self.assertEqual(data['gate']['memory_min_available_bytes'], 2891)
+            self.assertEqual((data['gate']['pagefile_peak_percent'], data['gate']['disk_queue_peak']), (19.0, 2.0))
+            # the pool's samples are the ones inside its interval: 103 to 106
+            self.assertEqual(data['pool']['samples'], 4)
+            self.assertEqual((data['pool']['cpu_mean_percent'], data['pool']['cpu_peak_percent']), (55.0, 70.0))
+            self.assertEqual(data['heavy_areas'], {'rdy-qa/test/io': 172.5, 'rdy-qa/test/io_more': 160.0})
+            self.assertEqual(len(data['failures']), 2, data['failures'])
+            self.assertIn('line 12: Get-CimInstance failed', data['failures'])
+            self.assertTrue(text)
+            self.assertTrue(all(line.startswith('capacity: ') for line in text))
+            self.assertIn('capacity: test pool 3.5 s, 58 binaries, 2 rdy-qa areas at once', text)
+            self.assertTrue(text[-1].startswith('capacity: 2 sampling failures\n  line 12: '), text[-1])
+            # missing samples and a missing pool are named, never an empty summary or an exception
+            text, data = helper.capacity_summary(str(tmp / 'none.csv'), str(tmp / 'none.json'), None)
+            self.assertEqual((data['gate'], data['pool']), (None, None))
+            self.assertIn('capacity: whole gate: no samples', text)
+            self.assertEqual(len(data['failures']), 2, data['failures'])
+            # the command always exits 0, so the step's status stays the gate's
+            for args in (['--samples', str(samples), '--pool', str(pool), '--report', str(report), '--out', str(out)],
+                         ['--samples', str(tmp / 'none.csv'), '--pool', str(tmp / 'none.json')]):
+                done = subprocess.run([sys.executable, '-B', str(ROOT / 'scripts/ci/gate_build.py'),
+                                       'capacity-summary'] + args, capture_output=True, text=True)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertIn('capacity: whole gate: ', done.stdout)
+            self.assertEqual(json.loads(out.read_text())['pool']['samples'], 4)
+
     def test_clean_checkout_scratch_home_and_kept_target(self):
         for name, job in self.jobs.items():
             with self.subTest(job=name):
@@ -1817,13 +1912,20 @@ class GateWorkflowPolicy(unittest.TestCase):
                 home = step_named({'jobs': {name: job}}, 'Scratch home')
                 self.assertNotIn('env', home)
                 self.assertNotIn('runner.workspace', home['run'])
-                # no kept target: each launch makes a new empty one under RUNNER_TEMP (scripts/ci/gate_build.py)
+                # no kept target: each job's first launch makes a new empty one under RUNNER_TEMP, and its one
+                # retry reuses only that job's target, through the helper's checked mode (scripts/ci/gate_build.py)
                 self.assertNotIn('CARGO_TARGET_DIR', home['run'])
                 self.assertNotIn('gate-target', json.dumps(job))
                 for step in job['steps']:
                     if 'cargo qa' in step.get('run', ''):
-                        self.assertRegex(step['run'], r'RUNNER_TEMP.*gate-build-')
                         self.assertIn('gate_build.py --target-dir', step['run'])
+                        if step.get('name') == 'Retry failed binaries once':
+                            self.assertRegex(step['run'], r'--target-dir "?\$(env:)?GATE_TARGET"? --retry-job-target ')
+                            self.assertNotIn('RUNNER_TEMP', step['run'])
+                        else:
+                            self.assertRegex(step['run'], r'RUNNER_TEMP.*gate-build-')
+                            self.assertNotIn('--retry-job-target', step['run'])
+                            self.assertRegex(step['run'], r'GATE_TARGET=\$target')
                 self.assertIn('HOME=', home['run'])
                 self.assertLess(job['steps'].index(home), job['steps'].index(checkouts[0]))
                 for step in job['steps']:

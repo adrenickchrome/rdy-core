@@ -1,0 +1,16 @@
+io io_check_fixture::ck_write_check_fixtures_once: test
+io io_dedup_spans::r5902_write_dedup_fixture_once: test
+io io_dump_fixture::dl8_write_the_v1_fixture: test
+io io_dump_fixture_s11::di2_write_the_v1_s11_fixture: test
+io io_dump_fixture_s12::ec13_write_the_v1_s12_fixture: test
+io io_dump_fixture_s13::rdx15_write_the_v2_s13_fixture: test
+io io_dump_fixture_s14::sig10_write_the_v2_s14_fixture: test
+io io_dump_fixture_s15::ha17_write_fixtures_once: test
+io io_dump_fixture_s16::hc9_write_format_three_fixtures_once: test
+io io_dump_fixture_s17::cp3_write_format17_fixtures_once: test
+io io_dump_fixture_s18::rf4_write_format18_fixtures_once: test
+io io_feature_fixture::ok4_write_encoding_fixture_set_once: test
+io io_neighbor_plan_fixture::r614_write_neighbor_plan_fixtures_once: test
+io io_partial_history_fixture::r59018_write_partial_history_fixture_once: test
+io io_reduction_fixture::r5906_write_reduction_fixtures_once: test
+io io_snapshot_delta::sdl7_large_store_upgrade_bench_fixture: test
