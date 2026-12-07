@@ -531,24 +531,32 @@ def read_samples(path):
                 rows.append(sample)
     except OSError as e:
         return [], ['the samples %s cannot be read: %s' % (path, e)]
+    required = ('unix', 'used_bytes', 'total_bytes')
     for row in rows:
-        missing = [c for c in ('unix', 'cpu_percent', 'used_bytes', 'total_bytes') if c not in row]
+        missing = [c for c in required if c not in row]
         if missing:
             failures.append('line %d: no %s' % (row['line'], ', '.join(missing)))
-    return [r for r in rows if all(c in r for c in ('unix', 'cpu_percent', 'used_bytes', 'total_bytes'))], failures
+    rows = [r for r in rows if all(c in r for c in required)]
+    # a counter the machine does not serve reads empty on every row: name it once
+    for c in ('cpu_percent', 'free_bytes', 'pagefile_percent', 'disk_queue'):
+        gaps = sum(1 for r in rows if c not in r)
+        if gaps:
+            failures.append('%d of %d samples have no %s' % (gaps, len(rows), c))
+    return rows, failures
 
 
 def summarize(rows):
     if not rows:
         return None
-    cpu = [r['cpu_percent'] for r in rows]
+    cpu = [r['cpu_percent'] for r in rows if 'cpu_percent' in r]
     used = [r['used_bytes'] for r in rows]
     total = max(r['total_bytes'] for r in rows)
     free = [r['free_bytes'] for r in rows if 'free_bytes' in r]
     page = [r['pagefile_percent'] for r in rows if 'pagefile_percent' in r]
     disk = [r['disk_queue'] for r in rows if 'disk_queue' in r]
     return {'samples': len(rows), 'first_unix': rows[0]['unix'], 'last_unix': rows[-1]['unix'],
-            'cpu_mean_percent': round(sum(cpu) / len(cpu), 1), 'cpu_peak_percent': round(max(cpu), 1),
+            'cpu_mean_percent': round(sum(cpu) / len(cpu), 1) if cpu else None,
+            'cpu_peak_percent': round(max(cpu), 1) if cpu else None,
             'memory_peak_used_bytes': int(max(used)), 'memory_total_bytes': int(total),
             'memory_peak_used_percent': round(100.0 * max(used) / total, 1) if total else None,
             'memory_min_available_bytes': int(min(free)) if free else None,
@@ -584,9 +592,11 @@ def capacity_summary(samples, pool=None, report=None):
         if summary is None:
             return 'capacity: %s: no samples' % name
         mem = summary['memory_min_available_bytes']
-        return ('capacity: %s: %d samples, CPU mean %.1f %% peak %.1f %%, memory peak %d of %d bytes (%s %%), '
+        cpu = ('CPU unknown' if summary['cpu_mean_percent'] is None
+               else 'CPU mean %.1f %% peak %.1f %%' % (summary['cpu_mean_percent'], summary['cpu_peak_percent']))
+        return ('capacity: %s: %d samples, %s, memory peak %d of %d bytes (%s %%), '
                 'least available %s bytes, paging file peak %s %%, disk queue peak %s'
-                % (name, summary['samples'], summary['cpu_mean_percent'], summary['cpu_peak_percent'],
+                % (name, summary['samples'], cpu,
                    summary['memory_peak_used_bytes'], summary['memory_total_bytes'],
                    summary['memory_peak_used_percent'], 'unknown' if mem is None else mem,
                    summary['pagefile_peak_percent'], summary['disk_queue_peak']))

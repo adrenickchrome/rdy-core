@@ -1889,6 +1889,26 @@ class GateWorkflowPolicy(unittest.TestCase):
             self.assertTrue(all(line.startswith('capacity: ') for line in text))
             self.assertIn('capacity: test pool 3.5 s, 58 binaries, 2 rdy-qa areas at once', text)
             self.assertTrue(text[-1].startswith('capacity: 2 sampling failures\n  line 12: '), text[-1])
+            # a sampler whose CPU, paging file and disk counters read empty still reports memory; the
+            # missing counters are named once each, not once per row
+            rows = [','.join(helper.SAMPLE_COLUMNS)]
+            for t in range(100, 110):
+                rows.append('%d,,%d,4000,%d,,,' % (t, 1000 + t, 3000 - t))
+            nocpu = tmp / 'nocpu.csv'
+            nocpu.write_text('\n'.join(rows) + '\n')
+            text, data = helper.capacity_summary(str(nocpu), str(pool), None)
+            self.assertEqual(data['gate']['samples'], 10)
+            self.assertEqual((data['gate']['cpu_mean_percent'], data['gate']['cpu_peak_percent']), (None, None))
+            self.assertEqual((data['gate']['memory_peak_used_bytes'], data['gate']['memory_min_available_bytes']),
+                             (1109, 2891))
+            self.assertEqual(data['pool']['samples'], 4)
+            self.assertEqual(data['failures'], ['10 of 10 samples have no cpu_percent',
+                                                '10 of 10 samples have no pagefile_percent',
+                                                '10 of 10 samples have no disk_queue'])
+            self.assertTrue(text[0].startswith('capacity: whole gate: 10 samples, CPU unknown, memory peak 1109 '),
+                            text[0])
+            self.assertTrue(text[-1].startswith('capacity: 3 sampling failures\n  10 of 10 samples have no cpu'),
+                            text[-1])
             # missing samples and a missing pool are named, never an empty summary or an exception
             text, data = helper.capacity_summary(str(tmp / 'none.csv'), str(tmp / 'none.json'), None)
             self.assertEqual((data['gate'], data['pool']), (None, None))

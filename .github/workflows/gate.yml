@@ -348,6 +348,8 @@ jobs:
                 try {
                   $os = Get-CimInstance Win32_OperatingSystem
                   $cpu = (Get-CimInstance Win32_PerfFormattedData_PerfOS_Processor -Filter "Name='_Total'").PercentProcessorTime
+                  # the formatted counters read empty on the gate machine: the processors' own load is the fallback
+                  if ($null -eq $cpu) { $cpu = (Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average }
                   $page = (Get-CimInstance Win32_PerfFormattedData_PerfOS_PagingFile -Filter "Name='_Total'").PercentUsage
                   $disk = (Get-CimInstance Win32_PerfFormattedData_PerfDisk_PhysicalDisk -Filter "Name='_Total'").CurrentDiskQueueLength
                   $total = [int64]$os.TotalVisibleMemorySize * 1024
