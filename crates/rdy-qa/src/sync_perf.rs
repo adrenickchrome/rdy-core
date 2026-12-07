@@ -971,6 +971,43 @@ fn history_keys(read: &rdy_engine::ReadState, canon: Hash) -> Result<BTreeSet<Ob
     Ok(found.records.into_iter().collect())
 }
 
+/// What the canon history of a store holds, as a sender's walk counts it: the records, the
+/// block versions among them, and the dependency edges the records carry (each distinct link and
+/// removal proof of each record), the number the stream's 1,000,000-edge limit ([`MAX_EDGES`])
+/// bounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HistoryCount {
+    records: u64,
+    versions: u64,
+    edges: u64,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+/// [`HistoryCount`] of the canon history `canon` of `read`. The walk refuses a history past the
+/// stream's limits, so a history over [`MAX_EDGES`] is the walk's own refusal, in the error.
+fn history_count(read: &rdy_engine::ReadState, canon: Hash) -> Result<HistoryCount, String> {
+    let found = rdy_store::closure::prepared_history_closure_before(
+        read.reader(),
+        StreamPurpose::CanonHistory,
+        canon,
+        &BTreeSet::new(),
+        None,
+        read.seq(),
+    )
+    .map_err(|e| rdy_failed("count the canon history's graph edges", e))?;
+    let mut count = HistoryCount {
+        records: 0,
+        versions: 0,
+        edges: 0,
+    };
+    for record in &found.records {
+        count.records += 1;
+        count.versions += u64::from(record.key.kind == rdy_store::kinds::BLOCK);
+        count.edges += record.refs.len() as u64 + u64::from(record.proof.is_some());
+    }
+    Ok(count)
+}
+
 /// Reads the output paths of the one-time writer from `env` and writes the inputs.
 #[cfg(test)]
 fn write_inputs_from(env: &dyn Fn(&str) -> Option<String>) -> Result<InputFacts, String> {
@@ -3752,6 +3789,38 @@ mod tests {
                 "{name}: {mine:.3} against production {theirs:.3}"
             );
         }
+    }
+
+    /// The counts of a store at one point of a build: log bytes, and what its canon history holds.
+    fn probe_row(label: &str, dir: &Path, r: &Rdy) -> Value {
+        let read = r.read();
+        let canon = read.canon_head().expect("a canon");
+        let c = history_count(&read, canon).unwrap();
+        json!({
+            "at": label, "log_bytes": segment_bytes(dir).unwrap(),
+            "records": c.records, "versions": c.versions, "edges": c.edges,
+        })
+    }
+
+    /// Counts for K = 0..3 release cohorts and three repeated landings after them: log bytes,
+    /// records, block versions and graph edges. Read by hand, to size the release input.
+    #[test]
+    #[ignore]
+    fn r6914_probe_counts() {
+        let _ids = SeededIds::new();
+        let _clock = pin_clock(CLOCK_MS);
+        let (dir, mut r) = crate::fixtures::project();
+        let setup = land_setup(&mut r, &mut |_| {}).unwrap();
+        println!("{}", probe_row("K0", dir.path(), &r));
+        for k in 0..3 {
+            land_cohort(&mut r, k, &PRODUCTION_SHAPE, &mut |_| {}).unwrap();
+            println!("{}", probe_row(&format!("K{}", k + 1), dir.path(), &r));
+        }
+        for l in 1..=3 {
+            repeated_landing(&mut r, &setup.ids, l, &mut |_| {}).unwrap();
+            println!("{}", probe_row(&format!("K3R{l}"), dir.path(), &r));
+        }
+        r.close().unwrap();
     }
 
     /// The census of the frozen input, for the orchestrator to run on the bench after it has
