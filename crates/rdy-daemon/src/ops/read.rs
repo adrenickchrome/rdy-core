@@ -114,8 +114,8 @@ pub(super) fn status(cx: &OpContext, a: StatusArgs) -> Result<Value, RdyError> {
         let mut attempt = 1;
         loop {
             let mut v = status_report(cx, &a)?;
-            let census = &mut v["memory"]["census"];
-            if census.is_object() {
+            // `pointer_mut` adds nothing to a reply with no memory report
+            if let Some(census) = v.pointer_mut("/memory/census") {
                 if census["moved"] == true && attempt < ATTEMPTS {
                     attempt += 1;
                     continue;

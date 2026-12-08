@@ -3182,9 +3182,12 @@ fn r7001_doc(name: &str) -> impl FnOnce(&mut Rdy) -> Result<Value, RdyError> + S
 fn r7001_daemon_snapshot_is_settled_and_nonmutating() {
     let dir = tempfile::tempdir().unwrap();
     let shared = rdy_daemon::Shared::new(Rdy::init(dir.path(), "rdy-standard").unwrap());
-    shared.set_daemon_identity("0.0.0", rdy_daemon::BUILD);
     let engine = shared.engine();
     write_typed(engine.as_ref(), r7001_doc("one")).unwrap();
+    // with no daemon identity there is no long-lived process to report on, in either build
+    let unserved = r7001_status(engine.as_ref(), dir.path());
+    assert_eq!(unserved.get("memory"), None, "{unserved}");
+    shared.set_daemon_identity("0.0.0", rdy_daemon::BUILD);
     #[cfg(not(feature = "qa-memory-census"))]
     {
         let v = r7001_status(engine.as_ref(), dir.path());
