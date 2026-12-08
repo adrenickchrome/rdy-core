@@ -53,7 +53,6 @@ pub mod census {
     const BRANCH_TAG: usize = 1;
     const INNER_TAG: usize = 2;
     const TABLE_TAG: usize = 3;
-    const RING_TAG: usize = 4;
 
     fn exact(v: &mut dyn Visit, at: usize, bytes: usize) -> bool {
         bytes == 0 || v.unit(at, bytes, Sizing::Exact)
@@ -209,15 +208,14 @@ pub mod census {
         );
     }
 
-    /// A ring buffer's room.
+    /// A ring buffer's room, named by an address inside the buffer: its first element's, or its
+    /// start when it is empty.
     pub fn deque_room<T>(v: &mut dyn Visit, ring: &VecDeque<T>) {
-        if ring.capacity() > 0 {
-            v.unit(
-                ring as *const VecDeque<T> as usize + RING_TAG,
-                ring.capacity() * size_of::<T>(),
-                Sizing::Exact,
-            );
-        }
+        exact(
+            v,
+            ring.as_slices().0.as_ptr() as usize,
+            ring.capacity() * size_of::<T>(),
+        );
     }
 
     /// One entry of an imbl hash map, at least: its slot with its hash. The nodes' empty slots are

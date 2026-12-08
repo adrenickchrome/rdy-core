@@ -3224,18 +3224,71 @@ fn r7001_settled_checkpoints(
         assert_eq!(at["site_acked"], at["site_published"], "{c}");
         assert!(c["required_state_bytes"]["total"].as_u64().unwrap() > 0);
         assert!(c["owners"].as_array().unwrap().len() > 20, "{c}");
-        // the residual is what the live reading holds that nothing here names; the walk's own
-        // scratch came after that reading, so it is no part of it
+        // the residual is what the live reading holds beyond the measured bytes; the walk's own
+        // scratch came after that reading, so it is no part of it. What may overlap or is only
+        // estimated is listed apart: the floor is what stays unexplained if all of it held
         let bytes = |at: &Value| at.as_i64().unwrap_or_else(|| panic!("a count: {c}"));
-        let named = bytes(&c["unique_requested_bytes"])
-            + bytes(&c["allocator_overhead_bytes"])
-            + bytes(&v["memory"]["capped_cache_bytes"])
-            + bytes(&c["counts"]["drift_bytes"])
-            + bytes(&c["site"]["total"]);
+        let measured = bytes(&c["unique_requested_bytes"]) - bytes(&c["modelled_bytes"]);
+        let apart = &c["unreconciled"];
+        let index = bytes(&c["counts"]["index_cache_bytes"]);
+        assert!(index > 0, "{c}");
+        assert_eq!(bytes(&apart["index_page_cache_bytes"]), index, "{c}");
+        assert_eq!(
+            bytes(&apart["walked_estimated_bytes"]),
+            bytes(&c["modelled_bytes"]),
+            "{c}"
+        );
+        assert_eq!(
+            bytes(&apart["allocator_overhead_bytes"]),
+            bytes(&c["allocator_overhead_bytes"]),
+            "{c}"
+        );
+        assert_eq!(
+            bytes(&apart["site_bytes"]),
+            bytes(&c["site"]["total"]),
+            "{c}"
+        );
+        let total: i64 = [
+            "walked_estimated_bytes",
+            "allocator_overhead_bytes",
+            "index_page_cache_bytes",
+            "site_bytes",
+        ]
+        .iter()
+        .map(|key| bytes(&apart[*key]))
+        .sum();
+        assert_eq!(bytes(&apart["total"]), total, "{c}");
         let live = v["memory"]["live_bytes"].as_i64();
         assert_eq!(
             c["residual_bytes"].as_i64(),
-            live.map(|live| live - named),
+            live.map(|live| live - measured),
+            "{c}"
+        );
+        assert_eq!(
+            c["residual_floor_bytes"].as_i64(),
+            live.map(|live| live - measured - total),
+            "{c}"
+        );
+        // the site's own count is a row of its own, never bytes held alone
+        let site = c["owners"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["owner"] == "site_builds")
+            .unwrap_or_else(|| panic!("no site_builds row: {c}"));
+        assert_eq!(site["unreconciled_bytes"], c["site"]["total"], "{site}");
+        assert_eq!(site["exclusive_bytes"], 0, "{site}");
+        // the reply the request built was let go before the live reading, and counted
+        assert!(bytes(&c["reply"]["values"]) > 10, "{c}");
+        assert!(bytes(&c["reply"]["string_bytes"]) > 0, "{c}");
+        assert_eq!(
+            c["reply"]["released_live_bytes"].is_u64(),
+            live.is_some(),
+            "{c}"
+        );
+        assert_eq!(
+            c["request_start_live_bytes"].is_u64(),
+            live.is_some(),
             "{c}"
         );
         c
@@ -3249,6 +3302,36 @@ fn r7001_settled_checkpoints(
     );
     assert_eq!(second["counts"]["clear_calls"], json!(0), "{second}");
     assert_eq!(second["checkpoint"]["attempts"], json!(1), "{second}");
+
+    // A reply grown by a buffer of its own, with the live reading replaced by the count of that
+    // buffer's allocations: the buffer is alive when the report is built and gone at the live
+    // reading, and what letting the reply go gave back is the request's own term.
+    shared
+        .site
+        .census_live_reader(Some(Arc::new(|| Some(r7001_pad::live()))));
+    let bytes = |c: &Value, key: &str| c["reply"][key].as_u64().unwrap();
+    let plain = r7001_status(engine.as_ref(), cwd);
+    let base = settled(&plain);
+    assert_eq!(bytes(&base, "released_live_bytes"), 0, "{base}");
+    shared.site.census_pad_reply(r7001_pad::BYTES);
+    let v = r7001_status(engine.as_ref(), cwd);
+    shared.site.census_pad_reply(0);
+    shared.site.census_live_reader(None);
+    let padded = v["memory"]["census"].clone();
+    let pad = r7001_pad::BYTES as u64;
+    assert_eq!(r7001_pad::made(), 1, "the report held the buffer");
+    assert_eq!(v["memory"]["live_bytes"], json!(0), "{padded}");
+    assert_eq!(padded["request_start_live_bytes"], json!(0), "{padded}");
+    assert_eq!(bytes(&padded, "released_live_bytes"), pad, "{padded}");
+    assert_eq!(bytes(&padded, "values"), bytes(&base, "values") + 1);
+    assert!(
+        bytes(&padded, "string_bytes") >= bytes(&base, "string_bytes") + pad,
+        "{padded}"
+    );
+    assert!(
+        v.get("census_pad").is_none(),
+        "the answer is the report alone"
+    );
 
     let sampler = || {
         let (engine, cwd) = (Arc::clone(engine), cwd.to_path_buf());
@@ -3310,3 +3393,68 @@ fn r7001_settled_checkpoints(
     assert_ne!(moved["seq"], held["seq"]);
     assert_eq!(moved["counts"]["clear_calls"], json!(0));
 }
+
+/// QA only: counts the allocations of one size no other code asks for, so that a control sees
+/// one buffer whatever the process's other tests allocate.
+#[cfg(feature = "qa-memory-census")]
+mod r7001_pad {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    pub const BYTES: usize = 8 * 1024 * 1024 + 4093;
+    static LIVE: AtomicU64 = AtomicU64::new(0);
+    static MADE: AtomicU64 = AtomicU64::new(0);
+
+    pub fn live() -> u64 {
+        LIVE.load(Ordering::SeqCst)
+    }
+
+    pub fn made() -> u64 {
+        MADE.load(Ordering::SeqCst)
+    }
+
+    fn born(size: usize) {
+        if size == BYTES {
+            LIVE.fetch_add(BYTES as u64, Ordering::SeqCst);
+            MADE.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn died(size: usize) {
+        if size == BYTES {
+            LIVE.fetch_sub(BYTES as u64, Ordering::SeqCst);
+        }
+    }
+
+    pub struct Counting;
+
+    // SAFETY: every call goes to `System` with the caller's arguments unchanged.
+    #[allow(unsafe_code)]
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            born(layout.size());
+            // SAFETY: the caller's layout, as `GlobalAlloc::alloc` requires.
+            unsafe { System.alloc(layout) }
+        }
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            born(layout.size());
+            // SAFETY: the caller's layout, as `GlobalAlloc::alloc_zeroed` requires.
+            unsafe { System.alloc_zeroed(layout) }
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            died(layout.size());
+            // SAFETY: `ptr` came from `System` with `layout` (every allocation here is System's).
+            unsafe { System.dealloc(ptr, layout) }
+        }
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            died(layout.size());
+            born(new_size);
+            // SAFETY: `ptr` came from `System` with `layout`; the caller's new size.
+            unsafe { System.realloc(ptr, layout, new_size) }
+        }
+    }
+}
+
+#[cfg(feature = "qa-memory-census")]
+#[global_allocator]
+static R7001_ALLOC: r7001_pad::Counting = r7001_pad::Counting;

@@ -1582,6 +1582,32 @@ impl Detector for RestatementDrift {
 }
 
 #[cfg(feature = "qa-memory-census")]
+impl TextCache {
+    /// QA only: the cache's cell, its two tables and every value it keeps.
+    pub(crate) fn census(&self, v: &mut dyn rdy_graph::census::Visit) {
+        use rdy_graph::census::*;
+        if !arc(v, &self.0) {
+            return;
+        }
+        let c = self.lock();
+        hash_table(v, &c.texts);
+        hash_table(v, &c.removed);
+        for slot in c.texts.values() {
+            if arc(v, &slot.value) {
+                vec_room(v, &slot.value.set);
+            }
+        }
+        for slot in c.removed.values() {
+            if arc(v, &slot.value) && vec_room(v, &slot.value) {
+                for word in slot.value.iter() {
+                    string(v, word);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "qa-memory-census")]
 impl ShingleIndex {
     /// QA only: the index's entries (a lower bound: an imbl hash map's empty slots are not
     /// counted).

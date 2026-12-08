@@ -106,22 +106,34 @@ pub(super) struct StatusArgs {
 }
 
 pub(super) fn status(cx: &OpContext, a: StatusArgs) -> Result<Value, RdyError> {
-    // QA only: a write that lands behind the reply's reads moves its memory checkpoint, so the
-    // whole reply is read again. Nothing is cleared between the attempts.
+    // QA only. The memory checkpoint is taken with no reply alive: the report is built, which
+    // fills the reads' memos, let go at the checkpoint, and built again for the answer from the
+    // same state. A write that lands behind those reads moves the checkpoint, so all of it runs
+    // again. Nothing is cleared between the attempts.
     #[cfg(feature = "qa-memory-census")]
     {
         const ATTEMPTS: u64 = 4;
         let mut attempt = 1;
         loop {
-            let mut v = status_report(cx, &a)?;
-            // `pointer_mut` adds nothing to a reply with no memory report
-            if let Some(census) = v.pointer_mut("/memory/census") {
-                if census["moved"] == true && attempt < ATTEMPTS {
-                    attempt += 1;
-                    continue;
-                }
-                census["checkpoint"]["attempts"] = json!(attempt);
+            let start = crate::shared::census::live_bytes(cx.engine)?;
+            let report = status_report(cx, &a)?;
+            // a reply with no memory report takes no checkpoint
+            if report.get("memory").is_none() {
+                return Ok(report);
             }
+            let seq = report["seq"].clone();
+            let mut memory = crate::shared::census::checkpoint(cx.engine, report)?;
+            let mut v = status_report(cx, &a)?;
+            let census = &mut memory["census"];
+            let moved = census["moved"] == true || v["seq"] != seq;
+            if moved && attempt < ATTEMPTS {
+                attempt += 1;
+                continue;
+            }
+            census["moved"] = json!(moved);
+            census["checkpoint"]["attempts"] = json!(attempt);
+            census["request_start_live_bytes"] = json!(start);
+            v["memory"] = memory;
             return Ok(v);
         }
     }
@@ -296,13 +308,11 @@ fn status_report(cx: &OpContext, a: &StatusArgs) -> Result<Value, RdyError> {
             {
                 v["memory"] = memory_report(st.reader());
             }
-            // QA only: the same numbers and the owner census, at a settled checkpoint on the
-            // writer, with this reply's state let go first
+            // QA only: `status` puts the same numbers and the owner census here, from a
+            // checkpoint it takes once this report is built
             #[cfg(feature = "qa-memory-census")]
             {
-                let seq = json!(st.seq());
-                drop(st);
-                v["memory"] = crate::shared::census::checkpoint(cx.engine, seq)?;
+                v["memory"] = Value::Null;
             }
         }
     }

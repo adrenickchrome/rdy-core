@@ -321,21 +321,52 @@ pub(crate) mod census {
             })
     }
 
-    /// The `memory` member of a status read at log end `status_seq`: the two released numbers
-    /// and the census, both taken on the writer once the site has acknowledged the published
-    /// generation, with every build kept off. The census says whether that held (`settled`) and
-    /// whether the writer had moved past the status's reads (`moved`).
-    pub(crate) fn checkpoint(engine: &dyn Engine, status_seq: Value) -> Result<Value, RdyError> {
+    /// The allocator's live bytes, as the checkpoint of `engine`'s project reads them.
+    pub(crate) fn live_bytes(engine: &dyn Engine) -> Result<Option<u64>, RdyError> {
+        Ok(served(engine)?.site.census_live())
+    }
+
+    /// The JSON values of `v` and the bytes its strings and keys hold.
+    fn size(v: &Value, values: &mut u64, strings: &mut u64) {
+        *values += 1;
+        match v {
+            Value::String(s) => *strings += s.capacity() as u64,
+            Value::Array(list) => list.iter().for_each(|v| size(v, values, strings)),
+            Value::Object(map) => {
+                for (key, v) in map {
+                    *strings += key.capacity() as u64;
+                    size(v, values, strings);
+                }
+            }
+            Value::Null | Value::Bool(_) | Value::Number(_) => {}
+        }
+    }
+
+    /// The `memory` member of a status whose report is `reply`: the two released numbers and
+    /// the census, both taken on the writer once the site has acknowledged the published
+    /// generation, with every build kept off. `reply` is let go there before the live reading,
+    /// and what that gave back is the census's `reply`, apart from the walk's own scratch. The
+    /// census says whether the checkpoint held (`settled`) and whether the writer had moved
+    /// past the report's reads (`moved`).
+    pub(crate) fn checkpoint(engine: &dyn Engine, mut reply: Value) -> Result<Value, RdyError> {
         let sh = served(engine)?;
-        let start = crate::sys::malloc_live_bytes();
+        let status_seq = reply["seq"].clone();
+        sh.site.census_pad(&mut reply);
         let site_settled = sh.site.census_settle();
         let writers = Arc::clone(&sh);
         engine.read_serialized(Box::new(move |r| {
             let sh = writers;
             let held = sh.site.census_hold();
             let (published, acked) = sh.site.census_counts();
-            let live = || crate::sys::malloc_live_bytes().map(|b| b as u64);
+            let live = || sh.site.census_live();
+            let (mut values, mut strings) = (0, 0);
+            size(&reply, &mut values, &mut strings);
+            let with_reply = live();
+            drop(reply);
             let now = live();
+            let released = with_reply
+                .zip(now)
+                .map(|(with, without)| with.saturating_sub(without));
             let census = r.memory_census(&[], &live);
             let state = r.read();
             let capped = state.reader().capped_cache_bytes();
@@ -353,18 +384,45 @@ pub(crate) mod census {
                 && published == acked
                 && (after, acked_after) == (published, acked);
             let moved = seq != status_seq;
-            let drift = census.counts.drift_bytes as u64;
-            // the walk's scratch came after the live reading `now`, so it is no part of it; the
-            // capped caches' and the site's counts are their owners' own and may count a page
-            // twice, so the residual can read low but never high on their account
-            let accounted = census.unique_requested_bytes
-                + census.allocator_overhead_bytes
-                + capped as u64
-                + drift
-                + ledger.total;
-            let residual = now.map(|n| n as i64 - accounted as i64);
+            // the walk's scratch came after the live reading `now`, so it is no part of it. The
+            // residual takes off the measured bytes alone. Estimates, and the counts of the
+            // index cache and the site, which cannot be walked and may overlap what was, are
+            // listed apart; the floor is what stays unexplained if all of them held.
+            let measured = census.unique_requested_bytes - census.modelled_bytes;
+            let apart = [
+                ("walked_estimated_bytes", census.modelled_bytes),
+                ("allocator_overhead_bytes", census.allocator_overhead_bytes),
+                (
+                    "index_page_cache_bytes",
+                    census.counts.index_cache_bytes as u64,
+                ),
+                ("site_bytes", ledger.total),
+            ];
+            let total: u64 = apart.iter().map(|(_, bytes)| bytes).sum();
+            let residual = now.map(|n| n as i64 - measured as i64);
+            let floor = residual.map(|r| r - total as i64);
+            let mut unreconciled: serde_json::Map<String, Value> = apart
+                .iter()
+                .map(|(key, bytes)| (key.to_string(), json!(bytes)))
+                .collect();
+            unreconciled.insert("total".to_string(), json!(total));
             let mut c = serde_json::to_value(&census)
                 .map_err(|e| RdyError::new(E_INTERNAL, e.to_string(), "report this as a defect"))?;
+            if let Some(owners) = c["owners"].as_array_mut() {
+                owners.push(json!({
+                    "branch": "B9",
+                    "owner": "site_builds",
+                    "allocation_site": "rdy-daemon/site/live.rs: LiveSite builds and review pages",
+                    "root": "the daemon's site",
+                    "release": "a write, a scope past its cap, or the last stream closing",
+                    "entries": ledger.targets,
+                    "inclusive_bytes": 0,
+                    "shared_bytes": 0,
+                    "exclusive_bytes": 0,
+                    "modelled_bytes": 0,
+                    "unreconciled_bytes": ledger.total,
+                }));
+            }
             let extra = json!({
                 "pid": std::process::id(),
                 "build": crate::BUILD,
@@ -388,8 +446,14 @@ pub(crate) mod census {
                     "targets": ledger.targets,
                     "streams": sh.site.streams(),
                 },
-                "request_start_live_bytes": start,
+                "reply": {
+                    "values": values,
+                    "string_bytes": strings,
+                    "released_live_bytes": released,
+                },
+                "unreconciled": unreconciled,
                 "residual_bytes": residual,
+                "residual_floor_bytes": floor,
             });
             if let (Some(into), Value::Object(from)) = (c.as_object_mut(), extra) {
                 into.extend(from);

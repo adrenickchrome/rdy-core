@@ -1007,6 +1007,18 @@ pub const CENSUS_COUNTS: [&str; 17] = [
     "clear_calls",
 ];
 
+/// Refuses a `status --json` reply of a daemon that was built with `qa-memory-census`: the
+/// ordinary build's readings are of an ordinary daemon.
+pub fn uninstrumented(status: &Value) -> Result<(), String> {
+    match status.pointer("/memory/census") {
+        None => Ok(()),
+        Some(_) => Err(
+            "the daemon was built with qa-memory-census: RDY_BIN must name an ordinary rdy"
+                .to_string(),
+        ),
+    }
+}
+
 /// The memory census of a `status --json` reply, accepted only as the settled checkpoint of
 /// daemon `pid`, build `build`, at the reply's own log end, with every field the soak reads and
 /// owner rows of every branch that add up. A build without `qa-memory-census` gives none.
@@ -1070,18 +1082,25 @@ pub fn checkpoint<'v>(status: &'v Value, pid: u32, build: &str) -> Result<&'v Va
         "allocator_overhead_bytes",
         "scratch_bytes",
         "residual_bytes",
+        "residual_floor_bytes",
+        "unreconciled",
+        "reply",
+        "request_start_live_bytes",
         "site",
     ] {
         member(census, key)?;
     }
     let required = member(census, "required_state_bytes")?;
-    let parts = count(required, "canon_content_bytes")?
-        + count(required, "canon_derived_bytes")?
-        + count(required, "current_ref_bytes")?;
-    if count(required, "total")? != parts {
-        return Err(format!(
-            "the required state's parts do not add up: {required}"
-        ));
+    for (what, of) in [
+        ("required state", required),
+        ("estimated required state", member(required, "estimated")?),
+    ] {
+        let parts = count(of, "canon_content_bytes")?
+            + count(of, "canon_derived_bytes")?
+            + count(of, "current_ref_bytes")?;
+        if count(of, "total")? != parts {
+            return Err(format!("the {what}'s parts do not add up: {of}"));
+        }
     }
     let owners = member(census, "owners")?
         .as_array()
@@ -1089,6 +1108,7 @@ pub fn checkpoint<'v>(status: &'v Value, pid: u32, build: &str) -> Result<&'v Va
     for row in owners {
         member(row, "owner")?;
         count(row, "entries")?;
+        count(row, "unreconciled_bytes")?;
         if count(row, "shared_bytes")? + count(row, "exclusive_bytes")?
             != count(row, "inclusive_bytes")?
         {
@@ -1247,14 +1267,15 @@ mod tests {
 
 #[cfg(test)]
 mod census_tests {
-    use super::checkpoint;
+    use super::{checkpoint, uninstrumented};
     use serde_json::{Value, json};
 
     fn status() -> Value {
         let owners: Vec<Value> = (1..=9)
             .map(|b| {
                 json!({"branch": format!("B{b}"), "owner": format!("o{b}"), "entries": 1,
-                       "inclusive_bytes": 3, "shared_bytes": 1, "exclusive_bytes": 2})
+                       "inclusive_bytes": 3, "shared_bytes": 1, "exclusive_bytes": 2,
+                       "unreconciled_bytes": 0})
             })
             .collect();
         let counts: serde_json::Map<String, Value> = super::CENSUS_COUNTS
@@ -1274,16 +1295,33 @@ mod census_tests {
                     "counts": counts,
                     "required_state_bytes": {"total": 6, "canon_content_bytes": 1,
                                              "canon_derived_bytes": 2, "current_ref_bytes": 3,
-                                             "modelled_bytes": 0},
+                                             "capped_overlap_bytes": 0,
+                                             "estimated": {"total": 9, "canon_content_bytes": 2,
+                                                           "canon_derived_bytes": 3,
+                                                           "current_ref_bytes": 4}},
                     "closed_ref_bytes": 0,
                     "owners": owners,
                     "coverage_labels": [], "coverage_edges": {}, "proposal_lru": [],
                     "callers": {}, "unique_requested_bytes": 9, "modelled_bytes": 0,
                     "allocator_overhead_bytes": 1, "scratch_bytes": null,
-                    "residual_bytes": null, "site": {"total": 0},
+                    "residual_bytes": null, "residual_floor_bytes": null,
+                    "unreconciled": {"total": 0}, "reply": {"values": 1, "string_bytes": 0,
+                    "released_live_bytes": null}, "request_start_live_bytes": null,
+                    "site": {"total": 0},
                 }
             }
         })
+    }
+
+    /// r7001: the ordinary build's curve is of an ordinary daemon: one that reports a census is
+    /// refused.
+    #[test]
+    fn r7001_an_ordinary_run_refuses_an_instrumented_daemon() {
+        let mut v = status();
+        let e = uninstrumented(&v).expect_err("an instrumented daemon passed as ordinary");
+        assert!(e.contains("qa-memory-census"), "{e}");
+        v["memory"].as_object_mut().unwrap().remove("census");
+        assert_eq!(uninstrumented(&v), Ok(()));
     }
 
     /// r7001: a memory sample counts only as the settled checkpoint of the serving daemon: its
@@ -1318,6 +1356,11 @@ mod census_tests {
                 "required",
             ),
             ("/memory/census/owners/0/shared_bytes", json!(2), "o1"),
+            (
+                "/memory/census/required_state_bytes/estimated/total",
+                json!(8),
+                "estimated",
+            ),
         ] {
             let e = refused(&with(at, value), 41, "b1");
             assert!(e.contains(says), "{at}: {e}");
@@ -1330,6 +1373,11 @@ mod census_tests {
             ("/memory/census/counts", "open_views"),
             ("/memory/census/checkpoint", "writer_queue"),
             ("/memory/census/owners/3", "exclusive_bytes"),
+            ("/memory/census/owners/3", "unreconciled_bytes"),
+            ("/memory/census/required_state_bytes", "estimated"),
+            ("/memory/census", "unreconciled"),
+            ("/memory/census", "residual_floor_bytes"),
+            ("/memory/census", "reply"),
         ] {
             let mut v = status();
             let removed = v

@@ -2216,6 +2216,7 @@ mod census {
     const HANG: Duration = Duration::from_secs(60);
 
     type Hook = Arc<dyn Fn() + Send + Sync>;
+    type LiveReader = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
 
     #[derive(Default)]
     pub(super) struct Ack {
@@ -2226,6 +2227,10 @@ mod census {
         before_ack: Mutex<Option<Hook>>,
         /// Test hook: run once by a checkpoint that has to wait.
         on_wait: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        /// Test hook: reads the live bytes in the allocator's place.
+        live: Mutex<Option<LiveReader>>,
+        /// Test hook: the bytes of a buffer added to a report before its checkpoint.
+        pad: std::sync::atomic::AtomicUsize,
     }
 
     impl LiveSite {
@@ -2289,6 +2294,35 @@ mod census {
         #[doc(hidden)]
         pub fn census_on_wait(&self, hook: Box<dyn FnOnce() + Send>) {
             *lock(&self.census.on_wait) = Some(hook);
+        }
+
+        /// The allocator's live bytes, as a checkpoint reads them.
+        pub(crate) fn census_live(&self) -> Option<u64> {
+            let hook = lock(&self.census.live).clone();
+            match hook {
+                Some(read) => read(),
+                None => crate::sys::malloc_live_bytes().map(|b| b as u64),
+            }
+        }
+
+        /// Test hook: see [`Ack::live`].
+        #[doc(hidden)]
+        pub fn census_live_reader(&self, read: Option<LiveReader>) {
+            *lock(&self.census.live) = read;
+        }
+
+        /// Adds the test's buffer to `report`.
+        pub(crate) fn census_pad(&self, report: &mut serde_json::Value) {
+            let bytes = self.census.pad.load(Ordering::SeqCst);
+            if bytes > 0 {
+                report["census_pad"] = serde_json::Value::String("x".repeat(bytes));
+            }
+        }
+
+        /// Test hook: see [`Ack::pad`].
+        #[doc(hidden)]
+        pub fn census_pad_reply(&self, bytes: usize) {
+            self.census.pad.store(bytes, Ordering::SeqCst);
         }
     }
 }

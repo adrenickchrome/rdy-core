@@ -395,6 +395,19 @@ impl MapCache {
     }
 }
 
+/// QA only: sees the kept maps, each with its charge, and the order they are evicted in.
+#[cfg(feature = "qa-memory-census")]
+pub type CachedMaps<'a> = dyn FnMut(&HashMap<Hash, (Arc<BlockMap>, usize)>, &VecDeque<Hash>) + 'a;
+
+#[cfg(feature = "qa-memory-census")]
+impl MapCache {
+    /// QA only: shows `f` what the cache keeps. Nothing is read, moved or evicted.
+    pub(crate) fn visit(&self, f: &mut CachedMaps<'_>) {
+        let c = self.lock();
+        f(&c.maps, &c.order);
+    }
+}
+
 impl CacheInner {
     fn clear(&mut self) {
         self.used = 0;

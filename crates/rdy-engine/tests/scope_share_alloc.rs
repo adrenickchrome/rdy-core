@@ -91,6 +91,8 @@ mod live_alloc {
 
         /// Whether new allocations are recorded.
         static OPEN: AtomicBool = AtomicBool::new(false);
+        /// Whether they are recorded without where each was made ([`open_plain`]).
+        static PLAIN: AtomicBool = AtomicBool::new(false);
         /// Whether any recorded allocation may still be live.
         static ANY: AtomicBool = AtomicBool::new(false);
         /// Each recorded allocation still live: its size and where it was made.
@@ -123,7 +125,11 @@ mod live_alloc {
                 return;
             }
             guarded(|| {
-                let bt = Backtrace::force_capture();
+                let bt = if PLAIN.load(Ordering::Relaxed) {
+                    Backtrace::disabled()
+                } else {
+                    Backtrace::force_capture()
+                };
                 let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
                 live.get_or_insert_with(HashMap::new)
                     .insert(p as usize, (size, bt));
@@ -174,6 +180,30 @@ mod live_alloc {
         pub fn open() {
             ANY.store(true, Ordering::SeqCst);
             OPEN.store(true, Ordering::SeqCst);
+        }
+
+        #[cfg(feature = "qa-memory-census")]
+        /// [`open`], keeping only each allocation's address and size.
+        pub fn open_plain() {
+            PLAIN.store(true, Ordering::SeqCst);
+            open();
+        }
+
+        #[cfg(feature = "qa-memory-census")]
+        /// Forgets the recorded allocations, after `f` read those still live as (address,
+        /// size). `f` runs inside the recorder, as for [`take`].
+        pub fn spans<R>(f: impl FnOnce(Vec<(usize, usize)>) -> R) -> Option<R> {
+            let mut out = None;
+            guarded(|| {
+                let m = LIVE.lock().unwrap_or_else(|e| e.into_inner()).take();
+                let spans = m
+                    .map(|m| m.into_iter().map(|(at, (size, _))| (at, size)).collect())
+                    .unwrap_or_default();
+                out = Some(f(spans));
+            });
+            ANY.store(false, Ordering::SeqCst);
+            PLAIN.store(false, Ordering::SeqCst);
+            out
         }
 
         /// Stops recording new allocations; those recorded are still forgotten when freed.
@@ -2085,6 +2115,8 @@ mod r7001 {
         _dir: tempfile::TempDir,
         r: Rdy,
         open: Vec<(String, String)>,
+        /// The first landing of the sequence.
+        first: Option<String>,
         cycles: usize,
         landed: usize,
         seed_blocks: usize,
@@ -2103,6 +2135,7 @@ mod r7001 {
                 _dir: dir,
                 r,
                 open: vec![],
+                first: None,
                 cycles: 0,
                 landed: 0,
                 seed_blocks,
@@ -2142,7 +2175,8 @@ mod r7001 {
             self.open.push((view, p.id));
             if self.open.len() > PENDING {
                 let (_, oldest) = self.open.remove(0);
-                self.r.land(&approver(), &oldest).unwrap();
+                let landing = self.r.land(&approver(), &oldest).unwrap();
+                self.first.get_or_insert(landing);
                 self.landed += 1;
             }
             let st = self.r.read();
@@ -2186,7 +2220,8 @@ mod r7001 {
     }
 
     /// `walked` is the bytes the census counts for a structure the allocator measured as
-    /// `allocated`: never past it by more than the census says it modelled, and at least nine
+    /// `allocated`. Its measured bytes (all but the estimates), the only ones a proof may
+    /// subtract, never pass the allocation; measured and estimated together reach at least nine
     /// tenths of it.
     fn reconciles(what: &str, walked: census::Walked, allocated: isize) {
         let allocated = allocated as u64;
@@ -2195,10 +2230,10 @@ mod r7001 {
             walked.bytes, walked.modelled
         );
         assert!(allocated > 0, "{what}: nothing allocated");
+        let measured = walked.bytes - walked.modelled;
         assert!(
-            walked.bytes <= allocated + walked.modelled,
-            "{what}: the census counts {} of {allocated} allocated",
-            walked.bytes
+            measured <= allocated,
+            "{what}: the census measures {measured} of {allocated} allocated",
         );
         assert!(
             walked.bytes * 10 >= allocated * 9,
@@ -2223,6 +2258,39 @@ mod r7001 {
             assert_eq!(
                 r.total,
                 r.canon_content_bytes + r.canon_derived_bytes + r.current_ref_bytes
+            );
+            // the estimates are given apart, by the same three components, and are no part of
+            // the counter
+            let json = serde_json::to_value(c).unwrap();
+            let estimated = &json["required_state_bytes"]["estimated"];
+            let of = |key: &str| {
+                estimated[key]
+                    .as_u64()
+                    .unwrap_or_else(|| panic!("{key}: {json}"))
+            };
+            assert!(of("total") > 0, "{estimated}");
+            assert_eq!(
+                of("total"),
+                of("canon_content_bytes") + of("canon_derived_bytes") + of("current_ref_bytes")
+            );
+            for edge in ["superseded", "inactive", "both"] {
+                let edges = &json["coverage_edges"];
+                assert!(edges[format!("{edge}_freed_bytes")].is_u64(), "{edges}");
+                assert!(edges[format!("{edge}_estimated_bytes")].is_u64(), "{edges}");
+            }
+            // an owner that counts itself is not walked: its count is never given as bytes it
+            // holds alone
+            let index = json["owners"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["owner"] == "index_page_cache")
+                .expect("the index cache's row");
+            assert_eq!(index["inclusive_bytes"], 0, "{index}");
+            assert_eq!(index["exclusive_bytes"], 0, "{index}");
+            assert_eq!(
+                index["unreconciled_bytes"], json["counts"]["index_cache_bytes"],
+                "{index}"
             );
             assert!(r.canon_content_bytes > 0 && r.canon_derived_bytes > 0);
             assert!(r.current_ref_bytes > 0);
@@ -2459,10 +2527,13 @@ mod r7001 {
                 let charged: u64 = rows.iter().map(|r| row(&c, r).exclusive_bytes).sum();
                 let modelled: u64 = rows.iter().map(|r| row(&c, r).modelled_bytes).sum();
                 let freed = freed_by(|| st.release_cache_for_tests(owner));
-                eprintln!("{at}: {owner:?} freed {freed}, charged {charged} ({modelled} modelled)");
+                let measured = charged - modelled;
+                eprintln!(
+                    "{at}: {owner:?} freed {freed}, measured {measured}, {modelled} estimated"
+                );
                 assert!(
-                    freed >= 0 && freed as u64 + modelled >= charged,
-                    "{at}: {owner:?} freed {freed} of the {charged} bytes charged to {rows:?}"
+                    freed >= 0 && freed as u64 >= measured,
+                    "{at}: {owner:?} freed {freed} of the {measured} bytes measured for {rows:?}"
                 );
             }
             st.release_cache_for_tests(CacheOwner::Drift);
@@ -2517,10 +2588,68 @@ mod r7001 {
             "reader from {from} at {to}: freed {freed}, charged {} ({} modelled)",
             r.exclusive_bytes, r.modelled_bytes
         );
-        assert!(freed as u64 + r.modelled_bytes >= r.exclusive_bytes);
+        assert!(freed as u64 >= r.exclusive_bytes - r.modelled_bytes);
         let after = s.census();
         assert_eq!(after.required_state_bytes, without.required_state_bytes);
         assert_eq!(row(&after, "held_readers").inclusive_bytes, 0);
+    }
+
+    /// r7001: every byte the census calls measured lies in an allocation of its own: no
+    /// allocation is claimed for more than the allocator gave it, over every owner of a project
+    /// with landings, pending views and held caches. The required-state counter is the sum of
+    /// such units and no other, so a proof subtracts nothing the allocator does not hold.
+    #[test]
+    fn r7001_every_measured_byte_lies_in_its_own_allocation() {
+        let _serial = serial();
+        live_alloc::sites::open_plain();
+        let mut s = Soak::new();
+        s.to(12);
+        // an old landing read, so that the capped maps and the landing cache hold something
+        let first = s.first.clone().expect("a landing");
+        let old = Scope::At(first.parse().expect("a landing hash"));
+        s.r.read().materialized(&old).unwrap();
+        drop((first, old));
+        let (c, units) = s.r.memory_census_units();
+        live_alloc::sites::close();
+        let report = live_alloc::sites::spans(|mut spans| {
+            spans.sort_unstable();
+            let mut claimed: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
+            let mut outside = vec![];
+            for u in &units {
+                let after = spans.partition_point(|(at, _)| *at <= u.at);
+                match after.checked_sub(1).map(|i| spans[i]) {
+                    Some((base, size)) if u.at < base + size => {
+                        claimed.entry(base).or_insert((size, 0)).1 += u.bytes;
+                    }
+                    _ => outside.push((u.at, u.bytes)),
+                }
+            }
+            let over: Vec<(usize, usize)> = claimed
+                .values()
+                .filter(|(size, claim)| claim > size)
+                .copied()
+                .collect();
+            (
+                outside.len(),
+                outside.into_iter().take(8).collect::<Vec<_>>(),
+                over,
+            )
+        })
+        .unwrap();
+        let (outside, first, over) = &report;
+        assert_eq!(*outside, 0, "measured units in no allocation: {first:?}");
+        assert!(
+            over.is_empty(),
+            "allocations claimed past their size (size, claimed): {over:?}"
+        );
+        let required: u64 = units
+            .iter()
+            .filter(|u| u.required)
+            .map(|u| u.bytes as u64)
+            .sum();
+        assert!(units.len() > 1000, "{} units", units.len());
+        assert_eq!(c.required_state_bytes.total, required);
+        live_alloc::sites::drop_uncounted(report);
     }
 
     /// r7001: the brief registry's and the version steps' bytes reconcile with the allocator,

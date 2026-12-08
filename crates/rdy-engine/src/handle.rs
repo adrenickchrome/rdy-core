@@ -601,7 +601,22 @@ impl Rdy {
         held: &[Arc<ReadState>],
         live: &dyn Fn() -> Option<u64>,
     ) -> crate::tensions::set::census::MemoryCensus {
-        crate::tensions::set::census::take(self, held, live)
+        crate::tensions::set::census::take(self, held, live, None)
+    }
+
+    /// QA only: [`Rdy::memory_census`] with every allocation it calls measured, for a control to
+    /// check each against the allocator.
+    #[cfg(feature = "qa-memory-census")]
+    #[doc(hidden)]
+    pub fn memory_census_units(
+        &self,
+    ) -> (
+        crate::tensions::set::census::MemoryCensus,
+        Vec<crate::tensions::set::census::MeasuredUnit>,
+    ) {
+        let mut units = vec![];
+        let census = crate::tensions::set::census::take(self, &[], &|| None, Some(&mut units));
+        (census, units)
     }
 
     /// The current published state: what every read reads. Cheap; a held state never changes.

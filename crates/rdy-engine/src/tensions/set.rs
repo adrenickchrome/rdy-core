@@ -2344,10 +2344,13 @@ impl ReadState {
 ///
 /// A walk names every allocation by its address and marks it with each root that reaches it, so
 /// an owner's bytes split into those it alone holds (`exclusive`) and those it shares. Byte
-/// columns are requested bytes, at the capacity each buffer has; `modelled` says how many of the
-/// exclusive bytes are worked out rather than read from a layout (`rdy_graph::census`). The two
-/// capped store caches and the drift texts are `accounted` rows: their owners count them, no
-/// walk does. The walk reads and never builds, clears or changes anything.
+/// columns are requested bytes, at the capacity each buffer has. A unit is measured when its
+/// size follows from a layout, and estimated when it is worked out from one that cannot be read
+/// (`rdy_graph::census`). Only measured bytes are given as the required state or as what a
+/// release frees; the estimates stand beside them and no proof subtracts them. The index
+/// database's page cache cannot be walked: its row gives the database's own count as
+/// unreconciled bytes, which may overlap any other and may count a page twice. The walk reads
+/// and never builds, clears or changes anything.
 ///
 /// Not walked, so part of any residual against the allocator: the pack with its rules, the
 /// foreign and semantic states' entries, the vector weights, the mention scans' contents, the
@@ -2430,6 +2433,16 @@ pub mod census {
                     (n + b, if u.model { m + b } else { m })
                 })
         }
+    }
+
+    /// One measured allocation of a report, for a control to check against the allocator:
+    /// an address inside it, the bytes claimed, and whether the required state counts them.
+    #[doc(hidden)]
+    #[derive(Clone, Copy, Debug)]
+    pub struct MeasuredUnit {
+        pub at: usize,
+        pub bytes: usize,
+        pub required: bool,
     }
 
     /// The bytes one walk finds, and how many of them are modelled.
@@ -2873,8 +2886,9 @@ pub mod census {
         pub exclusive_bytes: u64,
         /// Of the exclusive bytes, the modelled ones.
         pub modelled_bytes: u64,
-        /// Counted by the owner itself, not by the walk.
-        pub accounted: bool,
+        /// What an owner that cannot be walked counts for itself: it may overlap any other row
+        /// and may count a byte twice, so it is no part of the columns above.
+        pub unreconciled_bytes: u64,
     }
 
     /// One label of the coverage memo.
@@ -2890,31 +2904,52 @@ pub mod census {
         pub source_seq: String,
         /// Which materialization it was worked out from, by order of appearance.
         pub input: usize,
+        /// Measured bytes the entry reaches, and those it alone reaches.
         pub inclusive_bytes: u64,
         pub exclusive_bytes: u64,
+        /// The estimate of the other bytes it alone reaches.
+        pub estimated_bytes: u64,
     }
 
     /// What releasing the carried entries nothing reads again would free: those superseded,
-    /// those of views with no change (empty, closed or gone), and both together.
+    /// those of views with no change (empty, closed or gone), and both together. `freed` bytes
+    /// are measured; the estimated ones are apart.
     #[derive(Clone, Copy, Debug, Default, Serialize)]
     pub struct CoverageEdges {
         pub superseded_labels: usize,
         pub superseded_freed_bytes: u64,
+        pub superseded_estimated_bytes: u64,
         pub inactive_labels: usize,
         pub inactive_freed_bytes: u64,
+        pub inactive_estimated_bytes: u64,
         pub both_freed_bytes: u64,
+        pub both_estimated_bytes: u64,
     }
 
     /// The bytes canon's current state needs: its blocks, the indexes derived from them and the
     /// open refs (the views map, the open views' metadata, the plan heads and the tags). A
-    /// shared allocation counts once, in the first of the three that reaches it.
+    /// shared allocation counts once, in the first of the three that reaches it. These are
+    /// measured bytes only, the ones a proof may subtract.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
     pub struct RequiredState {
         pub total: u64,
         pub canon_content_bytes: u64,
         pub canon_derived_bytes: u64,
         pub current_ref_bytes: u64,
-        pub modelled_bytes: u64,
+        /// The estimates of the same state's other bytes, which no proof subtracts.
+        pub estimated: RequiredEstimate,
+        /// Measured bytes of this state that a capped cache reaches too: left out above, as net
+        /// memory leaves the capped caches out already.
+        pub capped_overlap_bytes: u64,
+    }
+
+    /// The estimated part of the required state, by the same three components.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+    pub struct RequiredEstimate {
+        pub total: u64,
+        pub canon_content_bytes: u64,
+        pub canon_derived_bytes: u64,
+        pub current_ref_bytes: u64,
     }
 
     /// The identities of the roots, to tell whether anything was replaced between two reports.
@@ -2993,6 +3028,8 @@ pub mod census {
         pub coverage_edges: CoverageEdges,
         /// The proposal versions the proposal cache holds.
         pub proposal_lru: Vec<String>,
+        /// The landings the old-landing cache holds.
+        pub landing_lru: Vec<String>,
         pub callers: BTreeMap<String, u64>,
         /// Every walked allocation once.
         pub unique_requested_bytes: u64,
@@ -3013,7 +3050,7 @@ pub mod census {
         entries: u64,
         cap: Option<u64>,
         bits: u128,
-        accounted: Option<u64>,
+        unreconciled: u64,
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3036,13 +3073,13 @@ pub mod census {
             entries: entries as u64,
             cap: cap.map(|c| c as u64),
             bits,
-            accounted: None,
+            unreconciled: 0,
         }
     }
 
-    /// A row its owner accounts for.
-    fn accounted(mut row: Row, bytes: usize) -> Row {
-        row.accounted = Some(bytes as u64);
+    /// A row of an owner that cannot be walked, with its own count.
+    fn unreconciled(mut row: Row, bytes: usize) -> Row {
+        row.unreconciled = bytes as u64;
         row
     }
 
@@ -3055,11 +3092,13 @@ pub mod census {
     }
 
     /// The report of `rdy` at its published state; `held` are states a reader still holds, and
-    /// `live` reads the allocator's live bytes (`None` where it cannot).
+    /// `live` reads the allocator's live bytes (`None` where it cannot). `units`, when given,
+    /// takes every measured allocation.
     pub(crate) fn take(
         rdy: &Rdy,
         held: &[Arc<ReadState>],
         live: &dyn Fn() -> Option<u64>,
+        units: Option<&mut Vec<MeasuredUnit>>,
     ) -> MemoryCensus {
         let before = live();
         let st = rdy.read();
@@ -3292,6 +3331,7 @@ pub mod census {
                     input: ordinal,
                     inclusive_bytes: 0,
                     exclusive_bytes: 0,
+                    estimated_bytes: 0,
                 },
             ));
         }
@@ -3331,7 +3371,7 @@ pub mod census {
 
         // B3: the as-of and proposal caches
         const SHARED_CACHE: &str = "caches every state of the handle shares";
-        let mut proposal_lru = vec![];
+        let (mut proposal_lru, mut landing_lru) = (vec![], vec![]);
         for (owner, list, site) in [
             (
                 "proposal_cache",
@@ -3351,6 +3391,8 @@ pub mod census {
                 entry(&mut w, e);
                 if owner == "proposal_cache" {
                     proposal_lru.push(hash.to_string());
+                } else {
+                    landing_lru.push(hash.to_string());
                 }
             }
             if owner == "proposal_cache" {
@@ -3524,21 +3566,31 @@ pub mod census {
         // B8: the store's caches and the drift texts
         let (map_entries, map_bytes) = reader.map_cache_stats_for_tests();
         (n.store_map_entries, n.store_map_bytes) = (map_entries, map_bytes);
-        rows.push(accounted(
-            row(
-                "B8",
-                "store_map_cache",
-                "rdy-store/snapshot.rs: MapCache",
-                "the open store",
-                "past its byte budget, or a reindex",
-                map_entries,
-                Some(rdy_store::snapshot::MAP_CACHE_BYTES),
-                0,
-            ),
-            map_bytes,
+        let maps_bit = w.root();
+        reader.visit_cached_maps(&mut |maps, order| {
+            hash_table(&mut w, maps);
+            deque_room(&mut w, order);
+            for (map, _) in maps.values() {
+                if arc(&mut w, map) {
+                    btree_map(&mut w, map);
+                    for block in map.keys() {
+                        id(&mut w, block);
+                    }
+                }
+            }
+        });
+        rows.push(row(
+            "B8",
+            "store_map_cache",
+            "rdy-store/snapshot.rs: MapCache",
+            "the open store",
+            "past its byte budget, or a reindex",
+            map_entries,
+            Some(rdy_store::snapshot::MAP_CACHE_BYTES),
+            maps_bit,
         ));
         n.index_cache_bytes = reader.index_cache_bytes();
-        rows.push(accounted(
+        rows.push(unreconciled(
             row(
                 "B8",
                 "index_page_cache",
@@ -3578,22 +3630,22 @@ pub mod census {
             Some(rdy_store::StoreReader::INCLUDED_SETS_MAX),
             included_bit,
         ));
+        let drift_bit = w.root();
         if let Some(Ok(set)) = st.tensions.set.get() {
-            let stats = set.writes.texts().stats();
+            let texts = set.writes.texts();
+            let stats = texts.stats();
             (n.drift_entries, n.drift_bytes) = (stats.entries(), stats.bytes);
+            texts.census(&mut w);
         }
-        rows.push(accounted(
-            row(
-                "B8",
-                "drift_texts",
-                "tensions/drift.rs: TextCache",
-                "the tension set's writes",
-                "least recently used past its caps; the set is rebuilt",
-                n.drift_entries,
-                Some(crate::tensions::drift::DRIFT_CACHE_BYTES),
-                0,
-            ),
-            n.drift_bytes,
+        rows.push(row(
+            "B8",
+            "drift_texts",
+            "tensions/drift.rs: TextCache",
+            "the tension set's writes",
+            "least recently used past its caps; the set is rebuilt",
+            n.drift_entries,
+            Some(crate::tensions::drift::DRIFT_CACHE_BYTES),
+            drift_bit,
         ));
 
         // B9: what outlives the published state
@@ -3632,24 +3684,58 @@ pub mod census {
         n.pending_proposals = reader.open_proposal_refs().map_or(0, |r| r.len());
         n.clear_calls = st.as_of.census_clears() + step_clears;
 
-        // the required state, charged content first, then derived, then refs
-        let (content_bytes, content_model) = w.only(content, 0);
-        let (derived_bytes, derived_model) = w.only(derived_bit, content);
-        let (refs_bytes, refs_model) = w.only(ref_bits, content | derived_bit);
+        // the required state, charged content first, then derived, then refs; what the capped
+        // map cache reaches too is left to the caches' own term
+        let capped = maps_bit;
+        let (content_all, content_model) = w.only(content, capped);
+        let (derived_all, derived_model) = w.only(derived_bit, content | capped);
+        let (refs_all, refs_model) = w.only(ref_bits, content | derived_bit | capped);
+        let current = content | derived_bit | ref_bits;
+        let (content_bytes, derived_bytes, refs_bytes) = (
+            content_all - content_model,
+            derived_all - derived_model,
+            refs_all - refs_model,
+        );
         let required = RequiredState {
             total: content_bytes + derived_bytes + refs_bytes,
             canon_content_bytes: content_bytes,
             canon_derived_bytes: derived_bytes,
             current_ref_bytes: refs_bytes,
-            modelled_bytes: content_model + derived_model + refs_model,
+            estimated: RequiredEstimate {
+                total: content_model + derived_model + refs_model,
+                canon_content_bytes: content_model,
+                canon_derived_bytes: derived_model,
+                current_ref_bytes: refs_model,
+            },
+            capped_overlap_bytes: w
+                .units
+                .values()
+                .filter(|u| !u.model && u.roots & current != 0 && u.roots & capped != 0)
+                .map(|u| u.bytes as u64)
+                .sum(),
         };
-        let closed_ref_bytes = w.only(closed_bit, content | derived_bit | ref_bits).0;
+        let closed_ref_bytes = w.only(closed_bit, current).0;
+        if let Some(units) = units {
+            units.extend(
+                w.units
+                    .iter()
+                    .filter(|(_, u)| !u.model)
+                    .map(|(at, u)| MeasuredUnit {
+                        at: *at,
+                        bytes: u.bytes,
+                        required: u.roots & current != 0 && u.roots & capped == 0,
+                    }),
+            );
+        }
 
         let mut edges = CoverageEdges::default();
         let (mut superseded, mut inactive) = (0, 0);
         for (bit, l) in &mut marked {
-            let (inclusive, exclusive, _) = w.of(*bit);
-            (l.inclusive_bytes, l.exclusive_bytes) = (inclusive, exclusive);
+            let (all, model) = w.only(*bit, 0);
+            let (_, exclusive, estimated) = w.of(*bit);
+            l.inclusive_bytes = all - model;
+            l.exclusive_bytes = exclusive - estimated;
+            l.estimated_bytes = estimated;
             if l.superseded {
                 superseded |= *bit;
                 edges.superseded_labels += 1;
@@ -3659,17 +3745,21 @@ pub mod census {
                 edges.inactive_labels += 1;
             }
         }
-        edges.superseded_freed_bytes = w.of(superseded).1;
-        edges.inactive_freed_bytes = w.of(inactive).1;
-        edges.both_freed_bytes = w.of(superseded | inactive).1;
+        let freed = |roots| {
+            let (_, exclusive, estimated) = w.of(roots);
+            (exclusive - estimated, estimated)
+        };
+        (
+            edges.superseded_freed_bytes,
+            edges.superseded_estimated_bytes,
+        ) = freed(superseded);
+        (edges.inactive_freed_bytes, edges.inactive_estimated_bytes) = freed(inactive);
+        (edges.both_freed_bytes, edges.both_estimated_bytes) = freed(superseded | inactive);
 
         let owners = rows
             .into_iter()
             .map(|r| {
-                let (inclusive, exclusive, modelled) = match r.accounted {
-                    Some(bytes) => (bytes, bytes, 0),
-                    None => w.of(r.bits),
-                };
+                let (inclusive, exclusive, modelled) = w.of(r.bits);
                 OwnerRow {
                     branch: r.branch,
                     owner: r.owner.to_string(),
@@ -3682,7 +3772,7 @@ pub mod census {
                     shared_bytes: inclusive - exclusive,
                     exclusive_bytes: exclusive,
                     modelled_bytes: modelled,
-                    accounted: r.accounted.is_some(),
+                    unreconciled_bytes: r.unreconciled,
                 }
             })
             .collect();
@@ -3712,6 +3802,7 @@ pub mod census {
             coverage_labels: marked.into_iter().map(|(_, l)| l).collect(),
             coverage_edges: edges,
             proposal_lru,
+            landing_lru,
             callers: callers(),
             unique_requested_bytes: unique,
             modelled_bytes: modelled,

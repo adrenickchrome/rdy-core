@@ -8,15 +8,21 @@
 //! the readings are Linux ones, so other platforms skip with a line that says so.
 //!
 //! The r7001 tests measure the same daemon for the memory closure rule (D-J4WJW): the soak's own
-//! growing canon and a canon of fixed size, judged by `rdy_qa::soak::closure`. With the feature
-//! `qa-memory-census` each sample is also a census of who holds the memory, taken inside the
-//! serving daemon; those tests need `RDY_BIN` to name a `rdy` built with that feature.
+//! growing canon and a canon of fixed size, each with the soak's sequence ([`Traffic::Original`])
+//! and with the supplemental one ([`Traffic::Supplemental`]: review links, old-landing reads, an
+//! export and a dump after each landing), judged by `rdy_qa::soak::closure`. Every sample is
+//! written to a records file as it is taken (`RDY_QA_SOAK_RECORDS` names the folder). With the
+//! feature `qa-memory-census` a sample is a census of who holds the memory, taken inside the
+//! serving daemon, and `RDY_BIN` must name a `rdy` built with that feature; without it the same
+//! runs give the ordinary build's curve, and refuse an instrumented daemon.
 use rdy_qa::daemon::Served;
 use rdy_qa::fixtures::deep;
 use rdy_qa::platform;
 use rdy_qa::skip::{Why, skip, skip_line};
 use rdy_qa::soak::{Canon, ClosureSample, Sample, check, closure};
+use serde_json::{Value, json};
 use std::io::Write;
+use std::path::{Path, PathBuf};
 
 const NAME: &str = "soak1_daemon_memory_stays_bounded_over_landings";
 /// The landings of one soak; `RDY_QA_SOAK_LANDINGS` sets another count.
@@ -318,58 +324,416 @@ fn seeded_fixed() -> (Served, Vec<String>) {
     (s, targets)
 }
 
-/// Landing 0 of a closure run: the daemon with canon built and read. `None`, with a skip line,
-/// where the platform gives no reading.
-fn closure_start(s: &Served, name: &str) -> Option<(u32, Sample)> {
-    ok(s, &["--json", "suspects"]);
-    let pid = s.daemon_pid().expect("a served daemon");
-    let first = platform::rss_anon_bytes(pid).and_then(|_| sample(s, pid, 0));
-    if first.is_none() {
-        let line = skip_line(
-            name,
-            "RssAnon and the allocator's live bytes are read on Linux with glibc only",
-        );
-        let _ = writeln!(std::io::stderr().lock(), "{line}");
-    }
-    first.map(|sample| (pid, sample))
+// ---- r7001: the closure runs, their traffic and their records
+
+/// Which commands a closure run's cycle runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Traffic {
+    /// The soak's own sequence, and nothing else.
+    Original,
+    /// The soak's own sequence and, after each landing, [`supplement`].
+    Supplemental,
 }
 
-/// The fixed-size canon's closure run (D-J4WJW): net memory is flat after landing 5.
-#[test]
-fn r7001_fixed_canon_soak_closure() {
-    const NAME: &str = "r7001_fixed_canon_soak_closure";
+/// The build whose readings a run records: the instrumented one or the ordinary one.
+const KIND: &str = if cfg!(feature = "qa-memory-census") {
+    "census"
+} else {
+    "ordinary"
+};
+
+/// The blocks of the soak's own seed: 20 folders and 200 docs of one section and 97 claims.
+const SOAK_BLOCKS: u64 = 19_820;
+
+/// How far back the supplemental sequence's older landing read goes: past every base that the
+/// soak's own approvals read.
+const OLD_LANDINGS: &str = "10";
+
+/// The supplemental traffic of one landing (D-J4WJW), each reply taken before the next command:
+/// the review link of the newest pending proposal, opened as a person opens it; two reads of old
+/// landings, the one before the head and the tenth newest (the first, while there are fewer);
+/// an export of canon; and a dump. `scratch` takes the export and the dump, which are removed
+/// again.
+fn supplement(s: &Served, newest: &Pending, scratch: &Path, landed: u64) {
+    let proposal = format!("proposal:{}", newest.pref);
+    let link = ok(s, &["--json", "site", "--scope", &proposal]);
+    let url = link["url"].as_str().expect("a review link");
+    let page = rdy_qa::http::get(url);
+    assert_eq!(page.status, 200, "{url} (transport: {})", page.transport);
+
+    let log = ok(s, &["--json", "log", "--limit", OLD_LANDINGS]);
+    let landings: Vec<String> = log
+        .as_array()
+        .unwrap_or_else(|| panic!("a log: {log}"))
+        .iter()
+        .map(|l| format!("landing:{}", l["landing"].as_str().expect("a landing")))
+        .collect();
+    ok(s, &["--json", "diff", &landings[1], "canon"]);
+    let oldest = landings.last().expect("a landing");
+    ok(s, &["--json", "suspects", "--scope", oldest]);
+
+    let export = scratch.join(format!("export-{landed}"));
+    let out = export.to_str().expect("a path");
+    ok(s, &["--json", "export", "--format", "md", "--out", out]);
+    std::fs::remove_dir_all(&export).expect("remove the export");
+    let dump = scratch.join(format!("dump-{landed}"));
+    ok(s, &["--json", "dump", dump.to_str().expect("a path")]);
+    std::fs::remove_file(&dump).expect("remove the dump");
+}
+
+/// The folder the records go to.
+fn records_dir() -> PathBuf {
+    std::env::var_os("RDY_QA_SOAK_RECORDS").map_or_else(
+        || Path::new(env!("CARGO_TARGET_TMPDIR")).join("soak-records"),
+        PathBuf::from,
+    )
+}
+
+/// A run's raw readings: one JSON line a sample, written as each is taken, so a run that fails
+/// keeps every sample before the failure. The two builds write files of their own.
+struct Records {
+    path: PathBuf,
+    run: &'static str,
+    canon: Canon,
+    traffic: Traffic,
+    /// The daemon binary and the hash of its bytes.
+    binary: (String, String),
+    /// Each owner's entries and bytes at the last highlighted landing.
+    #[cfg(feature = "qa-memory-census")]
+    owners: std::collections::BTreeMap<String, (i64, i64)>,
+}
+
+impl Records {
+    /// A new file in `dir` for run `run`; no run writes over another's.
+    fn create(dir: &Path, run: &'static str, canon: Canon, traffic: Traffic) -> Records {
+        std::fs::create_dir_all(dir).expect("the records folder");
+        let path = (1..)
+            .map(|n| dir.join(format!("{run}.{KIND}.{n}.jsonl")))
+            .find(|p| {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(p)
+                    .is_ok()
+            })
+            .expect("a free records file");
+        let bin = rdy_qa::fixtures::rdy_bin();
+        let bytes = std::fs::read(&bin).expect("read the daemon binary");
+        Records {
+            path,
+            run,
+            canon,
+            traffic,
+            binary: (
+                bin.display().to_string(),
+                rdy_model::Hash::of(&bytes).to_string(),
+            ),
+            #[cfg(feature = "qa-memory-census")]
+            owners: Default::default(),
+        }
+    }
+
+    fn write(&self, record: Value) {
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&self.path)
+            .expect("open the records");
+        // one call a line: a run that dies keeps whole lines
+        file.write_all(format!("{record}\n").as_bytes())
+            .expect("write a record");
+    }
+
+    /// The records written so far.
+    fn read(&self) -> Vec<Value> {
+        std::fs::read_to_string(&self.path)
+            .expect("the records")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("a record"))
+            .collect()
+    }
+}
+
+/// One sample of a closure run: the census (instrumented build only) and the closure rule's
+/// reading of it (`None` where the daemon reports no live bytes).
+struct Reading {
+    census: Option<Value>,
+    sample: Option<ClosureSample>,
+}
+
+/// Reads daemon `pid` after cycle `cycle` and `landing` landings, and records the raw reading.
+/// The instrumented build takes only its own settled checkpoint of that daemon; the ordinary
+/// build refuses a daemon that is instrumented.
+fn observe(s: &Served, pid: u32, cycle: u64, landing: u64, records: &mut Records) -> Reading {
+    let v = ok(s, &["--json", "status"]);
+    assert_eq!(s.daemon_pid(), Some(pid), "the same daemon served the run");
+    #[cfg(feature = "qa-memory-census")]
+    let census = Some(
+        rdy_qa::daemon::checkpoint(&v, pid, rdy_daemon::BUILD)
+            .unwrap_or_else(|e| {
+                panic!("{e} (RDY_BIN must name a rdy built with --features qa-memory-census)")
+            })
+            .clone(),
+    );
+    #[cfg(not(feature = "qa-memory-census"))]
+    let census: Option<Value> = {
+        rdy_qa::daemon::uninstrumented(&v).unwrap_or_else(|e| panic!("{e}"));
+        None
+    };
+    let rss_anon = platform::rss_anon_bytes(pid);
+    let live = v["memory"]["live_bytes"].as_u64();
+    let cache = v["memory"]["capped_cache_bytes"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("status has no capped_cache_bytes: {v}"));
+    records.write(json!({
+        "run": records.run,
+        "kind": KIND,
+        "canon": format!("{:?}", records.canon).to_lowercase(),
+        "traffic": format!("{:?}", records.traffic).to_lowercase(),
+        "cycle": cycle,
+        "landing": landing,
+        "pid": pid,
+        "build": rdy_daemon::BUILD,
+        "binary": records.binary.0,
+        "binary_hash": records.binary.1,
+        "rss_anon": rss_anon,
+        "live_bytes": live,
+        "capped_cache_bytes": cache,
+        "census": census,
+    }));
+    let required = census
+        .as_ref()
+        .and_then(|c| c["required_state_bytes"]["total"].as_u64());
+    eprintln!(
+        "{} cycle {cycle} landing {landing}: RssAnon {rss_anon:?} live {live:?} cache {cache} \
+         required {required:?}",
+        records.run
+    );
+    #[cfg(feature = "qa-memory-census")]
+    if let Some(c) = &census {
+        census::summarise(c, landing, &mut records.owners);
+    }
+    let estimated = census
+        .as_ref()
+        .and_then(|c| c["required_state_bytes"]["estimated"]["total"].as_u64())
+        .unwrap_or(0);
+    let sample = live.map(|live| ClosureSample {
+        landing,
+        live,
+        cache,
+        required,
+        estimated,
+    });
+    Reading { census, sample }
+}
+
+/// Runs the soak's sequence (the growing canon's, or with `targets` the fixed-size canon's) to
+/// `landings` landings on `s`, with `traffic`, and records every sample. `each` sees each
+/// sample's cycle, landings and census.
+fn drive(
+    s: &Served,
+    targets: Option<&[String]>,
+    landings: u64,
+    records: &mut Records,
+    mut each: impl FnMut(u64, u64, Option<&Value>),
+) -> Vec<ClosureSample> {
+    let pid = s.daemon_pid().expect("a served daemon");
+    let scratch = tempfile::tempdir().expect("a folder for exports and dumps");
+    let mut samples = vec![];
+    let mut take = |cycle, landed, records: &mut Records| {
+        let r = observe(s, pid, cycle, landed, records);
+        each(cycle, landed, r.census.as_ref());
+        samples.extend(r.sample);
+    };
+    take(0, 0, records);
+    let (mut open, mut landed, mut n) = (vec![], 0, 0);
+    while landed < landings {
+        n += 1;
+        let did = match targets {
+            Some(targets) => fixed_cycle(s, targets, &mut open, n),
+            None => cycle(s, &mut open, n),
+        };
+        if did {
+            landed += 1;
+            if records.traffic == Traffic::Supplemental {
+                let newest = open.last().expect("a pending proposal");
+                supplement(s, newest, scratch.path(), landed);
+            }
+        }
+        take(n, landed, records);
+    }
+    samples
+}
+
+/// The growing canon's counts after `landed` landings on a seed of `seed_blocks`.
+fn growing_shape(c: &Value, seed_blocks: u64, landed: u64) {
+    let count = |key: &str| c["counts"][key].as_u64().expect("a count");
+    assert_eq!(count("canon_blocks"), seed_blocks + 5 * landed);
+    assert_eq!(count("closed_views"), 0);
+    if landed > 0 {
+        assert_eq!(count("open_views"), landed + 5);
+    }
+}
+
+/// One closure run (D-J4WJW), deep gate only: the soak's seed, its sequence with `traffic`, and
+/// the closure rule over its samples. The ordinary build's growing run has no required-state
+/// counter: it records the curve and gives no verdict.
+fn closure_run(name: &'static str, canon: Canon, traffic: Traffic) {
     if !deep() {
         skip(
-            NAME,
+            name,
             Why::DeepOnly,
             "runs in a deep gate only (RDY_QA_DEEP=1)",
         );
         return;
     }
-    let (s, targets) = seeded_fixed();
-    let Some((pid, zero)) = closure_start(&s, NAME) else {
+    let (s, targets) = match canon {
+        Canon::Fixed => {
+            let (s, targets) = seeded_fixed();
+            (s, Some(targets))
+        }
+        Canon::Growing => (Served::seeded(seed), None),
+    };
+    ok(&s, &["--json", "suspects"]);
+    let pid = s.daemon_pid().expect("a served daemon");
+    let readable = platform::rss_anon_bytes(pid).is_some()
+        && ok(&s, &["--json", "status"])["memory"]["live_bytes"].is_u64();
+    if !readable {
+        let line = skip_line(
+            name,
+            "RssAnon and the allocator's live bytes are read on Linux with glibc only",
+        );
+        let _ = writeln!(std::io::stderr().lock(), "{line}");
         s.stop();
         return;
-    };
-    let of = |sample: Sample| ClosureSample {
-        landing: sample.landing,
-        live: sample.live,
-        cache: sample.cache,
-        required: None,
-    };
-    let mut samples = vec![of(zero)];
-    let (mut open, mut landed, mut n) = (vec![], 0, 0);
-    while landed < landings() {
-        n += 1;
-        if fixed_cycle(&s, &targets, &mut open, n) {
-            landed += 1;
-        }
-        samples.extend(sample(&s, pid, landed).map(of));
     }
+    let mut records = Records::create(&records_dir(), name, canon, traffic);
+    eprintln!("{name}: records in {}", records.path.display());
+    let samples = drive(
+        &s,
+        targets.as_deref(),
+        landings(),
+        &mut records,
+        |_, landed, c| {
+            if let (Canon::Growing, Some(c)) = (canon, c) {
+                growing_shape(c, SOAK_BLOCKS, landed);
+            }
+        },
+    );
     s.stop();
-    match closure(&samples, Canon::Fixed) {
-        Ok(found) => eprintln!("fixed canon closure: {found:?}"),
-        Err(e) => panic!("fixed canon closure: {e}"),
+    if canon == Canon::Growing && !cfg!(feature = "qa-memory-census") {
+        eprintln!("{name}: the ordinary build has no required-state counter: no closure verdict");
+        return;
+    }
+    match closure(&samples, canon) {
+        Ok(found) => eprintln!("{name}: {found:?}"),
+        Err(e) => panic!("{name}: {e}"),
+    }
+}
+
+#[test]
+fn r7001_fixed_canon_soak_closure() {
+    closure_run(
+        "r7001_fixed_canon_soak_closure",
+        Canon::Fixed,
+        Traffic::Original,
+    );
+}
+
+#[test]
+fn r7001_growing_canon_soak_closure() {
+    closure_run(
+        "r7001_growing_canon_soak_closure",
+        Canon::Growing,
+        Traffic::Original,
+    );
+}
+
+#[test]
+fn r7001_fixed_canon_supplemental_closure() {
+    const NAME: &str = "r7001_fixed_canon_supplemental_closure";
+    closure_run(NAME, Canon::Fixed, Traffic::Supplemental);
+}
+
+#[test]
+fn r7001_growing_canon_supplemental_closure() {
+    const NAME: &str = "r7001_growing_canon_supplemental_closure";
+    closure_run(NAME, Canon::Growing, Traffic::Supplemental);
+}
+
+/// A seed of 2 folders of 2 docs of 6 claims, and the blocks it holds.
+const SMALL: (usize, usize, usize) = (2, 2, 6);
+#[cfg(feature = "qa-memory-census")]
+const SMALL_BLOCKS: u64 = 34;
+
+fn small(project: &Path) {
+    rdy_engine::testkit::generate_tree(project, SMALL.0, SMALL.1, SMALL.2);
+    let mut r = rdy_engine::Rdy::open(project).expect("open the seeded project");
+    rdy_qa::fixtures::land_with_a_tie(&mut r, "work");
+}
+
+/// r7001: the fixed-size canon's run records every sample of every cycle, with the cycle, the
+/// landings, the daemon's process and build and its `RssAnon`. In the instrumented build each
+/// record is that daemon's own settled checkpoint with its whole census, the same path as the
+/// growing canon's; the ordinary build's records are apart and hold no census.
+#[test]
+fn r7001_a_fixed_run_records_every_checkpoint() {
+    const LANDED: u64 = 3;
+    let mut targets = vec![];
+    let s = Served::seeded(|project| {
+        small(project);
+        targets = fixed_targets(project);
+    });
+    ok(&s, &["--json", "suspects"]);
+    let dir = tempfile::tempdir().unwrap();
+    let mut records = Records::create(dir.path(), "pin", Canon::Fixed, Traffic::Original);
+    let mut seen = vec![];
+    drive(
+        &s,
+        Some(&targets),
+        LANDED,
+        &mut records,
+        |cycle, landed, c| {
+            seen.push((cycle, landed, c.cloned()));
+        },
+    );
+    let pid = s.daemon_pid().expect("a served daemon");
+    s.stop();
+
+    let name = records.path.file_name().unwrap().to_str().unwrap();
+    assert!(name.contains(KIND), "{name}");
+    let written = records.read();
+    // landing 0, four warm-up cycles that land nothing, then one landing a cycle
+    let want: Vec<(u64, u64)> = (0..=4 + LANDED).map(|n| (n, n.saturating_sub(4))).collect();
+    let got: Vec<(u64, u64)> = written
+        .iter()
+        .map(|r| (r["cycle"].as_u64().unwrap(), r["landing"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(got, want);
+    for (record, (cycle, landed, census)) in written.iter().zip(&seen) {
+        assert_eq!(record["kind"], KIND, "{record}");
+        assert_eq!(record["canon"], "fixed", "{record}");
+        assert_eq!(record["traffic"], "original", "{record}");
+        assert_eq!(record["pid"], pid, "{record}");
+        assert_eq!(record["build"], rdy_daemon::BUILD, "{record}");
+        assert_eq!(record["binary_hash"], records.binary.1.as_str(), "{record}");
+        assert_eq!(
+            record["rss_anon"].is_u64(),
+            platform::rss_anon_bytes(std::process::id()).is_some(),
+            "{record}"
+        );
+        assert!(record["capped_cache_bytes"].is_u64(), "{record}");
+        let census = census.as_ref();
+        assert_eq!(census.is_some(), cfg!(feature = "qa-memory-census"));
+        assert_eq!(
+            &record["census"],
+            census.unwrap_or(&Value::Null),
+            "cycle {cycle} landing {landed}"
+        );
+        if let Some(c) = census {
+            assert_eq!(c["pid"], pid);
+            assert_eq!(c["settled"], true);
+            assert!(!c["owners"].as_array().expect("owners").is_empty());
+        }
     }
 }
 
@@ -379,22 +743,32 @@ fn r7001_fixed_canon_soak_closure() {
 mod census {
     use super::*;
     use rdy_qa::daemon::checkpoint;
-    use serde_json::Value;
     use std::collections::{BTreeMap, BTreeSet};
 
-    /// A seed of 2 folders of 2 docs of 6 claims, and the blocks it holds.
-    const SMALL: (usize, usize, usize) = (2, 2, 6);
-    const SMALL_BLOCKS: u64 = 34;
-    /// The blocks of the soak's own seed: 20 folders and 200 docs of one section and 97 claims.
-    const SOAK_BLOCKS: u64 = 19_820;
-
-    /// The landings the closure report prints in full.
+    /// The landings whose owners the run's output summarises; the records hold every sample.
     const HIGHLIGHTED: [u64; 13] = [0, 1, 5, 6, 7, 8, 9, 10, 40, 100, 200, 300, 400];
 
-    fn small(project: &std::path::Path) {
-        rdy_engine::testkit::generate_tree(project, SMALL.0, SMALL.1, SMALL.2);
-        let mut r = rdy_engine::Rdy::open(project).expect("open the seeded project");
-        rdy_qa::fixtures::land_with_a_tie(&mut r, "work");
+    /// Prints, at a highlighted landing, each owner's change since the one before.
+    pub(super) fn summarise(c: &Value, landing: u64, previous: &mut BTreeMap<String, (i64, i64)>) {
+        if !HIGHLIGHTED.contains(&landing) {
+            return;
+        }
+        for row in c["owners"].as_array().expect("owners") {
+            let owner = row["owner"].as_str().expect("an owner").to_string();
+            let now = (
+                row["entries"].as_i64().expect("entries"),
+                row["inclusive_bytes"].as_i64().expect("bytes"),
+            );
+            let was = previous.insert(owner.clone(), now).unwrap_or(now);
+            eprintln!(
+                "owner {owner} at {landing}: {} entries ({:+}), {} bytes ({:+}), {} alone",
+                now.0,
+                now.0 - was.0,
+                now.1,
+                now.1 - was.1,
+                row["exclusive_bytes"]
+            );
+        }
     }
 
     /// One census of the serving daemon, refused unless it is that daemon's own settled
@@ -439,19 +813,22 @@ mod census {
         assert_eq!(count(&zero, "canon_blocks"), SMALL_BLOCKS);
         assert_eq!(count(&zero, "pending_proposals"), 0);
         let (mut open, mut landed, mut n) = (vec![], 0, 0);
-        let mut previous = Owners::new();
+        let pid = s.daemon_pid().expect("a served daemon");
+        let dir = tempfile::tempdir().unwrap();
+        let mut records = Records::create(dir.path(), "pin", Canon::Growing, Traffic::Original);
         while landed < LANDED {
             n += 1;
             if !cycle(&s, &mut open, n) {
                 continue;
             }
             landed += 1;
-            let (c, sample) = measure(&s, landed, &mut previous);
+            let r = observe(&s, pid, n, landed, &mut records);
             // the closure rule's reading is there wherever the allocator's live bytes are
             assert_eq!(
-                sample.is_some(),
+                r.sample.is_some(),
                 cfg!(all(target_os = "linux", target_env = "gnu"))
             );
+            let c = r.census.expect("the instrumented build's census");
             for (key, want) in [
                 ("canon_blocks", SMALL_BLOCKS + 5 * landed),
                 ("pending_proposals", OPEN_VIEWS as u64),
@@ -577,98 +954,72 @@ mod census {
         s.stop();
     }
 
-    /// Each owner's entries and bytes at the last highlighted landing.
-    type Owners = BTreeMap<String, (i64, i64)>;
-
-    /// One sample of the growing canon: the census, and the closure rule's reading of it (`None`
-    /// where the daemon reports no live bytes). It prints the reading, and at a highlighted
-    /// landing the whole census and each owner's change since the one before.
-    fn measure(s: &Served, landing: u64, previous: &mut Owners) -> (Value, Option<ClosureSample>) {
-        let (v, c) = census(s);
-        let live = v["memory"]["live_bytes"].as_u64();
-        let cache = v["memory"]["capped_cache_bytes"]
-            .as_u64()
-            .expect("capped cache bytes");
-        let required = c["required_state_bytes"]["total"]
-            .as_u64()
-            .expect("the required state");
-        eprintln!(
-            "census landing {landing}: live {live:?} cache {cache} required {required} residual {}",
-            c["residual_bytes"]
-        );
-        if HIGHLIGHTED.contains(&landing) {
-            eprintln!("census at {landing}: {c}");
-            for row in c["owners"].as_array().expect("owners") {
-                let owner = row["owner"].as_str().expect("an owner").to_string();
-                let now = (
-                    row["entries"].as_i64().expect("entries"),
-                    row["inclusive_bytes"].as_i64().expect("bytes"),
-                );
-                let was = previous.insert(owner.clone(), now).unwrap_or(now);
-                eprintln!(
-                    "owner {owner} at {landing}: {} entries ({:+}), {} bytes ({:+}), {} alone",
-                    now.0,
-                    now.0 - was.0,
-                    now.1,
-                    now.1 - was.1,
-                    row["exclusive_bytes"]
-                );
-            }
-        }
-        let sample = live.map(|live| ClosureSample {
-            landing,
-            live,
-            cache,
-            required: Some(required),
-        });
-        (c, sample)
-    }
-
-    /// The growing canon's closure run (D-J4WJW): the soak's own sequence, with net memory less
-    /// the required state flat after landing 5 and that counter growing by at most 64 KiB a
-    /// landing.
+    /// r7001: the supplemental sequence, on the growing and on the fixed-size canon, keeps what
+    /// the soak's own sequence does not: a landing older than any base an approval reads, and
+    /// review targets with their pages on the live site, in a row of their own. The soak's
+    /// counts and the two caches' caps are unmoved. The soak's own sequence holds old landings
+    /// too (an approval reads its version's base), never that old one, and no site state.
     #[test]
-    fn r7001_growing_canon_soak_closure() {
-        const NAME: &str = "r7001_growing_canon_soak_closure";
-        if !deep() {
-            skip(
-                NAME,
-                Why::DeepOnly,
-                "runs in a deep gate only (RDY_QA_DEEP=1)",
-            );
-            return;
-        }
-        let s = Served::seeded(seed);
-        let Some((pid, _)) = closure_start(&s, NAME) else {
+    fn r7001_supplemental_traffic_holds_its_own_owners() {
+        const LANDED: u64 = 7;
+        for (canon, traffic) in [
+            (Canon::Growing, Traffic::Original),
+            (Canon::Growing, Traffic::Supplemental),
+            (Canon::Fixed, Traffic::Supplemental),
+        ] {
+            let mut targets = vec![];
+            let s = Served::seeded(|project| {
+                small(project);
+                if canon == Canon::Fixed {
+                    targets = fixed_targets(project);
+                }
+            });
+            ok(&s, &["--json", "suspects"]);
+            let dir = tempfile::tempdir().unwrap();
+            let mut records = Records::create(dir.path(), "pin", canon, traffic);
+            let mut seen = vec![];
+            let fixed = (canon == Canon::Fixed).then_some(&targets[..]);
+            drive(&s, fixed, LANDED, &mut records, |_, landed, c| {
+                seen.push((landed, c.expect("a census").clone()));
+            });
+            let log = ok(&s, &["--json", "log"]);
+            let first = log.as_array().unwrap().last().unwrap()["landing"].clone();
             s.stop();
-            return;
-        };
-        let mut previous = Owners::new();
-        let mut samples: Vec<ClosureSample> = vec![];
-        let (zero, sample) = measure(&s, 0, &mut previous);
-        assert_eq!(count(&zero, "canon_blocks"), SOAK_BLOCKS);
-        samples.extend(sample);
-        let (mut open, mut landed, mut n) = (vec![], 0, 0);
-        while landed < landings() {
-            n += 1;
-            if cycle(&s, &mut open, n) {
-                landed += 1;
+            let what = format!("{canon:?} {traffic:?}");
+            let (_, end) = seen.last().expect("samples");
+            let held = end["landing_lru"].as_array().expect("the landings held");
+            assert_eq!(held.len() as u64, count(end, "landing_lru"), "{what}");
+            assert_eq!(
+                held.contains(&first),
+                traffic == Traffic::Supplemental,
+                "{what}: {first} in {held:?}"
+            );
+            for (landed, c) in &seen {
+                if canon == Canon::Growing {
+                    growing_shape(c, SMALL_BLOCKS, *landed);
+                } else {
+                    assert_eq!(count(c, "canon_blocks"), SMALL_BLOCKS + 15, "{what}");
+                }
+                let site = &c["site"];
+                let row = c["owners"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|r| r["owner"] == "site_builds")
+                    .unwrap_or_else(|| panic!("{what}: no site_builds row"));
+                assert!(count(c, "landing_lru") <= 4, "{what}");
+                assert!(count(c, "proposal_lru") <= 4, "{what}");
+                if traffic == Traffic::Original || *landed == 0 {
+                    assert_eq!(site["total"], 0, "{what} at {landed}: {site}");
+                    assert_eq!(row["unreconciled_bytes"], 0, "{what}: {row}");
+                } else {
+                    assert!(site["targets"].as_u64().unwrap() >= 1, "{what}: {site}");
+                    assert!(site["total"].as_u64().unwrap() > 0, "{what}: {site}");
+                    assert_eq!(row["entries"], site["targets"], "{what}: {row}");
+                    assert_eq!(row["unreconciled_bytes"], site["total"], "{what}: {row}");
+                    assert_eq!(row["inclusive_bytes"], 0, "{what}: {row}");
+                }
             }
-            // warm-up cycles propose and land nothing, so cycles are counted apart
-            eprintln!("census cycle {n}: {landed} landings");
-            let (c, sample) = measure(&s, landed, &mut previous);
-            assert_eq!(count(&c, "canon_blocks"), SOAK_BLOCKS + 5 * landed);
-            assert_eq!(count(&c, "closed_views"), 0);
-            if landed > 0 {
-                assert_eq!(count(&c, "open_views"), landed + 5);
-            }
-            samples.extend(sample);
-            assert_eq!(s.daemon_pid(), Some(pid), "the same daemon served the soak");
-        }
-        s.stop();
-        match closure(&samples, Canon::Growing) {
-            Ok(found) => eprintln!("growing canon closure: {found:?}"),
-            Err(e) => panic!("growing canon closure: {e}"),
         }
     }
 }

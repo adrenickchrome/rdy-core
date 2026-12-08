@@ -885,7 +885,9 @@ impl Lexicon {
                 }
             }
         }
-        // the two shared slices: their counts and entries, named by what they hold first
+        // The two shared slices. A word-count slice cannot be reached from here, only its
+        // words, so it is an estimate, named past its first word's address. A target slice's
+        // entries can be, so it is measured, named by its first one.
         const SLICE: usize = 5;
         ord_map(v, &self.counts);
         for (id, counts) in &self.counts {
@@ -894,7 +896,7 @@ impl Lexicon {
                 continue;
             };
             let bytes = ARC + counts.len() * std::mem::size_of::<(String, u64)>();
-            if v.unit(first.as_ptr() as usize + SLICE, bytes, Exact) {
+            if v.unit(first.as_ptr() as usize + SLICE, bytes, Sizing::Model) {
                 for (word, _) in counts.iter() {
                     text(v, word);
                 }

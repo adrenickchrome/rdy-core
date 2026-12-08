@@ -5938,6 +5938,12 @@ impl StoreReader {
         self.shared.maps.stats().1
     }
 
+    /// QA only: shows `f` the maps the capped map cache keeps.
+    #[cfg(feature = "qa-memory-census")]
+    pub fn visit_cached_maps(&self, f: &mut crate::snapshot::CachedMaps<'_>) {
+        self.shared.maps.visit(f);
+    }
+
     /// QA only: calls `f` with each view name whose included set the readers keep and that
     /// set, and returns the capacity of the table that holds them. No name becomes more
     /// recently read.

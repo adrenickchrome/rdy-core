@@ -147,8 +147,12 @@ pub struct ClosureSample {
     pub live: u64,
     /// The bytes the daemon's capped caches say they hold.
     pub cache: u64,
-    /// The bytes of canon's required state, as the daemon's own counter reports them.
+    /// The measured bytes of canon's required state, as the daemon's own counter reports them:
+    /// the only ones taken off net.
     pub required: Option<u64>,
+    /// The daemon's estimate of the same state's other bytes: never taken off net, and counted
+    /// against the 64 KiB a landing.
+    pub estimated: u64,
 }
 
 /// What a closure run that passed measured.
@@ -158,8 +162,11 @@ pub struct Closure {
     pub base: u64,
     /// The median of the last five samples.
     pub end: u64,
-    /// The largest growth of the required-state counter in one landing (0 for a fixed canon).
+    /// The largest growth of the required state in one landing, its measured and estimated
+    /// bytes together (0 for a fixed canon).
     pub max_required_step: u64,
+    /// The estimated bytes at the last sample, which the verdict did not subtract.
+    pub estimated: u64,
 }
 
 fn median(mut v: Vec<u64>) -> u64 {
@@ -214,7 +221,12 @@ pub fn closure(samples: &[ClosureSample], canon: Canon) -> Result<Closure, Strin
     if canon == Canon::Growing {
         let steps: Vec<(u64, u64)> = by
             .values()
-            .map(|s| (s.landing, s.required.unwrap_or_default()))
+            .map(|s| {
+                (
+                    s.landing,
+                    s.required.unwrap_or_default().saturating_add(s.estimated),
+                )
+            })
             .collect();
         for w in steps.windows(2) {
             let ((from, a), (to, b)) = (w[0], w[1]);
@@ -240,16 +252,23 @@ pub fn closure(samples: &[ClosureSample], canon: Canon) -> Result<Closure, Strin
         ));
     }
     let end = median(tail.iter().map(value).collect::<Result<_, _>>()?);
+    let estimated = samples.last().map_or(0, |s| s.estimated);
     if u128::from(end) * 100 > u128::from(base) * u128::from(FLAT_PERCENT) {
+        let unsubtracted = match canon {
+            Canon::Fixed => String::new(),
+            Canon::Growing => format!("; {estimated} estimated bytes are not subtracted"),
+        };
         return Err(format!(
             "not flat: the median of the last {TAIL_SAMPLES} samples is {end}, over \
-             {FLAT_PERCENT}% of the {base} of landings {CLOSURE_FROM} to {CLOSURE_BASE_TO}"
+             {FLAT_PERCENT}% of the {base} of landings {CLOSURE_FROM} to \
+             {CLOSURE_BASE_TO}{unsubtracted}"
         ));
     }
     Ok(Closure {
         base,
         end,
         max_required_step,
+        estimated,
     })
 }
 
@@ -390,8 +409,40 @@ mod tests {
                 live: net(landing) + 8 * MB,
                 cache: 8 * MB,
                 required: required(landing),
+                estimated: 0,
             })
             .collect()
+    }
+
+    /// r7001: an estimate is never subtracted. Net that rises with the estimated part of the
+    /// required state is not flat, and the estimate counts against the 64 KiB a landing.
+    #[test]
+    fn r7001_an_estimate_is_never_subtracted() {
+        const BASE: u64 = 10_000_000;
+        let run = |measured: u64, estimated: u64| {
+            let mut samples = closure_run(
+                20,
+                move |l| BASE + l * (measured + estimated),
+                move |l| Some(1_000 + l * measured),
+            );
+            for s in &mut samples {
+                s.estimated = s.landing * estimated;
+            }
+            samples
+        };
+        // the same growth, all measured: flat net of it
+        assert!(closure(&run(65_000, 0), Canon::Growing).is_ok());
+        // all estimated: nothing of it comes off net
+        let e = closure(&run(0, 600_000), Canon::Growing).unwrap_err();
+        assert!(e.contains("over 65536"), "{e}");
+        let e = closure(&run(0, 60_000), Canon::Growing).unwrap_err();
+        assert!(e.contains("102%") && e.contains("estimated"), "{e}");
+        // measured and estimated together are what the state grew by
+        let e = closure(&run(40_000, 30_000), Canon::Growing).unwrap_err();
+        assert!(e.contains("70000") && e.contains("65536"), "{e}");
+        let small = closure(&run(65_000, 536), Canon::Growing).unwrap();
+        assert_eq!(small.max_required_step, 65_536);
+        assert_eq!(small.estimated, 20 * 536);
     }
 
     /// r7001: the closure rule of the two bench proofs, at its exact boundaries. A fixed-size
