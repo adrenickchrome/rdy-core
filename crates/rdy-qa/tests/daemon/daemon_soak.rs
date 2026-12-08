@@ -467,7 +467,12 @@ mod census {
             .keys()
             .collect();
         eprintln!("callers: {}", last["callers"]);
-        for read in ["coverage_summary(view) ", "version_position(view) "] {
+        // a view's coverage is read by the landing's change scoring, its position by the replies
+        for read in [
+            "coverage_issues(view) ",
+            "scope_rollup(view) ",
+            "version_position(view) ",
+        ] {
             assert!(callers.iter().any(|c| c.starts_with(read)), "{callers:?}");
         }
         s.stop();
@@ -493,9 +498,10 @@ mod census {
     }
 
     fn view_names(s: &Served) -> BTreeSet<String> {
-        let v = ok(s, &["--json", "view", "list"]);
-        let list = v.as_array().or_else(|| v["views"].as_array());
-        list.unwrap_or_else(|| panic!("a list of views: {v}"))
+        let v = ok(s, &["--json", "view", "ls", "--all"]);
+        v["views"]
+            .as_array()
+            .unwrap_or_else(|| panic!("a list of views: {v}"))
             .iter()
             .map(|view| view["name"].as_str().expect("a view name").to_string())
             .collect()
