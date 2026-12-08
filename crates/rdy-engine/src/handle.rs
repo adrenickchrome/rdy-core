@@ -592,6 +592,18 @@ impl Rdy {
         Ok(self.store.checkpoint_if_idle(std::time::Instant::now())?)
     }
 
+    /// QA only: who holds this project's memory at its published state
+    /// ([`crate::tensions::set::census`]). `held` are states a reader still holds; `live` reads
+    /// the allocator's live bytes. Reads only: nothing is built, cleared or reopened.
+    #[cfg(feature = "qa-memory-census")]
+    pub fn memory_census(
+        &self,
+        held: &[Arc<ReadState>],
+        live: &dyn Fn() -> Option<u64>,
+    ) -> crate::tensions::set::census::MemoryCensus {
+        crate::tensions::set::census::take(self, held, live)
+    }
+
     /// The current published state: what every read reads. Cheap; a held state never changes.
     pub fn read(&self) -> Arc<ReadState> {
         self.state.load_full()

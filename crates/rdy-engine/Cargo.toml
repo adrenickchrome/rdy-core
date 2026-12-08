@@ -65,6 +65,9 @@ nightly-tests = []
 # (`kungfu::derivations_for_tests`). Never enabled by a normal build: only this crate's own tests
 # turn it on, through the dev-dependency below.
 test-support = []
+# The memory census of the soak's bench proofs: non-mutating owner, count and byte diagnostics
+# inside the serving daemon. Never a default feature; no ordinary build or package has it.
+qa-memory-census = ["rdy-store/qa-memory-census", "rdy-graph/qa-memory-census"]
 
 [build-dependencies]
 # build/source_identity.rs: the source build id the transition baseline names (D-77GYQ).

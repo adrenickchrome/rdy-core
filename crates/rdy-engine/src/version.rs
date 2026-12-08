@@ -1110,7 +1110,15 @@ impl ReadState {
     /// The version position of `scope` (see `VersionPosition`). Cached in the cache every state
     /// shares, under a key that holds every input (this state's canon head and tag count, and
     /// for a view its head op), so no entry is ever stale and a held state keeps its answer.
+    #[cfg_attr(feature = "qa-memory-census", track_caller)]
     pub fn version_position(&self, scope: &Scope) -> Result<VersionPosition, RdyError> {
+        #[cfg(feature = "qa-memory-census")]
+        crate::tensions::set::census::caller(
+            "version_position",
+            scope,
+            std::panic::Location::caller(),
+            file!(),
+        );
         if let Some(e) = &self.error {
             return Err(e.clone());
         }
@@ -1214,6 +1222,50 @@ impl ReadState {
             view,
             frozen,
         })
+    }
+}
+
+#[cfg(feature = "qa-memory-census")]
+impl VposCache {
+    /// QA only: the cached positions and markers; how many of each (positions, tag marks,
+    /// landing marks).
+    pub(crate) fn census(&self, v: &mut dyn rdy_graph::census::Visit) -> [usize; 3] {
+        use rdy_graph::census::*;
+        hash_table(v, &self.entries);
+        for ((_, _, scope), p) in &self.entries {
+            if let VposScope::View(name, _) = scope {
+                string(v, name);
+            }
+            if let Some(version) = &p.version {
+                string(v, &version.name);
+                string(v, &version.landing);
+            }
+            if let Some(view) = &p.view {
+                string(v, &view.name);
+            }
+            string(v, &p.label);
+        }
+        let mut marks = 0;
+        if let Some((_, _, tags)) = &self.marks
+            && arc(v, tags)
+            && vec_room(v, tags)
+        {
+            marks = tags.len();
+            for requests in tags.iter() {
+                vec_room(v, requests);
+            }
+        }
+        let mut landings = 0;
+        if let Some((_, _, by_landing)) = &self.landings
+            && arc(v, by_landing)
+        {
+            hash_table(v, by_landing);
+            landings = by_landing.len();
+            for requests in by_landing.values() {
+                vec_room(v, requests);
+            }
+        }
+        [self.entries.len(), marks, landings]
     }
 }
 

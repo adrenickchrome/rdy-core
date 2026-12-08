@@ -2054,3 +2054,527 @@ fn r6913_owner_of_reads_native_backtraces() {
         "redb::db::flush"
     );
 }
+
+/// r7001: the engine control of the daemon's memory census. It runs the soak's logical changes
+/// and reads on one handle, with no CLI, no daemon and a small seed. Counts and bytes only. The
+/// daemon's differences from it are the reply's own coverage reads, the status reads, the site
+/// worker, the build features, the allocator and the fixture's scale.
+#[cfg(feature = "qa-memory-census")]
+mod r7001 {
+    use super::*;
+    use rdy_engine::tensions::set::CacheOwner;
+    use rdy_engine::tensions::set::census::{self, MemoryCensus};
+    use std::sync::Arc;
+
+    /// The seed: 2 folders of 2 docs of 6 claims.
+    const SEED: (usize, usize, usize) = (2, 2, 6);
+    /// The views the soak keeps pending.
+    const PENDING: usize = 4;
+
+    /// The checkpoints, in landings: 400 only in a deep run.
+    fn checkpoints() -> Vec<usize> {
+        let mut at = vec![5, 40];
+        if std::env::var("RDY_QA_DEEP").is_ok_and(|v| v == "1") {
+            at.push(400);
+        }
+        at
+    }
+
+    /// The soak's project on one handle: `open` holds the pending (view, proposal id).
+    struct Soak {
+        _dir: tempfile::TempDir,
+        r: Rdy,
+        open: Vec<(String, String)>,
+        cycles: usize,
+        landed: usize,
+        seed_blocks: usize,
+    }
+
+    impl Soak {
+        fn new() -> Soak {
+            let dir = tempfile::tempdir().unwrap();
+            rdy_engine::testkit::generate_tree(dir.path(), SEED.0, SEED.1, SEED.2);
+            let mut r = Rdy::open(dir.path()).unwrap();
+            let seed = propose_answered(&mut r, "work");
+            r.land(&approver(), seed.trim_start_matches("proposal:"))
+                .unwrap();
+            let seed_blocks = r.read().materialized(&Scope::Canon).unwrap().len();
+            let s = Soak {
+                _dir: dir,
+                r,
+                open: vec![],
+                cycles: 0,
+                landed: 0,
+                seed_blocks,
+            };
+            s.r.read().suspect_details(&Scope::Canon).unwrap();
+            s.status();
+            s
+        }
+
+        /// What `rdy status` reads before its memory report.
+        fn status(&self) {
+            let st = self.r.read();
+            st.version_position(&Scope::Canon).unwrap();
+            for (name, _) in st.views_with_changes() {
+                st.version_position(&Scope::View(name)).unwrap();
+            }
+            st.suspect_details(&Scope::Canon).unwrap();
+            st.coverage_summary(&Scope::Canon).unwrap();
+        }
+
+        /// One soak cycle: a new doc and its proposal, the oldest pending landed past four,
+        /// then the three older pending views and their versions read, then the status reads.
+        fn cycle(&mut self) {
+            self.cycles += 1;
+            let view = format!("soak-{}", self.cycles);
+            self.r
+                .new_doc(&writer(), &view, &view, None, Some(&view))
+                .unwrap();
+            self.r
+                .read()
+                .coverage_summary(&Scope::View(view.clone()))
+                .unwrap();
+            let p = self
+                .r
+                .propose(&writer(), &view, &view, Some(SUMMARY))
+                .unwrap();
+            self.open.push((view, p.id));
+            if self.open.len() > PENDING {
+                let (_, oldest) = self.open.remove(0);
+                self.r.land(&approver(), &oldest).unwrap();
+                self.landed += 1;
+            }
+            let st = self.r.read();
+            for (view, id) in &self.open[..self.open.len() - 1] {
+                st.suspect_details(&Scope::View(view.clone())).unwrap();
+                st.view_plan(view).unwrap();
+                st.diff_reply(
+                    &DiffRequest {
+                        from: "canon".into(),
+                        to: Some(format!("proposal:{id}")),
+                        ..DiffRequest::default()
+                    },
+                    None,
+                )
+                .unwrap();
+            }
+            drop(st);
+            self.status();
+        }
+
+        fn to(&mut self, landings: usize) {
+            while self.landed < landings {
+                self.cycle();
+            }
+        }
+
+        fn census(&self) -> MemoryCensus {
+            self.r.memory_census(&[], &|| None)
+        }
+    }
+
+    fn row<'c>(c: &'c MemoryCensus, owner: &str) -> &'c census::OwnerRow {
+        c.owners
+            .iter()
+            .find(|r| r.owner == owner)
+            .unwrap_or_else(|| panic!("no owner row {owner:?}: {:?}", names(c)))
+    }
+
+    fn names(c: &MemoryCensus) -> Vec<&str> {
+        c.owners.iter().map(|r| r.owner.as_str()).collect()
+    }
+
+    /// `walked` is the bytes the census counts for a structure the allocator measured as
+    /// `allocated`: never past it by more than the census says it modelled, and at least nine
+    /// tenths of it.
+    fn reconciles(what: &str, walked: census::Walked, allocated: isize) {
+        let allocated = allocated as u64;
+        eprintln!(
+            "{what}: walked {} ({} modelled), allocated {allocated}",
+            walked.bytes, walked.modelled
+        );
+        assert!(allocated > 0, "{what}: nothing allocated");
+        assert!(
+            walked.bytes <= allocated + walked.modelled,
+            "{what}: the census counts {} of {allocated} allocated",
+            walked.bytes
+        );
+        assert!(
+            walked.bytes * 10 >= allocated * 9,
+            "{what}: the census counts only {} of {allocated} allocated",
+            walked.bytes
+        );
+    }
+
+    /// r7001: the required-state counter is canon's own content, built indexes and open refs,
+    /// as they stand: exact count deltas for five blocks added, an equal-size replacement, the
+    /// removal of the five and an explicit close; what a held reader alone keeps is its own
+    /// row's, never the counter's. Its bytes reconcile with an independently allocated copy of
+    /// canon's blocks, graph and lexicon.
+    #[test]
+    fn r7001_required_state_follows_current_content_and_refs() {
+        let _serial = serial();
+        let mut s = Soak::new();
+        let c0 = s.census();
+        assert_eq!(c0.counts.canon_blocks, s.seed_blocks);
+        let sum = |c: &MemoryCensus| {
+            let r = &c.required_state_bytes;
+            assert_eq!(
+                r.total,
+                r.canon_content_bytes + r.canon_derived_bytes + r.current_ref_bytes
+            );
+            assert!(r.canon_content_bytes > 0 && r.canon_derived_bytes > 0);
+            assert!(r.current_ref_bytes > 0);
+        };
+        sum(&c0);
+
+        // five blocks added: one doc and its four sections
+        let added =
+            s.r.new_doc(&writer(), "add", "add", None, Some("add"))
+                .unwrap();
+        land(&mut s.r, "add");
+        s.status();
+        let c1 = s.census();
+        sum(&c1);
+        assert_eq!(c1.counts.canon_blocks, s.seed_blocks + 5);
+        assert_eq!(c1.counts.open_empty_views, c0.counts.open_empty_views + 1);
+        assert_eq!(c1.counts.closed_views, 0);
+        assert!(
+            c1.required_state_bytes.canon_content_bytes
+                > c0.required_state_bytes.canon_content_bytes
+        );
+        assert!(
+            c1.required_state_bytes.current_ref_bytes > c0.required_state_bytes.current_ref_bytes
+        );
+
+        // an equal-size replacement, twice: the second and third states hold the same bytes
+        let m = s.r.read().materialized(&Scope::Canon).unwrap();
+        let claim = m
+            .iter()
+            .find(|b| b.block_type == "claim")
+            .expect("a seeded claim")
+            .id
+            .to_string();
+        drop(m);
+        let mut replaced = vec![];
+        for text in ["alpha alpha alpha", "omega omega omega"] {
+            write(
+                &mut s.r,
+                "swap",
+                json!([{"op": "update", "id": claim, "body": text}]),
+            );
+            land(&mut s.r, "swap");
+            s.status();
+            replaced.push(s.census());
+        }
+        let [a, b] = &replaced[..] else {
+            panic!("two replacements")
+        };
+        assert_eq!(a.counts.canon_blocks, c1.counts.canon_blocks);
+        assert_eq!(b.counts.canon_blocks, c1.counts.canon_blocks);
+        assert_eq!(
+            a.required_state_bytes.canon_content_bytes,
+            b.required_state_bytes.canon_content_bytes
+        );
+
+        // the five removed, while a reader holds the state with them
+        let old = s.r.read();
+        old.materialized(&Scope::Canon).unwrap();
+        let mut ids: Vec<String> = added.created.values().cloned().collect();
+        ids.sort_by_key(|id| {
+            let m = old.materialized(&Scope::View("add".into())).unwrap();
+            m.get(&BlockId::parse(id).unwrap())
+                .is_none_or(|b| b.parent.is_none())
+        });
+        assert_eq!(ids.len(), 5, "{ids:?}");
+        let ops: Vec<Value> = ids
+            .iter()
+            .map(|id| json!({"op": "delete", "id": id}))
+            .collect();
+        write(&mut s.r, "remove", json!(ops));
+        land(&mut s.r, "remove");
+        s.status();
+        let held = s.r.memory_census(std::slice::from_ref(&old), &|| None);
+        let alone = s.census();
+        assert_eq!(held.counts.canon_blocks, s.seed_blocks);
+        assert_eq!(held.counts.held_readers, 1);
+        assert!(
+            held.required_state_bytes.canon_content_bytes
+                < b.required_state_bytes.canon_content_bytes
+        );
+        assert_eq!(
+            held.required_state_bytes, alone.required_state_bytes,
+            "a held reader moves nothing into the counter"
+        );
+        let readers = row(&held, "held_readers");
+        assert!(readers.exclusive_bytes > 0, "{readers:?}");
+        assert_eq!(row(&alone, "held_readers").inclusive_bytes, 0);
+        drop(old);
+
+        // an explicit close takes the view out of the open refs
+        let before = s.census();
+        s.r.view_close(&writer(), &["add".to_string()], "").unwrap();
+        s.status();
+        let after = s.census();
+        assert_eq!(after.counts.closed_views, before.counts.closed_views + 1);
+        assert_eq!(
+            after.counts.open_empty_views + 1,
+            before.counts.open_empty_views
+        );
+        assert!(
+            after.required_state_bytes.current_ref_bytes
+                < before.required_state_bytes.current_ref_bytes
+        );
+        assert!(after.closed_ref_bytes > before.closed_ref_bytes);
+
+        // an independently allocated copy of canon, measured by the allocator
+        let st = s.r.read();
+        let m = st.materialized(&Scope::Canon).unwrap();
+        let tracking = st.pack().tracking();
+        let source: Vec<Block> = m.iter().cloned().collect();
+        let snapshot = || StateSnapshot {
+            blocks: source
+                .iter()
+                .map(|b| (b.id.clone(), b.version_hash()))
+                .collect(),
+        };
+        let mut copy = None;
+        let bytes = live_alloc::kept_here_by(|| {
+            copy = Some(Materialized::build(
+                snapshot(),
+                source.iter().map(|b| (b.id.clone(), b.clone())).collect(),
+            ));
+        });
+        let copy = copy.unwrap();
+        reconciles("content", census::measure(|v| copy.census(v)), bytes);
+        let mut graph = None;
+        let bytes = live_alloc::kept_here_by(|| {
+            graph = Some(rdy_graph::Graph::build_with(
+                source.iter(),
+                Arc::new(tracking.clone()),
+            ));
+        });
+        let graph = graph.unwrap();
+        reconciles("graph", census::measure(|v| graph.census(v)), bytes);
+        let mut lexicon = None;
+        let bytes = live_alloc::kept_here_by(|| {
+            lexicon = Some(rdy_engine::lexicon::Lexicon::build(
+                st.pack(),
+                source.iter(),
+            ));
+        });
+        let lexicon = lexicon.unwrap();
+        reconciles("lexicon", census::measure(|v| lexicon.census(v)), bytes);
+    }
+
+    /// r7001: the soak's changes and reads on one handle, uninterrupted: at each checkpoint the
+    /// counts follow the landings, and no owner was cleared, released or reindexed on the way.
+    #[test]
+    fn r7001_continuous_census_keeps_owners_until_the_endpoint() {
+        let _serial = serial();
+        let mut s = Soak::new();
+        let mut seen: Vec<MemoryCensus> = vec![];
+        for at in checkpoints() {
+            s.to(at);
+            let c = s.census();
+            let n = &c.counts;
+            assert_eq!(n.canon_blocks, s.seed_blocks + 5 * at, "{at}");
+            assert_eq!(n.pending_proposals, PENDING, "{at}");
+            assert_eq!(n.open_views, at + 5, "{at}");
+            assert_eq!(n.open_active_views, PENDING, "{at}");
+            assert_eq!(n.open_empty_views, at + 1, "{at}");
+            assert_eq!(n.closed_views, 0, "{at}");
+            assert!(n.proposal_lru <= 4 && n.landing_lru <= 4, "{at}: {n:?}");
+            assert!(
+                n.coverage_previous <= 8 && n.coverage_current <= 8,
+                "{at}: {n:?}"
+            );
+            assert_eq!(n.clear_calls, 0, "{at}: a cache was cleared");
+            // the newest pending version is the one no read asks for
+            let newest = &s.open[PENDING - 1].1;
+            assert!(
+                !c.proposal_lru.iter().any(|p| p == newest),
+                "{at}: {newest} in {:?}",
+                c.proposal_lru
+            );
+            for (_, older) in &s.open[..PENDING - 1] {
+                assert!(
+                    c.proposal_lru.iter().any(|p| p == older),
+                    "{at}: {older} not in {:?}",
+                    c.proposal_lru
+                );
+            }
+            if let Some(prev) = seen.last() {
+                let steps = at - prev.counts.open_views + 5;
+                assert_eq!(n.plan_heads, prev.counts.plan_heads + steps, "{at}");
+                assert!(n.brief_records >= prev.counts.brief_records + steps, "{at}");
+                assert!(n.brief_records <= rdy_engine::brief::BRIEF_REGISTRY_CAP);
+                assert!(c.required_state_bytes.total > prev.required_state_bytes.total);
+            }
+            for o in &c.owners {
+                assert!(
+                    o.exclusive_bytes + o.shared_bytes == o.inclusive_bytes,
+                    "{at}: {o:?}"
+                );
+            }
+            eprintln!(
+                "engine census at {at}: {}",
+                serde_json::to_string(&c).unwrap()
+            );
+            seen.push(c);
+        }
+    }
+
+    /// The release steps, each with the owner rows it alone frees.
+    const STEPS: [(CacheOwner, &[&str]); 7] = [
+        (CacheOwner::AsOf, &["proposal_cache", "landing_cache"]),
+        (CacheOwner::Memo, &["read_memos"]),
+        (CacheOwner::Vpos, &["version_positions"]),
+        (CacheOwner::ProposalTouched, &["proposal_touched"]),
+        (CacheOwner::Coverage, &["coverage_current"]),
+        (CacheOwner::CoverageCarried, &["coverage_previous"]),
+        (CacheOwner::CanonSteps, &["canon_steps"]),
+    ];
+
+    /// r7001: a run that ends at its checkpoint releases each owner in turn: each release gives
+    /// the allocator back at least the bytes the census charged to that owner alone, and once
+    /// every owner is released and the index rebuilt, every allocation the run made that still
+    /// lives has a named owner.
+    #[test]
+    fn r7001_terminal_release_reconciles_unique_owners() {
+        let _serial = serial();
+        for at in checkpoints() {
+            let mut s = Soak::new();
+            // where each allocation of the last four landings was made; a census first, so that
+            // no lock is first made inside the window
+            s.to(at - 4);
+            s.census();
+            live_alloc::sites::open();
+            s.to(at);
+            live_alloc::sites::close();
+            let c = s.census();
+            let st = s.r.read();
+            for (owner, rows) in STEPS {
+                let charged: u64 = rows.iter().map(|r| row(&c, r).exclusive_bytes).sum();
+                let modelled: u64 = rows.iter().map(|r| row(&c, r).modelled_bytes).sum();
+                let freed = freed_by(|| st.release_cache_for_tests(owner));
+                eprintln!("{at}: {owner:?} freed {freed}, charged {charged} ({modelled} modelled)");
+                assert!(
+                    freed >= 0 && freed as u64 + modelled >= charged,
+                    "{at}: {owner:?} freed {freed} of the {charged} bytes charged to {rows:?}"
+                );
+            }
+            st.release_cache_for_tests(CacheOwner::Drift);
+            st.release_cache_for_tests(CacheOwner::StoreMaps);
+            drop(st);
+            drop(s.r.take_logged_for_tests());
+            s.r.republish_for_tests().unwrap();
+            s.r.reindex().unwrap();
+            // the proposal ids are the test's own
+            drop(std::mem::take(&mut s.open));
+            let (named, unnamed) = live_alloc::sites::take(attribute).unwrap();
+            let (owners, mut frames) = (
+                named.clone(),
+                unnamed
+                    .iter()
+                    .map(|(size, bt)| (first_frame(bt), *size))
+                    .collect::<Vec<_>>(),
+            );
+            frames.sort();
+            let report = frames.clone();
+            live_alloc::sites::drop_uncounted((named, unnamed, frames));
+            eprintln!("{at}: still live: {owners:?}");
+            assert!(
+                report.is_empty(),
+                "{at}: allocations with no named owner: {report:?}"
+            );
+        }
+    }
+
+    /// r7001: a reader held from the first checkpoint owns what only it keeps; the counter of
+    /// the current state is the same with it and without it, and dropping it gives back at least
+    /// what the census charged to it.
+    #[test]
+    fn r7001_held_reader_release_reconciles_at_the_same_checkpoint() {
+        let _serial = serial();
+        let at = checkpoints();
+        let (from, to) = (at[0], at[at.len() - 1]);
+        let mut s = Soak::new();
+        s.to(from);
+        let old = s.r.read();
+        old.materialized(&Scope::Canon).unwrap();
+        s.to(to);
+        let with = s.r.memory_census(std::slice::from_ref(&old), &|| None);
+        let without = s.census();
+        assert_eq!(with.required_state_bytes, without.required_state_bytes);
+        let r = row(&with, "held_readers").clone();
+        assert!(r.exclusive_bytes > 0, "{r:?}");
+        let gone = Arc::downgrade(&old);
+        let freed = freed_by(|| drop(old));
+        assert!(gone.upgrade().is_none(), "nothing else holds the reader");
+        eprintln!(
+            "reader from {from} at {to}: freed {freed}, charged {} ({} modelled)",
+            r.exclusive_bytes, r.modelled_bytes
+        );
+        assert!(freed as u64 + r.modelled_bytes >= r.exclusive_bytes);
+        let after = s.census();
+        assert_eq!(after.required_state_bytes, without.required_state_bytes);
+        assert_eq!(row(&after, "held_readers").inclusive_bytes, 0);
+    }
+
+    /// r7001: the brief registry's and the version steps' bytes reconcile with the allocator,
+    /// over records of varied sizes and counts at the tables' and trees' capacity boundaries.
+    #[test]
+    fn r7001_brief_and_step_bytes_reconcile_with_allocation() {
+        use rdy_engine::brief::{BRIEF_REGISTRY_CAP, BriefRecord, BriefRegistry, Governance};
+        let _serial = serial();
+        let id = |n: usize| BlockId::parse(&format!("c-{:05X}", n + 0x10000)).unwrap();
+        let record = |n: usize, blocks: usize| {
+            let covers = (0..blocks).map(|i| id(n * 1000 + i)).collect();
+            let recorded = (0..blocks)
+                .map(|i| (id(n * 1000 + i), Some(Hash::of(&i.to_le_bytes()))))
+                .collect();
+            BriefRecord {
+                token: Hash::of(format!("record {n} {blocks}").as_bytes()),
+                covers,
+                recorded,
+                governance: Governance::default(),
+            }
+        };
+        for (records, blocks) in [
+            (1, 1),
+            (3, 5),
+            (4, 5),
+            (7, 5),
+            (8, 11),
+            (14, 12),
+            (15, 12),
+            (28, 5),
+            (29, 5),
+            (100, 40),
+        ] {
+            let mut held = None;
+            let bytes = live_alloc::kept_here_by(|| {
+                let reg = BriefRegistry::new(BRIEF_REGISTRY_CAP);
+                for n in 0..records {
+                    reg.insert(Arc::new(record(n, blocks)));
+                }
+                held = Some(Box::new(reg));
+            });
+            let reg = held.unwrap();
+            reconciles(
+                &format!("registry of {records} records of {blocks} blocks"),
+                census::measure(|v| reg.census(v)),
+                bytes - std::mem::size_of::<BriefRegistry>() as isize,
+            );
+        }
+        for n in [1usize, 3, 4, 7, 8, 14, 15, 28, 29, 1000] {
+            let mut held = None;
+            let bytes = live_alloc::kept_here_by(|| held = Some(census::steps_probe(n)));
+            let (steps, walked) = held.unwrap();
+            reconciles(&format!("{n} version steps"), walked, bytes);
+            drop(steps);
+        }
+    }
+}

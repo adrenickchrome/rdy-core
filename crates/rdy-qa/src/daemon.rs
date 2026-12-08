@@ -986,6 +986,124 @@ pub fn sorted_lines<S: AsRef<str>>(lines: &[S]) -> Vec<String> {
     v
 }
 
+/// The counts every memory census sample gives (`qa-memory-census`).
+pub const CENSUS_COUNTS: [&str; 17] = [
+    "canon_blocks",
+    "pending_proposals",
+    "open_views",
+    "open_empty_views",
+    "open_active_views",
+    "closed_views",
+    "plan_heads",
+    "proposal_lru",
+    "landing_lru",
+    "coverage_current",
+    "coverage_previous",
+    "brief_records",
+    "canon_steps",
+    "vpos_positions",
+    "proposal_touched_sets",
+    "store_map_entries",
+    "clear_calls",
+];
+
+/// The memory census of a `status --json` reply, accepted only as the settled checkpoint of
+/// daemon `pid`, build `build`, at the reply's own log end, with every field the soak reads and
+/// owner rows of every branch that add up. A build without `qa-memory-census` gives none.
+pub fn checkpoint<'v>(status: &'v Value, pid: u32, build: &str) -> Result<&'v Value, String> {
+    fn member<'v>(of: &'v Value, key: &str) -> Result<&'v Value, String> {
+        of.get(key)
+            .ok_or_else(|| format!("the memory census has no {key}"))
+    }
+    fn count(of: &Value, key: &str) -> Result<u64, String> {
+        member(of, key)?
+            .as_u64()
+            .ok_or_else(|| format!("the memory census's {key} is not a count"))
+    }
+    let memory = member(status, "memory")?;
+    member(memory, "live_bytes")?;
+    count(memory, "capped_cache_bytes")?;
+    let census = member(memory, "census")?;
+    let at_pid = count(census, "pid")?;
+    if at_pid != u64::from(pid) {
+        return Err(format!(
+            "the sample is of pid {at_pid}, not the daemon's {pid}"
+        ));
+    }
+    if member(census, "build")?.as_str() != Some(build) {
+        return Err(format!(
+            "the sample is of build {}, not {build}",
+            census["build"]
+        ));
+    }
+    let (read, sampled) = (member(status, "seq")?, member(census, "seq")?);
+    if read != sampled {
+        return Err(format!(
+            "the sample's seq {sampled} is not the status's {read}"
+        ));
+    }
+    for (flag, want) in [("settled", true), ("moved", false)] {
+        if member(census, flag)?.as_bool() != Some(want) {
+            return Err(format!("the sample is not usable: {flag} is not {want}"));
+        }
+    }
+    let at = member(census, "checkpoint")?;
+    for key in ["attempts", "publications", "writer_queue", "reader_holders"] {
+        count(at, key)?;
+    }
+    if count(at, "site_published")? != count(at, "site_acked")? {
+        return Err(format!("site_acked is behind site_published: {at}"));
+    }
+    let counts = member(census, "counts")?;
+    for key in CENSUS_COUNTS {
+        count(counts, key)?;
+    }
+    for key in [
+        "canon_head",
+        "closed_ref_bytes",
+        "coverage_labels",
+        "coverage_edges",
+        "proposal_lru",
+        "callers",
+        "unique_requested_bytes",
+        "modelled_bytes",
+        "allocator_overhead_bytes",
+        "scratch_bytes",
+        "residual_bytes",
+        "site",
+    ] {
+        member(census, key)?;
+    }
+    let required = member(census, "required_state_bytes")?;
+    let parts = count(required, "canon_content_bytes")?
+        + count(required, "canon_derived_bytes")?
+        + count(required, "current_ref_bytes")?;
+    if count(required, "total")? != parts {
+        return Err(format!(
+            "the required state's parts do not add up: {required}"
+        ));
+    }
+    let owners = member(census, "owners")?
+        .as_array()
+        .ok_or("the memory census's owners are not a list")?;
+    for row in owners {
+        member(row, "owner")?;
+        count(row, "entries")?;
+        if count(row, "shared_bytes")? + count(row, "exclusive_bytes")?
+            != count(row, "inclusive_bytes")?
+        {
+            return Err(format!("owner {} does not add up: {row}", row["owner"]));
+        }
+    }
+    for branch in 1..=9 {
+        let branch = format!("B{branch}");
+        if !owners.iter().any(|r| r["branch"] == branch.as_str()) {
+            return Err(format!("the memory census has no owner of branch {branch}"));
+        }
+    }
+    Ok(census)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1124,5 +1242,112 @@ mod tests {
             set_env(&cmd).get("SSH_AUTH_SOCK"),
             Some(&Some("/fixture/agent".to_string()))
         );
+    }
+}
+
+#[cfg(test)]
+mod census_tests {
+    use super::checkpoint;
+    use serde_json::{Value, json};
+
+    fn status() -> Value {
+        let owners: Vec<Value> = (1..=9)
+            .map(|b| {
+                json!({"branch": format!("B{b}"), "owner": format!("o{b}"), "entries": 1,
+                       "inclusive_bytes": 3, "shared_bytes": 1, "exclusive_bytes": 2})
+            })
+            .collect();
+        let counts: serde_json::Map<String, Value> = super::CENSUS_COUNTS
+            .iter()
+            .map(|k| (k.to_string(), json!(0)))
+            .collect();
+        json!({
+            "seq": {"segment": 0, "offset": 7},
+            "memory": {
+                "live_bytes": null,
+                "capped_cache_bytes": 1,
+                "census": {
+                    "pid": 41, "build": "b1", "seq": {"segment": 0, "offset": 7},
+                    "canon_head": "00", "settled": true, "moved": false,
+                    "checkpoint": {"attempts": 1, "publications": 1, "site_published": 1,
+                                   "site_acked": 1, "writer_queue": 0, "reader_holders": 0},
+                    "counts": counts,
+                    "required_state_bytes": {"total": 6, "canon_content_bytes": 1,
+                                             "canon_derived_bytes": 2, "current_ref_bytes": 3,
+                                             "modelled_bytes": 0},
+                    "closed_ref_bytes": 0,
+                    "owners": owners,
+                    "coverage_labels": [], "coverage_edges": {}, "proposal_lru": [],
+                    "callers": {}, "unique_requested_bytes": 9, "modelled_bytes": 0,
+                    "allocator_overhead_bytes": 1, "scratch_bytes": null,
+                    "residual_bytes": null, "site": {"total": 0},
+                }
+            }
+        })
+    }
+
+    /// r7001: a memory sample counts only as the settled checkpoint of the serving daemon: its
+    /// process, its build, the status's own log end, every field the soak reads, and owner rows
+    /// that add up.
+    #[test]
+    fn r7001_a_checkpoint_of_another_process_build_or_log_end_is_refused() {
+        let good = status();
+        assert_eq!(checkpoint(&good, 41, "b1").unwrap()["pid"], 41);
+        let refused = |v: &Value, pid, build: &str| {
+            checkpoint(v, pid, build).expect_err("accepted a bad sample")
+        };
+        assert!(refused(&good, 42, "b1").contains("pid"));
+        assert!(refused(&good, 41, "b2").contains("build"));
+        let with = |at: &str, value: Value| {
+            let mut v = status();
+            *v.pointer_mut(at).expect(at) = value;
+            v
+        };
+        for (at, value, says) in [
+            ("/seq", json!({"segment": 0, "offset": 8}), "seq"),
+            ("/memory/census/settled", json!(false), "settled"),
+            ("/memory/census/moved", json!(true), "moved"),
+            (
+                "/memory/census/checkpoint/site_acked",
+                json!(0),
+                "site_acked",
+            ),
+            (
+                "/memory/census/required_state_bytes/total",
+                json!(7),
+                "required",
+            ),
+            ("/memory/census/owners/0/shared_bytes", json!(2), "o1"),
+        ] {
+            let e = refused(&with(at, value), 41, "b1");
+            assert!(e.contains(says), "{at}: {e}");
+        }
+        for (parent, key) in [
+            ("/memory", "census"),
+            ("/memory", "capped_cache_bytes"),
+            ("/memory/census", "required_state_bytes"),
+            ("/memory/census", "callers"),
+            ("/memory/census/counts", "open_views"),
+            ("/memory/census/checkpoint", "writer_queue"),
+            ("/memory/census/owners/3", "exclusive_bytes"),
+        ] {
+            let mut v = status();
+            let removed = v
+                .pointer_mut(parent)
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .remove(key);
+            assert!(removed.is_some(), "{parent}/{key}");
+            let e = refused(&v, 41, "b1");
+            assert!(e.contains(key), "{parent}/{key}: {e}");
+        }
+        // a branch with no row
+        let mut v = status();
+        v["memory"]["census"]["owners"]
+            .as_array_mut()
+            .unwrap()
+            .remove(6);
+        assert!(refused(&v, 41, "b1").contains("B7"));
     }
 }

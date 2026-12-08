@@ -1581,6 +1581,30 @@ impl Detector for RestatementDrift {
     }
 }
 
+#[cfg(feature = "qa-memory-census")]
+impl ShingleIndex {
+    /// QA only: the index's entries (a lower bound: an imbl hash map's empty slots are not
+    /// counted).
+    pub(crate) fn census(&self, v: &mut dyn rdy_graph::census::Visit) {
+        use rdy_graph::census::*;
+        for (id, t) in &self.sets {
+            hash_trie_entry::<BlockId, Arc<Text>>(v, id);
+            text(v, id.as_str());
+            if arc(v, t) {
+                vec_room(v, &t.set);
+            }
+        }
+        for (shingle, ids) in &self.holders {
+            hash_trie_entry::<u64, Vec<BlockId>>(v, shingle);
+            if vec_room(v, ids) {
+                for id in ids {
+                    text(v, id.as_str());
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

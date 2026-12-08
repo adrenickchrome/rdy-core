@@ -167,7 +167,15 @@ impl ReadState {
     /// The work in flight on `ids`, briefed in `scope`: every open view other than the scope's
     /// own that includes changes writing one of them, and every open proposal whose latest
     /// version writes one of them.
+    #[cfg_attr(feature = "qa-memory-census", track_caller)]
     pub fn inflight(&self, scope: &Scope, ids: &BTreeSet<BlockId>) -> Result<Inflight, RdyError> {
+        #[cfg(feature = "qa-memory-census")]
+        crate::tensions::set::census::caller(
+            "inflight",
+            scope,
+            std::panic::Location::caller(),
+            file!(),
+        );
         let (mut out, rows) = self.inflight_unsided(scope, ids)?;
         let mut cache = crate::tensions::info::InfoCache::default();
         out.tensions = rows
@@ -304,4 +312,26 @@ impl ReadState {
         out.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(out)
     }
+}
+
+/// QA only: the blocks each proposal version writes; how many versions and block ids.
+#[cfg(feature = "qa-memory-census")]
+pub(crate) fn census_proposal_touched(
+    touched: &ProposalTouched,
+    v: &mut dyn rdy_graph::census::Visit,
+) -> (usize, usize) {
+    use rdy_graph::census::*;
+    let cache = touched.lock().unwrap_or_else(|e| e.into_inner());
+    hash_table(v, &cache);
+    let mut ids = 0;
+    for set in cache.values() {
+        ids += set.len();
+        if arc(v, set) {
+            btree_set(v, set);
+            for id in set.iter() {
+                text(v, id.as_str());
+            }
+        }
+    }
+    (cache.len(), ids)
 }

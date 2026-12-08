@@ -2998,6 +2998,45 @@ pub fn expand_error(
     e
 }
 
+#[cfg(feature = "qa-memory-census")]
+impl BriefRegistry {
+    /// QA only: the registry's records and its two indexes; the table's capacity.
+    pub fn census(&self, v: &mut dyn rdy_graph::census::Visit) -> usize {
+        use rdy_graph::census::*;
+        let lru = self.lock();
+        hash_table(v, &lru.by_token);
+        btree_map(v, &lru.order);
+        for (_, r) in lru.by_token.values() {
+            if !arc(v, r) {
+                continue;
+            }
+            btree_set(v, &r.covers);
+            for id in &r.covers {
+                text(v, id.as_str());
+            }
+            btree_map(v, &r.recorded);
+            for id in r.recorded.keys() {
+                text(v, id.as_str());
+            }
+            let routes = &r.governance.routes;
+            if vec_room(v, routes) {
+                for route in routes {
+                    text(v, route.block.as_str());
+                    text(v, route.decision.as_str());
+                    if let Some(entity) = &route.entity {
+                        text(v, entity.as_str());
+                    }
+                }
+            }
+            btree_map(v, &r.governance.retired);
+            for id in r.governance.retired.keys() {
+                text(v, id.as_str());
+            }
+        }
+        lru.by_token.capacity()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

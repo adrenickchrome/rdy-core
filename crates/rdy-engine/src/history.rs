@@ -610,7 +610,12 @@ impl std::hash::Hasher for HashBits {
 /// empty. Only a step whose change has landed is kept. Shared by every state one handle
 /// publishes.
 #[derive(Debug, Default)]
-pub(crate) struct StepCache(std::sync::Mutex<StepsAt>);
+pub(crate) struct StepCache(
+    std::sync::Mutex<StepsAt>,
+    /// QA only: how often the steps were taken out, put back and cleared.
+    #[cfg(feature = "qa-memory-census")]
+    [std::sync::atomic::AtomicU64; 3],
+);
 
 #[derive(Debug, Default)]
 struct StepsAt {
@@ -626,12 +631,16 @@ impl StepCache {
 
     /// Drops every kept step (a reindex).
     pub(crate) fn clear(&self) {
+        #[cfg(feature = "qa-memory-census")]
+        self.count(2);
         *self.lock() = StepsAt::default();
     }
 
     /// The steps kept for canon head `head`, taken out (a concurrent build reads without them):
     /// caught up to `head` first when it is newer than the cache's head, else started again.
     fn take_for(&self, reader: &StoreReader, head: Option<Hash>) -> Steps {
+        #[cfg(feature = "qa-memory-census")]
+        self.count(0);
         let mut at = self.lock();
         if at.head != Some(head) {
             let caught_up = match at.head {
@@ -648,6 +657,8 @@ impl StepCache {
 
     /// Puts back `steps` read for canon head `head`, unless the cache moved to another head.
     fn put_back(&self, head: Option<Hash>, steps: Steps) {
+        #[cfg(feature = "qa-memory-census")]
+        self.count(1);
         let mut at = self.lock();
         if at.head != Some(head) {
             return;
@@ -853,3 +864,66 @@ pub(crate) fn chain_writes(
     out.landings = seen.into_iter().collect();
     Ok(out)
 }
+
+#[cfg(feature = "qa-memory-census")]
+mod census {
+    use super::{Step, StepCache, Steps, VersionStep};
+    use rdy_graph::census::*;
+    use rdy_model::Hash;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    fn steps(v: &mut dyn Visit, steps: &Steps) {
+        hash_table(v, steps);
+        for step in steps.values() {
+            arc(v, step);
+        }
+    }
+
+    impl StepCache {
+        pub(super) fn count(&self, what: usize) {
+            self.1[what].fetch_add(1, Ordering::Relaxed);
+        }
+
+        /// QA only: the times the steps were taken out, put back and cleared.
+        pub(crate) fn census_calls(&self) -> [u64; 3] {
+            [0, 1, 2].map(|i| self.1[i].load(Ordering::Relaxed))
+        }
+
+        /// QA only: the kept steps; how many there are and the table's capacity.
+        pub(crate) fn census(&self, v: &mut dyn Visit) -> (usize, usize) {
+            let at = self.lock();
+            steps(v, &at.steps);
+            (at.steps.len(), at.steps.capacity())
+        }
+    }
+
+    /// QA only: `n` kept steps built afresh, and what `walk` finds in them.
+    pub(crate) fn probe<R>(
+        n: usize,
+        walk: impl FnOnce(&mut dyn FnMut(&mut dyn Visit)) -> R,
+    ) -> (Box<dyn std::any::Any>, R) {
+        let mut kept = Box::new(Steps::default());
+        for i in 0..n {
+            let version = Hash::of(&i.to_le_bytes());
+            let step: Step = Arc::new((
+                version,
+                VersionStep {
+                    version,
+                    landed_at: None,
+                    base: None,
+                },
+            ));
+            kept.insert(version, step);
+        }
+        let found = walk(&mut |v| {
+            let at = std::ptr::from_ref::<Steps>(&kept) as usize;
+            v.unit(at, std::mem::size_of::<Steps>(), Sizing::Exact);
+            steps(v, &kept);
+        });
+        (kept, found)
+    }
+}
+
+#[cfg(feature = "qa-memory-census")]
+pub(crate) use census::probe as census_steps_probe;

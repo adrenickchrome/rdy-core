@@ -106,6 +106,30 @@ pub(super) struct StatusArgs {
 }
 
 pub(super) fn status(cx: &OpContext, a: StatusArgs) -> Result<Value, RdyError> {
+    // QA only: a write that lands behind the reply's reads moves its memory checkpoint, so the
+    // whole reply is read again. Nothing is cleared between the attempts.
+    #[cfg(feature = "qa-memory-census")]
+    {
+        const ATTEMPTS: u64 = 4;
+        let mut attempt = 1;
+        loop {
+            let mut v = status_report(cx, &a)?;
+            let census = &mut v["memory"]["census"];
+            if census.is_object() {
+                if census["moved"] == true && attempt < ATTEMPTS {
+                    attempt += 1;
+                    continue;
+                }
+                census["checkpoint"]["attempts"] = json!(attempt);
+            }
+            return Ok(v);
+        }
+    }
+    #[cfg(not(feature = "qa-memory-census"))]
+    status_report(cx, &a)
+}
+
+fn status_report(cx: &OpContext, a: &StatusArgs) -> Result<Value, RdyError> {
     let st = cx.engine.read();
     // every part below reads the index in this one transaction: each transaction of its own was
     // another meeting with the writer's locks of the index
@@ -268,7 +292,18 @@ pub(super) fn status(cx: &OpContext, a: StatusArgs) -> Result<Value, RdyError> {
         // glibc, else null) and the bytes the capped caches say they hold. A run with no daemon
         // has no long-lived process to report on, so it leaves it out.
         if cx.engine.daemon_identity().is_some() {
-            v["memory"] = memory_report(st.reader());
+            #[cfg(not(feature = "qa-memory-census"))]
+            {
+                v["memory"] = memory_report(st.reader());
+            }
+            // QA only: the same numbers and the owner census, at a settled checkpoint on the
+            // writer, with this reply's state let go first
+            #[cfg(feature = "qa-memory-census")]
+            {
+                let seq = json!(st.seq());
+                drop(st);
+                v["memory"] = crate::shared::census::checkpoint(cx.engine, seq)?;
+            }
         }
     }
     Ok(v)
@@ -277,6 +312,7 @@ pub(super) fn status(cx: &OpContext, a: StatusArgs) -> Result<Value, RdyError> {
 /// The daemon's memory report: the allocator's live bytes (Linux with glibc, else null) and the
 /// bytes the store's capped caches say they hold, the landing-map cache and the index
 /// database's page cache together (`StoreReader::capped_cache_bytes`).
+#[cfg(any(test, not(feature = "qa-memory-census")))]
 fn memory_report(reader: &rdy_store::StoreReader) -> Value {
     json!({
         "live_bytes": crate::sys::malloc_live_bytes(),

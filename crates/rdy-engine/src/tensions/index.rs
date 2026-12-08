@@ -1568,6 +1568,136 @@ pub(crate) fn ended(g: &Graph, b: &BlockId) -> bool {
     )
 }
 
+#[cfg(feature = "qa-memory-census")]
+mod census {
+    use super::{CanonIndex, Write, Writes};
+    use rdy_graph::census::*;
+    use rdy_model::BlockId;
+    use std::sync::Arc;
+
+    fn write(v: &mut dyn Visit, w: &Arc<Write>) {
+        if !arc(v, w) {
+            return;
+        }
+        text(v, w.block.as_str());
+        if let Some(b) = &w.new
+            && arc(v, b)
+        {
+            block(v, b);
+        }
+    }
+
+    fn writes(v: &mut dyn Visit, list: &Vec<Arc<Write>>) {
+        if vec_room(v, list) {
+            for w in list {
+                write(v, w);
+            }
+        }
+    }
+
+    fn ids(v: &mut dyn Visit, list: &Vec<BlockId>) {
+        if vec_room(v, list) {
+            for id in list {
+                text(v, id.as_str());
+            }
+        }
+    }
+
+    impl Writes {
+        /// QA only: the writes and their indexes (not the drift texts, which the cache counts
+        /// itself).
+        pub(crate) fn census(&self, v: &mut dyn Visit) {
+            ord_map(v, &self.by_block);
+            for (id, list) in &self.by_block {
+                text(v, id.as_str());
+                writes(v, list);
+            }
+            ord_map(v, &self.by_change);
+            for list in self.by_change.values() {
+                writes(v, list);
+            }
+            ord_map(v, &self.changes);
+            for facts in self.changes.values() {
+                vec_room(v, &facts.deps);
+                string(v, &facts.actor);
+                opt_string(v, &facts.run);
+                if vec_room(v, &facts.views) {
+                    for name in &facts.views {
+                        string(v, name);
+                    }
+                }
+                ids(v, &facts.blocks);
+            }
+            ord_map(v, &self.named);
+            for (k, list) in &self.named {
+                string(v, k);
+                writes(v, list);
+            }
+            ord_map(v, &self.texted);
+            for list in self.texted.values() {
+                writes(v, list);
+            }
+            ord_map(v, &self.superseding);
+            for (id, list) in &self.superseding {
+                text(v, id.as_str());
+                if vec_room(v, list) {
+                    for (w, part) in list {
+                        write(v, w);
+                        opt_string(v, part);
+                    }
+                }
+            }
+            ord_map(v, &self.retiring);
+            for (id, list) in &self.retiring {
+                text(v, id.as_str());
+                writes(v, list);
+            }
+            ord_map(v, &self.pointing);
+            for (id, list) in &self.pointing {
+                text(v, id.as_str());
+                if vec_room(v, list) {
+                    for (w, e) in list {
+                        write(v, w);
+                        text(v, e.from.as_str());
+                        text(v, e.to.as_str());
+                        opt_string(v, &e.part);
+                    }
+                }
+            }
+        }
+    }
+
+    impl CanonIndex {
+        /// QA only: canon's names, texts, supersedes and shingles.
+        pub(crate) fn census(&self, v: &mut dyn Visit) {
+            btree_map(v, &self.names);
+            for (k, list) in &self.names {
+                string(v, k);
+                ids(v, list);
+            }
+            btree_map(v, &self.texts);
+            for list in self.texts.values() {
+                ids(v, list);
+            }
+            btree_map(v, &self.supersedes);
+            for (target, list) in &self.supersedes {
+                text(v, target.as_str());
+                if vec_room(v, list) {
+                    for (id, part) in list {
+                        text(v, id.as_str());
+                        opt_string(v, part);
+                    }
+                }
+            }
+            if let Some(ix) = self.shingles.get()
+                && arc(v, ix)
+            {
+                ix.census(v);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod rf3_tests {
     use super::*;

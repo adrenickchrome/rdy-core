@@ -120,6 +120,139 @@ pub fn check(samples: &[Sample]) -> Result<(), String> {
     }
 }
 
+/// The landing from which the closure rule's flat test starts, and the last landing of its base
+/// window (D-J4WJW: flat after landing 5, against the median of landings 5 to 9).
+pub const CLOSURE_FROM: u64 = 5;
+pub const CLOSURE_BASE_TO: u64 = 9;
+/// The most the median net of the last [`TAIL_SAMPLES`] samples may be, in hundredths of the
+/// median of landings [`CLOSURE_FROM`] to [`CLOSURE_BASE_TO`].
+pub const FLAT_PERCENT: u64 = 102;
+/// The most bytes the required-state counter may grow in one landing (64 KiB).
+pub const REQUIRED_PER_LANDING: u64 = 64 * 1024;
+
+/// Which canon a closure run lands on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Canon {
+    /// Edits replace content and add none: the flat test reads net.
+    Fixed,
+    /// Each cycle adds a document: the flat test reads net less the required-state counter.
+    Growing,
+}
+
+/// One reading of a closure run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClosureSample {
+    pub landing: u64,
+    /// The bytes the daemon's allocator has handed out and not had back.
+    pub live: u64,
+    /// The bytes the daemon's capped caches say they hold.
+    pub cache: u64,
+    /// The bytes of canon's required state, as the daemon's own counter reports them.
+    pub required: Option<u64>,
+}
+
+/// What a closure run that passed measured.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Closure {
+    /// The median of landings 5 to 9 (net, or net less the required state).
+    pub base: u64,
+    /// The median of the last five samples.
+    pub end: u64,
+    /// The largest growth of the required-state counter in one landing (0 for a fixed canon).
+    pub max_required_step: u64,
+}
+
+fn median(mut v: Vec<u64>) -> u64 {
+    v.sort_unstable();
+    v[v.len() / 2]
+}
+
+/// The closure rule of the two bench proofs (D-J4WJW), apart from the release gate's [`check`].
+/// `samples` are in landing order; a landing's value is its last sample. Every landing from
+/// [`CLOSURE_FROM`] to the last must be there, and the last five samples must all come after
+/// [`CLOSURE_BASE_TO`].
+pub fn closure(samples: &[ClosureSample], canon: Canon) -> Result<Closure, String> {
+    let Some(last) = samples.last().map(|s| s.landing) else {
+        return Err("no sample".to_string());
+    };
+    let need = CLOSURE_BASE_TO + TAIL_SAMPLES as u64;
+    if last < need {
+        return Err(format!(
+            "the run ends at landing {last}: the closure rule needs landing {need} or later"
+        ));
+    }
+    let mut by: std::collections::BTreeMap<u64, ClosureSample> = Default::default();
+    for s in samples {
+        by.insert(s.landing, *s);
+    }
+    if let Some(l) = (CLOSURE_FROM..=last).find(|l| !by.contains_key(l)) {
+        return Err(format!("no sample at landing {l}"));
+    }
+    let value = |s: &ClosureSample| -> Result<u64, String> {
+        let net = s.live.saturating_sub(s.cache);
+        match canon {
+            Canon::Fixed => Ok(net),
+            Canon::Growing => {
+                let required = s
+                    .required
+                    .ok_or_else(|| format!("no required-state counter at landing {}", s.landing))?;
+                net.checked_sub(required).ok_or_else(|| {
+                    format!(
+                        "over-subtraction at landing {}: the required state {required} passes \
+                         net {net}",
+                        s.landing
+                    )
+                })
+            }
+        }
+    };
+    let mut values = std::collections::BTreeMap::new();
+    for (landing, s) in &by {
+        values.insert(*landing, value(s)?);
+    }
+    let mut max_required_step = 0;
+    if canon == Canon::Growing {
+        let steps: Vec<(u64, u64)> = by
+            .values()
+            .map(|s| (s.landing, s.required.unwrap_or_default()))
+            .collect();
+        for w in steps.windows(2) {
+            let ((from, a), (to, b)) = (w[0], w[1]);
+            let per = b.saturating_sub(a).div_ceil(to - from);
+            if per > REQUIRED_PER_LANDING {
+                return Err(format!(
+                    "the required state grew {per} bytes a landing from landing {from} to {to}, \
+                     over {REQUIRED_PER_LANDING}"
+                ));
+            }
+            max_required_step = max_required_step.max(per);
+        }
+    }
+    let base = median(
+        (CLOSURE_FROM..=CLOSURE_BASE_TO)
+            .map(|l| values[&l])
+            .collect(),
+    );
+    let tail = &samples[samples.len().saturating_sub(TAIL_SAMPLES)..];
+    if tail.len() < TAIL_SAMPLES || tail[0].landing <= CLOSURE_BASE_TO {
+        return Err(format!(
+            "the last {TAIL_SAMPLES} samples must come after landing {CLOSURE_BASE_TO}"
+        ));
+    }
+    let end = median(tail.iter().map(value).collect::<Result<_, _>>()?);
+    if u128::from(end) * 100 > u128::from(base) * u128::from(FLAT_PERCENT) {
+        return Err(format!(
+            "not flat: the median of the last {TAIL_SAMPLES} samples is {end}, over \
+             {FLAT_PERCENT}% of the {base} of landings {CLOSURE_FROM} to {CLOSURE_BASE_TO}"
+        ));
+    }
+    Ok(Closure {
+        base,
+        end,
+        max_required_step,
+    })
+}
+
 /// The bytes of the `RssAnon:` line of a `/proc/<pid>/status` text (the kernel writes it in kB).
 pub fn parse_rss_anon(status: &str) -> Option<u64> {
     let line = status.lines().find(|l| l.starts_with("RssAnon:"))?;
@@ -242,5 +375,94 @@ mod tests {
         assert_eq!(parse_rss_anon(text), Some(547_000 * 1024));
         assert_eq!(parse_rss_anon("VmRSS:\t1 kB\n"), None);
         assert_eq!(parse_rss_anon("RssAnon:\t12 MB\n"), None);
+    }
+    /// A run of `landings` landings (after four warm-up samples at landing 0): net is `net(l)` and
+    /// the required-state counter `required(l)`, over a capped cache of 8 MiB.
+    fn closure_run(
+        landings: u64,
+        net: impl Fn(u64) -> u64,
+        required: impl Fn(u64) -> Option<u64>,
+    ) -> Vec<ClosureSample> {
+        std::iter::repeat_n(0, 5)
+            .chain(1..=landings)
+            .map(|landing| ClosureSample {
+                landing,
+                live: net(landing) + 8 * MB,
+                cache: 8 * MB,
+                required: required(landing),
+            })
+            .collect()
+    }
+
+    /// r7001: the closure rule of the two bench proofs, at its exact boundaries. A fixed-size
+    /// canon is flat when the median net of the last five samples is at most 102% of the median
+    /// net of landings 5 to 9. A growing canon is flat on net less its required-state counter,
+    /// and the counter grows by at most 65,536 bytes a landing.
+    #[test]
+    fn r7001_closure_rule_matches_the_answer() {
+        const BASE: u64 = 100_000_000;
+        // the medians, not the means: one outlier in each window moves neither
+        let flat = |end: u64| {
+            closure_run(
+                20,
+                move |l| match l {
+                    0..=4 => 3 * BASE,
+                    7 => 9 * BASE,
+                    5..=9 => BASE,
+                    18 => 9 * BASE,
+                    16..=20 => end,
+                    _ => 2 * BASE,
+                },
+                |_| None,
+            )
+        };
+        let ok = closure(&flat(102_000_000), Canon::Fixed).unwrap();
+        assert_eq!((ok.base, ok.end), (BASE, 102_000_000));
+        let e = closure(&flat(102_000_001), Canon::Fixed).unwrap_err();
+        assert!(e.contains("102000001") && e.contains("102%"), "{e}");
+
+        // growing: the same test on net less the counter
+        let grow = |per: u64, extra: u64| {
+            closure_run(
+                20,
+                move |l| BASE + l * per + if l >= 16 { extra } else { 0 },
+                move |l| Some(1_000 + l * per),
+            )
+        };
+        // 2% of the 99,999,000 net less required of landings 5 to 9 is 1,999,980
+        let ok = closure(&grow(65_536, 1_999_980), Canon::Growing).unwrap();
+        assert_eq!(ok.max_required_step, 65_536);
+        assert_eq!(ok.base, BASE - 1_000);
+        let e = closure(&grow(65_536, 1_999_981), Canon::Growing).unwrap_err();
+        assert!(e.contains("102%"), "{e}");
+        let e = closure(&grow(65_537, 0), Canon::Growing).unwrap_err();
+        assert!(e.contains("65537") && e.contains("65536"), "{e}");
+        // a counter that falls is no growth
+        let falls = closure_run(20, |_| BASE, |l| Some(1_000_000 - l * 10));
+        // net less a falling counter rises by under 2%
+        assert!(closure(&falls, Canon::Growing).is_ok());
+        // the counter is never subtracted past net
+        let over = closure_run(20, |_| BASE, |l| Some(if l == 12 { BASE + 1 } else { 1 }));
+        let e = closure(&over, Canon::Growing).unwrap_err();
+        assert!(
+            e.contains("over-subtraction") && e.contains("landing 12"),
+            "{e}"
+        );
+        // a growing run with no counter at some landing proves nothing
+        let none = closure_run(20, |_| BASE, |l| (l != 8).then_some(1));
+        let e = closure(&none, Canon::Growing).unwrap_err();
+        assert!(
+            e.contains("required-state") && e.contains("landing 8"),
+            "{e}"
+        );
+        // a missing checkpoint, a run too short for two separate windows
+        let mut gap = flat(BASE);
+        gap.retain(|s| s.landing != 7);
+        let e = closure(&gap, Canon::Fixed).unwrap_err();
+        assert!(e.contains("landing 7"), "{e}");
+        let e = closure(&closure_run(13, |_| BASE, |_| None), Canon::Fixed).unwrap_err();
+        assert!(e.contains("landing 14"), "{e}");
+        assert!(closure(&closure_run(14, |_| BASE, |_| None), Canon::Fixed).is_ok());
+        assert!(closure(&[], Canon::Fixed).is_err());
     }
 }

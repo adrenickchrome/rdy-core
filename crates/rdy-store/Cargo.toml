@@ -39,3 +39,6 @@ workspace = true
 # Tests of the nightly tier only (`cargo qa --tier nightly`): `mod nightly` in a test file. The
 # release tier builds without them.
 nightly-tests = []
+# The memory census of the soak's bench proofs: non-mutating owner, count and byte diagnostics
+# inside the serving daemon. Never a default feature; no ordinary build or package has it.
+qa-memory-census = []

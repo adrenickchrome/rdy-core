@@ -1,4 +1,7 @@
 //! The block graph and the coordination graph of a project.
+/// QA only: the sizes of the allocations one state's structures hold.
+#[cfg(feature = "qa-memory-census")]
+pub mod census;
 pub mod coord;
 pub mod foreign;
 #[cfg(test)]
@@ -130,6 +133,61 @@ pub struct Graph {
     adopted: OrdMap<BlockId, BlockId>,
     /// trk1: the project pack's tracking fields, left out of every content hash.
     tracking: Arc<Tracking>,
+}
+
+#[cfg(feature = "qa-memory-census")]
+impl Graph {
+    /// QA only: every allocation the graph holds.
+    pub fn census(&self, v: &mut dyn census::Visit) {
+        use census::*;
+        for edges in [&self.out, &self.inc] {
+            ord_map(v, edges);
+            for (id, list) in edges {
+                text(v, id.as_str());
+                if arc(v, list) && vec_room(v, list) {
+                    for e in list.iter() {
+                        text(v, e.from.as_str());
+                        text(v, e.to.as_str());
+                        if let EdgeKind::Link(n) = &e.kind {
+                            string(v, n);
+                        }
+                        opt_string(v, &e.part);
+                    }
+                }
+            }
+        }
+        ord_map(v, &self.decision_status);
+        for id in self.decision_status.keys() {
+            text(v, id.as_str());
+        }
+        for hashes in [&self.contents, &self.redacted] {
+            ord_map(v, hashes);
+            for id in hashes.keys() {
+                text(v, id.as_str());
+            }
+        }
+        ord_map(v, &self.reaffirmed);
+        for (id, record) in &self.reaffirmed {
+            text(v, id.as_str());
+            btree_map(v, record);
+            for (target, against) in record {
+                text(v, target.as_str());
+                if let Against::Retiring(ids) = against
+                    && vec_room(v, ids)
+                {
+                    for id in ids {
+                        text(v, id.as_str());
+                    }
+                }
+            }
+        }
+        ord_map(v, &self.adopted);
+        for (a, b) in &self.adopted {
+            text(v, a.as_str());
+            text(v, b.as_str());
+        }
+        arc(v, &self.tracking);
+    }
 }
 
 const EMPTY: &[Edge] = &[];

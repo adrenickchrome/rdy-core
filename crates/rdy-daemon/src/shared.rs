@@ -178,6 +178,8 @@ impl Shared {
         // It starts once `sh` lives: inside `new_cyclic` it could see no `Shared` yet and end.
         let worker = spawn_site_worker(Arc::downgrade(&sh), Arc::clone(&sh.site));
         sh.helpers_lock().push(worker);
+        #[cfg(feature = "qa-memory-census")]
+        census::register(&sh);
         sh
     }
 
@@ -279,6 +281,124 @@ impl Shared {
             }
         }
         out
+    }
+}
+
+/// QA only (`qa-memory-census`): the memory checkpoint a served status takes.
+#[cfg(feature = "qa-memory-census")]
+pub(crate) mod census {
+    use super::Shared;
+    use rdy_engine::engine::Engine;
+    use rdy_engine::{E_INTERNAL, RdyError};
+    use serde_json::{Value, json};
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex, Weak};
+
+    /// The projects this process serves, by root: how a status op finds its project's site and
+    /// writer behind the engine it is given.
+    static SERVED: Mutex<Vec<(PathBuf, Weak<Shared>)>> = Mutex::new(Vec::new());
+
+    pub(super) fn register(sh: &Arc<Shared>) {
+        let mut served = SERVED.lock().unwrap_or_else(|e| e.into_inner());
+        served.retain(|(root, s)| s.strong_count() > 0 && *root != sh.root);
+        served.push((sh.root.clone(), Arc::downgrade(sh)));
+    }
+
+    fn served(engine: &dyn Engine) -> Result<Arc<Shared>, RdyError> {
+        let root = engine.root();
+        SERVED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|(r, _)| *r == root)
+            .and_then(|(_, s)| s.upgrade())
+            .ok_or_else(|| {
+                RdyError::new(
+                    E_INTERNAL,
+                    "the memory census found no served project",
+                    "ask a running daemon",
+                )
+            })
+    }
+
+    /// The `memory` member of a status read at log end `status_seq`: the two released numbers
+    /// and the census, both taken on the writer once the site has acknowledged the published
+    /// generation, with every build kept off. The census says whether that held (`settled`) and
+    /// whether the writer had moved past the status's reads (`moved`).
+    pub(crate) fn checkpoint(engine: &dyn Engine, status_seq: Value) -> Result<Value, RdyError> {
+        let sh = served(engine)?;
+        let start = crate::sys::malloc_live_bytes();
+        let site_settled = sh.site.census_settle();
+        let writers = Arc::clone(&sh);
+        engine.read_serialized(Box::new(move |r| {
+            let sh = writers;
+            let held = sh.site.census_hold();
+            let (published, acked) = sh.site.census_counts();
+            let live = || crate::sys::malloc_live_bytes().map(|b| b as u64);
+            let now = live();
+            let census = r.memory_census(&[], &live);
+            let state = r.read();
+            let capped = state.reader().capped_cache_bytes();
+            let seq = json!(state.seq());
+            // the holders this checkpoint knows: this load, the daemon's cell, the writer's,
+            // and the writer's logged state when it is this one
+            let known = 3 + usize::from(census.counts.logged_is_current);
+            let current = Arc::ptr_eq(&sh.state.load_full(), &state);
+            let readers = Arc::strong_count(&state).saturating_sub(known);
+            let ledger = sh.site.ledger();
+            let (after, acked_after) = sh.site.census_counts();
+            let settled = site_settled
+                && held.is_some()
+                && current
+                && published == acked
+                && (after, acked_after) == (published, acked);
+            let moved = seq != status_seq;
+            let drift = census.counts.drift_bytes as u64;
+            let accounted = census.unique_requested_bytes
+                + census.allocator_overhead_bytes
+                + census.scratch_bytes.unwrap_or(0)
+                + capped as u64
+                + drift
+                + ledger.total;
+            let residual = now.map(|n| n as i64 - accounted as i64);
+            let mut c = serde_json::to_value(&census)
+                .map_err(|e| RdyError::new(E_INTERNAL, e.to_string(), "report this as a defect"))?;
+            let extra = json!({
+                "pid": std::process::id(),
+                "build": crate::BUILD,
+                "seq": seq,
+                "settled": settled,
+                "moved": moved,
+                "checkpoint": {
+                    "attempts": 1,
+                    "publications": sh.writer.publications(),
+                    "site_published": published,
+                    "site_acked": acked,
+                    "writer_queue": sh.writer.queue_len(),
+                    "reader_holders": readers,
+                },
+                "site": {
+                    "total": ledger.total,
+                    "eager": ledger.eager,
+                    "shared": ledger.shared,
+                    "pages": ledger.pages,
+                    "warnings": ledger.warnings,
+                    "targets": ledger.targets,
+                    "streams": sh.site.streams(),
+                },
+                "request_start_live_bytes": start,
+                "residual_bytes": residual,
+            });
+            if let (Some(into), Value::Object(from)) = (c.as_object_mut(), extra) {
+                into.extend(from);
+            }
+            drop(held);
+            Ok(json!({
+                "live_bytes": now,
+                "capped_cache_bytes": capped,
+                "census": c,
+            }))
+        }))
     }
 }
 

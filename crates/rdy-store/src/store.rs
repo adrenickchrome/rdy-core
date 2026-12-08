@@ -5938,6 +5938,18 @@ impl StoreReader {
         self.shared.maps.stats().1
     }
 
+    /// QA only: calls `f` with each view name whose included set the readers keep and that
+    /// set, and returns the capacity of the table that holds them. No name becomes more
+    /// recently read.
+    #[cfg(feature = "qa-memory-census")]
+    pub fn visit_included_sets(&self, f: &mut dyn FnMut(&String, &Arc<Vec<Hash>>)) -> usize {
+        let sets = self.shared.sets.lock().unwrap_or_else(|e| e.into_inner());
+        for (name, ((_, set), _)) in &sets.by_name {
+            f(name, set);
+        }
+        sets.by_name.capacity()
+    }
+
     /// The bytes the index database's page cache holds, as redb's counters measure them: kept
     /// within [`crate::index::INDEX_CACHE_BYTES`], and never less than its pages take
     /// (`Index::cache_bytes`).

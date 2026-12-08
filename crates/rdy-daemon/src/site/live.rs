@@ -713,6 +713,10 @@ pub struct LiveSite {
     stopped: AtomicBool,
     /// Held for each build and its fan-out: one build at a time.
     building: Mutex<()>,
+    /// QA only: the worker's acknowledgement of the publishes, which a memory checkpoint waits
+    /// for.
+    #[cfg(feature = "qa-memory-census")]
+    census: census::Ack,
     /// Shared with each [`Subscription`], which removes its stream when dropped.
     inner: Arc<Mutex<Inner>>,
     /// Whole builds of eager targets.
@@ -899,6 +903,8 @@ impl LiveSite {
             worker: OnceLock::new(),
             stopped: AtomicBool::new(false),
             building: Mutex::new(()),
+            #[cfg(feature = "qa-memory-census")]
+            census: Default::default(),
             inner: Arc::new(Mutex::new(Inner {
                 cap: MAX_INACTIVE_BUILD_BYTES,
                 ..Inner::default()
@@ -2187,11 +2193,104 @@ pub fn spawn_site_worker(shared: Weak<Shared>, site: Arc<LiveSite>) -> JoinHandl
                 if let Err(p) = catch_unwind(AssertUnwindSafe(|| site.step(&sh))) {
                     log(&format!("site: a build panicked: {}", panic_text(&*p)));
                 }
+                #[cfg(feature = "qa-memory-census")]
+                site.census_ack(now);
             }
         })
         .expect("the rdy-site thread could not be started");
     let _ = site.worker.set(handle.thread().clone());
     handle
+}
+
+/// QA only (`qa-memory-census`): how a memory checkpoint knows the worker is done with the
+/// latest publish, and keeps every build off while it samples.
+#[cfg(feature = "qa-memory-census")]
+mod census {
+    use super::{LiveSite, lock};
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError};
+    use std::time::Duration;
+
+    /// The longest a checkpoint waits for the worker; past it the sample says it is not
+    /// settled.
+    const HANG: Duration = Duration::from_secs(60);
+
+    type Hook = Arc<dyn Fn() + Send + Sync>;
+
+    #[derive(Default)]
+    pub(super) struct Ack {
+        /// The publish count the worker last finished a step for.
+        acked: Mutex<u64>,
+        changed: Condvar,
+        /// Test hook: run by the worker after a step, before it acknowledges it.
+        before_ack: Mutex<Option<Hook>>,
+        /// Test hook: run once by a checkpoint that has to wait.
+        on_wait: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl LiveSite {
+        /// The worker has finished its step for publish count `published`.
+        pub(super) fn census_ack(&self, published: u64) {
+            let hook = lock(&self.census.before_ack).clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+            *lock(&self.census.acked) = published;
+            self.census.changed.notify_all();
+        }
+
+        /// The publishes so far and those the worker has acknowledged.
+        pub(crate) fn census_counts(&self) -> (u64, u64) {
+            let acked = *lock(&self.census.acked);
+            (self.published.load(Ordering::SeqCst), acked)
+        }
+
+        /// Waits until the worker has acknowledged every publish so far; `false` when the
+        /// site has stopped or the wait passed its bound. Never called on the writer.
+        pub(crate) fn census_settle(&self) -> bool {
+            let published = self.published.load(Ordering::SeqCst);
+            let mut acked = lock(&self.census.acked);
+            if *acked >= published {
+                return true;
+            }
+            if let Some(waiting) = lock(&self.census.on_wait).take() {
+                waiting();
+            }
+            while *acked < published && !self.stopped.load(Ordering::SeqCst) {
+                let (next, timeout) = self
+                    .census
+                    .changed
+                    .wait_timeout(acked, HANG)
+                    .unwrap_or_else(|e| e.into_inner());
+                acked = next;
+                if timeout.timed_out() {
+                    break;
+                }
+            }
+            *acked >= published
+        }
+
+        /// Keeps every build off while the guard lives; `None` while one runs.
+        pub(crate) fn census_hold(&self) -> Option<MutexGuard<'_, ()>> {
+            match self.building.try_lock() {
+                Ok(held) => Some(held),
+                Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+                Err(TryLockError::WouldBlock) => None,
+            }
+        }
+
+        /// Test hook: see [`Ack::before_ack`].
+        #[doc(hidden)]
+        pub fn census_before_ack(&self, hook: Option<Hook>) {
+            *lock(&self.census.before_ack) = hook;
+        }
+
+        /// Test hook: see [`Ack::on_wait`].
+        #[doc(hidden)]
+        pub fn census_on_wait(&self, hook: Box<dyn FnOnce() + Send>) {
+            *lock(&self.census.on_wait) = Some(hook);
+        }
+    }
 }
 
 #[cfg(test)]

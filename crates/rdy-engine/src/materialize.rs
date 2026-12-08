@@ -485,3 +485,77 @@ impl Materialized {
         })
     }
 }
+
+#[cfg(feature = "qa-memory-census")]
+impl Materialized {
+    /// QA only: the blocks and their versions.
+    pub(crate) fn census_content(&self, v: &mut dyn rdy_graph::census::Visit) {
+        use rdy_graph::census::*;
+        ord_map(v, &self.blocks);
+        for (id, b) in &self.blocks {
+            text(v, id.as_str());
+            if arc(v, b) {
+                block(v, b);
+            }
+        }
+        ord_map(v, &self.versions);
+        for id in self.versions.keys() {
+            text(v, id.as_str());
+        }
+    }
+
+    /// QA only: the maps derived from the blocks.
+    pub(crate) fn census_index(&self, v: &mut dyn rdy_graph::census::Visit) {
+        use rdy_graph::census::*;
+        let id = |v: &mut dyn Visit, id: &Option<BlockId>| {
+            if let Some(id) = id {
+                text(v, id.as_str());
+            }
+        };
+        ord_map(v, &self.children);
+        for (parent, set) in &self.children {
+            id(v, parent);
+            ord_set(v, set);
+            for (order, child) in set {
+                string(v, order);
+                text(v, child.as_str());
+            }
+        }
+        ord_map(v, &self.names);
+        for ((parent, name), set) in &self.names {
+            id(v, parent);
+            string(v, name);
+            ord_set(v, set);
+            for child in set {
+                text(v, child.as_str());
+            }
+        }
+        ord_map(v, &self.nameless);
+        for parent in self.nameless.keys() {
+            id(v, parent);
+        }
+        let derived = self.derived.lock();
+        btree_map(v, &derived);
+        for (parent, d) in derived.iter() {
+            id(v, parent);
+            if arc(v, d) {
+                btree_map(v, &d.by_id);
+                for (child, name) in &d.by_id {
+                    text(v, child.as_str());
+                    string(v, name);
+                }
+                btree_map(v, &d.by_lower);
+                for (name, child) in &d.by_lower {
+                    string(v, name);
+                    text(v, child.as_str());
+                }
+            }
+        }
+    }
+
+    /// QA only: every allocation of the materialization.
+    pub fn census(&self, v: &mut dyn rdy_graph::census::Visit) {
+        self.census_content(v);
+        self.census_index(v);
+    }
+}

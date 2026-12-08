@@ -3146,3 +3146,150 @@ mod r69011 {
         sh.shutdown().unwrap();
     }
 }
+
+fn r7001_status(engine: &dyn Engine, cwd: &std::path::Path) -> Value {
+    let session = human();
+    dispatch(
+        &cx(engine, &session, cwd),
+        "status",
+        json!({"log_bytes": true}),
+    )
+    .unwrap()
+}
+
+fn r7001_doc(name: &str) -> impl FnOnce(&mut Rdy) -> Result<Value, RdyError> + Send + 'static {
+    let name = name.to_string();
+    move |r| {
+        let ops = serde_json::from_value(json!([{"op": "create", "type": "doc", "id": "$d", "fields": {"name": name, "title": "D", "doc_type": "page"}}])).unwrap();
+        r.write(
+            &human(),
+            WriteRequest {
+                view: "work".into(),
+                ops,
+                justification: None,
+                message: String::new(),
+            },
+        )?;
+        Ok(json!({}))
+    }
+}
+
+/// r7001: the status of a served project samples memory only at a settled checkpoint: after the
+/// site worker has acknowledged the published generation, on the writer, at the sequence the
+/// reply itself read. Two samples find the same roots and nothing cleared. A build without
+/// `qa-memory-census` reports the two released memory numbers and nothing else.
+#[test]
+fn r7001_daemon_snapshot_is_settled_and_nonmutating() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = rdy_daemon::Shared::new(Rdy::init(dir.path(), "rdy-standard").unwrap());
+    shared.set_daemon_identity("0.0.0", rdy_daemon::BUILD);
+    let engine = shared.engine();
+    write_typed(engine.as_ref(), r7001_doc("one")).unwrap();
+    #[cfg(not(feature = "qa-memory-census"))]
+    {
+        let v = r7001_status(engine.as_ref(), dir.path());
+        let memory: Vec<&String> = v["memory"].as_object().unwrap().keys().collect();
+        assert_eq!(memory, ["capped_cache_bytes", "live_bytes"], "{v}");
+    }
+    #[cfg(feature = "qa-memory-census")]
+    r7001_settled_checkpoints(&shared, &engine, dir.path());
+    drop(engine);
+    shared.shutdown().unwrap();
+}
+
+#[cfg(feature = "qa-memory-census")]
+fn r7001_settled_checkpoints(
+    shared: &std::sync::Arc<rdy_daemon::Shared>,
+    engine: &std::sync::Arc<dyn Engine>,
+    cwd: &std::path::Path,
+) {
+    use std::sync::mpsc::channel;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+    // a bound on a hang, never what proves anything
+    const HANG: Duration = Duration::from_secs(120);
+
+    // the checkpoint of a reply: this process, this build, the reply's own sequence, settled
+    let settled = |v: &Value| -> Value {
+        let c = v["memory"]["census"].clone();
+        assert_eq!(c["pid"], json!(std::process::id()), "{c}");
+        assert_eq!(c["build"], json!(rdy_daemon::BUILD), "{c}");
+        assert_eq!(c["seq"], v["seq"], "{c}");
+        assert_eq!(c["settled"], json!(true), "{c}");
+        assert_eq!(c["moved"], json!(false), "{c}");
+        let at = &c["checkpoint"];
+        assert_eq!(at["site_acked"], at["site_published"], "{c}");
+        assert!(c["required_state_bytes"]["total"].as_u64().unwrap() > 0);
+        assert!(c["owners"].as_array().unwrap().len() > 20, "{c}");
+        c
+    };
+    let first = settled(&r7001_status(engine.as_ref(), cwd));
+    let second = settled(&r7001_status(engine.as_ref(), cwd));
+    assert_eq!(first["roots"], second["roots"], "a sample replaced a root");
+    assert_eq!(
+        first["required_state_bytes"],
+        second["required_state_bytes"]
+    );
+    assert_eq!(second["counts"]["clear_calls"], json!(0), "{second}");
+    assert_eq!(second["checkpoint"]["attempts"], json!(1), "{second}");
+
+    let sampler = || {
+        let (engine, cwd) = (Arc::clone(engine), cwd.to_path_buf());
+        std::thread::spawn(move || r7001_status(engine.as_ref(), &cwd))
+    };
+
+    // a site worker held before it acknowledges a publish: the sample waits for it
+    let (holding_tx, holding) = channel();
+    let (release_tx, release) = channel::<()>();
+    let (holding_tx, release) = (Mutex::new(holding_tx), Mutex::new(release));
+    shared.site.census_before_ack(Some(Arc::new(move || {
+        let _ = holding_tx.lock().unwrap().send(());
+        let _ = release.lock().unwrap().recv_timeout(HANG);
+    })));
+    write_typed(engine.as_ref(), r7001_doc("two")).unwrap();
+    holding.recv_timeout(HANG).expect("the worker stepped");
+    let (waiting_tx, waiting) = channel();
+    shared.site.census_on_wait(Box::new(move || {
+        let _ = waiting_tx.send(());
+    }));
+    let sample = sampler();
+    waiting.recv_timeout(HANG).expect("the sample waits");
+    assert!(!sample.is_finished(), "sampled past an unacknowledged site");
+    shared.site.census_before_ack(None);
+    release_tx.send(()).unwrap();
+    let held = settled(&sample.join().unwrap());
+    assert_ne!(held["seq"], second["seq"]);
+
+    // a writer held across a sample, with a write that lands behind the reply's reads: the
+    // checkpoint moved, so the whole reply is read again
+    let (entered_tx, entered) = channel();
+    let (go_tx, go) = channel::<()>();
+    let writing = {
+        let engine = Arc::clone(engine);
+        std::thread::spawn(move || {
+            write_typed(engine.as_ref(), move |r| {
+                entered_tx.send(()).unwrap();
+                let _ = go.recv_timeout(HANG);
+                r7001_doc("three")(r)
+            })
+        })
+    };
+    entered.recv_timeout(HANG).expect("the write runs");
+    let sample = sampler();
+    // the sample has read the published state and waits for the writer
+    let since = Instant::now();
+    while shared.writer.queue_len() == 0 {
+        assert!(
+            since.elapsed() < HANG,
+            "the sample never reached the writer"
+        );
+        std::thread::yield_now();
+    }
+    assert!(!sample.is_finished(), "sampled past a busy writer");
+    go_tx.send(()).unwrap();
+    writing.join().unwrap().unwrap();
+    let moved = settled(&sample.join().unwrap());
+    assert_eq!(moved["checkpoint"]["attempts"], json!(2), "{moved}");
+    assert_ne!(moved["seq"], held["seq"]);
+    assert_eq!(moved["counts"]["clear_calls"], json!(0));
+}

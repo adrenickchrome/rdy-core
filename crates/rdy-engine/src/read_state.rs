@@ -576,6 +576,12 @@ type EntryLru = Mutex<VecDeque<(Hash, Arc<Entry>)>>;
 pub(crate) struct AsOfCache {
     pub(crate) lru: EntryLru,
     pub(crate) proposals: EntryLru,
+    /// QA only: the entries the lists dropped that something still holds.
+    #[cfg(feature = "qa-memory-census")]
+    evicted: Mutex<Vec<std::sync::Weak<Entry>>>,
+    /// QA only: how often the lists were cleared.
+    #[cfg(feature = "qa-memory-census")]
+    clears: std::sync::atomic::AtomicU64,
 }
 
 fn lock_lru(lru: &EntryLru) -> std::sync::MutexGuard<'_, VecDeque<(Hash, Arc<Entry>)>> {
@@ -601,6 +607,10 @@ impl AsOfCache {
     pub(crate) fn release(&self) {
         *lock_lru(&self.lru) = VecDeque::new();
         *lock_lru(&self.proposals) = VecDeque::new();
+        #[cfg(feature = "qa-memory-census")]
+        {
+            *self.evicted.lock().unwrap_or_else(|e| e.into_inner()) = Vec::new();
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<(Hash, Arc<Entry>)>> {
@@ -609,6 +619,9 @@ impl AsOfCache {
 
     /// Drops every entry (entries built under an old pack must not serve a new one).
     pub(crate) fn clear(&self) {
+        #[cfg(feature = "qa-memory-census")]
+        self.clears
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.lock().clear();
         lock_lru(&self.proposals).clear();
     }
@@ -633,6 +646,8 @@ impl AsOfCache {
             return Ok(entry);
         }
         let entry = Arc::new(Entry::new(None, Some(*h), None, Arc::new(vec![])));
+        #[cfg(feature = "qa-memory-census")]
+        self.census_evicting(&lru);
         push_capped(&mut lru, *h, &entry);
         Ok(entry)
     }
@@ -650,6 +665,8 @@ impl AsOfCache {
             return Ok(entry);
         }
         let entry = Arc::new(Entry::new(None, p.canon_at, None, Arc::new(p.changes)));
+        #[cfg(feature = "qa-memory-census")]
+        self.census_evicting(&lru);
         push_capped(&mut lru, *v, &entry);
         Ok(entry)
     }
@@ -2132,6 +2149,36 @@ impl ReadState {
     /// The config's `description`, when it had a non-empty one when this state was published.
     pub fn project_description(&self) -> Option<String> {
         self.description.as_deref().map(str::to_string)
+    }
+}
+
+#[cfg(feature = "qa-memory-census")]
+impl AsOfCache {
+    /// Notes the entry a push onto the full `lru` is about to drop. A dead one is forgotten at
+    /// the next push or census, so nothing is kept for an entry nobody holds.
+    fn census_evicting(&self, lru: &VecDeque<(Hash, Arc<Entry>)>) {
+        let mut evicted = self.evicted.lock().unwrap_or_else(|e| e.into_inner());
+        evicted.retain(|w| w.strong_count() > 0);
+        if lru.len() >= AS_OF_CACHE_ENTRIES
+            && let Some((_, oldest)) = lru.front()
+        {
+            evicted.push(Arc::downgrade(oldest));
+        }
+    }
+
+    /// QA only: the dropped entries something still holds.
+    pub(crate) fn census_evicted(&self) -> Vec<Arc<Entry>> {
+        let mut evicted = self.evicted.lock().unwrap_or_else(|e| e.into_inner());
+        evicted.retain(|w| w.strong_count() > 0);
+        evicted
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .collect()
+    }
+
+    /// QA only: how often the lists were cleared.
+    pub(crate) fn census_clears(&self) -> u64 {
+        self.clears.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 

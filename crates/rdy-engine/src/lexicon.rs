@@ -831,3 +831,95 @@ pub fn linked_from_outside(g: &Graph, m: &Materialized, doc: &BlockId) -> bool {
             .any(|e| e.kind != EdgeKind::Contains && !subtree.contains(&e.from))
     })
 }
+
+#[cfg(feature = "qa-memory-census")]
+impl Lexicon {
+    /// QA only: every allocation of the lexicon.
+    pub fn census(&self, v: &mut dyn rdy_graph::census::Visit) {
+        use rdy_graph::census::Sizing::Exact;
+        use rdy_graph::census::*;
+        let names_of = |v: &mut dyn Visit, set: &BTreeSet<String>| {
+            btree_set(v, set);
+            for n in set {
+                string(v, n);
+            }
+        };
+        if arc(v, &self.entity_types) {
+            names_of(v, &self.entity_types);
+        }
+        if arc(v, &self.enum_fields) {
+            btree_map(v, &self.enum_fields);
+            for (k, set) in self.enum_fields.iter() {
+                string(v, k);
+                names_of(v, set);
+            }
+        }
+        ord_map(v, &self.names);
+        for (id, names) in &self.names {
+            text(v, id.as_str());
+            if vec_room(v, names) {
+                for (_, n) in names {
+                    string(v, n);
+                }
+            }
+        }
+        ord_map(v, &self.phrases);
+        for (k, set) in &self.phrases {
+            string(v, k);
+            ord_set(v, set);
+            for (id, _) in set {
+                text(v, id.as_str());
+            }
+        }
+        ord_set(v, &self.everyday);
+        for id in &self.everyday {
+            text(v, id.as_str());
+        }
+        for filed in [&self.literals, &self.words] {
+            ord_map(v, filed);
+            for (k, set) in filed {
+                string(v, k);
+                ord_set(v, set);
+                for id in set {
+                    text(v, id.as_str());
+                }
+            }
+        }
+        // the two shared slices: their counts and entries, named by what they hold first
+        const SLICE: usize = 5;
+        ord_map(v, &self.counts);
+        for (id, counts) in &self.counts {
+            text(v, id.as_str());
+            let Some((first, _)) = counts.iter().next() else {
+                continue;
+            };
+            let bytes = ARC + counts.len() * std::mem::size_of::<(String, u64)>();
+            if v.unit(first.as_ptr() as usize + SLICE, bytes, Exact) {
+                for (word, _) in counts.iter() {
+                    text(v, word);
+                }
+            }
+        }
+        ord_map(v, &self.targets);
+        for (id, targets) in &self.targets {
+            text(v, id.as_str());
+            let Some(first) = targets.iter().next() else {
+                continue;
+            };
+            let bytes = ARC + targets.len() * std::mem::size_of::<BlockId>();
+            if v.unit(first as *const BlockId as usize, bytes, Exact) {
+                for t in targets.iter() {
+                    text(v, t.as_str());
+                }
+            }
+        }
+        ord_map(v, &self.pointed);
+        for (id, set) in &self.pointed {
+            text(v, id.as_str());
+            ord_set(v, set);
+            for from in set {
+                text(v, from.as_str());
+            }
+        }
+    }
+}

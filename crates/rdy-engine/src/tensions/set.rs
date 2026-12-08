@@ -2339,3 +2339,1389 @@ impl ReadState {
         }
     }
 }
+
+/// QA only (`qa-memory-census`): who holds the memory of one open project, owner by owner.
+///
+/// A walk names every allocation by its address and marks it with each root that reaches it, so
+/// an owner's bytes split into those it alone holds (`exclusive`) and those it shares. Byte
+/// columns are requested bytes, at the capacity each buffer has; `modelled` says how many of the
+/// exclusive bytes are worked out rather than read from a layout (`rdy_graph::census`). The two
+/// capped store caches and the drift texts are `accounted` rows: their owners count them, no
+/// walk does. The walk reads and never builds, clears or changes anything.
+///
+/// Not walked, so part of any residual against the allocator: the pack with its rules, the
+/// foreign and semantic states' entries, the vector weights, the mention scans' contents, the
+/// open log and index handles, and everything outside the engine.
+#[cfg(feature = "qa-memory-census")]
+pub mod census {
+    use super::{CanonPart, TensionSet};
+    use crate::read_state::{Built, Entry};
+    use crate::{Materialized, Rdy, ReadState, Scope};
+    use rdy_graph::Graph;
+    use rdy_graph::census::*;
+    pub use rdy_graph::census::{Sizing, Visit};
+    use rdy_model::{BlockId, Hash, Op};
+    use serde::Serialize;
+    use std::collections::{BTreeMap, HashMap, HashSet};
+    use std::mem::size_of;
+    use std::panic::Location;
+    use std::sync::{Arc, Mutex};
+
+    // ---- the walk
+
+    struct Unit {
+        bytes: usize,
+        roots: u128,
+        model: bool,
+    }
+
+    /// The allocations found so far and the root the walk is on.
+    #[derive(Default)]
+    struct Walk {
+        units: HashMap<usize, Unit>,
+        bit: u128,
+        roots: u32,
+    }
+
+    impl Visit for Walk {
+        fn unit(&mut self, at: usize, bytes: usize, sizing: Sizing) -> bool {
+            let unit = self.units.entry(at).or_insert(Unit {
+                bytes,
+                roots: 0,
+                model: sizing == Sizing::Model,
+            });
+            let new = unit.roots & self.bit == 0;
+            unit.roots |= self.bit;
+            new
+        }
+    }
+
+    impl Walk {
+        /// A new root, which the walk is now on.
+        fn root(&mut self) -> u128 {
+            assert!(self.roots < 128, "more roots than the walk can name");
+            self.bit = 1 << self.roots;
+            self.roots += 1;
+            self.bit
+        }
+
+        /// The bytes `roots` reach, those they alone reach, and the modelled ones of those.
+        fn of(&self, roots: u128) -> (u64, u64, u64) {
+            let (mut inclusive, mut exclusive, mut modelled) = (0, 0, 0);
+            for u in self.units.values().filter(|u| u.roots & roots != 0) {
+                inclusive += u.bytes as u64;
+                if u.roots & !roots == 0 {
+                    exclusive += u.bytes as u64;
+                    if u.model {
+                        modelled += u.bytes as u64;
+                    }
+                }
+            }
+            (inclusive, exclusive, modelled)
+        }
+
+        /// The bytes reached by `roots` and by none of `but`, and the modelled ones.
+        fn only(&self, roots: u128, but: u128) -> (u64, u64) {
+            self.units
+                .values()
+                .filter(|u| u.roots & roots != 0 && u.roots & but == 0)
+                .fold((0, 0), |(n, m), u| {
+                    let b = u.bytes as u64;
+                    (n + b, if u.model { m + b } else { m })
+                })
+        }
+    }
+
+    /// The bytes one walk finds, and how many of them are modelled.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+    pub struct Walked {
+        pub bytes: u64,
+        pub modelled: u64,
+    }
+
+    /// What `walk` finds in the structure it is given, each allocation once.
+    pub fn measure<R>(walk: impl FnOnce(&mut dyn Visit) -> R) -> Walked {
+        let mut w = Walk::default();
+        let all = w.root();
+        walk(&mut w);
+        let (bytes, modelled) = w.only(all, 0);
+        Walked { bytes, modelled }
+    }
+
+    /// `n` kept version steps built afresh (the caller holds them), and what a walk finds.
+    pub fn steps_probe(n: usize) -> (Box<dyn std::any::Any>, Walked) {
+        crate::history::census_steps_probe(n, |walk| measure(|v| walk(v)))
+    }
+
+    // ---- who called
+
+    type Caller = (&'static str, &'static str, &'static str, u32);
+
+    static CALLERS: Mutex<BTreeMap<Caller, u64>> = Mutex::new(BTreeMap::new());
+
+    /// Counts a call of `read` of `scope` from `at`, unless it came from `own`, the read's own
+    /// module.
+    pub(crate) fn caller(
+        read: &'static str,
+        scope: &Scope,
+        at: &'static Location<'static>,
+        own: &str,
+    ) {
+        if at.file() == own {
+            return;
+        }
+        let scope = match scope {
+            Scope::Canon => "canon",
+            Scope::View(_) => "view",
+            Scope::At(_) => "at",
+            Scope::Inflight => "inflight",
+            Scope::Proposal(_) => "proposal",
+        };
+        let mut callers = CALLERS.lock().unwrap_or_else(|e| e.into_inner());
+        *callers
+            .entry((read, scope, at.file(), at.line()))
+            .or_default() += 1;
+    }
+
+    fn callers() -> BTreeMap<String, u64> {
+        CALLERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|((read, scope, file, line), n)| (format!("{read}({scope}) {file}:{line}"), *n))
+            .collect()
+    }
+
+    // ---- the structures
+
+    fn id(v: &mut dyn Visit, id: &BlockId) {
+        text(v, id.as_str());
+    }
+
+    fn materialized(v: &mut dyn Visit, m: &Arc<Materialized>) {
+        if arc(v, m) {
+            m.census(v);
+        }
+    }
+
+    fn graph(v: &mut dyn Visit, g: &Arc<Graph>) {
+        if arc(v, g) {
+            g.census(v);
+        }
+    }
+
+    fn tree(v: &mut dyn Visit, nodes: &Vec<crate::paths::TreeNode>) {
+        if !vec_room(v, nodes) {
+            return;
+        }
+        for n in nodes {
+            string(v, &n.path);
+            string(v, &n.name);
+            string(v, &n.id);
+            string(v, &n.block_type);
+            opt_string(v, &n.title);
+            opt_string(v, &n.doc_type);
+            opt_string(v, &n.lifecycle);
+            tree(v, &n.children);
+        }
+    }
+
+    fn tension(v: &mut dyn Visit, t: &Arc<crate::tensions::Tension>) {
+        if arc(v, t) {
+            vec_room(v, &t.sides);
+            if vec_room(v, &t.involved) {
+                for i in &t.involved {
+                    id(v, &i.block);
+                }
+            }
+            string(v, &t.summary);
+            if let Some(d) = &t.deviated {
+                id(v, d);
+            }
+        }
+    }
+
+    fn by_block(v: &mut dyn Visit, map: &imbl::OrdMap<BlockId, imbl::OrdSet<Hash>>) {
+        ord_map(v, map);
+        for (block, ids) in map {
+            id(v, block);
+            ord_set(v, ids);
+        }
+    }
+
+    fn tensions_by_id(v: &mut dyn Visit, map: &imbl::OrdMap<Hash, Arc<crate::tensions::Tension>>) {
+        ord_map(v, map);
+        for t in map.values() {
+            tension(v, t);
+        }
+    }
+
+    fn canon_part(v: &mut dyn Visit, part: &Arc<CanonPart>) {
+        if arc(v, part) {
+            tensions_by_id(v, &part.tensions);
+            by_block(v, &part.by_block);
+            if let Some(ix) = &part.shingles
+                && arc(v, ix)
+            {
+                ix.census(v);
+            }
+        }
+    }
+
+    fn tension_set(v: &mut dyn Visit, set: &Arc<TensionSet>) {
+        if !arc(v, set) {
+            return;
+        }
+        canon_part(v, &set.canon);
+        tensions_by_id(v, &set.tensions);
+        by_block(v, &set.by_block);
+        ord_map(v, &set.by_change);
+        for ids in set.by_change.values() {
+            ord_set(v, ids);
+        }
+        if arc(v, &set.writes) {
+            set.writes.census(v);
+        }
+    }
+
+    /// The structures canon's build derives, apart from its materialization.
+    fn derived(v: &mut dyn Visit, b: &Built) {
+        if arc(v, &b.conflicts) && vec_room(v, &b.conflicts) {
+            for c in b.conflicts.iter() {
+                id(v, &c.block);
+                vec_room(v, &c.sides);
+            }
+        }
+        if let Some(g) = b.graph.get() {
+            graph(v, g);
+        }
+        if let Some(t) = b.tree.get()
+            && arc(v, t)
+        {
+            tree(v, t);
+        }
+        if let Some(l) = b.lexicon.get()
+            && arc(v, l)
+        {
+            l.census(v);
+        }
+        if let Some(s) = b.structural.get() {
+            crate::coverage::Structural::census(s, v);
+        }
+        if let Some(ix) = b.tension_index.get()
+            && arc(v, ix)
+        {
+            ix.census(v);
+        }
+        if let Some(Ok(part)) = b.tension_canon.get() {
+            canon_part(v, part);
+        }
+        if let Some(s) = b.snapshot.get()
+            && arc(v, s)
+        {
+            btree_map(v, &s.blocks);
+            for block in s.blocks.keys() {
+                id(v, block);
+            }
+        }
+        vec_room(v, &b.mentions.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+
+    /// The layer a carried structural layer came from, and the blocks it recomputed.
+    fn structural_from(v: &mut dyn Visit, b: &Built) {
+        if let Some((from, dirty)) = b.structural_from.get() {
+            crate::coverage::Structural::census(from, v);
+            if arc(v, dirty) {
+                btree_set(v, dirty);
+                for block in dirty.iter() {
+                    id(v, block);
+                }
+            }
+        }
+    }
+
+    fn built(v: &mut dyn Visit, b: &Arc<Built>) {
+        if arc(v, b) {
+            materialized(v, &b.m);
+            derived(v, b);
+            structural_from(v, b);
+        }
+    }
+
+    /// A view or cache entry without its build.
+    fn entry_meta(v: &mut dyn Visit, e: &Arc<Entry>) {
+        arc(v, e);
+        opt_string(v, &e.name);
+        if let Some(owner) = e.head.as_ref().and_then(|h| h.owner.as_ref()) {
+            string(v, &owner.actor);
+            opt_string(v, &owner.run);
+        }
+        if arc(v, &e.included) {
+            vec_room(v, &e.included);
+        }
+        if let Some(touched) = e.touched.get()
+            && arc(v, touched)
+        {
+            btree_set(v, touched);
+            for block in touched.iter() {
+                id(v, block);
+            }
+        }
+        if let Some(Err(err)) = e.cell.get() {
+            v.unit(
+                std::ptr::from_ref(&e.cell) as usize + 6,
+                super::alloc_model::error(err),
+                Sizing::Model,
+            );
+        }
+    }
+
+    fn entry(v: &mut dyn Visit, e: &Arc<Entry>) {
+        entry_meta(v, e);
+        if let Some(b) = e.built_ok() {
+            built(v, b);
+        }
+    }
+
+    fn tags(v: &mut dyn Visit, st: &ReadState) {
+        if arc(v, &st.tags) && vec_room(v, &st.tags) {
+            for (_, tag) in st.tags.iter() {
+                string(v, &tag.name);
+                opt_string(v, &tag.message);
+            }
+        }
+    }
+
+    fn plan_heads(v: &mut dyn Visit, st: &ReadState) {
+        ord_map(v, &st.plan_heads);
+        for view in st.plan_heads.keys() {
+            string(v, view);
+        }
+    }
+
+    /// The views map's slots and keys, without the entries.
+    fn views_map(v: &mut dyn Visit, st: &ReadState) {
+        for (name, _) in &st.views {
+            hash_trie_entry::<String, Arc<Entry>>(v, name);
+            string(v, name);
+        }
+    }
+
+    /// The state itself and what it holds beside canon, the views and their caches.
+    fn other_state(v: &mut dyn Visit, st: &Arc<ReadState>) {
+        arc(v, st);
+        let c = &st.coord_heads;
+        if arc(v, c) {
+            btree_map(v, &c.intents);
+            btree_map(v, &c.alt_sets);
+            btree_map(v, &c.open_intents);
+            btree_map(v, &c.open_alts);
+            btree_map(v, &c.alt_members);
+            btree_map(v, &c.settled_alts);
+            btree_map(v, &c.lost_members);
+            btree_map(v, &c.alt_binds);
+            for name in c.alt_members.keys().chain(c.lost_members.keys()) {
+                string(v, name);
+            }
+        }
+        arc(v, &st.semantic);
+        arc(v, &st.foreign);
+        arc(v, &st.dismissals);
+        ord_map(v, &*st.dismissals);
+        arc(v, &st.mention_dismissals);
+        ord_map(v, &*st.mention_dismissals);
+        arc(v, &st.as_of);
+        arc(v, &st.vpos);
+        arc(v, &st.proposal_touched);
+        arc(v, &st.canon_step_cache);
+    }
+
+    fn inflight(v: &mut dyn Visit, st: &ReadState) {
+        let cell = &st.inflight_cell;
+        if !arc(v, cell) {
+            return;
+        }
+        if let Some(Ok(set)) = cell.set.get()
+            && arc(v, set)
+        {
+            vec_room(v, &set.changes);
+            btree_map(v, &set.views_of);
+            for names in set.views_of.values() {
+                if vec_room(v, names) {
+                    for n in names {
+                        string(v, n);
+                    }
+                }
+            }
+        }
+        if let Some(Ok(e)) = cell.entry.get() {
+            entry(v, e);
+        }
+        if let Some(last) = cell.last.get()
+            && arc(v, last)
+        {
+            for (block, _) in last.iter() {
+                hash_trie_entry::<BlockId, Hash>(v, block);
+                id(v, block);
+            }
+        }
+    }
+
+    /// The set a state's cell holds, when built.
+    fn tension_current(v: &mut dyn Visit, st: &ReadState) {
+        arc(v, &st.tensions);
+        if let Some(Ok(set)) = st.tensions.set.get() {
+            tension_set(v, set);
+        }
+    }
+
+    /// What a state's cell keeps to carry its set from; how many predecessors it holds.
+    fn tension_predecessor(v: &mut dyn Visit, st: &ReadState) -> usize {
+        let cell = &st.tensions;
+        let mut held = 0;
+        if let Some((prev, _, view)) = &cell.carry {
+            held += 1;
+            tension_set(v, prev);
+            string(v, view);
+        }
+        if let Some((prev, blocks)) = &cell.verdict {
+            held += 1;
+            tension_set(v, prev);
+            if vec_room(v, blocks) {
+                for b in blocks {
+                    id(v, b);
+                }
+            }
+        }
+        if let Some(prev) = &cell.views {
+            held += 1;
+            tension_set(v, prev);
+        }
+        if let Some(ops) = &cell.landed
+            && vec_room(v, ops)
+        {
+            for op in ops {
+                if let Op::Create { block: b } | Op::Update { block: b, .. } = op {
+                    block(v, b);
+                }
+            }
+        }
+        if let Some(around) = cell.around.get() {
+            btree_set(v, around);
+            for b in around {
+                id(v, b);
+            }
+        }
+        held
+    }
+
+    fn read_memos(v: &mut dyn Visit, st: &ReadState) {
+        st.memo.census(v, &mut materialized, &mut |v, found| {
+            if arc(v, found) && vec_room(v, found) {
+                for t in found.iter() {
+                    tension(v, t);
+                }
+            }
+        });
+    }
+
+    /// Everything a state reaches.
+    fn whole_state(v: &mut dyn Visit, st: &Arc<ReadState>) {
+        other_state(v, st);
+        entry(v, &st.canon);
+        views_map(v, st);
+        for (_, e) in &st.views {
+            entry(v, e);
+        }
+        plan_heads(v, st);
+        tags(v, st);
+        inflight(v, st);
+        tension_current(v, st);
+        tension_predecessor(v, st);
+        read_memos(v, st);
+        for current in [true, false] {
+            st.coverage_memo.census_list(v, current);
+        }
+        for label in st.coverage_memo.census_labels() {
+            if arc(v, &label.memo) {
+                label.memo.census(v, &mut |v, m, g, set| {
+                    materialized(v, m);
+                    graph(v, g);
+                    tension_set(v, set);
+                });
+            }
+        }
+        st.coverage_memo.census_local(v);
+    }
+
+    // ---- the report
+
+    /// One owner.
+    #[derive(Clone, Debug, Serialize)]
+    pub struct OwnerRow {
+        pub branch: &'static str,
+        pub owner: String,
+        pub allocation_site: &'static str,
+        pub root: &'static str,
+        pub release: &'static str,
+        pub entries: u64,
+        /// The owner's bound, in the unit its entries or bytes are capped in.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub cap: Option<u64>,
+        pub inclusive_bytes: u64,
+        pub shared_bytes: u64,
+        pub exclusive_bytes: u64,
+        /// Of the exclusive bytes, the modelled ones.
+        pub modelled_bytes: u64,
+        /// Counted by the owner itself, not by the walk.
+        pub accounted: bool,
+    }
+
+    /// One label of the coverage memo.
+    #[derive(Clone, Debug, Serialize)]
+    pub struct CoverageLabel {
+        pub label: String,
+        /// `current` (this state worked it out) or `previous` (carried).
+        pub carry: &'static str,
+        /// `canon`, `inflight`, or the view's `active`, `empty`, `closed` or `absent`.
+        pub status: &'static str,
+        /// A carried entry whose label this state has worked out again.
+        pub superseded: bool,
+        pub source_seq: String,
+        /// Which materialization it was worked out from, by order of appearance.
+        pub input: usize,
+        pub inclusive_bytes: u64,
+        pub exclusive_bytes: u64,
+    }
+
+    /// What releasing the carried entries nothing reads again would free: those superseded,
+    /// those of views with no change (empty, closed or gone), and both together.
+    #[derive(Clone, Copy, Debug, Default, Serialize)]
+    pub struct CoverageEdges {
+        pub superseded_labels: usize,
+        pub superseded_freed_bytes: u64,
+        pub inactive_labels: usize,
+        pub inactive_freed_bytes: u64,
+        pub both_freed_bytes: u64,
+    }
+
+    /// The bytes canon's current state needs: its blocks, the indexes derived from them and the
+    /// open refs (the views map, the open views' metadata, the plan heads and the tags). A
+    /// shared allocation counts once, in the first of the three that reaches it.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+    pub struct RequiredState {
+        pub total: u64,
+        pub canon_content_bytes: u64,
+        pub canon_derived_bytes: u64,
+        pub current_ref_bytes: u64,
+        pub modelled_bytes: u64,
+    }
+
+    /// The identities of the roots, to tell whether anything was replaced between two reports.
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+    pub struct Roots {
+        pub state: String,
+        pub canon_entry: String,
+        pub canon_build: String,
+    }
+
+    #[derive(Clone, Debug, Default, Serialize)]
+    pub struct Counts {
+        pub canon_blocks: usize,
+        pub pending_proposals: usize,
+        pub open_views: usize,
+        pub open_empty_views: usize,
+        pub open_active_views: usize,
+        pub closed_views: usize,
+        pub view_builds: usize,
+        pub closed_view_builds: usize,
+        pub plan_heads: usize,
+        pub proposal_lru: usize,
+        pub landing_lru: usize,
+        pub evicted_entries_alive: usize,
+        pub coverage_current: usize,
+        pub coverage_previous: usize,
+        pub coverage_superseded_carry: usize,
+        pub coverage_empty_carry: usize,
+        pub coverage_closed_carry: usize,
+        pub coverage_absent_carry: usize,
+        pub coverage_input_roots: usize,
+        pub coverage_local_entries: usize,
+        pub brief_records: usize,
+        pub brief_entries: usize,
+        pub brief_table_capacity: usize,
+        pub canon_steps: usize,
+        pub canon_step_capacity: usize,
+        pub canon_steps_taken: u64,
+        pub canon_steps_returned: u64,
+        pub vpos_positions: usize,
+        pub vpos_tag_marks: usize,
+        pub vpos_landing_marks: usize,
+        pub proposal_touched_sets: usize,
+        pub proposal_touched_ids: usize,
+        pub read_memo_entries: usize,
+        pub tensions: usize,
+        pub tension_predecessors: usize,
+        pub inflight_changes: usize,
+        pub old_structural_layers: usize,
+        pub store_map_entries: usize,
+        pub store_map_bytes: usize,
+        pub included_set_names: usize,
+        pub included_set_hashes: usize,
+        pub index_cache_bytes: usize,
+        pub drift_entries: usize,
+        pub drift_bytes: usize,
+        pub weights_built: usize,
+        pub mention_scans: usize,
+        pub held_readers: usize,
+        pub logged_is_current: bool,
+        pub clear_calls: u64,
+    }
+
+    /// The owners of one project's memory at one published state.
+    #[derive(Clone, Debug, Serialize)]
+    pub struct MemoryCensus {
+        pub seq: String,
+        pub canon_head: Option<String>,
+        pub roots: Roots,
+        pub counts: Counts,
+        pub required_state_bytes: RequiredState,
+        /// The closed views' metadata, which the required state leaves out.
+        pub closed_ref_bytes: u64,
+        pub owners: Vec<OwnerRow>,
+        pub coverage_labels: Vec<CoverageLabel>,
+        pub coverage_edges: CoverageEdges,
+        /// The proposal versions the proposal cache holds.
+        pub proposal_lru: Vec<String>,
+        pub callers: BTreeMap<String, u64>,
+        /// Every walked allocation once.
+        pub unique_requested_bytes: u64,
+        pub modelled_bytes: u64,
+        /// What glibc's chunk headers and rounding add to the walked allocations (modelled).
+        pub allocator_overhead_bytes: u64,
+        /// The live bytes the walk's own bookkeeping held while the report was taken.
+        pub scratch_bytes: Option<u64>,
+    }
+
+    /// Where a row's numbers come from.
+    struct Row {
+        branch: &'static str,
+        owner: &'static str,
+        site: &'static str,
+        root: &'static str,
+        release: &'static str,
+        entries: u64,
+        cap: Option<u64>,
+        bits: u128,
+        accounted: Option<u64>,
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn row(
+        branch: &'static str,
+        owner: &'static str,
+        site: &'static str,
+        root: &'static str,
+        release: &'static str,
+        entries: usize,
+        cap: Option<usize>,
+        bits: u128,
+    ) -> Row {
+        Row {
+            branch,
+            owner,
+            site,
+            root,
+            release,
+            entries: entries as u64,
+            cap: cap.map(|c| c as u64),
+            bits,
+            accounted: None,
+        }
+    }
+
+    /// A row its owner accounts for.
+    fn accounted(mut row: Row, bytes: usize) -> Row {
+        row.accounted = Some(bytes as u64);
+        row
+    }
+
+    fn seq_text(at: rdy_store::segment::Location) -> String {
+        format!("{}:{}", at.segment, at.offset)
+    }
+
+    fn address<T>(a: &Arc<T>) -> String {
+        format!("{:p}", Arc::as_ptr(a))
+    }
+
+    /// The report of `rdy` at its published state; `held` are states a reader still holds, and
+    /// `live` reads the allocator's live bytes (`None` where it cannot).
+    pub(crate) fn take(
+        rdy: &Rdy,
+        held: &[Arc<ReadState>],
+        live: &dyn Fn() -> Option<u64>,
+    ) -> MemoryCensus {
+        let before = live();
+        let st = rdy.read();
+        let reader = st.reader();
+        let mut w = Walk::default();
+        let mut rows: Vec<Row> = vec![];
+        let mut n = Counts::default();
+        const STATE: &str = "published read state";
+
+        // B1: canon and the open refs, in the order the required state charges them
+        let content = w.root();
+        let canon_built = st.canon.built_ok();
+        if let Some(b) = canon_built {
+            materialized_content(&mut w, &b.m);
+            n.canon_blocks = b.m.len();
+        }
+        rows.push(row(
+            "B1",
+            "canon_content",
+            "materialize.rs: Materialized blocks and versions",
+            STATE,
+            "replaced by the next landing's build",
+            n.canon_blocks,
+            None,
+            content,
+        ));
+        let derived_bit = w.root();
+        entry_meta(&mut w, &st.canon);
+        if let Some(b) = canon_built {
+            arc(&mut w, b);
+            b.m.census_index(&mut w);
+            derived(&mut w, b);
+        }
+        rows.push(row(
+            "B1",
+            "canon_derived",
+            "read_state.rs: Built (graph, tree, lexicon, structural, tension index)",
+            STATE,
+            "replaced by the next landing's build",
+            usize::from(canon_built.is_some()),
+            None,
+            derived_bit,
+        ));
+        let mut closed: Vec<&Arc<Entry>> = vec![];
+        let (mut empty, mut active): (Vec<&Arc<Entry>>, Vec<&Arc<Entry>>) = (vec![], vec![]);
+        for (_, e) in &st.views {
+            if e.head.as_ref().is_some_and(|h| h.closed) {
+                closed.push(e);
+            } else if e.included.is_empty() {
+                empty.push(e);
+            } else {
+                active.push(e);
+            }
+        }
+        n.closed_views = closed.len();
+        n.open_empty_views = empty.len();
+        n.open_active_views = active.len();
+        n.open_views = empty.len() + active.len();
+        let map_bit = w.root();
+        views_map(&mut w, &st);
+        rows.push(row(
+            "B1",
+            "views_map",
+            "publish.rs: ReadState::views",
+            STATE,
+            "never: a view's ref is not deleted",
+            st.views.len(),
+            None,
+            map_bit,
+        ));
+        let mut ref_bits = map_bit;
+        for (owner, entries) in [
+            ("open_empty_view_entries", &empty),
+            ("open_active_view_entries", &active),
+        ] {
+            let bit = w.root();
+            ref_bits |= bit;
+            for e in entries {
+                entry_meta(&mut w, e);
+            }
+            rows.push(row(
+                "B1",
+                owner,
+                "publish.rs: Entry (name, head, included, touched)",
+                STATE,
+                "view close",
+                entries.len(),
+                None,
+                bit,
+            ));
+        }
+        let heads_bit = w.root();
+        plan_heads(&mut w, &st);
+        n.plan_heads = st.plan_heads.len();
+        rows.push(row(
+            "B1",
+            "plan_heads",
+            "publish.rs: ReadState::plan_heads",
+            STATE,
+            "view close",
+            n.plan_heads,
+            None,
+            heads_bit,
+        ));
+        let tags_bit = w.root();
+        tags(&mut w, &st);
+        rows.push(row(
+            "B1",
+            "tags",
+            "publish.rs: ReadState::tags",
+            STATE,
+            "never",
+            st.tags.len(),
+            None,
+            tags_bit,
+        ));
+        ref_bits |= heads_bit | tags_bit;
+
+        // B4: what a closed view keeps, and the views' own builds
+        let closed_bit = w.root();
+        for e in &closed {
+            entry(&mut w, e);
+            n.closed_view_builds += usize::from(e.built_ok().is_some());
+        }
+        let builds_bit = w.root();
+        for e in empty.iter().chain(&active) {
+            if let Some(b) = e.built_ok()
+                && !canon_built.is_some_and(|c| Arc::ptr_eq(b, c))
+            {
+                n.view_builds += 1;
+                built(&mut w, b);
+            }
+        }
+        rows.push(row(
+            "B4",
+            "view_builds",
+            "read_state.rs: Entry::cell of a view",
+            STATE,
+            "a write to the view, a landing or view close",
+            n.view_builds,
+            None,
+            builds_bit,
+        ));
+        rows.push(row(
+            "B4",
+            "closed_view_entries",
+            "publish.rs: Entry of a closed view",
+            STATE,
+            "never: the ref stays",
+            closed.len(),
+            None,
+            closed_bit,
+        ));
+
+        let other_bit = w.root();
+        other_state(&mut w, &st);
+        arc(&mut w, &rdy.briefs);
+        if let Some(b) = canon_built {
+            n.mention_scans = b.mentions.lock().unwrap_or_else(|e| e.into_inner()).len();
+            n.weights_built = usize::from(b.weights.get().is_some());
+        }
+        rows.push(row(
+            "B1",
+            "other_state",
+            "publish.rs: ReadState and its coordination, dismissal and foreign cells",
+            STATE,
+            "replaced by the next publish",
+            1,
+            None,
+            other_bit,
+        ));
+
+        // B2: the coverage memo
+        let current_list = w.root();
+        st.coverage_memo.census_list(&mut w, true);
+        let previous_list = w.root();
+        st.coverage_memo.census_list(&mut w, false);
+        let labels = st.coverage_memo.census_labels();
+        let current: HashSet<&str> = labels
+            .iter()
+            .filter(|l| l.current)
+            .map(|l| l.label.as_str())
+            .collect();
+        let (mut now_bits, mut before_bits) = (current_list, previous_list);
+        let mut inputs: Vec<*const Materialized> = vec![];
+        let mut marked: Vec<(u128, CoverageLabel)> = vec![];
+        for l in &labels {
+            let bit = w.root();
+            if arc(&mut w, &l.memo) {
+                l.memo.census(&mut w, &mut |v, m, g, set| {
+                    materialized(v, m);
+                    graph(v, g);
+                    tension_set(v, set);
+                });
+            }
+            let input = Arc::as_ptr(l.memo.census_input());
+            let ordinal = inputs.iter().position(|x| *x == input).unwrap_or_else(|| {
+                inputs.push(input);
+                inputs.len() - 1
+            });
+            let status = match l.label.strip_prefix("view/") {
+                None if l.label == "inflight" => "inflight",
+                None => "canon",
+                Some(name) => match st.views.get(name) {
+                    None => "absent",
+                    Some(e) if e.head.as_ref().is_some_and(|h| h.closed) => "closed",
+                    Some(e) if e.included.is_empty() => "empty",
+                    Some(_) => "active",
+                },
+            };
+            if l.current {
+                now_bits |= bit;
+                n.coverage_current += 1;
+            } else {
+                before_bits |= bit;
+                n.coverage_previous += 1;
+                n.coverage_superseded_carry += usize::from(current.contains(l.label.as_str()));
+                n.coverage_empty_carry += usize::from(status == "empty");
+                n.coverage_closed_carry += usize::from(status == "closed");
+                n.coverage_absent_carry += usize::from(status == "absent");
+            }
+            marked.push((
+                bit,
+                CoverageLabel {
+                    label: l.label.clone(),
+                    carry: if l.current { "current" } else { "previous" },
+                    status,
+                    superseded: !l.current && current.contains(l.label.as_str()),
+                    source_seq: seq_text(l.memo.census_seq()),
+                    input: ordinal,
+                    inclusive_bytes: 0,
+                    exclusive_bytes: 0,
+                },
+            ));
+        }
+        n.coverage_input_roots = inputs.len();
+        rows.push(row(
+            "B2",
+            "coverage_current",
+            "coverage/state.rs: CoverageMemo::entries",
+            STATE,
+            "the next publish moves them to the carried list",
+            n.coverage_current,
+            Some(8),
+            now_bits,
+        ));
+        rows.push(row(
+            "B2",
+            "coverage_previous",
+            "coverage/state.rs: CoverageMemo::prev",
+            STATE,
+            "eight newer labels",
+            n.coverage_previous,
+            Some(8),
+            before_bits,
+        ));
+        let local_bit = w.root();
+        n.coverage_local_entries = st.coverage_memo.census_local(&mut w);
+        rows.push(row(
+            "B2",
+            "coverage_local",
+            "coverage/state.rs: CoverageMemo::local",
+            STATE,
+            "the next publish",
+            n.coverage_local_entries,
+            None,
+            local_bit,
+        ));
+
+        // B3: the as-of and proposal caches
+        const SHARED_CACHE: &str = "caches every state of the handle shares";
+        let mut proposal_lru = vec![];
+        for (owner, list, site) in [
+            (
+                "proposal_cache",
+                &st.as_of.proposals,
+                "read_state.rs: AsOfCache::proposals",
+            ),
+            (
+                "landing_cache",
+                &st.as_of.lru,
+                "read_state.rs: AsOfCache::lru",
+            ),
+        ] {
+            let bit = w.root();
+            let list = list.lock().unwrap_or_else(|e| e.into_inner());
+            deque_room(&mut w, &list);
+            for (hash, e) in list.iter() {
+                entry(&mut w, e);
+                if owner == "proposal_cache" {
+                    proposal_lru.push(hash.to_string());
+                }
+            }
+            if owner == "proposal_cache" {
+                n.proposal_lru = list.len();
+            } else {
+                n.landing_lru = list.len();
+            }
+            rows.push(row(
+                "B3",
+                owner,
+                site,
+                SHARED_CACHE,
+                "least recently used past four entries",
+                list.len(),
+                Some(crate::AS_OF_CACHE_ENTRIES),
+                bit,
+            ));
+        }
+        let evicted_bit = w.root();
+        let evicted = st.as_of.census_evicted();
+        for e in &evicted {
+            entry(&mut w, e);
+        }
+        n.evicted_entries_alive = evicted.len();
+        rows.push(row(
+            "B3",
+            "evicted_entries",
+            "read_state.rs: entries the caches dropped",
+            "whoever still holds the entry",
+            "its holder drops it",
+            evicted.len(),
+            None,
+            evicted_bit,
+        ));
+
+        // B5: tensions, carried layers, read memos, the in-flight scope
+        let set_bit = w.root();
+        tension_current(&mut w, &st);
+        if let Some(Ok(set)) = st.tensions.set.get() {
+            n.tensions = set.len();
+        }
+        rows.push(row(
+            "B5",
+            "tension_current",
+            "tensions/set.rs: TensionCell::set",
+            STATE,
+            "the next publish that moves a tension input",
+            n.tensions,
+            None,
+            set_bit,
+        ));
+        let predecessor_bit = w.root();
+        n.tension_predecessors = tension_predecessor(&mut w, &st);
+        rows.push(row(
+            "B5",
+            "tension_predecessor",
+            "tensions/set.rs: TensionCell carry",
+            STATE,
+            "the next publish that moves a tension input",
+            n.tension_predecessors,
+            None,
+            predecessor_bit,
+        ));
+        let from_bit = w.root();
+        let views_built = empty.iter().chain(&active).filter_map(|e| e.built_ok());
+        let mut builds: Vec<&Arc<Built>> = canon_built.into_iter().chain(views_built).collect();
+        builds.sort_by_key(|b| Arc::as_ptr(b) as usize);
+        builds.dedup_by_key(|b| Arc::as_ptr(b) as usize);
+        for b in builds {
+            n.old_structural_layers += usize::from(b.structural_from.get().is_some());
+            structural_from(&mut w, b);
+        }
+        rows.push(row(
+            "B5",
+            "structural_from",
+            "read_state.rs: Built::structural_from",
+            STATE,
+            "the build is replaced",
+            n.old_structural_layers,
+            None,
+            from_bit,
+        ));
+        let memo_bit = w.root();
+        read_memos(&mut w, &st);
+        n.read_memo_entries = st.memo.held();
+        rows.push(row(
+            "B5",
+            "read_memos",
+            "read_state/memo.rs: ReadMemo",
+            STATE,
+            "the next publish (the landing memo may be kept)",
+            n.read_memo_entries,
+            Some(4 * crate::read_state::memo::READ_MEMO_SLOTS),
+            memo_bit,
+        ));
+        let inflight_bit = w.root();
+        inflight(&mut w, &st);
+        n.inflight_changes = st.inflight_cell.set_ok().map_or(0, |s| s.changes.len());
+        rows.push(row(
+            "B5",
+            "inflight",
+            "read_state.rs: InflightCell",
+            STATE,
+            "a publish that moves the in-flight set",
+            n.inflight_changes,
+            None,
+            inflight_bit,
+        ));
+
+        // B6: briefings and canon's version steps
+        let brief_bit = w.root();
+        n.brief_table_capacity = rdy.briefs.census(&mut w);
+        n.brief_records = rdy.briefs.len();
+        n.brief_entries = rdy.briefs.entries();
+        rows.push(row(
+            "B6",
+            "brief_registry",
+            "brief.rs: BriefRegistry",
+            "the open project",
+            "the least recently used past the cap; close",
+            n.brief_records,
+            Some(crate::brief::BRIEF_REGISTRY_CAP),
+            brief_bit,
+        ));
+        let steps_bit = w.root();
+        (n.canon_steps, n.canon_step_capacity) = rdy.canon_step_cache.census(&mut w);
+        let [taken, returned, step_clears] = rdy.canon_step_cache.census_calls();
+        (n.canon_steps_taken, n.canon_steps_returned) = (taken, returned);
+        rows.push(row(
+            "B6",
+            "canon_steps",
+            "history.rs: StepCache",
+            SHARED_CACHE,
+            "a step is written again, the cap or a reindex",
+            n.canon_steps,
+            Some(1 << 18),
+            steps_bit,
+        ));
+
+        // B7
+        let vpos_bit = w.root();
+        [n.vpos_positions, n.vpos_tag_marks, n.vpos_landing_marks] = st
+            .vpos
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .census(&mut w);
+        rows.push(row(
+            "B7",
+            "version_positions",
+            "version.rs: VposCache",
+            SHARED_CACHE,
+            "cleared when full",
+            n.vpos_positions,
+            Some(1024),
+            vpos_bit,
+        ));
+        let touched_bit = w.root();
+        (n.proposal_touched_sets, n.proposal_touched_ids) =
+            crate::inflight::census_proposal_touched(&st.proposal_touched, &mut w);
+        rows.push(row(
+            "B7",
+            "proposal_touched",
+            "inflight.rs: ProposalTouched",
+            SHARED_CACHE,
+            "cleared when full",
+            n.proposal_touched_sets,
+            Some(1024),
+            touched_bit,
+        ));
+
+        // B8: the store's caches and the drift texts
+        let (map_entries, map_bytes) = reader.map_cache_stats_for_tests();
+        (n.store_map_entries, n.store_map_bytes) = (map_entries, map_bytes);
+        rows.push(accounted(
+            row(
+                "B8",
+                "store_map_cache",
+                "rdy-store/snapshot.rs: MapCache",
+                "the open store",
+                "past its byte budget, or a reindex",
+                map_entries,
+                Some(rdy_store::snapshot::MAP_CACHE_BYTES),
+                0,
+            ),
+            map_bytes,
+        ));
+        n.index_cache_bytes = reader.index_cache_bytes();
+        rows.push(accounted(
+            row(
+                "B8",
+                "index_page_cache",
+                "rdy-store/index.rs: redb page cache (its counters may count a page twice)",
+                "the open index",
+                "past its budget, or a reindex",
+                0,
+                Some(rdy_store::index::INDEX_CACHE_BYTES),
+                0,
+            ),
+            n.index_cache_bytes,
+        ));
+        let included_bit = w.root();
+        let (mut names, mut hashes) = (0, 0);
+        let table = reader.visit_included_sets(&mut |name, set| {
+            names += 1;
+            hashes += set.len();
+            string(&mut w, name);
+            if arc(&mut w, set) {
+                vec_room(&mut w, set);
+            }
+        });
+        if table > 0 {
+            let slot = size_of::<(String, ((Hash, Arc<Vec<Hash>>), u64))>() + 1;
+            let buckets = (table * 8 / 7).next_power_of_two();
+            let at = std::ptr::from_ref(rdy) as usize + 7;
+            w.unit(at, buckets * slot, Sizing::Model);
+        }
+        (n.included_set_names, n.included_set_hashes) = (names, hashes);
+        rows.push(row(
+            "B8",
+            "included_sets",
+            "rdy-store/store.rs: IncludedSets",
+            "the open store",
+            "the least recently read past the cap, or a reindex",
+            names,
+            Some(rdy_store::StoreReader::INCLUDED_SETS_MAX),
+            included_bit,
+        ));
+        if let Some(Ok(set)) = st.tensions.set.get() {
+            let stats = set.writes.texts().stats();
+            (n.drift_entries, n.drift_bytes) = (stats.entries(), stats.bytes);
+        }
+        rows.push(accounted(
+            row(
+                "B8",
+                "drift_texts",
+                "tensions/drift.rs: TextCache",
+                "the tension set's writes",
+                "least recently used past its caps; the set is rebuilt",
+                n.drift_entries,
+                Some(crate::tensions::drift::DRIFT_CACHE_BYTES),
+                0,
+            ),
+            n.drift_bytes,
+        ));
+
+        // B9: what outlives the published state
+        let logged_bit = w.root();
+        n.logged_is_current = rdy.logged.as_ref().is_some_and(|l| Arc::ptr_eq(l, &st));
+        let logged = rdy.logged.as_ref().filter(|l| !Arc::ptr_eq(l, &st));
+        if let Some(l) = logged {
+            whole_state(&mut w, l);
+        }
+        rows.push(row(
+            "B9",
+            "logged_state",
+            "publish.rs: Rdy::logged",
+            "the writer",
+            "the next batch's transitions",
+            usize::from(logged.is_some()),
+            Some(1),
+            logged_bit,
+        ));
+        let held_bit = w.root();
+        for h in held {
+            whole_state(&mut w, h);
+        }
+        n.held_readers = held.len();
+        rows.push(row(
+            "B9",
+            "held_readers",
+            "states a reader still holds",
+            "the reader",
+            "the reader drops it",
+            held.len(),
+            None,
+            held_bit,
+        ));
+
+        n.pending_proposals = reader.open_proposal_refs().map_or(0, |r| r.len());
+        n.clear_calls = st.as_of.census_clears() + step_clears;
+
+        // the required state, charged content first, then derived, then refs
+        let (content_bytes, content_model) = w.only(content, 0);
+        let (derived_bytes, derived_model) = w.only(derived_bit, content);
+        let (refs_bytes, refs_model) = w.only(ref_bits, content | derived_bit);
+        let required = RequiredState {
+            total: content_bytes + derived_bytes + refs_bytes,
+            canon_content_bytes: content_bytes,
+            canon_derived_bytes: derived_bytes,
+            current_ref_bytes: refs_bytes,
+            modelled_bytes: content_model + derived_model + refs_model,
+        };
+        let closed_ref_bytes = w.only(closed_bit, content | derived_bit | ref_bits).0;
+
+        let mut edges = CoverageEdges::default();
+        let (mut superseded, mut inactive) = (0, 0);
+        for (bit, l) in &mut marked {
+            let (inclusive, exclusive, _) = w.of(*bit);
+            (l.inclusive_bytes, l.exclusive_bytes) = (inclusive, exclusive);
+            if l.superseded {
+                superseded |= *bit;
+                edges.superseded_labels += 1;
+            }
+            if l.carry == "previous" && matches!(l.status, "empty" | "closed" | "absent") {
+                inactive |= *bit;
+                edges.inactive_labels += 1;
+            }
+        }
+        edges.superseded_freed_bytes = w.of(superseded).1;
+        edges.inactive_freed_bytes = w.of(inactive).1;
+        edges.both_freed_bytes = w.of(superseded | inactive).1;
+
+        let owners = rows
+            .into_iter()
+            .map(|r| {
+                let (inclusive, exclusive, modelled) = match r.accounted {
+                    Some(bytes) => (bytes, bytes, 0),
+                    None => w.of(r.bits),
+                };
+                OwnerRow {
+                    branch: r.branch,
+                    owner: r.owner.to_string(),
+                    allocation_site: r.site,
+                    root: r.root,
+                    release: r.release,
+                    entries: r.entries,
+                    cap: r.cap,
+                    inclusive_bytes: inclusive,
+                    shared_bytes: inclusive - exclusive,
+                    exclusive_bytes: exclusive,
+                    modelled_bytes: modelled,
+                    accounted: r.accounted.is_some(),
+                }
+            })
+            .collect();
+        let (mut unique, mut modelled, mut overhead) = (0u64, 0u64, 0u64);
+        for u in w.units.values() {
+            unique += u.bytes as u64;
+            if u.model {
+                modelled += u.bytes as u64;
+            }
+            overhead += ((u.bytes + 8).next_multiple_of(16).max(32) - u.bytes) as u64;
+        }
+        let scratch = before
+            .zip(live())
+            .map(|(before, now)| now.saturating_sub(before));
+        MemoryCensus {
+            seq: seq_text(st.seq),
+            canon_head: st.canon_head.map(|h| h.to_string()),
+            roots: Roots {
+                state: address(&st),
+                canon_entry: address(&st.canon),
+                canon_build: canon_built.map(address).unwrap_or_default(),
+            },
+            counts: n,
+            required_state_bytes: required,
+            closed_ref_bytes,
+            owners,
+            coverage_labels: marked.into_iter().map(|(_, l)| l).collect(),
+            coverage_edges: edges,
+            proposal_lru,
+            callers: callers(),
+            unique_requested_bytes: unique,
+            modelled_bytes: modelled,
+            allocator_overhead_bytes: overhead,
+            scratch_bytes: scratch,
+        }
+    }
+
+    fn materialized_content(v: &mut dyn Visit, m: &Arc<Materialized>) {
+        arc(v, m);
+        m.census_content(v);
+    }
+}

@@ -147,6 +147,9 @@ pub(crate) struct Memoised {
     rollup: OnceLock<Arc<Rollup>>,
     summary: OnceLock<Arc<CoverageSummary>>,
     inputs: Inputs,
+    /// QA only: the log end of the state that worked the entry out.
+    #[cfg(feature = "qa-memory-census")]
+    seq: rdy_store::segment::Location,
 }
 
 /// What a scope's coverage issues are a function of (with the pack): its structural layer, its
@@ -367,14 +370,30 @@ impl ReadState {
     /// The coverage issues of `scope` in all six dimensions, per scored block, each block's
     /// issues in the closed order. Memoised per state and scope. Canon's head is canon;
     /// `E_BAD_INPUT` for a past landing (`coverage_scope`).
+    #[cfg_attr(feature = "qa-memory-census", track_caller)]
     pub fn coverage_issues(&self, scope: &Scope) -> Result<Arc<CoverageIssues>, RdyError> {
+        #[cfg(feature = "qa-memory-census")]
+        crate::tensions::set::census::caller(
+            "coverage_issues",
+            scope,
+            std::panic::Location::caller(),
+            file!(),
+        );
         Ok(Arc::clone(&self.memoised(scope)?.issues))
     }
 
     /// The score and dimensions of `scope`'s coverage, read from the memoised issues: what a
     /// write reply's coverage change reads (no entity kinds, fix round 3). Memoised per state
     /// and scope. `E_BAD_INPUT` for a past landing.
+    #[cfg_attr(feature = "qa-memory-census", track_caller)]
     pub fn scope_rollup(&self, scope: &Scope) -> Result<Arc<Rollup>, RdyError> {
+        #[cfg(feature = "qa-memory-census")]
+        crate::tensions::set::census::caller(
+            "scope_rollup",
+            scope,
+            std::panic::Location::caller(),
+            file!(),
+        );
         let memo = self.memoised(scope)?;
         if let Some(r) = memo.rollup.get() {
             return Ok(Arc::clone(r));
@@ -394,7 +413,15 @@ impl ReadState {
     /// The summary of `scope`'s coverage: what its report gives for the score, the dimensions,
     /// the issue count and the kinds, read from the memoised issues without cloning, placing or
     /// sorting any of them. Memoised per state and scope. `E_BAD_INPUT` for a past landing.
+    #[cfg_attr(feature = "qa-memory-census", track_caller)]
     pub fn coverage_summary(&self, scope: &Scope) -> Result<Arc<CoverageSummary>, RdyError> {
+        #[cfg(feature = "qa-memory-census")]
+        crate::tensions::set::census::caller(
+            "coverage_summary",
+            scope,
+            std::panic::Location::caller(),
+            file!(),
+        );
         let scope = &self.coverage_scope(scope)?;
         let intrinsic = self.intrinsic_summary(scope)?;
         // ck3: a source fact moves the displayed numbers only, never the memoised ones
@@ -443,10 +470,18 @@ impl ReadState {
     /// the entry before gives them; `None` when only a full build of the whole scope would
     /// (perf4: a briefing then works out its own blocks' entries instead). `E_BAD_INPUT` for a
     /// past landing.
+    #[cfg_attr(feature = "qa-memory-census", track_caller)]
     pub(crate) fn coverage_issues_if_cheap(
         &self,
         scope: &Scope,
     ) -> Result<Option<Arc<CoverageIssues>>, RdyError> {
+        #[cfg(feature = "qa-memory-census")]
+        crate::tensions::set::census::caller(
+            "coverage_issues_if_cheap",
+            scope,
+            std::panic::Location::caller(),
+            file!(),
+        );
         Ok(self
             .memo_entry(scope, false)?
             .map(|m| Arc::clone(&m.issues)))
@@ -490,6 +525,8 @@ impl ReadState {
                 rollup: OnceLock::new(),
                 summary: OnceLock::new(),
                 inputs,
+                #[cfg(feature = "qa-memory-census")]
+                seq: self.seq,
             }),
             None if !full => return Ok(None),
             None => Arc::new(Memoised {
@@ -498,6 +535,8 @@ impl ReadState {
                 rollup: OnceLock::new(),
                 summary: OnceLock::new(),
                 inputs,
+                #[cfg(feature = "qa-memory-census")]
+                seq: self.seq,
             }),
         };
         let mut memo = self
@@ -1021,4 +1060,206 @@ impl ReadState {
 enum Carried {
     Same,
     Issues(CoverageIssues, Option<RollupSums>),
+}
+
+#[cfg(feature = "qa-memory-census")]
+mod census {
+    use super::{CoverageIssues, CoverageMemo, Memoised};
+    use crate::coverage::model::{BlockEntry, Structural};
+    use rdy_graph::census::*;
+    use rdy_model::BlockId;
+    use std::sync::Arc;
+
+    fn id(v: &mut dyn Visit, id: &BlockId) {
+        text(v, id.as_str());
+    }
+
+    fn entry(v: &mut dyn Visit, e: &BlockEntry) {
+        if let Some(doc) = &e.doc {
+            id(v, doc);
+        }
+        if vec_room(v, &e.issues) {
+            for i in &e.issues {
+                string(v, &i.block);
+                opt_string(v, &i.subject);
+                string(v, &i.fix);
+            }
+        }
+    }
+
+    fn layer(
+        v: &mut dyn Visit,
+        blocks: &imbl::OrdMap<BlockId, BlockEntry>,
+        mentions: &imbl::OrdMap<BlockId, imbl::OrdSet<BlockId>>,
+    ) {
+        ord_map(v, blocks);
+        for (block, e) in blocks {
+            id(v, block);
+            entry(v, e);
+        }
+        ord_map(v, mentions);
+        for (entity, naming) in mentions {
+            id(v, entity);
+            ord_set(v, naming);
+            for block in naming {
+                id(v, block);
+            }
+        }
+    }
+
+    impl Structural {
+        /// QA only: the layer's allocations, its own `Arc` included.
+        pub(crate) fn census(this: &Arc<Structural>, v: &mut dyn Visit) {
+            if arc(v, this) {
+                layer(v, &this.blocks, &this.mentions);
+            }
+        }
+    }
+
+    fn issues(v: &mut dyn Visit, i: &Arc<CoverageIssues>) {
+        if arc(v, i) {
+            layer(v, &i.blocks, &i.mentions);
+        }
+    }
+
+    /// One label of a state's coverage memo.
+    pub(crate) struct Label {
+        pub(crate) label: String,
+        /// Worked out by this state; else carried from a state before.
+        pub(crate) current: bool,
+        pub(crate) memo: Arc<Memoised>,
+    }
+
+    impl CoverageMemo {
+        /// QA only: every label, the current ones first.
+        pub(crate) fn census_labels(&self) -> Vec<Label> {
+            let of = |label: &String, current, memo: &Arc<Memoised>| Label {
+                label: label.clone(),
+                current,
+                memo: Arc::clone(memo),
+            };
+            let mut out: Vec<Label> = self
+                .entries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .map(|(l, m)| of(l, true, m))
+                .collect();
+            out.extend(
+                self.prev
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .map(|(l, m)| of(l, false, m)),
+            );
+            out
+        }
+
+        /// QA only: the list of current entries (`current`) or of carried ones, with each
+        /// label's text (not the entries).
+        pub(crate) fn census_list(&self, v: &mut dyn Visit, current: bool) {
+            if current {
+                let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+                deque_room(v, &entries);
+                for (label, _) in entries.iter() {
+                    string(v, label);
+                }
+            } else {
+                let prev = self.prev.lock().unwrap_or_else(|e| e.into_inner());
+                vec_room(v, &prev);
+                for (label, _) in prev.iter() {
+                    string(v, label);
+                }
+            }
+        }
+
+        /// QA only: the block entries briefings worked out on their own.
+        pub(crate) fn census_local(&self, v: &mut dyn Visit) -> usize {
+            let local = self.local.lock().unwrap_or_else(|e| e.into_inner());
+            btree_map(v, &local);
+            let mut held = 0;
+            for (label, entries) in local.iter() {
+                string(v, label);
+                btree_map(v, entries);
+                held += entries.len();
+                for (block, e) in entries {
+                    id(v, block);
+                    if let Some(e) = e
+                        && arc(v, e)
+                    {
+                        entry(v, e);
+                    }
+                }
+            }
+            held
+        }
+    }
+
+    impl Memoised {
+        /// QA only: the log end of the state that worked this entry out.
+        pub(crate) fn census_seq(&self) -> rdy_store::segment::Location {
+            self.seq
+        }
+
+        /// QA only: the materialization the entry was worked out from.
+        pub(crate) fn census_input(&self) -> &Arc<crate::Materialized> {
+            &self.inputs.m
+        }
+
+        /// QA only: the entry's own results and every input it keeps. `input` walks the
+        /// materialization, graph and tension set it holds.
+        pub(crate) fn census(
+            &self,
+            v: &mut dyn Visit,
+            input: &mut dyn FnMut(
+                &mut dyn Visit,
+                &Arc<crate::Materialized>,
+                &Arc<rdy_graph::Graph>,
+                &Arc<crate::tensions::set::TensionSet>,
+            ),
+        ) {
+            issues(v, &self.issues);
+            if let Some(r) = self.rollup.get()
+                && arc(v, r)
+            {
+                btree_map(v, &r.dimensions);
+            }
+            if let Some(s) = self.summary.get()
+                && arc(v, s)
+            {
+                btree_map(v, &s.dimensions);
+                if vec_room(v, &s.kinds) {
+                    for k in &s.kinds {
+                        string(v, &k.kind);
+                    }
+                }
+                if vec_room(v, &s.similar_kinds) {
+                    for kinds in &s.similar_kinds {
+                        if vec_room(v, kinds) {
+                            for k in kinds {
+                                string(v, k);
+                            }
+                        }
+                    }
+                }
+            }
+            let i = &self.inputs;
+            Structural::census(&i.structural, v);
+            input(v, &i.m, &i.g, &i.tensions);
+            if let super::Counted::View(changes) = &i.counted {
+                btree_set(v, changes);
+            }
+            arc(v, &i.dismissals);
+            ord_map(v, &*i.dismissals);
+            arc(v, &i.mention_dismissals);
+            ord_map(v, &*i.mention_dismissals);
+            if vec_room(v, &i.suspects) {
+                for s in &i.suspects {
+                    id(v, &s.block);
+                    id(v, &s.target);
+                    string(v, &s.reason);
+                }
+            }
+        }
+    }
 }

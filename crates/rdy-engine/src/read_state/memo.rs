@@ -241,6 +241,57 @@ impl<K: PartialEq, V: Clone> Slots<K, V> {
     }
 }
 
+#[cfg(feature = "qa-memory-census")]
+impl ReadMemo {
+    /// QA only: the four memos' entries. `input` walks a prospective canon and a landing
+    /// detection's tensions.
+    pub(crate) fn census(
+        &self,
+        v: &mut dyn rdy_graph::census::Visit,
+        canon: &mut dyn FnMut(&mut dyn rdy_graph::census::Visit, &Arc<Materialized>),
+        tensions: &mut dyn FnMut(&mut dyn rdy_graph::census::Visit, &Arc<Vec<Arc<Tension>>>),
+    ) {
+        use rdy_graph::census::*;
+        let order = self.order.lock();
+        deque_room(v, &order);
+        for (changes, applied) in order.iter() {
+            vec_room(v, changes);
+            if arc(v, applied) {
+                vec_room(v, applied);
+            }
+        }
+        let prospective = self.prospective.lock();
+        deque_room(v, &prospective);
+        for (changes, m) in prospective.iter() {
+            vec_room(v, changes);
+            canon(v, m);
+        }
+        let issues = self.issues.lock();
+        deque_room(v, &issues);
+        for (changes, list) in issues.iter() {
+            vec_room(v, changes);
+            if arc(v, list) && vec_room(v, list) {
+                for i in list.iter() {
+                    string(v, &i.message);
+                    string(v, &i.fix);
+                    if let Some(block) = &i.block {
+                        text(v, block.as_str());
+                    }
+                }
+            }
+        }
+        let landing = self.landing.lock();
+        deque_room(v, &landing);
+        for (key, found) in landing.iter() {
+            string(v, &key.view);
+            vec_room(v, &key.changes);
+            vec_room(v, &key.read);
+            vec_room(v, &key.applied);
+            tensions(v, found);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
