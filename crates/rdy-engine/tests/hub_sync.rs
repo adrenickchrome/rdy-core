@@ -5117,6 +5117,55 @@ fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
     }
 }
 
+/// The copy of an open project leaves out the two files its store holds locked, and no file that
+/// only looks like one. A file it cannot copy fails the copy.
+#[test]
+fn r700w_open_copy_leaves_out_only_the_two_store_files() {
+    use std::path::Path;
+    let dir = private_dir();
+    let from = dir.path().join("from");
+    let held = [".rdy/store/lock", ".rdy/store/index.redb"];
+    let kept = [
+        ".rdy/store/segments/seg-000000.log",
+        ".rdy/store/index.open",
+        ".rdy/store/index.redb.tmp",
+        ".rdy/store/lock.bak",
+        ".rdy/lock",
+        ".rdy/run/kungfu-counts.lock",
+        ".rdy.yaml.lock",
+        "lock",
+        "docs/index.redb",
+        "docs/.rdy/store/lock",
+        "docs/.rdy/store/index.redb",
+    ];
+    let put = |root: &Path, file: &str| {
+        let path = root.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, file).unwrap();
+    };
+    for file in held.iter().chain(&kept) {
+        put(&from, file);
+    }
+    let to = dir.path().join("to");
+    copy_open_project(&from, &to);
+    for file in kept {
+        let copied = std::fs::read(to.join(file)).unwrap_or_else(|e| panic!("{file}: {e}"));
+        assert_eq!(copied, file.as_bytes(), "{file}");
+    }
+    for file in held {
+        assert!(!to.join(file).exists(), "{file}");
+    }
+    // a directory in a file's place: that file cannot be copied
+    let blocked = dir.path().join("blocked");
+    std::fs::create_dir_all(blocked.join(".rdy/store/segments/seg-000000.log")).unwrap();
+    let failed = std::panic::catch_unwind(|| copy_open_project(&from, &blocked)).unwrap_err();
+    let said = failed.downcast_ref::<String>().unwrap();
+    assert!(
+        said.starts_with("copy ") && said.contains("seg-000000.log"),
+        "{said}"
+    );
+}
+
 /// The history fetch of `remote` in the project at `dest` over `hub`, driven past its take and
 /// its full check (every key of `want` held), then `arm` run on the writer's project and the
 /// completion step taken. Returns that step and the log's end before it. The engine is dropped
@@ -6964,12 +7013,15 @@ fn carried_hub(w: &CursorWorld, needle: &str) -> (tempfile::TempDir, Local) {
     use rdy_store::segment::Location;
     let dir = private_dir();
     let project = dir.path().join("carried");
-    copy_tree(&w._dir.path().join("hub"), &project);
+    // the hub's project is open and serving: the copy leaves out what its store holds locked
+    copy_open_project(&w._dir.path().join("hub"), &project);
     let store = project.join(".rdy").join(rdy_store::layout::STORE_DIR);
     let aside = dir.path().join("store-aside");
     std::fs::rename(&store, &aside).unwrap();
     let s = rdy_store::Store::open(&aside).unwrap();
     let reader = s.reader();
+    let copied = (s.log_end(), reader.refs_with_prefix("").unwrap());
+    assert_eq!(copied, log_and_refs(&w.store), "the copy's store");
     // the frames to carry: (place, hash, payload length, residue)
     let mut block = None;
     let mut change = None;

@@ -936,17 +936,55 @@ fn reads(r: &Rdy, old: Option<(&Vec<String>, &Vec<String>, usize)>) {
     }
 }
 
-fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for e in std::fs::read_dir(from).unwrap() {
-        let e = e.unwrap();
-        let dest = to.join(e.file_name());
-        if e.file_type().unwrap().is_dir() {
-            copy_tree(&e.path(), &dest);
-        } else if e.file_type().unwrap().is_file() {
-            std::fs::copy(e.path(), dest).unwrap();
+/// Copies the project at `root`, whose store is open, to `to`. The caller writes nothing
+/// meanwhile. Any file that cannot be copied panics.
+///
+/// It leaves out exactly two paths, the files the open store holds locked: Windows' byte-range
+/// locks are mandatory, so no second handle reads them. `.rdy/store/lock` is the store's process
+/// lock, and `.rdy/store/index.redb` is derived from the log: an open of the copy rebuilds it.
+/// Both are matched from the project's root.
+fn copy_open_project(root: &std::path::Path, to: &std::path::Path) {
+    use std::path::Path;
+    fn walk(root: &Path, from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap() {
+            let e = e.unwrap();
+            let path = e.path();
+            let rel = path.strip_prefix(root).unwrap();
+            if rel == Path::new(".rdy/store/lock") || rel == Path::new(".rdy/store/index.redb") {
+                continue;
+            }
+            let dest = to.join(e.file_name());
+            if e.file_type().unwrap().is_dir() {
+                walk(root, &path, &dest);
+            } else if e.file_type().unwrap().is_file() {
+                std::fs::copy(&path, dest)
+                    .unwrap_or_else(|x| panic!("copy {}: {x}", path.display()));
+            }
         }
     }
+    walk(root, root, to);
+}
+
+/// A digest of what a copy of the census's project shares with it at a checkpoint: the log's
+/// end, every ref, and what the checkpoint's reads give (canon, the review views and the
+/// tensions' ids). It holds no heap, so keeping it moves no count.
+fn checkpoint(r: &Rdy) -> Hash {
+    let st = r.read();
+    let blocks =
+        |scope: Scope| -> Vec<Block> { st.materialized(&scope).unwrap().iter().cloned().collect() };
+    let reviews: Vec<Vec<Block>> = (0..REVIEWS)
+        .map(|k| blocks(Scope::View(format!("review-{k}"))))
+        .collect();
+    let tensions: Vec<Hash> = st.tensions().unwrap().iter().map(|t| t.id).collect();
+    let seen = (
+        r.store().log_end(),
+        st.reader().refs_with_prefix("").unwrap(),
+        blocks(Scope::Canon),
+        reviews,
+        tensions,
+    );
+    Hash::of(&serde_json::to_vec(&seen).unwrap())
 }
 
 /// One checkpoint of the census.
@@ -980,11 +1018,14 @@ impl Row {
 }
 
 /// The bytes a fresh open of a copy of `c`'s project retains after the checkpoint's reads (no
-/// old scope), and its drift cache's accounted bytes; with `reindexed`, the copy is reindexed
-/// first, as the census's handle was, so both hold an index database just rebuilt.
-fn fresh_open(c: &Census, reindexed: bool) -> (isize, usize) {
+/// old scope), its drift cache's accounted bytes and the copy's [`checkpoint`]; with
+/// `reindexed`, the copy is reindexed first, as the census's handle was, so both hold an index
+/// database just rebuilt. The copy comes without an index, so one open before the count builds
+/// it: the open counted here reads an index already built, as the census's handle does.
+fn fresh_open(c: &Census, reindexed: bool) -> (isize, usize, Hash) {
     let copy = tempfile::tempdir().unwrap();
-    copy_tree(c.r.root(), copy.path());
+    copy_open_project(c.r.root(), copy.path());
+    Rdy::open(copy.path()).unwrap().close().unwrap();
     let start = live_alloc::now();
     let mut r = Rdy::open(copy.path()).unwrap();
     if reindexed {
@@ -993,8 +1034,9 @@ fn fresh_open(c: &Census, reindexed: bool) -> (isize, usize) {
     reads(&r, None);
     let held = live_alloc::now() - start;
     let drift = r.read().drift_cache_stats().map_or(0, |s| s.bytes);
+    let state = checkpoint(&r);
     r.close().unwrap();
-    (held, drift)
+    (held, drift, state)
 }
 
 /// What a census frees at a checkpoint, owner by owner, each alone: what freeing it gives back
@@ -1442,12 +1484,12 @@ fn census(kind: Kind, reader: bool, window: Option<(usize, usize)>) -> (Vec<Row>
         let included_sets = c.r.read().reader().included_sets_for_tests().len();
         let owners = c.r.read().retained_owners_for_tests();
         let drift = owners.drift.map_or(0, |d| d.bytes);
-        let (fresh, fresh_drift) = fresh_open(c, false);
+        let (fresh, fresh_drift, copied_state) = fresh_open(c, false);
         let st = c.r.read();
         let mut copy = None;
         let copied = live_alloc::kept_by(|| copy = Some(st.metadata_copy_for_tests()));
         drop(copy);
-        Row {
+        let row = Row {
             at,
             held,
             fresh,
@@ -1459,7 +1501,10 @@ fn census(kind: Kind, reader: bool, window: Option<(usize, usize)>) -> (Vec<Row>
             briefs: (c.r.briefs().len(), c.r.briefs().entries()),
             index_cache,
             included_sets,
-        }
+        };
+        // after every count of the row: these reads move none of them
+        assert_eq!(checkpoint(&c.r), copied_state, "landing {at}: the copy");
+        row
     };
     for i in 0..=CENSUS_AT[3] {
         if window.is_some_and(|(first, _)| first == i) {
@@ -1516,6 +1561,8 @@ fn census(kind: Kind, reader: bool, window: Option<(usize, usize)>) -> (Vec<Row>
             rel.survivors = Some(sv.clone());
             live_alloc::sites::drop_uncounted(sv);
         }
+        // after every count of the release, as for the row
+        assert_eq!(checkpoint(&c.r), fresh.2, "landing {i}: the reindexed copy");
         released.push(rel);
         // the release published states of its own
         if !last {

@@ -351,11 +351,28 @@ fn held(e: &Env) -> ReadyCredential {
     }
 }
 
-/// Every file below `dir`, by relative path, with its bytes; an empty `.lock` file (the
-/// credential and config services' lock files, which hold no setting) is left out.
+/// Every file below `dir`, by relative path, with its bytes. Left out, while empty: the lock
+/// files of the project config (in the project) and of the user config and the credentials (in
+/// the user's directory), which hold no setting.
 fn tree(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let locks = [
+        ".rdy.yaml.lock",
+        "config.yaml.lock",
+        "credentials.yaml.lock",
+    ];
     let mut all = every_file(dir);
-    all.retain(|p, b| !(b.is_empty() && p.extension().is_some_and(|x| x == "lock")));
+    all.retain(|p, b| !(b.is_empty() && locks.iter().any(|l| p == Path::new(l))));
+    all
+}
+
+/// The store's files of the project at `project`, by their paths from the project's root.
+fn store_tree(project: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut all = tree(project);
+    all.retain(|p, _| p.starts_with(".rdy/store"));
+    assert!(
+        all.keys().any(|p| p.starts_with(".rdy/store/segments")),
+        "the log is in the tree"
+    );
     all
 }
 
@@ -380,16 +397,15 @@ fn every_file(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
                 walk(root, &path, out);
             } else {
                 let rel = path.strip_prefix(root).unwrap().to_path_buf();
-                // On Windows a file another handle holds locked cannot be read (byte-range locks
-                // are mandatory): a lock file holds no setting, so it reads as empty, and the
-                // open store's index stands in as its length.
+                // On Windows the open store's two locked files, matched from the project's
+                // root, cannot be read (byte-range locks are mandatory): its lock holds no
+                // data, so it reads as empty, and its index stands in as its length. Every
+                // other file is read.
+                let locked = |e: &std::io::Error| cfg!(windows) && e.raw_os_error() == Some(33);
                 let bytes = match fs::read(&path) {
-                    Err(e) if cfg!(windows) && e.raw_os_error() == Some(33) => {
-                        if path.extension().is_some_and(|x| x == "lock") {
-                            vec![]
-                        } else {
-                            format!("locked, {} bytes", meta.len()).into_bytes()
-                        }
+                    Err(e) if locked(&e) && rel == Path::new(".rdy/store/lock") => vec![],
+                    Err(e) if locked(&e) && rel == Path::new(".rdy/store/index.redb") => {
+                        format!("locked, {} bytes", meta.len()).into_bytes()
                     }
                     other => other.unwrap_or_else(|e| panic!("{}: {e}", path.display())),
                 };
@@ -2155,7 +2171,7 @@ fn upfast_a_stopped_publish_resumes_under_its_push_id() {
     let e = env();
     let path = resume_file(&e);
     let refs_before = e.r.read().reader().refs_with_prefix("").unwrap();
-    let store_before = tree(&e.project.join(".rdy").join("store"));
+    let store_before = store_tree(&e.project);
 
     // the record is in place when the first known request goes
     let wire = Wire::new().failing("known", upstream_transport());
@@ -2204,7 +2220,7 @@ fn upfast_a_stopped_publish_resumes_under_its_push_id() {
         e.r.read().reader().refs_with_prefix("").unwrap(),
         refs_before
     );
-    assert_eq!(tree(&e.project.join(".rdy").join("store")), store_before);
+    assert_eq!(store_tree(&e.project), store_before);
 
     // the next whole publish resumes it, and its reply clears it
     let wire = Wire::new();

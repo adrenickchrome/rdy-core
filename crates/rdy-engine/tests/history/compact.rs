@@ -110,23 +110,31 @@ type TreeEntry = (
     Option<Vec<u8>>,
 );
 
-/// Every file and directory under `dir`: permissions, length, modified time and bytes. No access time.
-fn tree(dir: &Path) -> BTreeMap<PathBuf, TreeEntry> {
-    let mut out = BTreeMap::new();
-    for e in std::fs::read_dir(dir).unwrap() {
-        let p = e.unwrap().path();
-        let m = std::fs::symlink_metadata(&p).unwrap();
-        // On Windows a file another handle holds locked cannot be read (byte-range locks are
-        // mandatory): its length, already in the entry, stands in for its bytes.
-        let bytes = m.is_file().then(|| match std::fs::read(&p) {
-            Err(e) if cfg!(windows) && e.raw_os_error() == Some(33) => vec![],
-            other => other.unwrap(),
-        });
-        if m.is_dir() {
-            out.extend(tree(&p));
+/// Every file and directory under the project at `root`: permissions, length, modified time and
+/// bytes. No access time.
+fn tree(root: &Path) -> BTreeMap<PathBuf, TreeEntry> {
+    fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, TreeEntry>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            let m = std::fs::symlink_metadata(&p).unwrap();
+            // On Windows the open store's two locked files, matched from the project's root,
+            // cannot be read (byte-range locks are mandatory): their length, already in the
+            // entry, stands in for their bytes. Every other file is read.
+            let rel = p.strip_prefix(root).unwrap();
+            let held =
+                rel == Path::new(".rdy/store/lock") || rel == Path::new(".rdy/store/index.redb");
+            let bytes = m.is_file().then(|| match std::fs::read(&p) {
+                Err(e) if cfg!(windows) && held && e.raw_os_error() == Some(33) => vec![],
+                other => other.unwrap_or_else(|e| panic!("{}: {e}", p.display())),
+            });
+            if m.is_dir() {
+                walk(root, &p, out);
+            }
+            out.insert(p, (m.permissions(), m.len(), m.modified().unwrap(), bytes));
         }
-        out.insert(p, (m.permissions(), m.len(), m.modified().unwrap(), bytes));
     }
+    let mut out = BTreeMap::new();
+    walk(root, root, &mut out);
     out
 }
 

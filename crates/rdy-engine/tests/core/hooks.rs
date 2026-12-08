@@ -1025,12 +1025,16 @@ fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
             if m.is_dir() {
                 walk(&p, base, out);
             } else if m.is_file() {
-                // on Windows a file an open store locks (its `lock`, its live index) cannot be
-                // read (ERROR_LOCK_VIOLATION, 33): its length, identity and last write time
-                // stand for its bytes, so a change to any of them still shows
+                // on Windows an open store's two locked files, matched from the project's
+                // root, cannot be read (ERROR_LOCK_VIOLATION, 33): their length, identity and
+                // last write time stand for their bytes, so a change to any of them still
+                // shows. Every other file is read.
+                let rel = p.strip_prefix(base).unwrap();
+                let held = rel == Path::new(".rdy/store/lock")
+                    || rel == Path::new(".rdy/store/index.redb");
                 let bytes = match std::fs::read(&p) {
                     Ok(b) => b,
-                    Err(e) if cfg!(windows) && e.raw_os_error() == Some(33) => format!(
+                    Err(e) if cfg!(windows) && held && e.raw_os_error() == Some(33) => format!(
                         "locked: {} bytes, {}, written {:?}",
                         m.len(),
                         rdy_store::fileid::FileId::lstat(&p).unwrap(),
@@ -1039,7 +1043,7 @@ fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
                     .into_bytes(),
                     Err(e) => panic!("{}: {e}", p.display()),
                 };
-                out.insert(p.strip_prefix(base).unwrap().to_path_buf(), bytes);
+                out.insert(rel.to_path_buf(), bytes);
             }
         }
     }

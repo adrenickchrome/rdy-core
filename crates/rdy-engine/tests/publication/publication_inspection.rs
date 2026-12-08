@@ -144,23 +144,31 @@ fn with_source<T>(st: &ReadState, f: impl FnOnce(&ReadPublicationSource<'_>) -> 
     ))
 }
 
-/// Every file of the project but the daemon's run dir and the rebuildable index, by path, with
-/// its bytes: the log, refs and files an inspection must not change.
+/// Every file of the project but the daemon's run dir, the store's process lock and the
+/// rebuildable index, by path, with its bytes: the log, refs and files an inspection must not
+/// change. The lock and the index are the two files an open store holds locked, matched by their
+/// exact paths; any other file that cannot be read fails.
 fn fingerprint(dir: &Path) -> BTreeMap<String, Vec<u8>> {
     fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
-        for e in std::fs::read_dir(dir).unwrap().flatten() {
-            let path = e.path();
+        for e in std::fs::read_dir(dir).unwrap() {
+            let path = e.unwrap().path();
             let rel = path
                 .strip_prefix(root)
                 .unwrap()
                 .to_string_lossy()
                 .replace(std::path::MAIN_SEPARATOR, "/");
-            if rel == ".rdy/run" || rel.starts_with(".rdy/run/") || rel.contains("index.redb") {
+            if rel == ".rdy/run"
+                || rel.starts_with(".rdy/run/")
+                || rel == ".rdy/store/lock"
+                || rel == ".rdy/store/index.redb"
+            {
                 continue;
             }
             if path.is_dir() {
                 walk(root, &path, out);
-            } else if let Ok(bytes) = std::fs::read(&path) {
+            } else {
+                let bytes =
+                    std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
                 out.insert(rel, bytes);
             }
         }

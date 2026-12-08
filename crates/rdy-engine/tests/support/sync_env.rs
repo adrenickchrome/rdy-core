@@ -10,8 +10,9 @@ use rdy_engine::hub_types::{
     HubCall, HubClock, HubFailure, HubOperation, HubReply, HubTransport, Origin, Secret,
 };
 use rdy_engine::*;
-use rdy_model::{Hash, Role};
+use rdy_model::{Block, Hash, Role};
 use rdy_store::pio;
+use rdy_store::segment::Location;
 use serde_json::json;
 use std::fs;
 use std::io::Write;
@@ -1323,35 +1324,73 @@ pub fn closure(e: &Env, head: Hash, base: Option<Hash>) -> BTreeSet<ObjectKey> {
     .collect()
 }
 
-/// A copy of `e`'s project as it stands: the same repo, opened as its own engine. The hub's
-/// store for the pull steps.
-pub fn copy_project(e: &Env) -> (tempfile::TempDir, Local) {
-    fn copy_dir(from: &Path, to: &Path) {
+/// Copies the project at `from`, whose store may be open, to `to`. The caller writes nothing
+/// meanwhile. Any file that cannot be copied panics.
+///
+/// It leaves out exactly two paths, the files an open store holds locked: Windows' byte-range
+/// locks are mandatory, so no second handle reads them. `.rdy/store/lock` is the store's process
+/// lock, and `.rdy/store/index.redb` is derived from the log: an open of the copy rebuilds it.
+/// Both are matched from the project's root, so a file of the same name elsewhere is copied.
+pub fn copy_open_project(from: &Path, to: &Path) {
+    fn walk(root: &Path, from: &Path, to: &Path) {
         fs::create_dir_all(to).unwrap();
         for entry in fs::read_dir(from).unwrap() {
             let entry = entry.unwrap();
             let p = entry.path();
+            let rel = p.strip_prefix(root).unwrap();
+            if rel == Path::new(".rdy/store/lock") || rel == Path::new(".rdy/store/index.redb") {
+                continue;
+            }
+            let dest = to.join(entry.file_name());
             if p.is_dir() {
-                copy_dir(&p, &to.join(entry.file_name()));
+                walk(root, &p, &dest);
             } else {
-                let dest = to.join(entry.file_name());
-                match fs::copy(&p, &dest) {
-                    Ok(_) => {}
-                    // Windows: the open engine's whole-file locks (lock, index) block reads; the copy opens without them.
-                    #[cfg(windows)]
-                    Err(err) if err.raw_os_error() == Some(33) => {
-                        let _ = fs::remove_file(&dest);
-                    }
-                    Err(err) => panic!("copy {}: {err}", p.display()),
-                }
+                fs::copy(&p, &dest).unwrap_or_else(|e| panic!("copy {}: {e}", p.display()));
             }
         }
     }
+    walk(from, from, to);
+}
+
+/// The log's end and every ref of the store of `engine`'s project.
+pub fn log_and_refs(engine: &Local) -> (Location, Vec<(String, Vec<u8>)>) {
+    engine
+        .inspect(|r| {
+            let refs = r.store().reader().refs_with_prefix("").unwrap();
+            Ok((r.store().log_end(), refs))
+        })
+        .unwrap()
+}
+
+/// What reads of canon give in `engine`'s project: its blocks and its tensions' ids.
+fn canon_reads(engine: &Local) -> (Vec<Block>, Vec<Hash>) {
+    let read = engine.read();
+    let blocks = read.materialized(&Scope::Canon).unwrap();
+    let tensions = read.tensions().unwrap();
+    (
+        blocks.iter().cloned().collect(),
+        tensions.iter().map(|t| t.id).collect(),
+    )
+}
+
+/// A copy of `e`'s project as it stands: the same repo, opened as its own engine. The hub's
+/// store for the pull steps. The copy holds the source's log, refs and canon.
+pub fn copy_project(e: &Env) -> (tempfile::TempDir, Local) {
     let dir = private_dir();
     let to = dir.path().join("hub");
-    copy_dir(&e.project, &to);
-    let r = Rdy::open(&to).unwrap();
-    (dir, Local::new(r))
+    copy_open_project(&e.project, &to);
+    let copy = Local::new(Rdy::open(&to).unwrap());
+    assert_eq!(
+        log_and_refs(&copy),
+        log_and_refs(&e.engine),
+        "the copy's store"
+    );
+    assert_eq!(
+        canon_reads(&copy),
+        canon_reads(&e.engine),
+        "the copy's canon"
+    );
+    (dir, copy)
 }
 
 /// The view op head of view `name` in `e`.
