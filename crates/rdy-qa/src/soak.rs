@@ -514,7 +514,9 @@ mod tests {
         const BASE: u64 = 100_000_000;
         // net ends 2.5% over its base
         let net = |l: u64| BASE + if l >= 16 { 2_500_000 } else { 0 };
-        let windows: [(&str, fn(u64) -> bool); 3] = [
+        /// Which landings' samples a case changes.
+        type Within = fn(u64) -> bool;
+        let windows: [(&str, Within); 3] = [
             ("every sample", |_| true),
             ("the base window", |l| l <= CLOSURE_BASE_TO),
             ("the end", |l| l >= 16),
