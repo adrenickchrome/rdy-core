@@ -145,8 +145,13 @@ pub struct ClosureSample {
     pub landing: u64,
     /// The bytes the daemon's allocator has handed out and not had back.
     pub live: u64,
-    /// The bytes the daemon's capped caches say they hold.
-    pub cache: u64,
+    /// The bytes of the daemon's capped caches that its census walked and measured, each
+    /// allocation once and none of them again in `required`: the only cache bytes taken off
+    /// net. `None` when nothing reconciled them, and then there is no verdict.
+    pub cache_reconciled: Option<u64>,
+    /// What the capped caches count for the rest: no walk reaches those bytes, so they may
+    /// overlap others or count a byte twice. Never taken off net as if they were known.
+    pub cache_unreconciled: u64,
     /// The measured bytes of canon's required state, as the daemon's own counter reports them:
     /// the only ones taken off net.
     pub required: Option<u64>,
@@ -155,10 +160,34 @@ pub struct ClosureSample {
     pub estimated: u64,
 }
 
+impl ClosureSample {
+    /// The reading of one sample: `live` and the released `capped_cache_bytes` of the status,
+    /// and the daemon's census when it is the instrumented build. With no census none of that
+    /// total is reconciled.
+    pub fn read(
+        landing: u64,
+        live: u64,
+        capped_cache_bytes: u64,
+        census: Option<&serde_json::Value>,
+    ) -> ClosureSample {
+        let at = |path: &str| census.and_then(|c| c.pointer(path)?.as_u64());
+        ClosureSample {
+            landing,
+            live,
+            cache_reconciled: at("/capped_caches/reconciled_bytes"),
+            cache_unreconciled: at("/capped_caches/unreconciled_bytes")
+                .unwrap_or(capped_cache_bytes),
+            required: at("/required_state_bytes/total"),
+            estimated: at("/required_state_bytes/estimated/total").unwrap_or(0),
+        }
+    }
+}
+
 /// What a closure run that passed measured.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Closure {
-    /// The median of landings 5 to 9 (net, or net less the required state).
+    /// The median of landings 5 to 9 (net, or net less the required state), the unreconciled
+    /// cache bytes left in.
     pub base: u64,
     /// The median of the last five samples.
     pub end: u64,
@@ -167,6 +196,8 @@ pub struct Closure {
     pub max_required_step: u64,
     /// The estimated bytes at the last sample, which the verdict did not subtract.
     pub estimated: u64,
+    /// The unreconciled cache bytes at the last sample.
+    pub unreconciled: u64,
 }
 
 fn median(mut v: Vec<u64>) -> u64 {
@@ -178,6 +209,12 @@ fn median(mut v: Vec<u64>) -> u64 {
 /// `samples` are in landing order; a landing's value is its last sample. Every landing from
 /// [`CLOSURE_FROM`] to the last must be there, and the last five samples must all come after
 /// [`CLOSURE_BASE_TO`].
+///
+/// Net takes off the reconciled cache bytes alone. The unreconciled ones are read both ways,
+/// and the run must be flat both with them left in net and with them taken off; the 2% is
+/// always of the base with them taken off. So they never widen what may grow, a cache of them
+/// that fills counts as growth, and one that empties hides nothing that took its place. With
+/// none, this is D-J4WJW's rule: the end at most 102% of the base.
 pub fn closure(samples: &[ClosureSample], canon: Canon) -> Result<Closure, String> {
     let Some(last) = samples.last().map(|s| s.landing) else {
         return Err("no sample".to_string());
@@ -195,23 +232,31 @@ pub fn closure(samples: &[ClosureSample], canon: Canon) -> Result<Closure, Strin
     if let Some(l) = (CLOSURE_FROM..=last).find(|l| !by.contains_key(l)) {
         return Err(format!("no sample at landing {l}"));
     }
-    let value = |s: &ClosureSample| -> Result<u64, String> {
-        let net = s.live.saturating_sub(s.cache);
-        match canon {
-            Canon::Fixed => Ok(net),
-            Canon::Growing => {
-                let required = s
-                    .required
-                    .ok_or_else(|| format!("no required-state counter at landing {}", s.landing))?;
-                net.checked_sub(required).ok_or_else(|| {
-                    format!(
-                        "over-subtraction at landing {}: the required state {required} passes \
-                         net {net}",
-                        s.landing
-                    )
-                })
-            }
+    // a sample's value with the unreconciled cache bytes left in, and with them taken off
+    let value = |s: &ClosureSample| -> Result<(u64, u64), String> {
+        let cache = s.cache_reconciled.ok_or_else(|| {
+            format!(
+                "no reconciled cache bytes at landing {}: no closure verdict",
+                s.landing
+            )
+        })?;
+        let less = |from: u64, what: &str, bytes: u64| {
+            from.checked_sub(bytes).ok_or_else(|| {
+                format!(
+                    "over-subtraction at landing {}: {what} {bytes} passes net {from}",
+                    s.landing
+                )
+            })
+        };
+        let mut net = less(s.live, "the reconciled cache", cache)?;
+        if canon == Canon::Growing {
+            let required = s
+                .required
+                .ok_or_else(|| format!("no required-state counter at landing {}", s.landing))?;
+            net = less(net, "the required state", required)?;
         }
+        let without = less(net, "the unreconciled cache", s.cache_unreconciled)?;
+        Ok((net, without))
     };
     let mut values = std::collections::BTreeMap::new();
     for (landing, s) in &by {
@@ -240,7 +285,11 @@ pub fn closure(samples: &[ClosureSample], canon: Canon) -> Result<Closure, Strin
             max_required_step = max_required_step.max(per);
         }
     }
-    let base = median(
+    let medians = |of: Vec<(u64, u64)>| {
+        let (left_in, taken_off): (Vec<u64>, Vec<u64>) = of.into_iter().unzip();
+        (median(left_in), median(taken_off))
+    };
+    let (base, base_without) = medians(
         (CLOSURE_FROM..=CLOSURE_BASE_TO)
             .map(|l| values[&l])
             .collect(),
@@ -251,17 +300,27 @@ pub fn closure(samples: &[ClosureSample], canon: Canon) -> Result<Closure, Strin
             "the last {TAIL_SAMPLES} samples must come after landing {CLOSURE_BASE_TO}"
         ));
     }
-    let end = median(tail.iter().map(value).collect::<Result<_, _>>()?);
+    let (end, end_without) = medians(tail.iter().map(value).collect::<Result<_, _>>()?);
     let estimated = samples.last().map_or(0, |s| s.estimated);
-    if u128::from(end) * 100 > u128::from(base) * u128::from(FLAT_PERCENT) {
-        let unsubtracted = match canon {
-            Canon::Fixed => String::new(),
-            Canon::Growing => format!("; {estimated} estimated bytes are not subtracted"),
-        };
+    let unreconciled = samples.last().map_or(0, |s| s.cache_unreconciled);
+    let grew = end
+        .saturating_sub(base)
+        .max(end_without.saturating_sub(base_without));
+    if u128::from(grew) * 100 > u128::from(base_without) * u128::from(FLAT_PERCENT - 100) {
+        let mut apart = String::new();
+        if canon == Canon::Growing {
+            apart = format!("; {estimated} estimated bytes are not subtracted");
+        }
+        if samples.iter().any(|s| s.cache_unreconciled > 0) {
+            apart += &format!(
+                "; {unreconciled} unreconciled cache bytes at the end are neither subtracted \
+                 nor allowed for"
+            );
+        }
         return Err(format!(
-            "not flat: the median of the last {TAIL_SAMPLES} samples is {end}, over \
-             {FLAT_PERCENT}% of the {base} of landings {CLOSURE_FROM} to \
-             {CLOSURE_BASE_TO}{unsubtracted}"
+            "not flat: grew {grew} bytes from {base} (median of landings {CLOSURE_FROM} to \
+             {CLOSURE_BASE_TO}) to {end} (median of the last {TAIL_SAMPLES} samples), past what \
+             {FLAT_PERCENT}% of a base of {base_without} allows{apart}"
         ));
     }
     Ok(Closure {
@@ -269,6 +328,7 @@ pub fn closure(samples: &[ClosureSample], canon: Canon) -> Result<Closure, Strin
         end,
         max_required_step,
         estimated,
+        unreconciled,
     })
 }
 
@@ -407,7 +467,8 @@ mod tests {
             .map(|landing| ClosureSample {
                 landing,
                 live: net(landing) + 8 * MB,
-                cache: 8 * MB,
+                cache_reconciled: Some(8 * MB),
+                cache_unreconciled: 0,
                 required: required(landing),
                 estimated: 0,
             })
@@ -443,6 +504,120 @@ mod tests {
         let small = closure(&run(65_000, 536), Canon::Growing).unwrap();
         assert_eq!(small.max_required_step, 65_536);
         assert_eq!(small.estimated, 20 * 536);
+    }
+
+    /// r7001: a capped cache's own count never helps a run pass. A closure that fails stays
+    /// failed however much that count grows, over all its samples, those of the base window or
+    /// those of the end, alone or together with the bytes it would stand for.
+    #[test]
+    fn r7001_an_unreconciled_cache_estimate_never_turns_a_failure_into_a_pass() {
+        const BASE: u64 = 100_000_000;
+        // net ends 2.5% over its base
+        let net = |l: u64| BASE + if l >= 16 { 2_500_000 } else { 0 };
+        let windows: [(&str, fn(u64) -> bool); 3] = [
+            ("every sample", |_| true),
+            ("the base window", |l| l <= CLOSURE_BASE_TO),
+            ("the end", |l| l >= 16),
+        ];
+        for canon in [Canon::Fixed, Canon::Growing] {
+            let failing = closure_run(20, net, |_| Some(1_000));
+            let e = closure(&failing, canon).unwrap_err();
+            assert!(e.contains("not flat"), "{e}");
+            for more in [1, 1_000_000, 8 * MB, 64 * MB] {
+                for (window, within) in windows {
+                    for held in [false, true] {
+                        let mut samples = failing.clone();
+                        for s in samples.iter_mut().filter(|s| within(s.landing)) {
+                            s.cache_unreconciled += more;
+                            s.live += if held { more } else { 0 };
+                        }
+                        assert!(
+                            closure(&samples, canon).is_err(),
+                            "{canon:?}: {more} more bytes at {window}, held {held}, passed"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// r7001: the cache bytes nothing reconciled stay in net and are no part of what the 2% is
+    /// taken of. A cache of them that holds still leaves the rule as it is; one that fills
+    /// counts as growth, and one that empties hides nothing that took its place.
+    #[test]
+    fn r7001_unreconciled_cache_bytes_are_neither_subtracted_nor_allowed_for() {
+        const BASE: u64 = 100_000_000;
+        const HELD: u64 = 8_000_000;
+        // `rest` is net without the unreconciled cache, which holds `cache`
+        let run = |rest: fn(u64) -> u64, cache: fn(u64) -> u64| {
+            let mut samples = closure_run(20, move |l| rest(l) + cache(l), |_| None);
+            for s in &mut samples {
+                s.cache_unreconciled = cache(s.landing);
+            }
+            closure(&samples, Canon::Fixed)
+        };
+        let ok = run(|l| BASE + if l >= 16 { 2_000_000 } else { 0 }, |_| HELD).unwrap();
+        assert_eq!((ok.base, ok.end), (BASE + HELD, BASE + HELD + 2_000_000));
+        assert_eq!(ok.unreconciled, HELD);
+        // one byte past 2% of the base without them, though under 2% of the base with them
+        let e = run(|l| BASE + if l >= 16 { 2_000_001 } else { 0 }, |_| HELD).unwrap_err();
+        assert!(e.contains("2000001") && e.contains("unreconciled"), "{e}");
+        // filling: the cache may be what grew, and the run does not say it was
+        let e = run(|_| BASE, |l| if l >= 16 { HELD } else { 0 }).unwrap_err();
+        assert!(e.contains("not flat") && e.contains("unreconciled"), "{e}");
+        // emptying while as much else is retained
+        let e = run(
+            |l| BASE + if l >= 16 { HELD } else { 0 },
+            |l| if l >= 16 { 0 } else { HELD },
+        )
+        .unwrap_err();
+        assert!(e.contains("not flat"), "{e}");
+
+        // with nothing reconciled there is no verdict, and a count past net judges nothing
+        let mut samples = closure_run(20, |_| BASE, |_| None);
+        samples[12].cache_reconciled = None;
+        let e = closure(&samples, Canon::Fixed).unwrap_err();
+        assert!(e.contains("reconciled") && e.contains("landing 8"), "{e}");
+        let mut samples = closure_run(20, |_| BASE, |_| None);
+        samples[12].cache_unreconciled = BASE + 1;
+        let e = closure(&samples, Canon::Fixed).unwrap_err();
+        assert!(
+            e.contains("over-subtraction") && e.contains("landing 8"),
+            "{e}"
+        );
+    }
+
+    /// r7001: closure's reading of a sample takes the census's reconciled and unreconciled
+    /// figures, never the released capped-cache total. A daemon with no census reconciled none
+    /// of that total.
+    #[test]
+    fn r7001_closure_reads_the_reconciled_cache_bytes_not_the_released_total() {
+        let census = serde_json::json!({
+            "capped_caches": {"reconciled_bytes": 5, "unreconciled_bytes": 7},
+            "required_state_bytes": {"total": 6, "estimated": {"total": 9}},
+        });
+        assert_eq!(
+            ClosureSample::read(3, 1_000, 900, Some(&census)),
+            ClosureSample {
+                landing: 3,
+                live: 1_000,
+                cache_reconciled: Some(5),
+                cache_unreconciled: 7,
+                required: Some(6),
+                estimated: 9,
+            }
+        );
+        assert_eq!(
+            ClosureSample::read(3, 1_000, 900, None),
+            ClosureSample {
+                landing: 3,
+                live: 1_000,
+                cache_reconciled: None,
+                cache_unreconciled: 900,
+                required: None,
+                estimated: 0,
+            }
+        );
     }
 
     /// r7001: the closure rule of the two bench proofs, at its exact boundaries. A fixed-size

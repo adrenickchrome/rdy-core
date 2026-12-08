@@ -10,11 +10,12 @@
 //! The r7001 tests measure the same daemon for the memory closure rule (D-J4WJW): the soak's own
 //! growing canon and a canon of fixed size, each with the soak's sequence ([`Traffic::Original`])
 //! and with the supplemental one ([`Traffic::Supplemental`]: review links, old-landing reads, an
-//! export and a dump after each landing), judged by `rdy_qa::soak::closure`. Every sample is
-//! written to a records file as it is taken (`RDY_QA_SOAK_RECORDS` names the folder). With the
-//! feature `qa-memory-census` a sample is a census of who holds the memory, taken inside the
-//! serving daemon, and `RDY_BIN` must name a `rdy` built with that feature; without it the same
-//! runs give the ordinary build's curve, and refuse an instrumented daemon.
+//! export and a dump after each landing), judged by `rdy_qa::soak::closure`, which takes off net
+//! only the capped-cache bytes the census reconciled. Every sample is written to a records file
+//! as it is taken (`RDY_QA_SOAK_RECORDS` names the folder). With the feature `qa-memory-census`
+//! a sample is a census of who holds the memory, taken inside the serving daemon, and `RDY_BIN`
+//! must name a `rdy` built with that feature; without it the same runs give the ordinary build's
+//! curve and no closure verdict, and refuse an instrumented daemon.
 use rdy_qa::daemon::Served;
 use rdy_qa::fixtures::deep;
 use rdy_qa::platform;
@@ -512,17 +513,7 @@ fn observe(s: &Served, pid: u32, cycle: u64, landing: u64, records: &mut Records
     if let Some(c) = &census {
         census::summarise(c, landing, &mut records.owners);
     }
-    let estimated = census
-        .as_ref()
-        .and_then(|c| c["required_state_bytes"]["estimated"]["total"].as_u64())
-        .unwrap_or(0);
-    let sample = live.map(|live| ClosureSample {
-        landing,
-        live,
-        cache,
-        required,
-        estimated,
-    });
+    let sample = live.map(|live| ClosureSample::read(landing, live, cache, census.as_ref()));
     Reading { census, sample }
 }
 
@@ -575,8 +566,8 @@ fn growing_shape(c: &Value, seed_blocks: u64, landed: u64) {
 }
 
 /// One closure run (D-J4WJW), deep gate only: the soak's seed, its sequence with `traffic`, and
-/// the closure rule over its samples. The ordinary build's growing run has no required-state
-/// counter: it records the curve and gives no verdict.
+/// the closure rule over its samples. The ordinary build reconciles no cache bytes and has no
+/// required-state counter: it records the curve and gives no verdict.
 fn closure_run(name: &'static str, canon: Canon, traffic: Traffic) {
     if !deep() {
         skip(
@@ -620,8 +611,8 @@ fn closure_run(name: &'static str, canon: Canon, traffic: Traffic) {
         },
     );
     s.stop();
-    if canon == Canon::Growing && !cfg!(feature = "qa-memory-census") {
-        eprintln!("{name}: the ordinary build has no required-state counter: no closure verdict");
+    if !cfg!(feature = "qa-memory-census") {
+        eprintln!("{name}: the ordinary build reconciles no cache bytes: no closure verdict");
         return;
     }
     match closure(&samples, canon) {

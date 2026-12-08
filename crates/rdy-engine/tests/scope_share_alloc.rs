@@ -2597,7 +2597,9 @@ mod r7001 {
     /// r7001: every byte the census calls measured lies in an allocation of its own: no
     /// allocation is claimed for more than the allocator gave it, over every owner of a project
     /// with landings, pending views and held caches. The required-state counter is the sum of
-    /// such units and no other, so a proof subtracts nothing the allocator does not hold.
+    /// such units and no other, and so is the capped caches' reconciled figure, with no unit
+    /// in both: a proof subtracts nothing the allocator does not hold, and nothing twice. What
+    /// the caches count for themselves is all in one of the two cache figures.
     #[test]
     fn r7001_every_measured_byte_lies_in_its_own_allocation() {
         let _serial = serial();
@@ -2649,6 +2651,22 @@ mod r7001 {
             .sum();
         assert!(units.len() > 1000, "{} units", units.len());
         assert_eq!(c.required_state_bytes.total, required);
+        let capped: u64 = units
+            .iter()
+            .filter(|u| u.capped)
+            .map(|u| u.bytes as u64)
+            .sum();
+        assert!(capped > 0, "the map cache holds a map");
+        assert_eq!(c.capped_caches.reconciled_bytes, capped);
+        assert!(!units.iter().any(|u| u.required && u.capped));
+        assert!(c.counts.index_cache_bytes > 0);
+        let own = (c.counts.store_map_bytes + c.counts.index_cache_bytes) as u64;
+        assert!(
+            c.capped_caches.unreconciled_bytes >= c.counts.index_cache_bytes as u64
+                && c.capped_caches.reconciled_bytes + c.capped_caches.unreconciled_bytes >= own,
+            "{:?} of {own}",
+            c.capped_caches
+        );
         live_alloc::sites::drop_uncounted(report);
     }
 

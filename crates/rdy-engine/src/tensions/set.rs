@@ -2436,13 +2436,15 @@ pub mod census {
     }
 
     /// One measured allocation of a report, for a control to check against the allocator:
-    /// an address inside it, the bytes claimed, and whether the required state counts them.
+    /// an address inside it, the bytes claimed, and whether the required state or the capped
+    /// caches' reconciled figure counts them.
     #[doc(hidden)]
     #[derive(Clone, Copy, Debug)]
     pub struct MeasuredUnit {
         pub at: usize,
         pub bytes: usize,
         pub required: bool,
+        pub capped: bool,
     }
 
     /// The bytes one walk finds, and how many of them are modelled.
@@ -2952,6 +2954,19 @@ pub mod census {
         pub current_ref_bytes: u64,
     }
 
+    /// The capped caches as the closure proof reads them, in place of their own total
+    /// (`StoreReader::capped_cache_bytes`), which stays as it is.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+    pub struct CappedCaches {
+        /// The measured allocations the map cache reaches, each once. The required state
+        /// leaves them out, so a proof takes each off one time.
+        pub reconciled_bytes: u64,
+        /// What nothing reconciled: the index database's own count of its page cache, and the
+        /// rest of the map cache's (the larger of the walk's estimates and what its own count
+        /// has beyond the measured bytes). No proof may take it off as if it were known.
+        pub unreconciled_bytes: u64,
+    }
+
     /// The identities of the roots, to tell whether anything was replaced between two reports.
     #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
     pub struct Roots {
@@ -3021,6 +3036,7 @@ pub mod census {
         pub roots: Roots,
         pub counts: Counts,
         pub required_state_bytes: RequiredState,
+        pub capped_caches: CappedCaches,
         /// The closed views' metadata, which the required state leaves out.
         pub closed_ref_bytes: u64,
         pub owners: Vec<OwnerRow>,
@@ -3715,6 +3731,13 @@ pub mod census {
                 .sum(),
         };
         let closed_ref_bytes = w.only(closed_bit, current).0;
+        let (maps_all, maps_model) = w.only(capped, 0);
+        let reconciled = maps_all - maps_model;
+        let capped_caches = CappedCaches {
+            reconciled_bytes: reconciled,
+            unreconciled_bytes: n.index_cache_bytes as u64
+                + maps_model.max((n.store_map_bytes as u64).saturating_sub(reconciled)),
+        };
         if let Some(units) = units {
             units.extend(
                 w.units
@@ -3724,6 +3747,7 @@ pub mod census {
                         at: *at,
                         bytes: u.bytes,
                         required: u.roots & current != 0 && u.roots & capped == 0,
+                        capped: u.roots & capped != 0,
                     }),
             );
         }
@@ -3797,6 +3821,7 @@ pub mod census {
             },
             counts: n,
             required_state_bytes: required,
+            capped_caches,
             closed_ref_bytes,
             owners,
             coverage_labels: marked.into_iter().map(|(_, l)| l).collect(),

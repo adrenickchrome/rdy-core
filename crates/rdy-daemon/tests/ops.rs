@@ -3258,6 +3258,14 @@ fn r7001_settled_checkpoints(
         .map(|key| bytes(&apart[*key]))
         .sum();
         assert_eq!(bytes(&apart["total"]), total, "{c}");
+        // the closure proof's own cache figures: the index cache's count is never reconciled
+        let caches = &c["capped_caches"];
+        assert!(bytes(&caches["unreconciled_bytes"]) >= index, "{c}");
+        assert!(
+            bytes(&caches["reconciled_bytes"]) + bytes(&caches["unreconciled_bytes"])
+                >= index + bytes(&c["counts"]["store_map_bytes"]),
+            "{c}"
+        );
         let live = v["memory"]["live_bytes"].as_i64();
         assert_eq!(
             c["residual_bytes"].as_i64(),

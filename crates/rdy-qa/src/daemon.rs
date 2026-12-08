@@ -1102,6 +1102,10 @@ pub fn checkpoint<'v>(status: &'v Value, pid: u32, build: &str) -> Result<&'v Va
             return Err(format!("the {what}'s parts do not add up: {of}"));
         }
     }
+    let caches = member(census, "capped_caches")?;
+    for key in ["reconciled_bytes", "unreconciled_bytes"] {
+        count(caches, key)?;
+    }
     let owners = member(census, "owners")?
         .as_array()
         .ok_or("the memory census's owners are not a list")?;
@@ -1299,6 +1303,7 @@ mod census_tests {
                                              "estimated": {"total": 9, "canon_content_bytes": 2,
                                                            "canon_derived_bytes": 3,
                                                            "current_ref_bytes": 4}},
+                    "capped_caches": {"reconciled_bytes": 1, "unreconciled_bytes": 0},
                     "closed_ref_bytes": 0,
                     "owners": owners,
                     "coverage_labels": [], "coverage_edges": {}, "proposal_lru": [],
@@ -1369,6 +1374,9 @@ mod census_tests {
             ("/memory", "census"),
             ("/memory", "capped_cache_bytes"),
             ("/memory/census", "required_state_bytes"),
+            ("/memory/census", "capped_caches"),
+            ("/memory/census/capped_caches", "reconciled_bytes"),
+            ("/memory/census/capped_caches", "unreconciled_bytes"),
             ("/memory/census", "callers"),
             ("/memory/census/counts", "open_views"),
             ("/memory/census/checkpoint", "writer_queue"),
