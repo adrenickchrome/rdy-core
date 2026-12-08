@@ -3683,10 +3683,19 @@ not json
         out
     }
 
+    /// The tests written into the split binaries after the split, all in `cli_more`: an exact
+    /// list, so the frozen identities stay those of the one binary and no other test joins them
+    /// unnamed.
+    const ADDED_AFTER_SPLIT: &[&str] = &[
+        "cli_hooks::r700h_completion_policy_is_child_local: test",
+        "cli_hooks_native::r700h_completion_watchdog_kills_descendants: test",
+    ];
+
     /// The `cli` area was one binary of 460 tests, and the Windows gate packed its pool around that
     /// one long chain. It is two binaries now, `cli` and `cli_more`. Coverage is the same: the two
     /// binaries list exactly the tests that the one listed (`fixtures/cli-split`, read from
-    /// `cargo test -p rdy-qa --test cli -- --list` before the split), each test once.
+    /// `cargo test -p rdy-qa --test cli -- --list` before the split), each test once, and the
+    /// tests added since ([`ADDED_AFTER_SPLIT`]).
     #[test]
     fn r690s_cli_split_keeps_every_test_identity() {
         let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
@@ -3705,6 +3714,18 @@ not json
         let cli: BTreeSet<String> = kept.union(&extra).cloned().collect();
         let more = listed_tests(&tests.join("cli_more"));
         assert!(cli.is_disjoint(&more), "{:?}", cli.intersection(&more));
+        let added: BTreeSet<String> = ADDED_AFTER_SPLIT.iter().map(|t| t.to_string()).collect();
+        assert!(
+            added.is_disjoint(&frozen),
+            "{:?}",
+            added.intersection(&frozen)
+        );
+        assert_eq!(
+            added.difference(&more).collect::<Vec<_>>(),
+            Vec::<&String>::new(),
+            "added tests that cli_more does not hold"
+        );
+        let more: BTreeSet<String> = more.difference(&added).cloned().collect();
         let union: BTreeSet<String> = cli.union(&more).cloned().collect();
         assert_eq!(
             frozen.difference(&union).collect::<Vec<_>>(),

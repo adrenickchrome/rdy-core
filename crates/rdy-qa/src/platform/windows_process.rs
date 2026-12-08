@@ -30,8 +30,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
-    ERROR_BROKEN_PIPE, ERROR_INSUFFICIENT_BUFFER, ERROR_IO_PENDING, ERROR_NO_MORE_FILES,
-    ERROR_OPERATION_ABORTED, GENERIC_WRITE, GetLastError, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    ERROR_BROKEN_PIPE, ERROR_INSUFFICIENT_BUFFER, ERROR_IO_PENDING, ERROR_MORE_DATA,
+    ERROR_NO_MORE_FILES, ERROR_OPERATION_ABORTED, ERROR_PIPE_CONNECTED, GENERIC_WRITE,
+    GetLastError, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::GetExtendedTcpTable;
 use windows_sys::Win32::Storage::FileSystem::{
@@ -44,12 +45,14 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
-    QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_PROCESS_ID_LIST,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
+    JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation, QueryInformationJobObject,
+    SetInformationJobObject, TerminateJobObject,
 };
 use windows_sys::Win32::System::Pipes::{
-    CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+    PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 use windows_sys::Win32::System::Threading::{
     CREATE_SUSPENDED, CreateEventW, INFINITE, OpenProcess, OpenThread, PROCESS_SYNCHRONIZE,
@@ -235,6 +238,46 @@ impl Job {
         Ok(info.ActiveProcesses)
     }
 
+    /// The ids of the processes in this job and the jobs inside it.
+    #[allow(unsafe_code)]
+    pub fn process_ids(&self) -> io::Result<Vec<u32>> {
+        let first = std::mem::offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList)
+            / size_of::<usize>();
+        let mut buf: Vec<usize> = vec![0; 1024];
+        loop {
+            let bytes = u32::try_from(buf.len() * size_of::<usize>()).unwrap_or(u32::MAX);
+            // SAFETY: the job is open, and the pointer and size describe `buf`, which is aligned
+            // for the list this class gives and outlives the call. The returned length may be null.
+            let asked = unsafe {
+                QueryInformationJobObject(
+                    self.0.as_raw_handle(),
+                    JobObjectBasicProcessIdList,
+                    buf.as_mut_ptr().cast::<c_void>(),
+                    bytes,
+                    null_mut(),
+                )
+            };
+            if asked == 0 {
+                let e = io::Error::last_os_error();
+                if e.raw_os_error() == Some(ERROR_MORE_DATA as i32) && buf.len() < 1 << 20 {
+                    let more = buf.len() * 2;
+                    buf.resize(more, 0);
+                    continue;
+                }
+                return Err(e);
+            }
+            // SAFETY: the call succeeded, so `buf` starts with the list's header, which is plain
+            // data, and `buf` is aligned for it.
+            let listed = unsafe {
+                (*buf.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>()).NumberOfProcessIdsInList
+            } as usize;
+            return Ok(buf[first..first + listed.min(buf.len() - first)]
+                .iter()
+                .map(|id| *id as u32)
+                .collect());
+        }
+    }
+
     /// Ends every process in this job and the jobs inside it, each with [`KILLED_EXIT_CODE`]. A
     /// job with nothing left in it is already stopped, which is success.
     #[allow(unsafe_code)]
@@ -298,6 +341,398 @@ impl ProcessGroup {
     pub fn stop(&self, _grace: Duration) -> io::Result<()> {
         self.job.terminate()
     }
+}
+
+/// The watchdog's bound on one watched command, the end of its output included. It only turns a
+/// hang into a test failure: it is no speed check and no hook deadline.
+pub const WATCHDOG_RUN: Duration = Duration::from_secs(600);
+/// The watchdog's own bound on its cleanup after an expiry. A cleanup that does not finish within
+/// it is a failure.
+pub const WATCHDOG_CLEANUP: Duration = Duration::from_secs(60);
+/// The most bytes a watched command's two streams keep together.
+const WATCHED_OUTPUT: usize = 64 << 20;
+
+/// Ends a watched run as its bound would: the watchdog's own event, which a test injects through
+/// the run's start hook ([`ProcessGroup::watched`]). Nothing else in the run hears of it.
+pub struct WatchExpiry(mpsc::Sender<RunEvent>);
+
+impl WatchExpiry {
+    pub fn expire(self) {
+        let _ = self.0.send(RunEvent::Expired);
+    }
+
+    /// The expiry, as soon as the direct child has exited and been reaped: for a test of a
+    /// descendant that outlives its parent.
+    pub fn expire_once_exited(self) {
+        let _ = self.0.send(RunEvent::ExpireOnExit);
+    }
+}
+
+/// What a watched run did, for its tests.
+#[doc(hidden)]
+pub struct WatchedRun {
+    /// The output, or the failure that names the test, the command, the processes it ended and
+    /// what the streams held so far.
+    pub result: Result<Output, String>,
+    /// The direct child, once it started.
+    pub pid: Option<u32>,
+    /// Whether the direct child was waited for.
+    pub reaped: bool,
+    /// The stream readers joined: 2 once both were.
+    pub drains_joined: usize,
+    /// Every process the expiry's cleanup ended.
+    pub ended: Vec<u32>,
+}
+
+/// The full libtest name of the running test: libtest names each test's thread so.
+fn test_name() -> String {
+    std::thread::current()
+        .name()
+        .unwrap_or("an unnamed thread")
+        .to_string()
+}
+
+/// A watched run's failure text.
+fn watch_failure(
+    what: &str,
+    command: &str,
+    pid: u32,
+    ended: &[u32],
+    out: &[u8],
+    err: &[u8],
+) -> String {
+    format!(
+        "watchdog: {} {what}: command {command}, process {pid}, tree {ended:?}\nstdout so far:\n{}\nstderr so far:\n{}",
+        test_name(),
+        String::from_utf8_lossy(out),
+        String::from_utf8_lossy(err),
+    )
+}
+
+impl ProcessGroup {
+    /// [`ProcessGroup::output`] under the watchdog: stdin from `stdin` (null when `None`), stdout
+    /// and stderr captured. The command, the end of its output included, has [`WATCHDOG_RUN`];
+    /// past it the run fails and the group's job ends ([`ProcessGroup::watched`]). A run that ends
+    /// on its own leaves alone a daemon it started: it outlives the command.
+    pub fn output_watched(
+        &self,
+        cmd: &mut Command,
+        stdin: Option<&[u8]>,
+        roots: &[std::path::PathBuf],
+    ) -> Result<Output, String> {
+        self.watched(cmd, stdin, roots, |_| {}).result
+    }
+
+    /// [`ProcessGroup::output_watched`] with `on_start`, which receives the run's
+    /// [`WatchExpiry`] once the child and its readers started. The child is in the group's job
+    /// before it runs, with no breakaway, so the job holds every descendant and every daemon a
+    /// member started (`roots` names nothing more here). At the expiry the job ends, every
+    /// process in it is gone within [`WATCHDOG_CLEANUP`], the child is reaped and the readers
+    /// joined. The result is always a failure.
+    #[doc(hidden)]
+    pub fn watched(
+        &self,
+        cmd: &mut Command,
+        stdin: Option<&[u8]>,
+        roots: &[std::path::PathBuf],
+        on_start: impl FnOnce(WatchExpiry),
+    ) -> WatchedRun {
+        let _ = roots;
+        let command = format!("{cmd:?}");
+        let not_started = |e: String| WatchedRun {
+            result: Err(format!(
+                "watchdog: {}: {command} did not start: {e}",
+                test_name()
+            )),
+            pid: None,
+            reaped: false,
+            drains_joined: 0,
+            ended: vec![],
+        };
+        let stream = || PipeRead::pair().map(|(ours, theirs)| (ours, Stdio::from(theirs)));
+        let (out, err) = match (stream(), stream()) {
+            (Ok(out), Ok(err)) => (out, err),
+            (Err(e), _) | (_, Err(e)) => return not_started(e.to_string()),
+        };
+        let cancel = match Signal::new() {
+            Ok(cancel) => Arc::new(cancel),
+            Err(e) => return not_started(e.to_string()),
+        };
+        let (input, writer) = match stdin {
+            Some(bytes) => match std::io::pipe() {
+                Ok((r, w)) => (Stdio::from(r), Some((w, bytes.to_vec()))),
+                Err(e) => return not_started(e.to_string()),
+            },
+            None => (Stdio::null(), None),
+        };
+        let spawned = {
+            let _one_start = START
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cmd.stdin(input).stdout(out.1).stderr(err.1);
+            let spawned = self.spawn(cmd);
+            // the command holds the child's ends: replace them, or no reader would see the end
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            spawned
+        };
+        let child = match spawned {
+            Ok(child) => child,
+            Err(e) => return not_started(e.to_string()),
+        };
+        let pid = child.id();
+        let writer = writer.map(|(mut w, bytes)| {
+            std::thread::spawn(move || {
+                use std::io::Write;
+                // a child that ends first ends the write with an error: its own answer decides
+                let _ = w.write_all(&bytes);
+            })
+        });
+        let (tx, rx) = mpsc::channel();
+        let count = Arc::new(AtomicUsize::new(0));
+        let mut failure: Option<String> = None;
+        let mut drains: [Option<std::thread::JoinHandle<Vec<u8>>>; 2] = [None, None];
+        for (slot, stream) in drains.iter_mut().zip([out.0, err.0]) {
+            match spawn_drain(stream, &count, &cancel, WATCHED_OUTPUT, &tx) {
+                Ok(handle) => *slot = Some(handle),
+                Err(e) => failure = failure.or(Some(format!("a reader did not start: {e}"))),
+            }
+        }
+        let running = drains.iter().flatten().count();
+        let child = Arc::new(Mutex::new(child));
+        let waiter = {
+            let (child, tx) = (child.clone(), tx.clone());
+            std::thread::Builder::new()
+                .name("rdy-qa-watch".into())
+                .spawn(move || {
+                    let status = match child.lock() {
+                        Ok(mut c) => c.wait(),
+                        Err(_) => Err(io::Error::other("the child's lock is poisoned")),
+                    };
+                    let _ = tx.send(RunEvent::Exited(status));
+                })
+        };
+        let waiter = match waiter {
+            Ok(handle) => Some(handle),
+            Err(e) => {
+                failure = failure.or(Some(format!("the waiter did not start: {e}")));
+                None
+            }
+        };
+        on_start(WatchExpiry(tx.clone()));
+        drop(tx);
+
+        let until = Instant::now() + WATCHDOG_RUN;
+        let expired = || format!("passed the watchdog's {} s", WATCHDOG_RUN.as_secs());
+        let mut status: Option<ExitStatus> = None;
+        let mut exited = false;
+        let mut drains_done = 0;
+        let mut expire_on_exit = false;
+        if failure.is_none() {
+            failure = loop {
+                let event = match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                    Ok(event) => event,
+                    Err(mpsc::RecvTimeoutError::Timeout) => RunEvent::Expired,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break Some(lost().to_string()),
+                };
+                match event {
+                    RunEvent::Overflow => {
+                        break Some(format!("its output passed {WATCHED_OUTPUT} bytes"));
+                    }
+                    RunEvent::PipeError(e) => break Some(format!("a stream failed: {e}")),
+                    RunEvent::Expired => break Some(expired()),
+                    RunEvent::Exited(Ok(s)) => {
+                        exited = true;
+                        status = Some(s);
+                    }
+                    RunEvent::Exited(Err(e)) => {
+                        exited = true;
+                        break Some(format!("the wait failed: {e}"));
+                    }
+                    RunEvent::ExpireOnExit => expire_on_exit = true,
+                    RunEvent::DrainDone => drains_done += 1,
+                }
+                if expire_on_exit && exited {
+                    break Some(expired());
+                }
+                if status.is_some() && drains_done == running {
+                    break None;
+                }
+            };
+        }
+
+        // Cleanup of a failed run: end the job, see it empty, reap the child, stop and join the
+        // readers, all within the cleanup bound.
+        let mut ended = vec![];
+        let mut cleanup: Option<String> = None;
+        let mut reaped = exited;
+        if failure.is_some() {
+            let cleanup_until = Instant::now() + WATCHDOG_CLEANUP;
+            match self.job.process_ids() {
+                Ok(ids) => ended = ids,
+                Err(e) => cleanup = Some(format!("the job's processes could not be listed: {e}")),
+            }
+            if let Err(e) = self.job.terminate() {
+                cleanup = cleanup.or(Some(format!("the job could not be ended: {e}")));
+            }
+            loop {
+                match self.job.active_processes() {
+                    Ok(0) => break,
+                    Ok(n) if Instant::now() >= cleanup_until => {
+                        cleanup = cleanup.or(Some(format!(
+                            "{n} processes still live after the cleanup bound"
+                        )));
+                        break;
+                    }
+                    Ok(_) => std::thread::yield_now(),
+                    Err(e) => {
+                        cleanup = cleanup.or(Some(format!("the job could not be read: {e}")));
+                        break;
+                    }
+                }
+            }
+            if !exited && waiter.is_some() {
+                loop {
+                    match rx.recv_timeout(cleanup_until.saturating_duration_since(Instant::now())) {
+                        Ok(RunEvent::Exited(_)) => {
+                            reaped = true;
+                            break;
+                        }
+                        Ok(_) => {}
+                        Err(_) => {
+                            cleanup = cleanup.or(Some("the child was not reaped".to_string()));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        cancel.set();
+        if let Some(waiter) = waiter
+            && (reaped || failure.is_none())
+            && waiter.join().is_err()
+        {
+            cleanup = cleanup.or(Some(lost().to_string()));
+        }
+        if let Some(writer) = writer
+            && (reaped || failure.is_none())
+        {
+            let _ = writer.join();
+        }
+        let mut drains_joined = 0;
+        let [stdout, stderr] = drains.map(|drain| match drain.map(|d| d.join()) {
+            Some(Ok(bytes)) => {
+                drains_joined += 1;
+                bytes
+            }
+            Some(Err(_)) => {
+                cleanup = cleanup.take().or(Some(lost().to_string()));
+                Vec::new()
+            }
+            None => Vec::new(),
+        });
+        let result = match (failure, cleanup, status) {
+            (Some(why), cleanup, _) => {
+                let mut text = watch_failure(&why, &command, pid, &ended, &stdout, &stderr);
+                if let Some(c) = cleanup {
+                    text.push_str(&format!("\ncleanup failed: {c}"));
+                }
+                Err(text)
+            }
+            (None, Some(c), _) => Err(watch_failure(
+                &format!("cleanup failed: {c}"),
+                &command,
+                pid,
+                &ended,
+                &stdout,
+                &stderr,
+            )),
+            (None, None, Some(status)) => Ok(Output {
+                status,
+                stdout,
+                stderr,
+            }),
+            (None, None, None) => Err(lost().to_string()),
+        };
+        WatchedRun {
+            result,
+            pid: Some(pid),
+            reaped,
+            drains_joined,
+            ended,
+        }
+    }
+}
+
+/// How many handshake pipes this process has named.
+static HANDSHAKE_NUMBER: AtomicUsize = AtomicUsize::new(0);
+
+/// A one-line handshake from another process: the path of a new named pipe (`dir` is not used
+/// here), and the first line a writer writes there, read on a thread of its own. A child opens the
+/// path for writing as a file, writes its line and closes it.
+#[allow(unsafe_code)]
+pub fn handshake(_dir: &Path) -> io::Result<(std::path::PathBuf, mpsc::Receiver<String>)> {
+    let path = format!(
+        r"\\.\pipe\rdy-qa-handshake-{}-{}",
+        std::process::id(),
+        HANDSHAKE_NUMBER.fetch_add(1, Ordering::SeqCst)
+    );
+    let name: Vec<u16> = path.encode_utf16().chain([0]).collect();
+    // SAFETY: `name` ends in NUL and outlives the call; the attributes may be null (default, not
+    // inheritable). The first-instance flag refuses a pipe that someone else made.
+    let server = unsafe {
+        CreateNamedPipeW(
+            name.as_ptr(),
+            PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            1,
+            0,
+            4096,
+            0,
+            null(),
+        )
+    };
+    if server == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the call succeeded, so `server` is a new handle that nothing else owns.
+    let server = unsafe { OwnedHandle::from_raw_handle(server) };
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        // SAFETY: the pipe is open for the call; no overlapped structure is used.
+        let connected = unsafe { ConnectNamedPipe(server.as_raw_handle(), null_mut()) };
+        // SAFETY: the call takes no pointer.
+        if connected == 0 && unsafe { GetLastError() } != ERROR_PIPE_CONNECTED {
+            return;
+        }
+        let mut line = Vec::new();
+        let mut buf = [0u8; 256];
+        loop {
+            let mut got = 0u32;
+            // SAFETY: the pipe is open; `buf` and `got` outlive the call, and no overlapped
+            // structure is used.
+            let read = unsafe {
+                ReadFile(
+                    server.as_raw_handle(),
+                    buf.as_mut_ptr(),
+                    buf.len() as u32,
+                    &raw mut got,
+                    null_mut(),
+                )
+            };
+            if read == 0 || got == 0 {
+                break;
+            }
+            line.extend_from_slice(&buf[..got as usize]);
+            if line.contains(&b'\n') {
+                break;
+            }
+        }
+        let text = String::from_utf8_lossy(&line);
+        let _ = tx.send(text.lines().next().unwrap_or("").trim_end().to_string());
+    });
+    Ok((std::path::PathBuf::from(path), rx))
 }
 
 /// Where [`tcp_listen_ports`] and [`tcp_listener_pids`] read: the TCP listener tables of
@@ -518,6 +953,8 @@ enum RunEvent {
     Exited(io::Result<ExitStatus>),
     /// The deadline passed: the runner's own timeout, or a test's [`Expiry`].
     Expired,
+    /// A test's [`WatchExpiry::expire_once_exited`]: the expiry, once the direct child is reaped.
+    ExpireOnExit,
 }
 
 /// Ends a bounded run as its deadline would: the runner's internal wait path, for tests.
@@ -933,6 +1370,7 @@ pub(crate) fn run_bounded_inner(
                     }
                 }
                 RunEvent::DrainDone => drains_done += 1,
+                RunEvent::ExpireOnExit => {}
             }
             if status.is_some() && drains_done == running {
                 break None;
@@ -1255,6 +1693,103 @@ mod tests {
         }
         assert_eq!(handle_count(), before, "a failed start kept a handle");
         assert!(!marker.exists(), "a refused child never ran");
+    }
+
+    /// The watchdog's expiry ends the whole job of a watched command and fails the run with the
+    /// test's name, the command and what the streams held; an ordinary run keeps its output. The
+    /// parts say they stand on a named pipe, and the expiry is injected through the run's own
+    /// seam: nothing waits for a time.
+    // The grandchild belongs to the job, which is what ends it.
+    #[allow(clippy::zombie_processes)]
+    #[test]
+    fn r700h_watchdog_expiry_reaps_the_tree() {
+        const TEST: &str = "r700h_watchdog_expiry_reaps_the_tree";
+        const READY: &str = "RDY_R700H_READY";
+        match mode().as_deref() {
+            Some("r700h-echo") => {
+                let mut input = vec![];
+                let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut input);
+                eprint!("{}", String::from_utf8_lossy(&input));
+                std::process::exit(0);
+            }
+            Some(part @ ("r700h-blocked" | "r700h-exits")) => {
+                // the grandchild holds this part's streams
+                let mut grandchild = this_test(TEST, "r700h-stay");
+                grandchild.stdout(Stdio::inherit()).stderr(Stdio::inherit());
+                let g = grandchild.spawn().expect("start the grandchild");
+                let ready = std::env::var(READY).expect("the handshake path");
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(ready)
+                    .and_then(|mut f| {
+                        f.write_all(format!("{} {}\n", std::process::id(), g.id()).as_bytes())
+                    })
+                    .expect("say ready");
+                if part == "r700h-exits" {
+                    std::process::exit(0);
+                }
+                stay();
+            }
+            Some("r700h-stay") => stay(),
+            _ => {}
+        }
+        let name = std::thread::current().name().unwrap().to_string();
+        let group = ProcessGroup::new().unwrap();
+        let mut cmd = this_test(TEST, "r700h-echo");
+        let run = group.watched(&mut cmd, Some(b"in put"), &[], drop);
+        let out = run.result.expect("an ordinary run");
+        assert!(out.status.success());
+        assert_eq!(out.stderr, b"in put");
+        assert!(run.reaped);
+        assert_eq!(run.drains_joined, 2);
+        assert!(run.ended.is_empty());
+
+        for exits in [false, true] {
+            let group = ProcessGroup::new().unwrap();
+            let (path, line) = handshake(Path::new(".")).unwrap();
+            let mut cmd = this_test(
+                TEST,
+                if exits {
+                    "r700h-exits"
+                } else {
+                    "r700h-blocked"
+                },
+            );
+            cmd.env(READY, &path);
+            let (seen_tx, seen) = mpsc::channel();
+            let run = group.watched(&mut cmd, None, &[], move |expiry| {
+                std::thread::spawn(move || {
+                    let said = line.recv_timeout(HANG_GUARD).unwrap_or_default();
+                    let _ = seen_tx.send(said);
+                    if exits {
+                        expiry.expire_once_exited();
+                    } else {
+                        expiry.expire();
+                    }
+                });
+            });
+            let said = seen.recv().unwrap();
+            let pids: Vec<u32> = said
+                .split_whitespace()
+                .filter_map(|p| p.parse().ok())
+                .collect();
+            let [child, grandchild] = pids[..] else {
+                panic!("the handshake said {said:?}");
+            };
+            let err = run.result.expect_err("the expiry fails the run");
+            for part in [
+                format!("watchdog: {name}"),
+                "passed the watchdog's 600 s".to_string(),
+                format!("process {child}"),
+            ] {
+                assert!(err.contains(&part), "{part:?} in {err}");
+            }
+            assert_eq!(run.pid, Some(child));
+            assert!(run.reaped, "the child was reaped");
+            assert_eq!(run.drains_joined, 2, "both readers were joined");
+            assert!(run.ended.contains(&grandchild), "{:?}", run.ended);
+            assert!(process_exited(child) && process_exited(grandchild));
+        }
     }
 
     #[test]

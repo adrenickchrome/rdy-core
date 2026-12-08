@@ -132,7 +132,8 @@ pub(crate) fn open_log(run: &RunDir) -> io::Result<std::fs::File> {
 /// --spawned --project <project>` in `sys::daemon_start_dir` (`--spawned` tells `rdy serve --detach`
 /// to serve in that process rather than spawn another), stdin from /dev/null (or, under a start armed on
 /// this thread, the private pipe of its token), stdout and stderr appended to the run dir's `daemon.log` (created 0600; refused if it is a symlink), every `RDY_*`
-/// variable but the test hook deadline (`rdy_engine::hooks::TEST_DEADLINE_VAR`) removed from its
+/// variable but the test hook deadline and completion opt-in (`rdy_engine::hooks::TEST_DEADLINE_VAR`,
+/// `rdy_engine::hooks::TEST_COMPLETION_VAR`) removed from its
 /// environment, and a new session (so a new process group) of its own
 /// from before its exec. The run dir is made absolute first, and a socket path the daemon could
 /// not bind (`socket::check_socket_path`) is refused on that absolute path, before anything is
@@ -158,7 +159,11 @@ pub fn serve_command(rdy_bin: &Path, project: &Path, run: &RunDir) -> io::Result
     // a new session, so the daemon's own `detach` can leave ours
     sys::new_session_on_spawn(&mut cmd);
     for (k, _) in std::env::vars_os() {
-        if k.as_encoded_bytes().starts_with(b"RDY_") && k != rdy_engine::hooks::TEST_DEADLINE_VAR {
+        let kept = [
+            rdy_engine::hooks::TEST_DEADLINE_VAR,
+            rdy_engine::hooks::TEST_COMPLETION_VAR,
+        ];
+        if k.as_encoded_bytes().starts_with(b"RDY_") && !kept.iter().any(|v| k == *v) {
             cmd.env_remove(k);
         }
     }

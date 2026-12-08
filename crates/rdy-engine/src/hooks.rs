@@ -80,6 +80,48 @@ fn deadline_from(var: Option<&str>) -> Duration {
         .filter(|d| *d > HOOK_DEADLINE)
         .map_or(HOOK_DEADLINE, |d| d.min(MAX_TEST_DEADLINE))
 }
+
+/// For tests only: `1` gives this process's hook runs the completion policy
+/// ([`RunPolicy::Completion`]). Any other value, or none, keeps the deadline. A QA fixture sets it
+/// on the processes it starts, never on its own process; [`TEST_DEADLINE_VAR`] stays as it was.
+pub const TEST_COMPLETION_VAR: &str = "RDY_TEST_HOOK_COMPLETION";
+
+/// How a hook run ends when its work is slow.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RunPolicy {
+    /// The product's policy: the run stops at its deadline ([`hook_deadline`] after it began)
+    /// or when it is cancelled.
+    #[default]
+    Deadline,
+    /// For QA fixtures only ([`TEST_COMPLETION_VAR`]): the run has no deadline. It waits for its
+    /// work's own end (the output's end and the child's exit, the actual reply) or stops when it
+    /// is cancelled.
+    Completion,
+}
+
+impl RunPolicy {
+    /// The policy a value of [`TEST_COMPLETION_VAR`] selects: completion for exactly `1`.
+    pub fn from_var(var: Option<&std::ffi::OsStr>) -> RunPolicy {
+        if var.is_some_and(|v| v == "1") {
+            RunPolicy::Completion
+        } else {
+            RunPolicy::Deadline
+        }
+    }
+
+    /// This process's policy: [`TEST_COMPLETION_VAR`], read once, at the first hook run.
+    pub fn of_process() -> RunPolicy {
+        static POLICY: std::sync::OnceLock<RunPolicy> = std::sync::OnceLock::new();
+        *POLICY
+            .get_or_init(|| RunPolicy::from_var(std::env::var_os(TEST_COMPLETION_VAR).as_deref()))
+    }
+}
+
+/// The run context of one hook run that begins now under `policy`: [`hook_deadline`] from now
+/// under the deadline policy ([`RunContext::for_run`]).
+pub fn hook_run(policy: RunPolicy) -> RunContext {
+    RunContext::for_run(policy, Instant::now() + hook_deadline())
+}
 /// Every top-level key of a hook request.
 pub const HOOK_KEYS: [&str; 9] = [
     "op", "kind", "repo", "checkout", "head", "paths", "message", "harness", "worktree",
@@ -144,6 +186,8 @@ struct Cancel {
     fired: AtomicBool,
     /// The waiting Git run's channel, while one waits. A check runs one Git child at a time.
     waiting: Mutex<Option<mpsc::Sender<Signal>>>,
+    /// Called once at the cancellation ([`RunContext::on_cancel`]).
+    observers: Mutex<Vec<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 /// One hook run's deadline and cancellation signal. One context passes from the local
@@ -156,12 +200,14 @@ pub struct RunContext {
     deadline: Option<Instant>,
     cancel: Arc<Cancel>,
     spawned: Option<Arc<dyn Fn() + Send + Sync>>,
+    policy: RunPolicy,
 }
 
 impl std::fmt::Debug for RunContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RunContext")
             .field("deadline", &self.deadline)
+            .field("policy", &self.policy)
             .field("cancelled", &self.is_cancelled())
             .finish()
     }
@@ -179,6 +225,54 @@ impl RunContext {
         self
     }
 
+    /// The context of one hook run under `policy`, the one constructor of every hook boundary:
+    /// the deadline policy's context stops at `deadline`. The completion policy's has no deadline,
+    /// whatever `deadline` is, and stops only when [`RunContext::cancel`] fires.
+    pub fn for_run(policy: RunPolicy, deadline: Instant) -> RunContext {
+        let ctx = RunContext {
+            policy,
+            ..RunContext::default()
+        };
+        match policy {
+            RunPolicy::Deadline => ctx.with_deadline(deadline),
+            RunPolicy::Completion => ctx,
+        }
+    }
+
+    /// The policy this context was made under ([`RunContext::for_run`]).
+    pub fn policy(&self) -> RunPolicy {
+        self.policy
+    }
+
+    /// When a wait under this context gives up: its deadline, else `fallback()` under the
+    /// deadline policy, and never (`None`) under the completion policy, which waits for the
+    /// work's end or the cancellation.
+    pub fn wait_until(&self, fallback: impl FnOnce() -> Instant) -> Option<Instant> {
+        match (self.deadline, self.policy) {
+            (Some(at), _) => Some(at),
+            (None, RunPolicy::Deadline) => Some(fallback()),
+            (None, RunPolicy::Completion) => None,
+        }
+    }
+
+    /// Calls `f` once when this context is cancelled, at once when it already is: a waiter
+    /// outside the engine (a host's supervisor) hears the cancellation through it.
+    pub fn on_cancel(&self, f: impl Fn() + Send + Sync + 'static) {
+        let f: Arc<dyn Fn() + Send + Sync> = Arc::new(f);
+        {
+            let mut observers = self
+                .cancel
+                .observers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !self.is_cancelled() {
+                observers.push(Arc::clone(&f));
+                return;
+            }
+        }
+        f();
+    }
+
     /// This context with `observer` called each time a Git child has started, before the run
     /// waits on it: a test holds the child there (a barrier) and fires the cancellation or the
     /// deadline from another thread.
@@ -194,14 +288,27 @@ impl RunContext {
 
     /// Fires the cancellation signal and wakes the Git run waiting on this context, if any.
     pub fn cancel(&self) {
-        self.cancel.fired.store(true, Ordering::SeqCst);
-        let waiting = self
-            .cancel
-            .waiting
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(tx) = waiting.as_ref() {
-            let _ = tx.send(Signal::Wake);
+        let observers = {
+            let mut observers = self
+                .cancel
+                .observers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.cancel.fired.store(true, Ordering::SeqCst);
+            std::mem::take(&mut *observers)
+        };
+        {
+            let waiting = self
+                .cancel
+                .waiting
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(tx) = waiting.as_ref() {
+                let _ = tx.send(Signal::Wake);
+            }
+        }
+        for f in observers {
+            f();
         }
     }
 
@@ -1470,6 +1577,79 @@ pub fn check_edit(st: &ReadState, req: &EditCheck, ctx: &RunContext) -> HookChec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The completion policy reaches the hook boundary that does the work, the Git runner: its
+    /// context has no deadline, whatever deadline the caller offers (one already passed here), so
+    /// the child starts and finishes, and only an explicit cancellation stops it. The deadline
+    /// policy keeps the offered deadline, and a passed one starts nothing. Nothing here waits for
+    /// time to pass.
+    #[test]
+    fn r700h_completion_context_reaches_every_hook_boundary() {
+        use crate::code_index::{Limits, git_command, run_ctx};
+        let tmp = tempfile::tempdir().unwrap();
+        let passed = Instant::now();
+        let started = Arc::new(Mutex::new(Vec::<RunPolicy>::new()));
+        let git = || {
+            let mut c = git_command(tmp.path());
+            c.args(["--version"]);
+            c
+        };
+        for ctx in [
+            RunContext::for_run(RunPolicy::Completion, passed),
+            hook_run(RunPolicy::Completion),
+        ] {
+            assert_eq!(ctx.policy(), RunPolicy::Completion, "{ctx:?}");
+            assert_eq!(ctx.deadline(), None, "a deadline was installed: {ctx:?}");
+            assert_eq!(ctx.stopped(), None, "{ctx:?}");
+            assert_eq!(ctx.wait_until(|| passed), None, "{ctx:?}");
+            let seen = Arc::clone(&started);
+            let policy = ctx.policy();
+            let ctx = ctx.on_spawn(move || seen.lock().unwrap().push(policy));
+            let before = started.lock().unwrap().len();
+            let out = run_ctx(git(), Limits::GIT, Some(&ctx), None).unwrap();
+            assert!(out.status.success());
+            assert_eq!(started.lock().unwrap().len(), before + 1, "the child ran");
+            // cancellation still stops it, and tells its observer once
+            let told = Arc::new(Mutex::new(0));
+            let t = Arc::clone(&told);
+            ctx.on_cancel(move || *t.lock().unwrap() += 1);
+            ctx.cancel();
+            assert_eq!(*told.lock().unwrap(), 1);
+            assert_eq!(ctx.stopped(), Some(Stop::Cancelled));
+            let e = run_ctx(git(), Limits::GIT, Some(&ctx), None).unwrap_err();
+            assert_eq!(e.message, "git stopped: the hook run was cancelled");
+            // an observer that comes after the cancellation is told at once
+            let late = Arc::new(Mutex::new(0));
+            let l = Arc::clone(&late);
+            ctx.on_cancel(move || *l.lock().unwrap() += 1);
+            assert_eq!(*late.lock().unwrap(), 1);
+        }
+        // the deadline policy: the offered deadline, a fallback only where there is none
+        let ctx = RunContext::for_run(RunPolicy::Deadline, passed);
+        assert_eq!(ctx.policy(), RunPolicy::Deadline);
+        assert_eq!(ctx.deadline(), Some(passed));
+        assert_eq!(ctx.stopped(), Some(Stop::Deadline));
+        let later = passed + HOOK_DEADLINE;
+        assert_eq!(ctx.wait_until(|| later), Some(passed));
+        assert_eq!(RunContext::new().wait_until(|| later), Some(later));
+        let e = run_ctx(git(), Limits::GIT, Some(&ctx), None).unwrap_err();
+        assert_eq!(e.message, "git stopped: the hook run passed its deadline");
+        let normal = hook_run(RunPolicy::Deadline);
+        assert!(normal.deadline().is_some_and(|d| d > passed));
+        // the opt-in is exactly `1`; nothing else changes the policy
+        assert_eq!(RunPolicy::from_var(None), RunPolicy::Deadline);
+        for other in ["", "0", "true", " 1", "1 "] {
+            assert_eq!(
+                RunPolicy::from_var(Some(std::ffi::OsStr::new(other))),
+                RunPolicy::Deadline,
+                "{other:?}"
+            );
+        }
+        assert_eq!(
+            RunPolicy::from_var(Some(std::ffi::OsStr::new("1"))),
+            RunPolicy::Completion
+        );
+    }
 
     /// The test deadline variable only lengthens the deadline, up to its cap.
     #[test]

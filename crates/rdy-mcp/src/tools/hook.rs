@@ -6,7 +6,7 @@
 //! proposes or lands anything.
 
 use super::*;
-use rdy_engine::hooks::{HOOK_KEYS, HookRequest, RunContext, hook_deadline};
+use rdy_engine::hooks::{HOOK_KEYS, HookRequest, RunContext, RunPolicy, hook_deadline};
 use rdy_engine::*;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -106,6 +106,36 @@ pub fn rdy_hook(st: &mut McpState, p: HookParams) -> Result<Value, RdyError> {
             "start the session as a writer",
         ));
     }
-    let run = RunContext::new().with_deadline(Instant::now() + hook_deadline());
+    let run = run_context(RunPolicy::of_process(), Instant::now() + hook_deadline());
     rdy_engine::hooks::run(&*st.engine, &req, &run)
+}
+
+/// The run context of one `rdy_hook` call under `policy` with `deadline`: the construction the
+/// daemon's `hook` op and `rdy hook` use too ([`RunContext::for_run`]).
+fn run_context(policy: RunPolicy, deadline: Instant) -> RunContext {
+    RunContext::for_run(policy, deadline)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `rdy_hook`'s run context under the completion policy has no deadline, though the one
+    /// offered has passed, as the daemon's `hook` op and `rdy hook` give it; the deadline policy
+    /// keeps the deadline offered.
+    #[test]
+    fn r700h_completion_context_reaches_rdy_hook() {
+        let passed = Instant::now();
+        let ctx = run_context(RunPolicy::Completion, passed);
+        assert_eq!(
+            (ctx.policy(), ctx.deadline()),
+            (RunPolicy::Completion, None)
+        );
+        assert_eq!(ctx.stopped(), None);
+        let ctx = run_context(RunPolicy::Deadline, passed);
+        assert_eq!(
+            (ctx.policy(), ctx.deadline()),
+            (RunPolicy::Deadline, Some(passed))
+        );
+    }
 }

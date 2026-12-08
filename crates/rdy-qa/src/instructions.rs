@@ -14,6 +14,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::Mutex;
+use std::time::Duration;
 
 /// The reminder line, as the plan gives it.
 pub const REMINDER: &str = "Call rdy_instructions at the start of every task.";
@@ -191,6 +192,8 @@ pub struct World {
     group: ProcessGroup,
     /// Its processes get the long hook deadline ([`World::with_long_hook_deadline`]).
     long_hooks: bool,
+    /// Its processes run hooks to completion ([`World::with_hook_completion`]).
+    completion: bool,
 }
 
 /// A project directory of a [`World`], which removes it once its daemon stopped.
@@ -228,6 +231,7 @@ impl World {
             dirs: Mutex::new(vec![]),
             group: ProcessGroup::new().expect("the world's process group"),
             long_hooks: false,
+            completion: false,
         };
         w.config("");
         w
@@ -237,6 +241,15 @@ impl World {
     /// ([`crate::fixtures::LONG_HOOK_DEADLINE_MS`]) in the environment of every process it runs.
     pub fn with_long_hook_deadline(mut self) -> World {
         self.long_hooks = true;
+        self
+    }
+
+    /// This world, with its hook runs carried to completion: every process it runs, and the
+    /// daemons and installed hooks those start, gets the hidden completion opt-in
+    /// ([`crate::fixtures::hook_completion`]), so no hook clock can turn a slow run into an
+    /// unavailable check. [`World::run`] then has the watchdog, which fails a run that hangs.
+    pub fn with_hook_completion(mut self) -> World {
+        self.completion = true;
         self
     }
 
@@ -283,6 +296,12 @@ impl World {
             env.push((
                 rdy_engine::hooks::TEST_DEADLINE_VAR.to_string(),
                 crate::fixtures::LONG_HOOK_DEADLINE_MS.to_string(),
+            ));
+        }
+        if self.completion {
+            env.push((
+                rdy_engine::hooks::TEST_COMPLETION_VAR.to_string(),
+                crate::fixtures::HOOK_COMPLETION.to_string(),
             ));
         }
         env
@@ -372,9 +391,34 @@ impl World {
     }
 
     /// Runs `cmd` in this world's process group, with its output captured. A daemon the command
-    /// starts stays in the group after the command ends, and ends with the world.
+    /// starts stays in the group after the command ends, and ends with the world. In a world
+    /// that runs hooks to completion the run has the watchdog
+    /// ([`ProcessGroup::output_watched`]): a run that hangs is an error naming the test, the
+    /// command and its process tree, never an output.
     pub fn run(&self, cmd: &mut Command) -> std::io::Result<Output> {
+        if self.completion {
+            return self.watched(cmd, None).map_err(std::io::Error::other);
+        }
         self.group.output(cmd)
+    }
+
+    /// Runs `cmd` with `stdin` fed to it, as [`World::run`] does: with the watchdog in a world
+    /// that runs hooks to completion, else with the hang guard `budget`
+    /// ([`crate::fixtures::output_within_stdin`]).
+    pub fn run_stdin(&self, cmd: &mut Command, stdin: &[u8], budget: Duration) -> Output {
+        if self.completion {
+            return self
+                .watched(cmd, Some(stdin))
+                .unwrap_or_else(|e| panic!("{e}"));
+        }
+        crate::fixtures::output_within_stdin(cmd, Some(stdin), budget).expect("run the command")
+    }
+
+    /// `cmd` under the watchdog, with this world's projects as the roots whose daemons it owns.
+    /// An expiry is a test failure, never a result.
+    fn watched(&self, cmd: &mut Command, stdin: Option<&[u8]>) -> Result<Output, String> {
+        self.group
+            .output_watched(cmd, stdin, &self.teardown_paths())
     }
 
     /// `rdy --project <dir> <args>` as the human of this world.

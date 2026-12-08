@@ -428,6 +428,62 @@ fn wx25c_deleting_a_project_stops_its_daemon() {
     wait_endpoint_gone(&endpoint);
 }
 
+/// A person deletes a project while its real daemon serves, and the daemon's project check opens
+/// the reservation between the delete's listing of `.rdy/run` and its `rmdir`. The open makes no
+/// name there, so the delete finishes. Channels at the open force that order, with no sleep: the
+/// check stops before the open, the delete removes what it listed, the open runs, and the check
+/// stays held after it until the delete's `rmdir` has answered.
+#[test]
+fn r700h_live_delete_does_not_recreate_reservation() {
+    use rdy_store::start_lock::{RESERVATION_FILE, reservation_seam};
+    let base = short_tempdir();
+    let (run, project, endpoint) = served_long(base.path());
+    let mut daemon = RunGuard(Some(run));
+    let rdy = project.join(".rdy");
+    let run_dir = endpoint.path().to_path_buf();
+    // as a completed detached start leaves it: empty
+    std::fs::write(run_dir.join(RESERVATION_FILE), b"").unwrap();
+    let mut seam = reservation_seam::set(&rdy).unwrap();
+    // the daemon lives: its store lock goes first, and a project check finds the project gone
+    std::fs::remove_file(rdy.join("store").join("lock")).unwrap();
+    let handle = daemon.0.as_ref().expect("served").handle();
+    let checking = std::thread::spawn(move || handle.check_project());
+    // whichever real check comes first stands before the open, holding the start lock
+    seam.wait_arrived();
+    let listed: Vec<PathBuf> = std::fs::read_dir(&run_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    for name in [RESERVATION_FILE, "start.lock"] {
+        assert!(
+            listed.contains(&run_dir.join(name)),
+            "{name} is not in {listed:?}"
+        );
+    }
+    for path in &listed {
+        if std::fs::symlink_metadata(path).unwrap().is_dir() {
+            std::fs::remove_dir_all(path).unwrap();
+        } else {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+    seam.release_open();
+    let rmdir = std::fs::remove_dir(&run_dir);
+    let left: Vec<PathBuf> = std::fs::read_dir(&run_dir)
+        .map(|d| d.map(|e| e.unwrap().path()).collect())
+        .unwrap_or_default();
+    assert!(
+        rmdir.is_ok(),
+        "the check made a name in .rdy/run after the delete listed it: {rmdir:?}, left {left:?}"
+    );
+    std::fs::remove_dir_all(&project).unwrap();
+    assert!(!project.exists());
+    drop(seam);
+    assert!(checking.join().unwrap(), "the project is gone");
+    assert_eq!(daemon.join(), rdy_daemon::ExitReason::ProjectGone);
+    wait_endpoint_gone(&endpoint);
+}
+
 /// D-6JZ5V: on every platform the project check stops a daemon whose store or its lock file is
 /// gone, though `.rdy` stands. The check is the existing one (`check_project` is what the idle tick
 /// calls), with no timer of its own.

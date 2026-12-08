@@ -542,6 +542,8 @@ enum RunEvent {
     Exited(io::Result<ExitStatus>),
     /// The deadline passed: the runner's own timeout, or a test's [`Expiry`].
     Expired,
+    /// A test's [`WatchExpiry::expire_once_exited`]: the expiry, once the direct child is reaped.
+    ExpireOnExit,
 }
 
 /// Ends a bounded run as its deadline would: the runner's internal wait path, for tests.
@@ -749,6 +751,7 @@ pub(crate) fn run_bounded_inner(
                     }
                 }
                 RunEvent::DrainDone => drains_done += 1,
+                RunEvent::ExpireOnExit => {}
             }
             if status.is_some() && drains_done == running {
                 break None;
@@ -885,6 +888,572 @@ fn drain_bounded(
     }
     let _ = tx.send(RunEvent::DrainDone);
     kept
+}
+
+/// The watchdog's bound on one watched command, the end of its output included. It only turns a
+/// hang into a test failure: it is no speed check and no hook deadline.
+pub const WATCHDOG_RUN: Duration = Duration::from_secs(600);
+/// The watchdog's own bound on its cleanup after an expiry. A cleanup that does not finish within
+/// it is a failure.
+pub const WATCHDOG_CLEANUP: Duration = Duration::from_secs(60);
+/// The most bytes a watched command's two streams keep together.
+const WATCHED_OUTPUT: usize = 64 << 20;
+
+/// Ends a watched run as its bound would: the watchdog's own event, which a test injects through
+/// the run's start hook ([`ProcessGroup::watched`]). Nothing else in the run hears of it.
+pub struct WatchExpiry(mpsc::Sender<RunEvent>);
+
+impl WatchExpiry {
+    pub fn expire(self) {
+        let _ = self.0.send(RunEvent::Expired);
+    }
+
+    /// The expiry, as soon as the direct child has exited and been reaped: for a test of a
+    /// descendant that outlives its parent.
+    pub fn expire_once_exited(self) {
+        let _ = self.0.send(RunEvent::ExpireOnExit);
+    }
+}
+
+/// What a watched run did, for its tests.
+#[doc(hidden)]
+pub struct WatchedRun {
+    /// The output, or the failure that names the test, the command, the processes it ended and
+    /// what the streams held so far.
+    pub result: Result<Output, String>,
+    /// The direct child, once it started.
+    pub pid: Option<u32>,
+    /// Whether the direct child was waited for.
+    pub reaped: bool,
+    /// The stream readers joined: 2 once both were.
+    pub drains_joined: usize,
+    /// Every process the expiry's cleanup ended.
+    pub ended: Vec<u32>,
+}
+
+/// The full libtest name of the running test: libtest names each test's thread so.
+fn test_name() -> String {
+    std::thread::current()
+        .name()
+        .unwrap_or("an unnamed thread")
+        .to_string()
+}
+
+/// A watched run's failure text.
+fn watch_failure(
+    what: &str,
+    command: &str,
+    pid: u32,
+    ended: &[u32],
+    out: &[u8],
+    err: &[u8],
+) -> String {
+    format!(
+        "watchdog: {} {what}: command {command}, process {pid}, tree {ended:?}\nstdout so far:\n{}\nstderr so far:\n{}",
+        test_name(),
+        String::from_utf8_lossy(out),
+        String::from_utf8_lossy(err),
+    )
+}
+
+impl ProcessGroup {
+    /// [`ProcessGroup::output`] under the watchdog: stdin from `stdin` (null when `None`), stdout
+    /// and stderr captured. The command, the end of its output included, has [`WATCHDOG_RUN`];
+    /// past it the run fails and its whole tree ends ([`ProcessGroup::watched`]). A run that ends
+    /// on its own leaves alone a daemon it started: it outlives the command.
+    pub fn output_watched(
+        &self,
+        cmd: &mut Command,
+        stdin: Option<&[u8]>,
+        roots: &[PathBuf],
+    ) -> Result<Output, String> {
+        self.watched(cmd, stdin, roots, |_| {}).result
+    }
+
+    /// [`ProcessGroup::output_watched`] with `on_start`, which receives the run's
+    /// [`WatchExpiry`] once the child and its readers started. At the expiry the run stops the
+    /// child's tree: every process of its process group and every descendant, found again until
+    /// none is left, and every daemon of a project under `roots`, known by that exact project
+    /// path and the pid its run directory records. It freezes them, kills them, reaps the child
+    /// and joins the readers, all within [`WATCHDOG_CLEANUP`]. The result is always a failure.
+    #[doc(hidden)]
+    pub fn watched(
+        &self,
+        cmd: &mut Command,
+        stdin: Option<&[u8]>,
+        roots: &[PathBuf],
+        on_start: impl FnOnce(WatchExpiry),
+    ) -> WatchedRun {
+        let command = format!("{cmd:?}");
+        let not_started = |e: String| WatchedRun {
+            result: Err(format!(
+                "watchdog: {}: {command} did not start: {e}",
+                test_name()
+            )),
+            pid: None,
+            reaped: false,
+            drains_joined: 0,
+            ended: vec![],
+        };
+        let (out, err) = match (stream_pair(), stream_pair()) {
+            (Ok(out), Ok(err)) => (out, err),
+            (Err(e), _) | (_, Err(e)) => return not_started(e.to_string()),
+        };
+        let input = match stdin {
+            Some(bytes) => match std::io::pipe() {
+                Ok((r, w)) => Some((Stdio::from(r), w, bytes.to_vec())),
+                Err(e) => return not_started(e.to_string()),
+            },
+            None => None,
+        };
+        let (input_stdio, writer) = match input {
+            Some((r, w, bytes)) => (r, Some((w, bytes))),
+            None => (Stdio::null(), None),
+        };
+        cmd.stdin(input_stdio).stdout(out.1).stderr(err.1);
+        let spawned = self.spawn(cmd);
+        // the command holds the child's ends: replace them, or no reader would see the end
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let child = match spawned {
+            Ok(child) => child,
+            Err(e) => return not_started(e.to_string()),
+        };
+        let pid = child.id();
+        // the child's identity, while it cannot have been reaped: a reused pid is never ours
+        let root = Root {
+            pid,
+            start: start_of(pid),
+        };
+        let writer = writer.map(|(mut w, bytes)| {
+            std::thread::spawn(move || {
+                use std::io::Write;
+                // a child that ends first ends the write with an error: its own answer decides
+                let _ = w.write_all(&bytes);
+            })
+        });
+        let (tx, rx) = mpsc::channel();
+        let count = Arc::new(AtomicUsize::new(0));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut failure: Option<String> = None;
+        let mut drains: [Option<std::thread::JoinHandle<Vec<u8>>>; 2] = [None, None];
+        for (slot, stream) in drains.iter_mut().zip([out.0, err.0]) {
+            match spawn_drain(stream, &count, &cancel, WATCHED_OUTPUT, &tx) {
+                Ok(handle) => *slot = Some(handle),
+                Err(e) => failure = failure.or(Some(format!("a reader did not start: {e}"))),
+            }
+        }
+        let running = drains.iter().flatten().count();
+        let child = Arc::new(Mutex::new(child));
+        let waiter = {
+            let (child, tx) = (child.clone(), tx.clone());
+            std::thread::Builder::new()
+                .name("rdy-qa-watch".into())
+                .spawn(move || {
+                    let status = match child.lock() {
+                        Ok(mut c) => c.wait(),
+                        Err(_) => Err(io::Error::other("the child's lock is poisoned")),
+                    };
+                    let _ = tx.send(RunEvent::Exited(status));
+                })
+        };
+        let waiter = match waiter {
+            Ok(handle) => Some(handle),
+            Err(e) => {
+                failure = failure.or(Some(format!("the waiter did not start: {e}")));
+                None
+            }
+        };
+        on_start(WatchExpiry(tx.clone()));
+        drop(tx);
+
+        let until = Instant::now() + WATCHDOG_RUN;
+        let mut status: Option<ExitStatus> = None;
+        let mut exited = false;
+        let mut drains_done = 0;
+        let mut expire_on_exit = false;
+        if failure.is_none() {
+            failure = loop {
+                let event = match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                    Ok(event) => event,
+                    Err(mpsc::RecvTimeoutError::Timeout) => RunEvent::Expired,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break Some(lost().to_string()),
+                };
+                match event {
+                    RunEvent::Overflow => {
+                        break Some(format!("its output passed {WATCHED_OUTPUT} bytes"));
+                    }
+                    RunEvent::PipeError(e) => break Some(format!("a stream failed: {e}")),
+                    RunEvent::Expired => {
+                        break Some(format!(
+                            "passed the watchdog's {} s",
+                            WATCHDOG_RUN.as_secs()
+                        ));
+                    }
+                    RunEvent::Exited(Ok(s)) => {
+                        exited = true;
+                        status = Some(s);
+                    }
+                    RunEvent::ExpireOnExit => expire_on_exit = true,
+                    RunEvent::Exited(Err(e)) => {
+                        exited = true;
+                        break Some(format!("the wait failed: {e}"));
+                    }
+                    RunEvent::DrainDone => drains_done += 1,
+                }
+                if expire_on_exit && exited {
+                    break Some(format!(
+                        "passed the watchdog's {} s",
+                        WATCHDOG_RUN.as_secs()
+                    ));
+                }
+                if status.is_some() && drains_done == running {
+                    break None;
+                }
+            };
+        }
+
+        // Cleanup of a failed run: end the whole tree, reap the child, stop and join the readers,
+        // all within the cleanup bound.
+        let mut ended = vec![];
+        let mut cleanup: Option<String> = None;
+        let mut reaped = exited;
+        if failure.is_some() {
+            let cleanup_until = Instant::now() + WATCHDOG_CLEANUP;
+            match end_tree(&root, roots, cleanup_until) {
+                Ok(all) => ended = all,
+                Err(e) => cleanup = Some(e),
+            }
+            if !exited && waiter.is_some() {
+                loop {
+                    match rx.recv_timeout(cleanup_until.saturating_duration_since(Instant::now())) {
+                        Ok(RunEvent::Exited(_)) => {
+                            reaped = true;
+                            break;
+                        }
+                        Ok(_) => {}
+                        Err(_) => {
+                            cleanup = cleanup.or(Some("the child was not reaped".to_string()));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        cancel.store(true, Ordering::SeqCst);
+        if let Some(waiter) = waiter
+            && (reaped || failure.is_none())
+            && waiter.join().is_err()
+        {
+            cleanup = cleanup.or(Some(lost().to_string()));
+        }
+        if let Some(writer) = writer
+            && (reaped || failure.is_none())
+        {
+            let _ = writer.join();
+        }
+        let mut drains_joined = 0;
+        let [stdout, stderr] = drains.map(|drain| match drain.map(|d| d.join()) {
+            Some(Ok(bytes)) => {
+                drains_joined += 1;
+                bytes
+            }
+            Some(Err(_)) => {
+                cleanup = cleanup.take().or(Some(lost().to_string()));
+                Vec::new()
+            }
+            None => Vec::new(),
+        });
+        let result = match (failure, cleanup, status) {
+            (Some(why), cleanup, _) => {
+                let mut text = watch_failure(&why, &command, pid, &ended, &stdout, &stderr);
+                if let Some(c) = cleanup {
+                    text.push_str(&format!("\ncleanup failed: {c}"));
+                }
+                Err(text)
+            }
+            (None, Some(c), _) => Err(watch_failure(
+                &format!("cleanup failed: {c}"),
+                &command,
+                pid,
+                &ended,
+                &stdout,
+                &stderr,
+            )),
+            (None, None, Some(status)) => Ok(Output {
+                status,
+                stdout,
+                stderr,
+            }),
+            (None, None, None) => Err(lost().to_string()),
+        };
+        WatchedRun {
+            result,
+            pid: Some(pid),
+            reaped,
+            drains_joined,
+            ended,
+        }
+    }
+}
+
+/// A one-line handshake from another process: a named pipe (a fifo) made at a new path in
+/// `dir`, and the first line a writer writes there, read on a thread of its own. A child opens
+/// the path for writing as a file, writes its line and closes it.
+pub fn handshake(dir: &Path) -> io::Result<(PathBuf, mpsc::Receiver<String>)> {
+    static NUMBER: AtomicUsize = AtomicUsize::new(0);
+    let path = dir.join(format!(
+        "handshake-{}",
+        NUMBER.fetch_add(1, Ordering::SeqCst)
+    ));
+    let made = Command::new("mkfifo")
+        .arg(&path)
+        .stdin(Stdio::null())
+        .status()?;
+    if !made.success() {
+        return Err(io::Error::other(format!(
+            "mkfifo {}: {made}",
+            path.display()
+        )));
+    }
+    let (tx, rx) = mpsc::channel();
+    let reading = path.clone();
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        let Ok(pipe) = File::open(&reading) else {
+            return;
+        };
+        let mut line = String::new();
+        if std::io::BufReader::new(pipe).read_line(&mut line).is_ok() {
+            let _ = tx.send(line.trim_end().to_string());
+        }
+    });
+    Ok((path, rx))
+}
+
+/// One row of the process table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Proc {
+    pid: u32,
+    ppid: u32,
+    pgid: u32,
+    /// The start time `ps` gives: with the pid, the process's identity.
+    start: String,
+    zombie: bool,
+    args: String,
+}
+
+/// The whole process table: `ps` with a fixed locale. A table that cannot be read is an error.
+fn census() -> Result<Vec<Proc>, String> {
+    let out = Command::new("ps")
+        .args(["-A", "-o", "pid=,ppid=,pgid=,stat=,lstart=,args="])
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|e| format!("the process census did not run: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("the process census failed: {}", out.status));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut all = vec![];
+    for line in text.lines() {
+        if let Some(p) = parse_proc(line) {
+            all.push(p);
+        }
+    }
+    if all.is_empty() {
+        return Err("the process census listed nothing".to_string());
+    }
+    Ok(all)
+}
+
+/// One `ps` row: pid, ppid, pgid, stat, a five word start time, then the arguments as written.
+fn parse_proc(line: &str) -> Option<Proc> {
+    let mut words = vec![];
+    let mut rest = line;
+    for _ in 0..9 {
+        let trimmed = rest.trim_start();
+        let end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+        if end == 0 {
+            return None;
+        }
+        words.push(&trimmed[..end]);
+        rest = &trimmed[end..];
+    }
+    Some(Proc {
+        pid: words[0].parse().ok()?,
+        ppid: words[1].parse().ok()?,
+        pgid: words[2].parse().ok()?,
+        zombie: words[3].starts_with('Z'),
+        start: words[4..9].join(" "),
+        args: rest.trim().to_string(),
+    })
+}
+
+/// A watched child: its pid, and its start time as `ps` gave it just after the spawn (`None` when
+/// it could not be read).
+struct Root {
+    pid: u32,
+    start: Option<String>,
+}
+
+/// The start time `ps` gives process `pid`, if it lists it.
+fn start_of(pid: u32) -> Option<String> {
+    let out = Command::new("ps")
+        .args(["-o", "lstart=", "-p", &pid.to_string()])
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let words: Vec<&str> = text.split_whitespace().collect();
+    (out.status.success() && words.len() == 5).then(|| words.join(" "))
+}
+
+/// Whether `args` runs a daemon of the project at `root`: `serve` with `--project <root>` exactly.
+fn serves(args: &str, root: &Path) -> bool {
+    let named = format!("--project {}", root.display());
+    args.split(" serve ").count() > 1
+        && args.match_indices(&named).any(|(at, _)| {
+            args[at + named.len()..]
+                .chars()
+                .next()
+                .is_none_or(char::is_whitespace)
+        })
+}
+
+/// The live processes of the tree of `root`: the child itself while it is the same process, the
+/// other members of its process group (a group id is never reused while it has a member), every
+/// descendant of these, and every daemon of a project under `roots` (that exact path on its
+/// command line) with its descendants.
+fn owned(table: &[Proc], root: &Root, roots: &[PathBuf]) -> Vec<Proc> {
+    let live: Vec<&Proc> = table.iter().filter(|p| !p.zombie).collect();
+    let mut paths: Vec<PathBuf> = roots.to_vec();
+    for r in roots {
+        if let Ok(c) = std::fs::canonicalize(r)
+            && !paths.contains(&c)
+        {
+            paths.push(c);
+        }
+    }
+    let mut set: BTreeSet<u32> = BTreeSet::new();
+    for p in &live {
+        let itself = p.pid == root.pid && root.start.as_deref() == Some(p.start.as_str());
+        let member = p.pgid == root.pid && p.pid != root.pid;
+        let daemon = paths.iter().any(|r| serves(&p.args, r));
+        if itself || member || daemon {
+            set.insert(p.pid);
+        }
+    }
+    loop {
+        let before = set.len();
+        for p in &live {
+            if set.contains(&p.ppid) {
+                set.insert(p.pid);
+            }
+        }
+        if set.len() == before {
+            break;
+        }
+    }
+    set.remove(&std::process::id());
+    live.into_iter()
+        .filter(|p| set.contains(&p.pid))
+        .cloned()
+        .collect()
+}
+
+/// Sends `sig` to each of `procs` that is still the same process (its start time unchanged), and
+/// to the groups that one of them leads. A process gone meanwhile is no error.
+fn signal_owned(procs: &[Proc], sig: &str) -> Result<(), String> {
+    if procs.is_empty() {
+        return Ok(());
+    }
+    let now = census()?;
+    let same: Vec<&Proc> = procs
+        .iter()
+        .filter(|p| {
+            now.iter()
+                .any(|q| q.pid == p.pid && q.start == p.start && !q.zombie)
+        })
+        .collect();
+    let mut targets: Vec<String> = vec![];
+    for p in &same {
+        if p.pgid == p.pid && sig == "KILL" {
+            targets.push(format!("-{}", p.pid));
+        }
+        targets.push(p.pid.to_string());
+    }
+    if targets.is_empty() {
+        return Ok(());
+    }
+    Command::new("kill")
+        .args(["-s", sig, "--"])
+        .args(&targets)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|e| format!("kill -s {sig} did not run: {e}"))?;
+    Ok(())
+}
+
+/// Ends the tree of `root` ([`owned`]): freezes it until no new member appears, kills it, and
+/// looks again until none of it lives, by `until`. The processes ended; an error when a census
+/// fails or a member outlives `until`.
+fn end_tree(root: &Root, roots: &[PathBuf], until: Instant) -> Result<Vec<u32>, String> {
+    let mut known: Vec<Proc> = vec![];
+    loop {
+        let found = owned(&census()?, root, roots);
+        let new: Vec<Proc> = found
+            .into_iter()
+            .filter(|p| !known.iter().any(|k| k.pid == p.pid && k.start == p.start))
+            .collect();
+        if new.is_empty() {
+            break;
+        }
+        signal_owned(&new, "STOP")?;
+        known.extend(new);
+        if Instant::now() >= until {
+            return Err("the tree kept growing".to_string());
+        }
+    }
+    loop {
+        signal_owned(&known, "KILL")?;
+        let table = census()?;
+        let alive: Vec<Proc> = known
+            .iter()
+            .filter(|p| {
+                table
+                    .iter()
+                    .any(|q| q.pid == p.pid && q.start == p.start && !q.zombie)
+            })
+            .cloned()
+            .chain(
+                owned(&table, root, roots)
+                    .into_iter()
+                    .filter(|p| !known.iter().any(|k| k.pid == p.pid && k.start == p.start)),
+            )
+            .collect();
+        if alive.is_empty() {
+            return Ok(known.iter().map(|p| p.pid).collect());
+        }
+        for p in &alive {
+            if !known.iter().any(|k| k.pid == p.pid && k.start == p.start) {
+                known.push(p.clone());
+            }
+        }
+        if Instant::now() >= until {
+            return Err(format!(
+                "processes {:?} still live after the cleanup bound",
+                alive.iter().map(|p| p.pid).collect::<Vec<_>>()
+            ));
+        }
+        std::thread::yield_now();
+    }
 }
 
 /// The release target triple of this machine: macOS arm64 or Linux (GNU) amd64. Any other
@@ -1418,9 +1987,16 @@ pub(crate) mod test_support {
     /// A hang guard: `f` on a thread, which must end within a minute (not a speed check).
     pub(crate) fn within_a_minute<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(f());
-        });
+        // the test's own name, which a failure of the work names
+        let mut thread = std::thread::Builder::new();
+        if let Some(name) = std::thread::current().name() {
+            thread = thread.name(name.to_string());
+        }
+        thread
+            .spawn(move || {
+                let _ = tx.send(f());
+            })
+            .expect("a thread");
         rx.recv_timeout(Duration::from_secs(60))
             .expect("the bounded run did not end within 60 s")
     }
@@ -1885,6 +2461,84 @@ mod tests {
                 .args(["-9", &self.0.to_string()])
                 .stderr(Stdio::null())
                 .status();
+        }
+    }
+
+    /// The watchdog's expiry ends the whole tree of a watched command and fails the run with the
+    /// test's name, the command and what the streams held; an ordinary run keeps its output. The
+    /// children say they stand on a named pipe, and the expiry is injected through the run's own
+    /// seam: nothing waits for a time.
+    #[test]
+    fn r700h_watchdog_expiry_reaps_the_tree() {
+        let name = std::thread::current().name().unwrap().to_string();
+        let group = ProcessGroup::new().unwrap();
+
+        // ordinary completion: the output and the input, whole
+        let mut cmd = shell_script("cat; printf err >&2");
+        let run = group.watched(&mut cmd, Some(b"in put"), &[], drop);
+        let out = run.result.expect("an ordinary run");
+        assert!(out.status.success());
+        assert_eq!(
+            (out.stdout.as_slice(), out.stderr.as_slice()),
+            (&b"in put"[..], &b"err"[..])
+        );
+        assert!(run.reaped);
+        assert_eq!(run.drains_joined, 2);
+        assert!(run.ended.is_empty());
+
+        // a blocked child whose grandchild holds the output, and a child that exited while its
+        // descendant still holds it
+        for exits in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let ready = dir.path().join("ready");
+            fifo(&ready);
+            let tail = if exits { "exit 0" } else { "wait" };
+            let mut cmd = shell_script(&format!(
+                "printf partial; sleep 100000 & echo \"$$ $!\" > \"$1\"; {tail}"
+            ));
+            cmd.arg("sh").arg(&ready);
+            let (seen_tx, seen) = std::sync::mpsc::channel();
+            let run = within_a_minute(move || {
+                let group = ProcessGroup::new().unwrap();
+                group.watched(&mut cmd, None, &[], move |expiry| {
+                    std::thread::spawn(move || {
+                        // a hang guard: the run itself has a minute
+                        let line = fifo_line(ready)
+                            .recv_timeout(Duration::from_secs(60))
+                            .unwrap_or_default();
+                        let _ = seen_tx.send(line);
+                        if exits {
+                            expiry.expire_once_exited();
+                        } else {
+                            expiry.expire();
+                        }
+                    });
+                })
+            });
+            let line = seen.recv().unwrap();
+            let pids: Vec<u32> = line
+                .split_whitespace()
+                .filter_map(|p| p.parse().ok())
+                .collect();
+            let [child, grandchild] = pids[..] else {
+                panic!("the readiness line named {line:?}");
+            };
+            let err = run.result.expect_err("the expiry fails the run");
+            for part in [
+                format!("watchdog: {name}"),
+                "passed the watchdog's 600 s".to_string(),
+                "sleep 100000".to_string(),
+                "stdout so far:\npartial".to_string(),
+                format!("process {child}"),
+            ] {
+                assert!(err.contains(&part), "{part:?} in {err}");
+            }
+            assert_eq!(run.pid, Some(child));
+            assert!(run.reaped, "the child was reaped");
+            assert_eq!(run.drains_joined, 2, "both readers were joined");
+            assert!(run.ended.contains(&grandchild), "{:?}", run.ended);
+            assert_eq!(run.ended.contains(&child), !exits, "{:?}", run.ended);
+            assert!(process_exited(child) && process_exited(grandchild));
         }
     }
 

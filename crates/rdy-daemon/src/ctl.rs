@@ -5,7 +5,7 @@ use crate::error::{E_BAD_INPUT, E_LIMIT, ErrorReply};
 use crate::handler::Handler;
 use crate::session::{SessionInfo, Sessions};
 use crate::signing_transport::{CALLBACK_MARK, HostInbound, MAX_CALLBACK_LINE_BYTES, host_link};
-use rdy_engine::hooks::{RunContext, hook_deadline};
+use rdy_engine::hooks::{RunContext, RunPolicy, hook_deadline};
 use rdy_engine::signing_crypto::SigningAgent;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
@@ -225,11 +225,12 @@ fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
 /// request, and a lost connection cancels it (FW-HOOK).
 pub const HOOK_OP: &str = "hook";
 
-/// The run context of a request of `op`: for the `hook` op, [`hook_deadline`] from now, so the
-/// daemon stops its work at the deadline whether or not the client is still there; none for any
-/// other op.
-fn run_context(op: &str) -> Option<RunContext> {
-    (op == HOOK_OP).then(|| RunContext::new().with_deadline(Instant::now() + hook_deadline()))
+/// The run context of a request of `op`: for the `hook` op, the context of one hook run under
+/// `policy` ([`RunContext::for_run`]) with `deadline` ([`hook_deadline`] from now, as the request
+/// is read), so the daemon stops its work at the deadline whether or not the client is still
+/// there; none for any other op.
+fn run_context(op: &str, policy: RunPolicy, deadline: Instant) -> Option<RunContext> {
+    (op == HOOK_OP).then(|| RunContext::for_run(policy, deadline))
 }
 
 /// Runs the handler on the blocking pool, under `run` when the op has one
@@ -414,7 +415,11 @@ pub async fn serve_ctl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             _ => {
                 // the request's signer names it in each callback
                 let signer: Arc<dyn SigningAgent> = agent.for_request(id.clone());
-                let run = run_context(&request.op);
+                let run = run_context(
+                    &request.op,
+                    RunPolicy::of_process(),
+                    Instant::now() + hook_deadline(),
+                );
                 let call = call_handler(&handler, &session, request, signer, run.clone());
                 let reply = run_request(
                     call,
@@ -546,6 +551,82 @@ mod lifecycle_tests {
         fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))
         }
+    }
+
+    /// What the hook op's handler was given: the run context's policy and deadline.
+    #[derive(Default)]
+    struct Recording(std::sync::Mutex<Vec<(RunPolicy, Option<Instant>)>>);
+
+    impl Handler for Recording {
+        fn ctl(
+            &self,
+            _: &SessionInfo,
+            _: CtlRequest,
+            _: Arc<dyn SigningAgent>,
+        ) -> Result<Value, ErrorReply> {
+            panic!("the hook op runs under its run context");
+        }
+
+        fn ctl_run(
+            &self,
+            _: &SessionInfo,
+            _: CtlRequest,
+            _: Arc<dyn SigningAgent>,
+            run: &RunContext,
+        ) -> Result<Value, ErrorReply> {
+            self.0.lock().unwrap().push((run.policy(), run.deadline()));
+            Ok(Value::Null)
+        }
+    }
+
+    /// The hook op's run context reaches its handler, the work boundary, under the policy given:
+    /// the completion policy with no deadline, though the one offered has passed; the deadline
+    /// policy with the deadline offered. Every other op has none.
+    #[tokio::test]
+    async fn r700h_completion_context_reaches_the_hook_op() {
+        let session = SessionInfo {
+            id: SessionId(1),
+            proto: Proto::Ctl,
+            version: "1.0.0".into(),
+            build: crate::BUILD.into(),
+            cwd: "/".into(),
+            peer: crate::sys::own_account().unwrap().into(),
+            connected_at_ms: 0,
+        };
+        let passed = Instant::now();
+        let recording = Arc::new(Recording::default());
+        let handler: Arc<dyn Handler> = recording.clone();
+        for policy in [RunPolicy::Completion, RunPolicy::Deadline] {
+            let run = run_context(HOOK_OP, policy, passed);
+            assert!(run.is_some(), "the hook op runs under a context");
+            let request = CtlRequest {
+                id: Value::from(1),
+                op: HOOK_OP.into(),
+                args: Value::Null,
+            };
+            let agent = Arc::new(rdy_engine::signing_crypto::UnavailableAgent);
+            let reply = call_handler(&handler, &session, request, agent, run).await;
+            assert!(reply.error.is_none(), "{reply:?}");
+        }
+        assert_eq!(
+            *recording.0.lock().unwrap(),
+            [
+                (RunPolicy::Completion, None),
+                (RunPolicy::Deadline, Some(passed))
+            ]
+        );
+        assert!(run_context("status", RunPolicy::Completion, passed).is_none());
+        // the op's own context when it has none from a connection: the same construction
+        let own = crate::ops::hook::run_for(RunPolicy::Completion, passed);
+        assert_eq!(
+            (own.policy(), own.deadline()),
+            (RunPolicy::Completion, None)
+        );
+        let own = crate::ops::hook::run_for(RunPolicy::Deadline, passed);
+        assert_eq!(
+            (own.policy(), own.deadline()),
+            (RunPolicy::Deadline, Some(passed))
+        );
     }
 
     /// `rdy serve --stop` sends the op and closes as soon as it hears the reply. The stop stands

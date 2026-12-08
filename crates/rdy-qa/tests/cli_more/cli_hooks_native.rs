@@ -10,7 +10,7 @@
 //! a home and a user config of its own ([`World`]). No test waits on a clock to prove an order:
 //! a failure is injected (a binary that is gone, a project that is gone) and the result is read.
 use rdy_qa::daemon::short_tempdir;
-use rdy_qa::fixtures::{output_within_stdin, rdy_bin, rdy_exe_name};
+use rdy_qa::fixtures::{rdy_bin, rdy_exe_name};
 use rdy_qa::instructions::World;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -30,14 +30,14 @@ const GIT_VARS: [&str; 4] = [
     "GIT_COMMON_DIR",
 ];
 
-/// `cmd` with no system Git configuration, the empty global configuration `global` and the
-/// tests' long hook deadline.
+/// `cmd` with no system Git configuration, the empty global configuration `global` and its hook
+/// runs carried to completion.
 fn git_isolated<'a>(cmd: &'a mut Command, global: &Path) -> &'a mut Command {
     for v in GIT_VARS {
         cmd.env_remove(v);
     }
-    // a hook this Git runs starts the real host: give it the tests' long deadline
-    rdy_qa::fixtures::long_hook_deadline(cmd)
+    // a hook this Git runs starts the real host: no hook clock may decide its result
+    rdy_qa::fixtures::hook_completion(cmd)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", global)
 }
@@ -79,7 +79,7 @@ impl Native {
             ),
         };
         rdy_qa::git_repo::require_git();
-        let w = World::new().with_long_hook_deadline();
+        let w = World::new().with_hook_completion();
         let tmp = short_tempdir();
         let base = std::fs::canonicalize(tmp.path()).unwrap();
         // Not under the canonical `base`: on Windows that is a `\\?\` path, which Git cannot read.
@@ -286,7 +286,7 @@ impl Native {
         cmd.env_remove("RDY_ACTOR")
             .env_remove("RDY_RUN")
             .env("RDY_NO_DAEMON", "1");
-        output_within_stdin(&mut cmd, Some(stdin), Duration::from_secs(120)).expect("run command")
+        self.w.run_stdin(&mut cmd, stdin, Duration::from_secs(120))
     }
 }
 
@@ -640,4 +640,144 @@ fn m4a5_edit_callback_keeps_the_edit() {
     let ctx = context_of(&out);
     assert!(ctx.contains("W_HOOK_UNAVAILABLE"), "{ctx}");
     assert_eq!(tree(&n.project), before);
+}
+
+/// The part a re-run of this test binary plays in
+/// [`r700h_completion_watchdog_kills_descendants`]; unset in the test itself.
+const R700H_ROLE: &str = "R700H_ROLE";
+/// Where the `child` part says it is ready: its own pid and its grandchild's.
+const R700H_READY: &str = "R700H_READY";
+/// The rdy binary and the project the `child` part starts a daemon for.
+const R700H_RDY: &str = "R700H_RDY";
+const R700H_PROJECT: &str = "R700H_PROJECT";
+const R700H_TEST: &str = "cli_hooks_native::r700h_completion_watchdog_kills_descendants";
+
+/// This test binary, run again as `role` of the watchdog pin.
+fn r700h_part(role: &str) -> Command {
+    let mut cmd = Command::new(std::env::current_exe().expect("this test binary"));
+    cmd.args([R700H_TEST, "--exact", "--nocapture", "--test-threads=1"])
+        .env(R700H_ROLE, role);
+    cmd
+}
+
+/// Blocks this thread for good: a part that stays until the watchdog ends it.
+fn r700h_stay() -> ! {
+    loop {
+        std::thread::park();
+    }
+}
+
+/// The parts of the watchdog pin, when this process is one: the `child` starts the project's
+/// real daemon (detached, as every daemon start is), starts a grandchild that holds its output,
+/// says so, and blocks; the `grandchild` blocks. Neither waits for its child: the watchdog
+/// ends and reaps the tree.
+#[allow(clippy::zombie_processes)]
+fn r700h_play_part() {
+    match std::env::var(R700H_ROLE).as_deref() {
+        Ok("child") => {
+            use std::io::Write;
+            print!("partial");
+            std::io::stdout().flush().expect("flush");
+            let var = |name: &str| std::env::var_os(name).expect(name);
+            let status = Command::new(var(R700H_RDY))
+                .arg("--project")
+                .arg(var(R700H_PROJECT))
+                .arg("status")
+                .env_remove("RDY_ACTOR")
+                .env_remove("RDY_RUN")
+                .env_remove("RDY_NO_DAEMON")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .expect("run rdy status");
+            assert!(status.success(), "rdy status: {status:?}");
+            let mut grandchild = r700h_part("grandchild");
+            grandchild.stdin(std::process::Stdio::null());
+            let g = grandchild.spawn().expect("start the grandchild");
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(var(R700H_READY))
+                .and_then(|mut f| writeln!(f, "{} {}", std::process::id(), g.id()))
+                .expect("say ready");
+            r700h_stay()
+        }
+        Ok("grandchild") => r700h_stay(),
+        _ => {}
+    }
+}
+
+/// The watchdog of a hook fixture's run: a child blocked for good, the grandchild holding its
+/// output and the project's real daemon, which the child started detached, all confirmed on the
+/// handshake pipe. The injected expiry fails the run, naming this test, the command, the tree
+/// and the output so far; it reaps the child, joins both readers and leaves none of the three
+/// alive. Nothing waits for a time: the expiry is the watchdog's own event.
+#[test]
+fn r700h_completion_watchdog_kills_descendants() {
+    r700h_play_part();
+    let n = Native::new(Names::Plain);
+    assert_eq!(n.w.daemon_pid(&n.project), None, "no daemon runs yet");
+    let dir = short_tempdir();
+    let (ready, lines) = rdy_qa::platform::handshake(dir.path()).expect("the handshake pipe");
+    let mut cmd = r700h_part("child");
+    n.w.isolate(&mut cmd);
+    git_isolated(&mut cmd, &n.global);
+    cmd.env(R700H_READY, &ready)
+        .env(R700H_RDY, &n.exe)
+        .env(R700H_PROJECT, &n.project);
+    let (seen_tx, seen) = std::sync::mpsc::channel();
+    let group = rdy_qa::platform::ProcessGroup::new().expect("a process group");
+    let run = group.watched(&mut cmd, None, &n.w.teardown_paths(), move |expiry| {
+        std::thread::spawn(move || {
+            // a hang guard for the handshake, never a speed claim
+            let line = lines
+                .recv_timeout(rdy_qa::platform::WATCHDOG_RUN)
+                .unwrap_or_default();
+            let _ = seen_tx.send(line);
+            expiry.expire();
+        });
+    });
+    let line = seen.recv().expect("the handshake line");
+    let pids: Vec<u32> = line
+        .split_whitespace()
+        .filter_map(|p| p.parse().ok())
+        .collect();
+    let [child, grandchild] = pids[..] else {
+        panic!("the child named {line:?}: {:?}", run.result);
+    };
+    let daemon = rdy_daemon::sys::parse_pid_record(
+        &std::fs::read(rdy_daemon::RunDir::of_project(&n.project).pid_file())
+            .expect("the daemon's pid record"),
+    )
+    .expect("a pid record")
+    .pid();
+    let err = run.result.expect_err("the expiry fails the run");
+    for part in [
+        format!("watchdog: {R700H_TEST} "),
+        "passed the watchdog's 600 s".to_string(),
+        R700H_TEST.to_string(),
+        format!("process {child}"),
+    ] {
+        assert!(err.contains(&part), "{part:?} in {err}");
+    }
+    // the output so far is kept: the child wrote before it blocked
+    let (_, kept) = err
+        .split_once("\nstdout so far:\n")
+        .expect("the stdout so far");
+    let (stdout, _) = kept
+        .split_once("\nstderr so far:\n")
+        .expect("the stderr so far");
+    assert!(stdout.contains("partial"), "{err}");
+    assert_eq!(run.pid, Some(child));
+    assert!(run.reaped, "the child was reaped");
+    assert_eq!(run.drains_joined, 2, "both readers were joined");
+    for (what, pid) in [
+        ("child", child),
+        ("grandchild", grandchild),
+        ("daemon", daemon),
+    ] {
+        assert!(run.ended.contains(&pid), "{what} {pid} in {:?}", run.ended);
+        assert!(rdy_qa::platform::process_exited(pid), "{what} {pid} ended");
+    }
+    assert_eq!(n.w.daemon_pid(&n.project), None, "the daemon is gone");
 }

@@ -28,8 +28,8 @@ use rdy_engine::engine::Engine;
 use rdy_engine::hooks::{
     CLAUDE_CODE, Conflict, FileResult, HookCheck, HookFile, HookHost, HookInstall, HookKind,
     HookTarget, HookWarning, MAX_HOOK_INPUT, MAX_HOOK_PATH, MAX_HOOK_PATHS, MAX_LAUNCHER_BYTES,
-    PRE_TOOL_USE, RULES_MATCHER, RunContext, SESSION_START, Unavailable, form_error, hook_deadline,
-    limit,
+    PRE_TOOL_USE, RULES_MATCHER, RunContext, RunPolicy, SESSION_START, Unavailable, form_error,
+    hook_deadline, limit,
 };
 use rdy_engine::instruction_coverage::{ToolInput, uncovered};
 use rdy_engine::kungfu_counts::Recorder;
@@ -80,6 +80,9 @@ const LOCK_POLL: Duration = Duration::from_millis(10);
 /// A test's last-moment change: run with the target's path right before a file is published.
 type BeforePublish = Box<dyn FnMut(&Path) + Send>;
 
+/// A test's look at the installer's waits for its lock, with each wait.
+type LockWait = Box<dyn Fn(Duration) + Send + Sync>;
+
 /// What a test makes the next publication do.
 #[derive(Default)]
 struct Faults {
@@ -87,6 +90,18 @@ struct Faults {
     before_publish: Mutex<Option<BeforePublish>>,
     /// The next publication fails after its bytes are durable, and is cleaned up.
     fail_publish: AtomicBool,
+    /// Run each time the installer waits for its lock.
+    lock_wait: Mutex<Option<LockWait>>,
+}
+
+/// When the installer gives up its wait for the lock: the earlier of the run's deadline and
+/// `fallback` under the deadline policy; under the completion policy only the run's own deadline,
+/// which it has none of, so it waits for the lock or the run's cancellation.
+fn lock_until(ctx: &RunContext, fallback: Instant) -> Option<Instant> {
+    match ctx.policy() {
+        RunPolicy::Deadline => Some(ctx.deadline().map_or(fallback, |d| d.min(fallback))),
+        RunPolicy::Completion => ctx.deadline(),
+    }
 }
 
 /// The local [`HookHost`]: the project at `root` and the rdy binary `exe`.
@@ -283,24 +298,54 @@ impl LocalHooks {
     }
 
     /// The installer's lock, tried at once and then until the earlier of the run's deadline
-    /// and [`hook_deadline`] from now. `Ok(None)`: busy.
+    /// and [`hook_deadline`] from now. A run under the completion policy has neither: it waits
+    /// for the lock or its cancellation ([`RunContext::wait_until`]). `Ok(None)`: busy.
     fn lock(&self, ctx: &RunContext) -> Result<Option<FileLock>, RdyError> {
         let path = self.lock_path();
-        let mut until = Instant::now() + hook_deadline();
-        if let Some(d) = ctx.deadline() {
-            until = until.min(d);
-        }
+        let until = lock_until(ctx, Instant::now() + hook_deadline());
         loop {
             match FileLock::try_take(&path) {
                 Ok(Some(lock)) => return Ok(Some(lock)),
                 Ok(None) => {}
                 Err(e) => return Err(io_error(&path, e)),
             }
-            let now = Instant::now();
-            if now >= until || ctx.is_cancelled() {
+            if ctx.is_cancelled() {
                 return Ok(None);
             }
-            std::thread::sleep(LOCK_POLL.min(until - now));
+            let poll = match until {
+                Some(until) => {
+                    let now = Instant::now();
+                    if now >= until {
+                        return Ok(None);
+                    }
+                    LOCK_POLL.min(until - now)
+                }
+                None => LOCK_POLL,
+            };
+            self.lock_waited(poll);
+            std::thread::sleep(poll);
+        }
+    }
+
+    /// Test hook: called each time the installer waits for its lock, with the wait.
+    #[doc(hidden)]
+    pub fn on_lock_wait_for_tests(&self, f: impl Fn(Duration) + Send + Sync + 'static) {
+        *self
+            .faults
+            .lock_wait
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(f));
+    }
+
+    fn lock_waited(&self, poll: Duration) {
+        if let Some(f) = self
+            .faults
+            .lock_wait
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            f(poll);
         }
     }
 
@@ -1186,4 +1231,73 @@ fn query_request(engine: &dyn Engine, query: &RulesQuery) -> Result<Value, RdyEr
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rdy_engine::hooks::HOOK_DEADLINE;
+    use std::sync::mpsc;
+
+    /// The installer's wait for its lock under the run's policy, as the install receives its
+    /// context: under the completion policy it waits, past a deadline already passed, until the
+    /// holder lets go, and a cancellation still ends it. The deadline policy keeps its deadline.
+    /// The holder lets go on the installer's own wait events, never after a measured time.
+    #[test]
+    fn r700h_completion_installer_waits_for_its_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".rdy")).unwrap();
+        let host = LocalHooks::new(tmp.path(), tmp.path().join("rdy"));
+        let passed = Instant::now();
+        let held = Arc::new(Mutex::new(Some(host.hold_lock_for_tests().unwrap())));
+        let waits = Arc::new(AtomicU64::new(0));
+
+        // the deadline policy: its passed deadline ends the wait before any
+        let ctx = RunContext::for_run(RunPolicy::Deadline, passed);
+        assert!(host.lock(&ctx).unwrap().is_none(), "busy at its deadline");
+        assert_eq!(lock_until(&ctx, passed + HOOK_DEADLINE), Some(passed));
+        assert_eq!(
+            lock_until(&RunContext::new(), passed + HOOK_DEADLINE),
+            Some(passed + HOOK_DEADLINE),
+            "a context with no deadline keeps the fallback"
+        );
+
+        // completion: the third wait lets the holder go, and the install has its lock
+        {
+            let (held, waits) = (Arc::clone(&held), Arc::clone(&waits));
+            host.on_lock_wait_for_tests(move |_| {
+                if waits.fetch_add(1, Ordering::SeqCst) + 1 == 3 {
+                    drop(held.lock().unwrap().take());
+                }
+            });
+        }
+        let ctx = RunContext::for_run(RunPolicy::Completion, passed);
+        assert_eq!(lock_until(&ctx, passed + HOOK_DEADLINE), None);
+        let lock = host.lock(&ctx).unwrap();
+        assert!(lock.is_some(), "the completion run gave up its lock wait");
+        assert_eq!(waits.load(Ordering::SeqCst), 3);
+        drop(lock);
+
+        // completion, cancelled on its first wait: busy, with nothing taken
+        let other = host.hold_lock_for_tests().unwrap();
+        let ctx = RunContext::for_run(RunPolicy::Completion, passed);
+        let (tx, rx) = mpsc::channel::<()>();
+        {
+            let ctx = ctx.clone();
+            let tx = Mutex::new(tx);
+            host.on_lock_wait_for_tests(move |_| {
+                ctx.cancel();
+                let _ = tx.lock().unwrap().send(());
+            });
+        }
+        assert!(
+            host.lock(&ctx).unwrap().is_none(),
+            "a cancelled run is busy"
+        );
+        assert!(
+            rx.try_recv().is_ok(),
+            "it waited once before the cancellation"
+        );
+        drop(other);
+    }
 }

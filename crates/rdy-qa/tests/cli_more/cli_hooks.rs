@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
 const NO_CITATION: &str =
@@ -41,14 +41,14 @@ const GIT_VARS: [&str; 4] = [
     "GIT_COMMON_DIR",
 ];
 
-/// `cmd` with no system Git configuration, the empty global configuration `global` and the
-/// tests' long hook deadline.
+/// `cmd` with no system Git configuration, the empty global configuration `global` and its hook
+/// runs carried to completion.
 fn git_isolated<'a>(cmd: &'a mut Command, global: &Path) -> &'a mut Command {
     for v in GIT_VARS {
         cmd.env_remove(v);
     }
-    // a hook this Git runs starts the real host: give it the tests' long deadline
-    rdy_qa::fixtures::long_hook_deadline(cmd)
+    // a hook this Git runs starts the real host: no hook clock may decide its result
+    rdy_qa::fixtures::hook_completion(cmd)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", global)
 }
@@ -99,7 +99,7 @@ struct Hooked {
 
 impl Hooked {
     fn new() -> Hooked {
-        let w = World::new().with_long_hook_deadline();
+        let w = World::new().with_hook_completion();
         let project = w.project();
         let decision = seed_decision(project.path());
         let tmp = short_tempdir();
@@ -630,7 +630,7 @@ fn run_edit(h: &Hooked, direct: bool, stdin: &[u8]) -> Output {
         &[],
         &["hook", "run-edit", "--harness", "claude-code"],
     );
-    output_within_stdin(&mut cmd, Some(stdin), Duration::from_secs(120)).expect("run rdy")
+    h.w.run_stdin(&mut cmd, stdin, Duration::from_secs(120))
 }
 
 /// The additional context of a host reply, which carries only that and the event name.
@@ -1228,7 +1228,7 @@ fn run_rules(h: &Hooked, stdin: &[u8]) -> Output {
         &["hook", "run-rules", "--harness", "claude-code"],
     );
     cmd.current_dir(h.tmp.path());
-    output_within_stdin(&mut cmd, Some(stdin), Duration::from_secs(120)).expect("run rdy")
+    h.w.run_stdin(&mut cmd, stdin, Duration::from_secs(120))
 }
 
 /// The additional context of a `SessionStart` reply, which carries only that and the event.
@@ -1794,5 +1794,180 @@ fn r65013_unpaired_or_down_gives_nothing() {
     assert!(
         c.w.daemon_pid(c.project.path()).is_none(),
         "no daemon started"
+    );
+}
+
+/// A hook command started with `event` on its stdin, padded with JSON whitespace to the input
+/// bound, and its stdin then held open. The padding is the handshake: the write returns only
+/// once the hook's worker read all of it but one pipe buffer, so the host's run, and the clock a
+/// deadline policy starts with it, had begun.
+struct HeldRun {
+    child: std::process::Child,
+    stdin: Option<std::process::ChildStdin>,
+    out: std::thread::JoinHandle<Vec<u8>>,
+    err: std::thread::JoinHandle<Vec<u8>>,
+}
+
+impl HeldRun {
+    fn start(cmd: &mut Command, event: &[u8]) -> HeldRun {
+        use std::io::{Read, Write};
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start the hook");
+        fn drain(mut from: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+            std::thread::spawn(move || {
+                let mut bytes = vec![];
+                let _ = from.read_to_end(&mut bytes);
+                bytes
+            })
+        }
+        let out = drain(child.stdout.take().expect("stdout"));
+        let err = drain(child.stderr.take().expect("stderr"));
+        let mut stdin = child.stdin.take().expect("stdin");
+        let mut bytes = event.to_vec();
+        bytes.resize(rdy_engine::hooks::MAX_HOOK_INPUT, b' ');
+        stdin
+            .write_all(&bytes)
+            .expect("the hook's worker reads its event");
+        HeldRun {
+            child,
+            stdin: Some(stdin),
+            out,
+            err,
+        }
+    }
+
+    /// The run's output once it exits, its stdin closed first when `close`, else held to the
+    /// end. The wait has the watchdog's bound: a hang guard, never a speed claim.
+    fn output(mut self, close: bool) -> Output {
+        if close {
+            drop(self.stdin.take());
+        }
+        let pid = self.child.id();
+        let mut child = self.child;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(child.wait());
+        });
+        let status = rx
+            .recv_timeout(rdy_qa::platform::WATCHDOG_RUN)
+            .unwrap_or_else(|_| panic!("the hook process {pid} did not exit"))
+            .expect("wait for the hook");
+        drop(self.stdin);
+        Output {
+            status,
+            stdout: self.out.join().expect("stdout"),
+            stderr: self.err.join().expect("stderr"),
+        }
+    }
+}
+
+/// The edit hook's installer lock of the project at `dir`, held as a concurrent install would.
+fn hold_installer(dir: &Path) -> rdy_daemon::lock::FileLock {
+    let path = dir.join(".rdy").join(rdy_daemon::hooks::LOCK_FILE);
+    rdy_daemon::lock::FileLock::try_take(&path)
+        .expect("take the installer lock")
+        .expect("the installer lock is free")
+}
+
+/// The one file result of an edit-hook install reply, else its warnings.
+fn install_result(out: &Output) -> Value {
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stdout)))
+}
+
+/// The hidden completion opt-in reaches the real host, its worker and the project's daemon of
+/// the child that carries it, and only that child. Each opted-in run outlasts a bounded wait
+/// that a non-opted-in child, started after it, gives up as the normal policy does, and then
+/// returns its full result: the exact warning of a real check, and a written install.
+#[test]
+fn r700h_completion_policy_is_child_local() {
+    let h = Hooked::new();
+    let out = h.w.rdy(h.project.path(), &["checkout"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc = std::fs::canonicalize(h.project.path())
+        .unwrap()
+        .join("spec.yaml");
+    let event = envelope("Edit", doc.to_str().unwrap()).to_string();
+    // the control: a world of its own, whose children carry no opt-in
+    let normal = World::new();
+    let other = normal.project();
+    let control = |args: &[&str]| {
+        let mut cmd = normal.command(other.path(), args);
+        cmd.env_remove(rdy_engine::hooks::TEST_COMPLETION_VAR)
+            .env_remove(rdy_engine::hooks::TEST_DEADLINE_VAR);
+        cmd
+    };
+    let out = normal.run(&mut control(&["status"])).expect("run rdy");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // the host and its worker: the opted-in run waits for its event past the control's deadline
+    let edit = ["hook", "run-edit", "--harness", "claude-code"];
+    let mut held = h.rdy_command(h.tmp.path(), false, &[], &edit);
+    let held = HeldRun::start(&mut held, event.as_bytes());
+    let cut = HeldRun::start(&mut control(&edit), event.as_bytes()).output(false);
+    let text = context_of(&cut);
+    assert!(text.contains("W_HOOK_UNAVAILABLE"), "{text}");
+    assert!(
+        text.contains("The rdy hook could not check this action: deadline."),
+        "{text}"
+    );
+    let text = context_of(&held.output(true));
+    assert!(text.contains("W_HOOK_DIRECT_EDIT"), "{text}");
+    assert!(text.contains(DIRECT_EDIT), "{text}");
+    assert!(text.contains(DIRECT_EDIT_FIX), "{text}");
+    assert!(text.contains(&rdy_store::pio::display_path(&doc)), "{text}");
+
+    // the daemon: its installer waits for a held lock past the control's bounded wait
+    let install = [
+        "--json",
+        "hook",
+        "install",
+        "--kind",
+        "edit",
+        "--harness",
+        "claude-code",
+    ];
+    let mine = hold_installer(h.project.path());
+    let theirs = hold_installer(other.path());
+    let mut cmd = h.rdy_command(h.project.path(), false, &[], &install);
+    std::thread::scope(|s| {
+        let waiting = s.spawn(|| h.w.run(&mut cmd).expect("run rdy"));
+        // the normal policy gives up its wait for the lock: the busy conflict, nothing written
+        let v = install_result(&normal.run(&mut control(&install)).expect("run rdy"));
+        assert_eq!(v["files"][0]["result"], "skipped", "{v}");
+        assert_eq!(v["warnings"][0]["code"], "W_HOOK_CONFLICT", "{v}");
+        assert_eq!(v["warnings"][0]["reason"], "installer busy", "{v}");
+        drop(mine);
+        let v = install_result(&waiting.join().expect("the opted-in install"));
+        assert_eq!(v["files"][0]["result"], "written", "{v}");
+    });
+    drop(theirs);
+
+    // and a real check through the opted-in daemon keeps its exact result
+    let app = h.app.clone();
+    h.write(&app, "src/anchored.rs", "fn anchored() { 3; }\n");
+    h.git(&app, &["add", "src/anchored.rs"]);
+    warns(
+        &h.run_code(&app, false, "app", "feat: change\n", None),
+        &["src/anchored.rs"],
     );
 }

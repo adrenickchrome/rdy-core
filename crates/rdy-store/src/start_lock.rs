@@ -206,20 +206,148 @@ fn run_dir(rdy_dir: &Path) -> io::Result<PathBuf> {
     }
 }
 
-/// Whether no claim is held in the run directory `run`. Called by the holder of the start lock: a
-/// record found with its lock free is over, and is cleared. A missing file is no claim.
-fn no_claim_held(run: &Path) -> io::Result<bool> {
+/// Whether no claim is held in the run directory `run` of `project`. Called by the holder of the
+/// start lock: a record found with its lock free is over, and is cleared. A missing file is no
+/// claim. The probe opens only a file that stands: a check that runs while a person deletes the
+/// project makes no name in it, so the delete finishes (df3).
+fn no_claim_held(run: &Path, project: FileId) -> io::Result<bool> {
     let path = run.join(RESERVATION_FILE);
-    match fs::symlink_metadata(&path) {
+    let seam = reservation_seam::reached(project);
+    let taken = FileLock::try_take_existing(&path);
+    drop(seam);
+    let lock = match taken {
+        Ok(Some(lock)) => lock,
+        Ok(None) => return Ok(false),
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
         Err(e) => return Err(e),
-        Ok(_) => {}
-    }
-    let Some(lock) = FileLock::try_take(&path)? else {
-        return Ok(false);
     };
     lock.0.set_len(0)?;
     Ok(true)
+}
+
+/// Test seam: one project check's open of the reservation file, held at both sides of the open.
+#[doc(hidden)]
+pub mod reservation_seam {
+    use crate::fileid::FileId;
+    use std::io;
+    use std::path::Path;
+    use std::sync::Mutex;
+    use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+    use std::time::Duration;
+
+    /// The checking side of a seam: what it tells the test and what it waits for.
+    struct Side {
+        arrived: Sender<()>,
+        proceed: Receiver<()>,
+        opened: Sender<()>,
+        hold: Receiver<()>,
+    }
+
+    /// The seams set, by the identity of the project's `.rdy`. Each is taken by the first check
+    /// that reaches it, so it holds one open.
+    static SEAMS: Mutex<Vec<(FileId, Side)>> = Mutex::new(Vec::new());
+
+    /// A bound on each wait of the test side, for a failure message: never a measure.
+    const HANG: Duration = Duration::from_secs(600);
+
+    /// The test's side of the seam set for the project whose `.rdy` is `rdy_dir`. The first check
+    /// of that project's reservation stops before its open until [`Seam::release_open`], and after
+    /// it until the seam drops. Dropping it unsets a seam no check reached.
+    pub struct Seam {
+        project: FileId,
+        arrived: Receiver<()>,
+        proceed: Option<Sender<()>>,
+        opened: Receiver<()>,
+        hold: Option<Sender<()>>,
+    }
+
+    /// Sets the seam of the project whose `.rdy` is `rdy_dir`.
+    pub fn set(rdy_dir: &Path) -> io::Result<Seam> {
+        let project = FileId::lstat(rdy_dir)?;
+        let (arrived_tx, arrived) = channel();
+        let (proceed, proceed_rx) = channel();
+        let (opened_tx, opened) = channel();
+        let (hold, hold_rx) = channel();
+        let mut seams = SEAMS.lock().unwrap_or_else(|e| e.into_inner());
+        seams.retain(|(id, _)| *id != project);
+        seams.push((
+            project,
+            Side {
+                arrived: arrived_tx,
+                proceed: proceed_rx,
+                opened: opened_tx,
+                hold: hold_rx,
+            },
+        ));
+        Ok(Seam {
+            project,
+            arrived,
+            proceed: Some(proceed),
+            opened,
+            hold: Some(hold),
+        })
+    }
+
+    fn wait(rx: &Receiver<()>, what: &str) {
+        match rx.recv_timeout(HANG) {
+            Ok(()) => {}
+            Err(RecvTimeoutError::Timeout) => panic!("no project check {what}"),
+            Err(RecvTimeoutError::Disconnected) => {
+                panic!("the project check ended before it {what}")
+            }
+        }
+    }
+
+    impl Seam {
+        /// Waits until a check stands before the open.
+        pub fn wait_arrived(&self) {
+            wait(&self.arrived, "reached the reservation open");
+        }
+
+        /// Lets the check open the reservation, and waits until the open has returned.
+        pub fn release_open(&mut self) {
+            drop(self.proceed.take());
+            wait(&self.opened, "opened the reservation");
+        }
+    }
+
+    impl Drop for Seam {
+        fn drop(&mut self) {
+            drop(self.proceed.take());
+            drop(self.hold.take());
+            let mut seams = SEAMS.lock().unwrap_or_else(|e| e.into_inner());
+            seams.retain(|(id, _)| *id != self.project);
+        }
+    }
+
+    /// The check's side, while it opens: its drop says the open returned, then waits for the test.
+    pub(super) struct Reached(Option<Side>);
+
+    /// Called just before the open of `project`'s reservation: stops there while a seam is set.
+    pub(super) fn reached(project: FileId) -> Reached {
+        let side = {
+            let mut seams = SEAMS.lock().unwrap_or_else(|e| e.into_inner());
+            seams
+                .iter()
+                .position(|(id, _)| *id == project)
+                .map(|at| seams.swap_remove(at).1)
+        };
+        if let Some(side) = &side {
+            let _ = side.arrived.send(());
+            // the test's release, or its drop
+            let _ = side.proceed.recv();
+        }
+        Reached(side)
+    }
+
+    impl Drop for Reached {
+        fn drop(&mut self) {
+            if let Some(side) = self.0.take() {
+                let _ = side.opened.send(());
+                let _ = side.hold.recv();
+            }
+        }
+    }
 }
 
 /// The start lock of one project, held. It names the project it guards and can only be had from
@@ -286,7 +414,7 @@ impl StartGuard {
         rdy_dir: &Path,
         project: FileId,
     ) -> io::Result<Option<StartGuard>> {
-        if !lock.is_at(path) || !no_claim_held(run)? {
+        if !lock.is_at(path) || !no_claim_held(run, project)? {
             return Ok(None);
         }
         Ok(Some(StartGuard {
@@ -504,6 +632,65 @@ mod tests {
         let other = FileLock::try_take(&path).unwrap().unwrap();
         assert!(!lock.is_at(&path));
         assert!(other.is_at(&path));
+    }
+
+    /// The project check's probe of the reservation never makes its name: a file a person's
+    /// delete removes after the probe looked stays removed, so the delete's `rmdir` of the run
+    /// directory finds it empty. Absent, held, cleared and failed probes keep their answers.
+    #[test]
+    fn r700h_missing_reservation_is_not_recreated() {
+        let d = tempfile::tempdir().unwrap();
+        let rdy = d.path().join(".rdy");
+        let run = rdy.join(RUN_DIR);
+        fs::create_dir_all(&run).unwrap();
+        let project = FileId::lstat(&rdy).unwrap();
+        let path = run.join(RESERVATION_FILE);
+
+        // absent: no claim, and nothing made
+        assert!(no_claim_held(&run, project).unwrap());
+        assert!(!path.exists(), "the probe made the reservation");
+
+        // removed between the look and the open: no claim, and the name stays gone
+        fs::write(&path, b"").unwrap();
+        let mut seam = reservation_seam::set(&rdy).unwrap();
+        let checking = {
+            let run = run.clone();
+            std::thread::spawn(move || no_claim_held(&run, project))
+        };
+        seam.wait_arrived();
+        fs::remove_file(&path).unwrap();
+        seam.release_open();
+        let recreated = path.exists();
+        drop(seam);
+        assert!(
+            checking.join().unwrap().unwrap(),
+            "a missing file is no claim"
+        );
+        assert!(
+            !recreated,
+            "the probe recreated the reservation after its removal"
+        );
+        assert!(!path.exists());
+        fs::remove_dir(&run).unwrap();
+        fs::create_dir(&run).unwrap();
+
+        // held: a claim, and its record stays
+        let record = claimed_record(project, 7);
+        fs::write(&path, record.as_bytes()).unwrap();
+        let holder = FileLock::try_take_existing(&path).unwrap().unwrap();
+        assert!(!no_claim_held(&run, project).unwrap(), "a held claim");
+        drop(holder);
+        assert_eq!(fs::read(&path).unwrap(), record.as_bytes());
+
+        // over: cleared, and no claim
+        assert!(no_claim_held(&run, project).unwrap());
+        assert_eq!(fs::read(&path).unwrap(), b"");
+
+        // anything else the open meets is an error, never no claim
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        let err = no_claim_held(&run, project).unwrap_err();
+        assert_ne!(err.kind(), io::ErrorKind::NotFound, "{err}");
     }
 
     #[test]

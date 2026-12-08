@@ -35,7 +35,7 @@ use rdy_daemon::hooks::{COVERAGE_OP, RulesQuery, SHELL_TOOL};
 use rdy_daemon::{Attempt, ErrorReply, Hello, PROTO_VERSION, Proto, RunDir};
 use rdy_engine::hooks::{
     HookCheck, HookKind, HookWarning, MAX_HOOK_INPUT, MAX_HOOK_MESSAGE, PRE_TOOL_USE,
-    RULES_MATCHER, RunContext, SESSION_START, Unavailable, collect_staged, form_error,
+    RULES_MATCHER, RunContext, RunPolicy, SESSION_START, Unavailable, collect_staged, form_error,
     hook_deadline, limit, pairing_line, retired_line,
 };
 use rdy_engine::kungfu_session::check_harness_session;
@@ -44,6 +44,7 @@ use serde_json::{Map, Value, json};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
 #[derive(Subcommand)]
@@ -192,7 +193,7 @@ fn check_request(a: &CheckArgs) -> Result<Value, ErrorReply> {
 fn rules_check(env: &Env, req: Value) -> Result<Value, ErrorReply> {
     RulesQuery::parse(&req)?;
     crate::conn::require_project(&env.project)?;
-    let ctx = RunContext::new().with_deadline(Instant::now() + hook_deadline());
+    let ctx = RunContext::for_run(RunPolicy::of_process(), Instant::now() + hook_deadline());
     Ok(match daemon_hook(env, req, &ctx) {
         Ok(Some(v)) => v,
         Ok(None) => unavailable(HookKind::Rules, Unavailable::Deadline, None),
@@ -362,27 +363,44 @@ fn engine_error(e: ErrorReply) -> RdyError {
 }
 
 /// A host entry point (`rdy hook run-code`, `rdy hook run-edit`): the run under the host
-/// deadline, then its output. It exits 0 whatever happened.
+/// deadline, then its output. It exits 0 whatever happened. The run's policy is read once, here,
+/// and every context of the run is made under it.
 pub(crate) fn host(cmd: &HookCmd, json: bool, project: Option<&Path>, no_daemon: bool) -> ExitCode {
     let kind = kind_of(cmd);
+    let policy = RunPolicy::of_process();
     if std::env::var_os(WORKER_ENV).is_some() {
-        let ctx = RunContext::new()
-            .with_deadline(Instant::now() + hook_deadline().saturating_sub(CLEANUP_MARGIN));
-        let v = work(cmd, kind, project, no_daemon, &ctx);
+        let v = work(
+            cmd,
+            kind,
+            project,
+            no_daemon,
+            &worker_context(policy, Instant::now()),
+        );
         let _ = writeln!(std::io::stdout(), "{v}");
         return ExitCode::SUCCESS;
     }
     if kind == HookKind::Rules {
-        rules_host();
+        rules_host(policy);
         return ExitCode::SUCCESS;
     }
-    let v = supervise(
-        kind,
-        WorkerInput::Inherited,
-        Instant::now() + hook_deadline(),
-    );
+    let ctx = host_context(policy, Instant::now());
+    let v = supervise(kind, WorkerInput::Inherited, &ctx);
     emit(kind, &v, json);
     ExitCode::SUCCESS
+}
+
+/// The context of a host run that began at `start` under `policy`: [`hook_deadline`] after it.
+fn host_context(policy: RunPolicy, start: Instant) -> RunContext {
+    RunContext::for_run(policy, start + hook_deadline())
+}
+
+/// The worker's context, for a worker that began at `start`: under the deadline policy it stops
+/// [`CLEANUP_MARGIN`] before the host's deadline, so it reaps its own children and answers first.
+fn worker_context(policy: RunPolicy, start: Instant) -> RunContext {
+    RunContext::for_run(
+        policy,
+        start + hook_deadline().saturating_sub(CLEANUP_MARGIN),
+    )
 }
 
 /// The rules hook's entry point (D-CDC9J): one event on stdin. On `SessionStart` it prints Claude
@@ -391,16 +409,21 @@ pub(crate) fn host(cmd: &HookCmd, json: bool, project: Option<&Path>, no_daemon:
 /// when there is none: a failure there adds no line to every edit. Any other event, and input
 /// that names no event, prints nothing. It never sets a permission decision. The whole run, the
 /// read of stdin included, is bounded by [`hook_deadline`]: input still open then prints
-/// nothing.
-fn rules_host() {
-    let deadline = Instant::now() + hook_deadline();
-    let (tx, rx) = std::sync::mpsc::channel();
+/// nothing. Under the completion policy the run waits for the input's end and each answer.
+fn rules_host(policy: RunPolicy) {
+    let ctx = host_context(policy, Instant::now());
+    let (tx, rx) = channel();
     // left behind when stdin stays open: the process ends without it
     std::thread::spawn(move || {
         let _ = tx.send(bounded(std::io::stdin().lock(), MAX_HOOK_INPUT, "bytes"));
     });
-    let left = deadline.saturating_duration_since(Instant::now());
-    let Ok(Ok(bytes)) = rx.recv_timeout(left) else {
+    let read = match ctx.deadline() {
+        Some(at) => rx
+            .recv_timeout(at.saturating_duration_since(Instant::now()))
+            .ok(),
+        None => rx.recv().ok(),
+    };
+    let Some(Ok(bytes)) = read else {
         return;
     };
     let Ok(event) = serde_json::from_slice::<Value>(&bytes) else {
@@ -410,13 +433,13 @@ fn rules_host() {
         Some(SESSION_START) => (
             SESSION_START,
             start_lines(&event, |id| {
-                supervise(HookKind::Rules, WorkerInput::Retire(id), deadline)
+                supervise(HookKind::Rules, WorkerInput::Retire(id), &ctx)
             }),
         ),
         Some(PRE_TOOL_USE) => (
             PRE_TOOL_USE,
             tool_notes(&event, |query| {
-                supervise(HookKind::Rules, WorkerInput::Query(query), deadline)
+                supervise(HookKind::Rules, WorkerInput::Query(query), &ctx)
             }),
         ),
         _ => return,
@@ -504,9 +527,11 @@ enum WorkerInput<'a> {
 }
 
 /// Runs this binary again as the worker of this host run, with the same arguments, and waits
-/// for its answer until `deadline`, [`hook_deadline`] after the run began. A worker still running
-/// then is killed and reaped through its own handle, and the answer is the `deadline` warning.
-fn supervise(kind: HookKind, input: WorkerInput<'_>, deadline: Instant) -> Value {
+/// for its answer as `ctx` selects ([`wait_for`]): until its deadline, [`hook_deadline`] after
+/// the run began, or under the completion policy until the worker's output ends. A worker still
+/// running at the deadline, or when `ctx` is cancelled, is killed and reaped through its own
+/// handle, and the answer is the `deadline` warning.
+fn supervise(kind: HookKind, input: WorkerInput<'_>, ctx: &RunContext) -> Value {
     let exe = match std::env::current_exe() {
         Ok(exe) => exe,
         Err(e) => {
@@ -559,33 +584,116 @@ fn supervise(kind: HookKind, input: WorkerInput<'_>, deadline: Instant) -> Value
         );
         return unavailable(kind, Unavailable::Io, Some(&e));
     };
-    let (tx, rx) = std::sync::mpsc::channel();
+    let (tx, rx) = channel();
+    let cancelled = std::sync::Mutex::new(tx.clone());
+    ctx.on_cancel(move || {
+        let _ = cancelled
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .send(Heard::Cancelled);
+    });
     // left behind on a kill: the dead worker closes the pipe and ends the read
     std::thread::spawn(move || {
-        let _ = tx.send(bounded(out, MAX_WORKER_REPLY, "bytes"));
+        let _ = tx.send(Heard::Reply(bounded(out, MAX_WORKER_REPLY, "bytes")));
     });
-    let left = deadline.saturating_duration_since(Instant::now());
-    match rx.recv_timeout(left) {
-        Ok(read) => {
-            let _ = child.wait();
+    await_worker(kind, ctx, &rx, &mut child, &mut RealWait)
+}
+
+/// What the supervisor hears while it waits on its worker.
+enum Heard {
+    /// The worker's output, read to its end (or past its bound, or failed).
+    Reply(Result<Vec<u8>, RdyError>),
+    /// The run's context was cancelled.
+    Cancelled,
+}
+
+/// How the supervisor waits on its worker: until an instant, or for the worker's own end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WaitFor {
+    /// The worker's output end, or the run's cancellation: the completion policy.
+    Completion,
+    /// That, or the deadline at this instant, whichever comes first.
+    Until(Instant),
+}
+
+/// The supervisor's wait under `ctx`: its deadline, [`hook_deadline`] from now where a context of
+/// the deadline policy has none, and the worker's own end under the completion policy.
+fn wait_for(ctx: &RunContext) -> WaitFor {
+    ctx.wait_until(|| Instant::now() + hook_deadline())
+        .map_or(WaitFor::Completion, WaitFor::Until)
+}
+
+/// The supervisor's wait itself: `None` when the wait passed its instant first.
+trait Await {
+    fn next(&mut self, rx: &Receiver<Heard>, wait: WaitFor) -> Option<Heard>;
+}
+
+/// The wait a host run makes.
+struct RealWait;
+
+impl Await for RealWait {
+    fn next(&mut self, rx: &Receiver<Heard>, wait: WaitFor) -> Option<Heard> {
+        match wait {
+            // every sender gone is no answer
+            WaitFor::Completion => Some(rx.recv().unwrap_or(Heard::Reply(Err(no_result())))),
+            WaitFor::Until(at) => {
+                match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
+                    Ok(heard) => Some(heard),
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => Some(Heard::Reply(Err(no_result()))),
+                }
+            }
+        }
+    }
+}
+
+/// A worker process, as the supervisor ends it.
+trait Worker {
+    /// Ends the worker; one already ended is no error.
+    fn kill(&mut self);
+    /// Waits for the worker's exit.
+    fn reap(&mut self);
+}
+
+impl Worker for std::process::Child {
+    fn kill(&mut self) {
+        let _ = std::process::Child::kill(self);
+    }
+
+    fn reap(&mut self) {
+        let _ = self.wait();
+    }
+}
+
+/// The refusal of a worker that answered nothing a check can be.
+fn no_result() -> RdyError {
+    RdyError::new(E_IO, "the hook worker gave no result", "run the hook again")
+}
+
+/// The supervisor's wait on its started `worker`, whose output and the run's cancellation reach
+/// `rx`: the worker's result once its output ended and it is reaped; the `deadline` warning, the
+/// worker killed and reaped, when the wait `ctx` selects ends first or `ctx` is cancelled.
+fn await_worker(
+    kind: HookKind,
+    ctx: &RunContext,
+    rx: &Receiver<Heard>,
+    worker: &mut dyn Worker,
+    wait: &mut dyn Await,
+) -> Value {
+    match wait.next(rx, wait_for(ctx)) {
+        Some(Heard::Reply(read)) => {
+            worker.reap();
             match read {
                 Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
                     .ok()
                     .filter(|v| v["kind"].is_string() && v["warnings"].is_array())
-                    .unwrap_or_else(|| {
-                        let e = RdyError::new(
-                            E_IO,
-                            "the hook worker gave no result",
-                            "run the hook again",
-                        );
-                        unavailable(kind, Unavailable::Io, Some(&e))
-                    }),
+                    .unwrap_or_else(|| unavailable(kind, Unavailable::Io, Some(&no_result()))),
                 Err(e) => unavailable(kind, Unavailable::Io, Some(&e)),
             }
         }
-        Err(_) => {
-            let _ = child.kill();
-            let _ = child.wait();
+        Some(Heard::Cancelled) | None => {
+            worker.kill();
+            worker.reap();
             unavailable(kind, Unavailable::Deadline, None)
         }
     }
@@ -789,8 +897,9 @@ fn no_daemon() -> ErrorReply {
 }
 
 /// One `hook` op through the project's running daemon, awaited until `ctx`'s deadline:
-/// `Ok(None)` when the deadline passed first. A project with no daemon running, or a session run
-/// with `--no-daemon`, is [`no_daemon`]; no daemon is started.
+/// `Ok(None)` when the deadline passed first. Under the completion policy it awaits the actual
+/// reply ([`RunContext::wait_until`]). A project with no daemon running, or a session run with
+/// `--no-daemon`, is [`no_daemon`]; no daemon is started.
 fn daemon_hook(env: &Env, request: Value, ctx: &RunContext) -> Result<Option<Value>, ErrorReply> {
     if env.no_daemon {
         return Err(no_daemon());
@@ -808,14 +917,15 @@ fn daemon_hook(env: &Env, request: Value, ctx: &RunContext) -> Result<Option<Val
         cwd: env.cwd.clone(),
         project,
     };
-    let until = ctx
-        .deadline()
-        .unwrap_or_else(|| Instant::now() + hook_deadline());
+    let until = call_until(ctx, Instant::now());
+    // a daemon another process starts is waited for as any start is, when the run has no deadline
+    let started_by = until
+        .unwrap_or_else(|| Instant::now() + rdy_engine::serve_config(&env.project).start_timeout);
     let rt = crate::conn::runtime()?;
     let call = async {
         let mut client = match rdy_daemon::connect(&run_dir, &hello).await {
             Attempt::Ready(c) => c,
-            Attempt::Starting(p) => p.wait(until, &mut |_| {}).await?,
+            Attempt::Starting(p) => p.wait(started_by, &mut |_| {}).await?,
             Attempt::Refused(e) => return Err(e),
             Attempt::Exiting | Attempt::NoDaemon(_) => return Err(no_daemon()),
         };
@@ -827,11 +937,20 @@ fn daemon_hook(env: &Env, request: Value, ctx: &RunContext) -> Result<Option<Val
         out
     };
     rt.block_on(async {
+        let Some(until) = until else {
+            return call.await.map(Some);
+        };
         match tokio::time::timeout_at(tokio::time::Instant::from_std(until), call).await {
             Ok(out) => out.map(Some),
             Err(_) => Ok(None),
         }
     })
+}
+
+/// When a daemon call under `ctx` made at `now` gives up: the context's deadline, else
+/// [`hook_deadline`] from `now` under the deadline policy, and never under the completion policy.
+fn call_until(ctx: &RunContext, now: Instant) -> Option<Instant> {
+    ctx.wait_until(|| now + hook_deadline())
 }
 
 #[cfg(test)]
@@ -988,6 +1107,134 @@ mod tests {
         assert!(tool_notes(&edit, down).is_empty());
         let noted = |_: Value| json!({"notes": ["one", "two"]});
         assert_eq!(tool_notes(&edit, noted), ["one", "two"]);
+    }
+
+    /// A worker held after its start, as the supervisor sees it: what was done to it.
+    #[derive(Default)]
+    struct HeldWorker(Vec<&'static str>);
+
+    impl Worker for HeldWorker {
+        fn kill(&mut self) {
+            self.0.push("kill");
+        }
+
+        fn reap(&mut self) {
+            self.0.push("reap");
+        }
+    }
+
+    /// The real wait, which first tells the test which wait the supervisor selected.
+    struct Recorded(std::sync::mpsc::Sender<WaitFor>);
+
+    impl Await for Recorded {
+        fn next(&mut self, rx: &Receiver<Heard>, wait: WaitFor) -> Option<Heard> {
+            let _ = self.0.send(wait);
+            RealWait.next(rx, wait)
+        }
+    }
+
+    /// A supervision's result, with what was done to the worker.
+    type Supervision = std::thread::JoinHandle<(Value, Vec<&'static str>)>;
+
+    /// One supervision of a held worker under `ctx`, on a thread of its own: the sender of the
+    /// worker's output, the wait selected, and the supervision.
+    fn supervised(ctx: &RunContext) -> (std::sync::mpsc::Sender<Heard>, WaitFor, Supervision) {
+        let (tx, rx) = channel();
+        let cancelled = std::sync::Mutex::new(tx.clone());
+        ctx.on_cancel(move || {
+            let _ = cancelled.lock().unwrap().send(Heard::Cancelled);
+        });
+        let (selected_tx, selected) = channel();
+        let run = ctx.clone();
+        let t = std::thread::spawn(move || {
+            let mut worker = HeldWorker::default();
+            let v = await_worker(
+                HookKind::Code,
+                &run,
+                &rx,
+                &mut worker,
+                &mut Recorded(selected_tx),
+            );
+            (v, worker.0)
+        });
+        (tx, selected.recv().unwrap(), t)
+    }
+
+    /// The host's supervisor under the completion policy waits for the worker's own answer, past
+    /// a deadline already passed: the wait it selects is the completion, and the worker's answer
+    /// is the result once it is reaped. A cancellation still kills and reaps the worker. Under the
+    /// deadline policy the same supervisor selects the deadline, and every context keeps its
+    /// existing values. Channels hold the worker; nothing waits for time to pass.
+    #[test]
+    fn r700h_completion_waits_for_worker_result() {
+        let passed = Instant::now();
+        let payload = json!({"kind": "code", "checked": true, "warnings": [
+            {"code": "W_HOOK_NO_CITATION", "message": "m.", "fix": "f.", "paths": ["src/a.rs"]}]});
+
+        // completion: the worker's answer, whatever the deadline offered
+        let ctx = host_context(RunPolicy::Completion, passed - hook_deadline());
+        let (worker, selected, t) = supervised(&ctx);
+        assert_eq!(
+            selected,
+            WaitFor::Completion,
+            "the supervisor chose a deadline"
+        );
+        worker
+            .send(Heard::Reply(Ok(payload.to_string().into_bytes())))
+            .unwrap();
+        let (v, done) = t.join().unwrap();
+        assert_eq!(v, payload);
+        assert_eq!(done, ["reap"], "the worker is reaped, never killed");
+
+        // completion, cancelled: the worker is killed and reaped
+        let ctx = host_context(RunPolicy::Completion, passed);
+        let (_worker, selected, t) = supervised(&ctx);
+        assert_eq!(selected, WaitFor::Completion);
+        ctx.cancel();
+        let (v, done) = t.join().unwrap();
+        assert_eq!(v, unavailable(HookKind::Code, Unavailable::Deadline, None));
+        assert_eq!(done, ["kill", "reap"]);
+
+        // the deadline policy: the deadline is selected, and its expiry kills and reaps
+        let ctx = host_context(RunPolicy::Deadline, passed - hook_deadline());
+        let (_worker, selected, t) = supervised(&ctx);
+        assert_eq!(selected, WaitFor::Until(passed));
+        let (v, done) = t.join().unwrap();
+        assert_eq!(v, unavailable(HookKind::Code, Unavailable::Deadline, None));
+        assert_eq!(done, ["kill", "reap"]);
+
+        // every context of a run, under each policy
+        for (policy, host, worker, call) in [
+            (RunPolicy::Completion, None, None, None),
+            (
+                RunPolicy::Deadline,
+                Some(passed + hook_deadline()),
+                Some(passed + hook_deadline().saturating_sub(CLEANUP_MARGIN)),
+                Some(passed + hook_deadline()),
+            ),
+        ] {
+            assert_eq!(host_context(policy, passed).deadline(), host, "{policy:?}");
+            assert_eq!(
+                worker_context(policy, passed).deadline(),
+                worker,
+                "{policy:?}"
+            );
+            assert_eq!(worker_context(policy, passed).policy(), policy);
+            let no_deadline = if policy == RunPolicy::Completion {
+                RunContext::for_run(policy, passed)
+            } else {
+                RunContext::new()
+            };
+            assert_eq!(call_until(&no_deadline, passed), call, "{policy:?}");
+        }
+        // the worker still stops its margin before the host's deadline
+        assert_eq!(
+            worker_context(RunPolicy::Deadline, passed).deadline(),
+            Some(passed + hook_deadline().saturating_sub(CLEANUP_MARGIN))
+        );
+        let ctx = host_context(RunPolicy::Deadline, passed);
+        assert_eq!(call_until(&ctx, passed), Some(passed + hook_deadline()));
+        assert_eq!(wait_for(&ctx), WaitFor::Until(passed + hook_deadline()));
     }
 
     /// m4a3: a bounded read refuses one byte past its bound before keeping it all.

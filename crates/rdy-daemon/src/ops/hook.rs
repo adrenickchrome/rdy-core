@@ -1,14 +1,20 @@
 //! The `hook` op (FW-HOOK, FW-L3): one `rdy_hook` request (`HookRequest::from_value`), run
 //! through the shared check or the engine's local hook host under one run context.
 use super::OpContext;
-use rdy_engine::hooks::{HookRequest, RunContext, hook_deadline};
+use rdy_engine::hooks::{HookRequest, RunContext, RunPolicy, hook_deadline};
 use rdy_engine::{E_PERMISSION, RdyError};
 use serde_json::Value;
 use std::time::Instant;
 
-/// The run context of a `hook` op with none of its own: [`hook_deadline`] from now.
+/// The run context of a `hook` op with none of its own: this process's policy, and
+/// [`hook_deadline`] from now under the deadline policy ([`run_for`]).
 pub fn default_run() -> RunContext {
-    RunContext::new().with_deadline(Instant::now() + hook_deadline())
+    run_for(RunPolicy::of_process(), Instant::now() + hook_deadline())
+}
+
+/// The run context of a `hook` op under `policy` with `deadline` ([`RunContext::for_run`]).
+pub fn run_for(policy: RunPolicy, deadline: Instant) -> RunContext {
+    RunContext::for_run(policy, deadline)
 }
 
 /// Runs one hook request under `run`. Readers may check; installing and removing need a

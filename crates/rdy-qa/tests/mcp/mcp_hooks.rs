@@ -88,7 +88,7 @@ struct Hooked {
 
 impl Hooked {
     fn new() -> Hooked {
-        let w = World::new().with_long_hook_deadline();
+        let w = World::new().with_hook_completion();
         let project = w.project();
         let decision = seed_decision(project.path());
         let app = GitRepo::new();
@@ -175,7 +175,14 @@ impl Hooked {
 
 /// `rdy_hook` over MCP with `form`.
 fn mcp_check(c: &mut McpClient, form: &Value) -> Value {
-    c.call("rdy_hook", form.clone()).ok()
+    hook_call(c, form.clone()).ok()
+}
+
+/// `rdy_hook` over MCP with `args`, run to completion by the daemon of a world that carries
+/// hook runs to completion: the reply waits as long as the watchdog lets a command run, a hang
+/// guard and never a speed claim.
+fn hook_call(c: &mut McpClient, args: Value) -> Reply {
+    c.call_within("rdy_hook", args, rdy_qa::platform::WATCHDOG_RUN)
 }
 
 fn next() -> u64 {
@@ -260,7 +267,7 @@ fn m4a4_checks_and_installs_use_the_same_host() {
     // a moved HEAD is an unavailable check, never a clean one
     let mut moved = h.code_check(&["src/anchored.rs"], "feat: change");
     moved["head"] = json!("b".repeat(40));
-    let v = c.call("rdy_hook", moved.clone()).ok();
+    let v = hook_call(&mut c, moved.clone()).ok();
     assert_eq!(v["checked"], false, "{v}");
     assert_eq!(
         warnings(&v),
@@ -296,7 +303,7 @@ fn m4a4_checks_and_installs_use_the_same_host() {
     let commit_msg = h.commit_msg();
     let code = json!({"op": "install", "kind": "code", "repo": h.name});
     let at = |p: &Path| rdy_store::pio::display_path(p);
-    let v = c.call("rdy_hook", code.clone()).ok();
+    let v = hook_call(&mut c, code.clone()).ok();
     assert_eq!(files(&v), [(at(&commit_msg), "written".to_string())], "{v}");
     assert_eq!((v["kind"].as_str(), warnings(&v)), (Some("code"), vec![]));
     assert!(commit_msg.is_file());
@@ -305,12 +312,12 @@ fn m4a4_checks_and_installs_use_the_same_host() {
         [(at(&commit_msg), "kept".to_string())]
     );
     assert_eq!(
-        files(&c.call("rdy_hook", code.clone()).ok()),
+        files(&hook_call(&mut c, code.clone()).ok()),
         [(at(&commit_msg), "kept".to_string())]
     );
     let remove = json!({"op": "remove", "kind": "code", "repo": h.name});
     assert_eq!(
-        files(&c.call("rdy_hook", remove.clone()).ok()),
+        files(&hook_call(&mut c, remove.clone()).ok()),
         [(at(&commit_msg), "removed".to_string())]
     );
     assert!(!commit_msg.exists());
@@ -319,14 +326,14 @@ fn m4a4_checks_and_installs_use_the_same_host() {
         [(at(&commit_msg), "written".to_string())]
     );
     assert_eq!(
-        files(&c.call("rdy_hook", remove.clone()).ok()),
+        files(&hook_call(&mut c, remove.clone()).ok()),
         [(at(&commit_msg), "removed".to_string())]
     );
 
     // the session's project fixes the edit hook's boundary: its own settings, no other place
     let settings = h.settings();
     let edit_in = json!({"op": "install", "kind": "edit", "harness": "claude-code"});
-    let v = c.call("rdy_hook", edit_in.clone()).ok();
+    let v = hook_call(&mut c, edit_in.clone()).ok();
     assert_eq!(files(&v), [(at(&settings), "written".to_string())], "{v}");
     assert_eq!(
         files(&h.cli(&edit_in)),
@@ -338,7 +345,7 @@ fn m4a4_checks_and_installs_use_the_same_host() {
     assert!(!h.w.default_meta().exists());
     let edit_out = json!({"op": "remove", "kind": "edit", "harness": "claude-code"});
     assert_eq!(
-        files(&c.call("rdy_hook", edit_out).ok()),
+        files(&hook_call(&mut c, edit_out).ok()),
         [(at(&settings), "removed".to_string())]
     );
     // a worktree nobody registered, and a repo nobody linked, are refused and write nothing
@@ -346,7 +353,7 @@ fn m4a4_checks_and_installs_use_the_same_host() {
         json!({"op": "install", "kind": "edit", "harness": "claude-code", "worktree": "nowhere"}),
         json!({"op": "install", "kind": "code", "repo": "no-such-repo"}),
     ] {
-        let (code, message, _) = refusal(c.call("rdy_hook", form.clone()));
+        let (code, message, _) = refusal(hook_call(&mut c, form.clone()));
         assert!(
             code == "E_BAD_INPUT" || code == "E_NOT_FOUND",
             "{form}: {code} {message}"
@@ -835,4 +842,83 @@ async fn m4a4_http_and_stdio_keep_claims_and_projectless_scope() {
         Reply::RpcError(_) => {}
     }
     assert!(!outside.path().join(".rdy").exists());
+}
+
+/// The installer lock of the project at `dir`, held as a concurrent install would.
+fn hold_installer(dir: &Path) -> rdy_daemon::lock::FileLock {
+    let path = dir.join(".rdy").join(rdy_daemon::hooks::LOCK_FILE);
+    rdy_daemon::lock::FileLock::try_take(&path)
+        .expect("take the installer lock")
+        .expect("the installer lock is free")
+}
+
+/// The hidden completion opt-in of a world's children reaches its daemon's MCP context: an
+/// install over MCP waits for a held lock past the bounded wait that a non-opted-in daemon, asked
+/// after it, gives up, and is then written. Under that policy a populated check and the install
+/// give the same reply over MCP and over the command line.
+#[test]
+fn r700h_completion_policy_preserves_host_parity() {
+    let h = Hooked::new();
+    let mut c = h.writer();
+    let form = h.code_check(&["src/anchored.rs", "src/plain.rs"], "feat: change");
+    let via_mcp = mcp_check(&mut c, &form);
+    assert_eq!(via_mcp["checked"], true, "{via_mcp}");
+    assert_eq!(
+        warnings(&via_mcp),
+        [(
+            "W_HOOK_NO_CITATION".to_string(),
+            vec!["src/anchored.rs".to_string()]
+        )],
+        "{via_mcp}"
+    );
+    assert_eq!(via_mcp["warnings"][0]["message"], NO_CITATION);
+    assert_eq!(via_mcp, h.cli(&form));
+
+    // the control: a world of its own, whose daemon carries no opt-in
+    let normal = World::new();
+    let other = normal.project();
+    let mut start = normal.command(other.path(), &["status"]);
+    start
+        .env_remove(rdy_engine::hooks::TEST_COMPLETION_VAR)
+        .env_remove(rdy_engine::hooks::TEST_DEADLINE_VAR);
+    let out = normal.run(&mut start).expect("run rdy");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut theirs = normal.mcp(other.path());
+    let r = theirs.call(
+        "rdy_session",
+        json!({"actor": "agent:n", "run": "n1", "role": "writer"}),
+    );
+    assert!(r.is_ok(), "{r:?}");
+
+    let commit_msg = h.commit_msg();
+    let at = |p: &Path| rdy_store::pio::display_path(p);
+    let code = json!({"op": "install", "kind": "code", "repo": h.name});
+    let mine = hold_installer(h.project.path());
+    let held = hold_installer(other.path());
+    std::thread::scope(|s| {
+        let waiting = s.spawn(|| hook_call(&mut c, code.clone()).ok());
+        let v = theirs
+            .call(
+                "rdy_hook",
+                json!({"op": "install", "kind": "edit", "harness": "claude-code"}),
+            )
+            .ok();
+        // the normal policy gives up its wait for the lock: the busy conflict, nothing written
+        assert_eq!(v["files"][0]["result"], "skipped", "{v}");
+        assert_eq!(v["warnings"][0]["code"], "W_HOOK_CONFLICT", "{v}");
+        assert_eq!(v["warnings"][0]["reason"], "installer busy", "{v}");
+        drop(mine);
+        let v = waiting.join().expect("the opted-in install");
+        assert_eq!(files(&v), [(at(&commit_msg), "written".to_string())], "{v}");
+    });
+    drop(held);
+    // the command line, under the same policy, keeps what MCP wrote
+    assert_eq!(
+        files(&h.cli(&code)),
+        [(at(&commit_msg), "kept".to_string())]
+    );
 }

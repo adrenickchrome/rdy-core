@@ -314,6 +314,17 @@ pub fn long_hook_deadline(cmd: &mut Command) -> &mut Command {
     cmd.env(rdy_engine::hooks::TEST_DEADLINE_VAR, LONG_HOOK_DEADLINE_MS)
 }
 
+/// The value of the hidden hook completion opt-in ([`rdy_engine::hooks::TEST_COMPLETION_VAR`]).
+pub const HOOK_COMPLETION: &str = "1";
+
+/// `cmd` with its hook runs carried to completion: the hidden opt-in, on this child alone (and
+/// the daemons and installed hooks it starts), never in the test process's own environment.
+/// Run it through [`crate::instructions::World::run`] of a world made
+/// [`crate::instructions::World::with_hook_completion`], which has the watchdog.
+pub fn hook_completion(cmd: &mut Command) -> &mut Command {
+    cmd.env(rdy_engine::hooks::TEST_COMPLETION_VAR, HOOK_COMPLETION)
+}
+
 /// The `rdy` binary: `$RDY_BIN`, else the `rdy` of the profile this binary was built in: a test
 /// runs from `target/<profile>/deps/`, a qa binary (`qa-perf`) from `target/<profile>/`.
 pub fn rdy_bin_path_unchecked() -> PathBuf {
