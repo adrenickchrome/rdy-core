@@ -1949,8 +1949,15 @@ fn r700h_completion_policy_is_child_local() {
     let mine = hold_installer(h.project.path());
     let theirs = hold_installer(other.path());
     let mut cmd = h.rdy_command(h.project.path(), false, &[], &install);
+    // the test's own name, which a watchdog failure of the opted-in install names
+    let mut thread = std::thread::Builder::new();
+    if let Some(name) = std::thread::current().name() {
+        thread = thread.name(name.to_string());
+    }
     std::thread::scope(|s| {
-        let waiting = s.spawn(|| h.w.run(&mut cmd).expect("run rdy"));
+        let waiting = thread
+            .spawn_scoped(s, || h.w.run(&mut cmd).expect("run rdy"))
+            .expect("a thread");
         // the normal policy gives up its wait for the lock: the busy conflict, nothing written
         let v = install_result(&normal.run(&mut control(&install)).expect("run rdy"));
         assert_eq!(v["files"][0]["result"], "skipped", "{v}");

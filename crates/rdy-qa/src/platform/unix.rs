@@ -1339,10 +1339,16 @@ fn owned(table: &[Proc], root: &Root, roots: &[PathBuf]) -> Vec<Proc> {
             paths.push(c);
         }
     }
+    // the root's group is the root's while its leader is the root or gone, a zombie included: a
+    // listed leader with another start took a pid its group no longer held, so the group is new
+    let group_ours = match table.iter().find(|p| p.pid == root.pid) {
+        None => true,
+        Some(leader) => root.start.as_deref() == Some(leader.start.as_str()),
+    };
     let mut set: BTreeSet<u32> = BTreeSet::new();
     for p in &live {
         let itself = p.pid == root.pid && root.start.as_deref() == Some(p.start.as_str());
-        let member = p.pgid == root.pid && p.pid != root.pid;
+        let member = group_ours && p.pgid == root.pid && p.pid != root.pid;
         let daemon = paths.iter().any(|r| serves(&p.args, r));
         if itself || member || daemon {
             set.insert(p.pid);
@@ -2462,6 +2468,45 @@ mod tests {
                 .stderr(Stdio::null())
                 .status();
         }
+    }
+
+    /// The watchdog owns the root's process group only while that group can still be the root's:
+    /// its leader is the root itself or gone (a group id is never reused while it has a member).
+    /// Once the root is reaped, a new process that took its pid and leads a group of its own,
+    /// another lane's, is neither owned nor are its members.
+    #[test]
+    fn r700h_watchdog_spares_a_group_that_reused_the_root_pid() {
+        let row = |pid: u32, ppid: u32, pgid: u32, start: &str| Proc {
+            pid,
+            ppid,
+            pgid,
+            start: start.to_string(),
+            zombie: false,
+            args: format!("p{pid}"),
+        };
+        let root = Root {
+            pid: 500,
+            start: Some("Tue Dec  8 01:00:00 2026".to_string()),
+        };
+        let pids = |table: &[Proc]| -> Vec<u32> {
+            owned(table, &root, &[]).iter().map(|p| p.pid).collect()
+        };
+        // the root's own group: the root, a member and the member's child
+        let ours = [
+            row(500, 1, 500, "Tue Dec  8 01:00:00 2026"),
+            row(501, 500, 500, "Tue Dec  8 01:00:01 2026"),
+            row(502, 501, 502, "Tue Dec  8 01:00:02 2026"),
+        ];
+        assert_eq!(pids(&ours), [500, 501, 502]);
+        // the root reaped: its group lives on in its members, and is still the root's
+        assert_eq!(pids(&ours[1..]), [501, 502]);
+        // the pid reused by another lane's group leader: nothing of that group is ours
+        let reused = [
+            row(500, 1, 500, "Tue Dec  8 01:05:00 2026"),
+            row(503, 500, 500, "Tue Dec  8 01:05:01 2026"),
+            row(504, 1, 500, "Tue Dec  8 01:05:02 2026"),
+        ];
+        assert_eq!(pids(&reused), Vec::<u32>::new());
     }
 
     /// The watchdog's expiry ends the whole tree of a watched command and fails the run with the
