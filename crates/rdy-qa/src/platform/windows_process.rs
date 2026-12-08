@@ -30,9 +30,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
-    ERROR_BROKEN_PIPE, ERROR_INSUFFICIENT_BUFFER, ERROR_IO_PENDING, ERROR_MORE_DATA,
-    ERROR_NO_MORE_FILES, ERROR_OPERATION_ABORTED, ERROR_PIPE_CONNECTED, GENERIC_WRITE,
-    GetLastError, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    ERROR_BROKEN_PIPE, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, ERROR_IO_PENDING,
+    ERROR_MORE_DATA, ERROR_NO_MORE_FILES, ERROR_OPERATION_ABORTED, ERROR_PIPE_CONNECTED,
+    GENERIC_WRITE, GetLastError, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::GetExtendedTcpTable;
 use windows_sys::Win32::Storage::FileSystem::{
@@ -55,9 +55,9 @@ use windows_sys::Win32::System::Pipes::{
     PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 use windows_sys::Win32::System::Threading::{
-    CREATE_SUSPENDED, CreateEventW, INFINITE, OpenProcess, OpenThread, PROCESS_SYNCHRONIZE,
-    PROCESS_TERMINATE, ResumeThread, SetEvent, THREAD_SUSPEND_RESUME, TerminateProcess,
-    WaitForMultipleObjects, WaitForSingleObject,
+    CREATE_SUSPENDED, CreateEventW, INFINITE, OpenProcess, OpenThread,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, ResumeThread,
+    SetEvent, THREAD_SUSPEND_RESUME, TerminateProcess, WaitForMultipleObjects, WaitForSingleObject,
 };
 
 pub use rdy_store::pio::{ProgramInDir, StartPin, program_in_dir, start_in_dir};
@@ -145,10 +145,16 @@ fn terminate(process: &OwnedHandle) -> io::Result<()> {
 }
 
 /// Whether the process `process` is open on, with `SYNCHRONIZE`, has ended.
-#[allow(unsafe_code)]
 fn has_ended(process: &OwnedHandle) -> bool {
+    ended_within(process, Duration::ZERO)
+}
+
+/// Whether the process `process` is open on, with `SYNCHRONIZE`, ends within `wait`.
+#[allow(unsafe_code)]
+fn ended_within(process: &OwnedHandle, wait: Duration) -> bool {
+    let ms = u32::try_from(wait.as_millis()).map_or(INFINITE - 1, |ms| ms.min(INFINITE - 1));
     // SAFETY: `process` is open for the call.
-    unsafe { WaitForSingleObject(process.as_raw_handle(), 0) == WAIT_OBJECT_0 }
+    unsafe { WaitForSingleObject(process.as_raw_handle(), ms) == WAIT_OBJECT_0 }
 }
 
 /// A Job Object: it holds a process and all that process starts, and ends them all when its last
@@ -214,6 +220,16 @@ impl Job {
             return Err(io::Error::last_os_error());
         }
         Ok(held != 0)
+    }
+
+    /// The process `pid` of this job, open to wait on: `None` when no process has this id any
+    /// more, or when the id now names a process outside the job.
+    fn member(&self, pid: u32) -> io::Result<Option<OwnedHandle>> {
+        match open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE) {
+            Ok(process) => Ok(self.holds(&process)?.then_some(process)),
+            Err(e) if e.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// How many processes run in this job and the jobs inside it.
@@ -569,8 +585,23 @@ impl ProcessGroup {
         let mut reaped = exited;
         if failure.is_some() {
             let cleanup_until = Instant::now() + WATCHDOG_CLEANUP;
+            // Each member is held open before the job ends: the job counts a process out before
+            // the process has ended, so an empty job alone proves no end.
+            let mut members = vec![];
             match self.job.process_ids() {
-                Ok(ids) => ended = ids,
+                Ok(ids) => {
+                    for &id in &ids {
+                        match self.job.member(id) {
+                            Ok(Some(process)) => members.push((id, process)),
+                            Ok(None) => {}
+                            Err(e) => {
+                                cleanup = cleanup
+                                    .or(Some(format!("process {id} could not be opened: {e}")));
+                            }
+                        }
+                    }
+                    ended = ids;
+                }
                 Err(e) => cleanup = Some(format!("the job's processes could not be listed: {e}")),
             }
             if let Err(e) = self.job.terminate() {
@@ -590,6 +621,16 @@ impl ProcessGroup {
                         cleanup = cleanup.or(Some(format!("the job could not be read: {e}")));
                         break;
                     }
+                }
+            }
+            for (id, process) in &members {
+                if !ended_within(
+                    process,
+                    cleanup_until.saturating_duration_since(Instant::now()),
+                ) {
+                    cleanup = cleanup.or(Some(format!(
+                        "process {id} had not ended after the cleanup bound"
+                    )));
                 }
             }
             if !exited && waiter.is_some() {
@@ -1784,6 +1825,7 @@ mod tests {
             ] {
                 assert!(err.contains(&part), "{part:?} in {err}");
             }
+            assert!(!err.contains("cleanup failed"), "{err}");
             assert_eq!(run.pid, Some(child));
             assert!(run.reaped, "the child was reaped");
             assert_eq!(run.drains_joined, 2, "both readers were joined");

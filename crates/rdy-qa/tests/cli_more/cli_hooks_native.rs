@@ -760,6 +760,8 @@ fn r700h_completion_watchdog_kills_descendants() {
     ] {
         assert!(err.contains(&part), "{part:?} in {err}");
     }
+    // the cleanup itself succeeded: every process of the tree had ended when the run returned
+    assert!(!err.contains("cleanup failed"), "{err}");
     // the output so far is kept: the child wrote before it blocked
     let (_, kept) = err
         .split_once("\nstdout so far:\n")
