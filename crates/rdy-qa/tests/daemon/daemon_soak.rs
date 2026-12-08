@@ -385,6 +385,8 @@ mod census {
     /// A seed of 2 folders of 2 docs of 6 claims, and the blocks it holds.
     const SMALL: (usize, usize, usize) = (2, 2, 6);
     const SMALL_BLOCKS: u64 = 34;
+    /// The blocks of the soak's own seed: 20 folders and 200 docs of one section and 97 claims.
+    const SOAK_BLOCKS: u64 = 19_820;
 
     /// The landings the closure report prints in full.
     const HIGHLIGHTED: [u64; 13] = [0, 1, 5, 6, 7, 8, 9, 10, 40, 100, 200, 300, 400];
@@ -643,14 +645,24 @@ mod census {
         };
         let mut previous = Owners::new();
         let mut samples: Vec<ClosureSample> = vec![];
-        samples.extend(measure(&s, 0, &mut previous).1);
+        let (zero, sample) = measure(&s, 0, &mut previous);
+        assert_eq!(count(&zero, "canon_blocks"), SOAK_BLOCKS);
+        samples.extend(sample);
         let (mut open, mut landed, mut n) = (vec![], 0, 0);
         while landed < landings() {
             n += 1;
             if cycle(&s, &mut open, n) {
                 landed += 1;
             }
-            samples.extend(measure(&s, landed, &mut previous).1);
+            // warm-up cycles propose and land nothing, so cycles are counted apart
+            eprintln!("census cycle {n}: {landed} landings");
+            let (c, sample) = measure(&s, landed, &mut previous);
+            assert_eq!(count(&c, "canon_blocks"), SOAK_BLOCKS + 5 * landed);
+            assert_eq!(count(&c, "closed_views"), 0);
+            if landed > 0 {
+                assert_eq!(count(&c, "open_views"), landed + 5);
+            }
+            samples.extend(sample);
             assert_eq!(s.daemon_pid(), Some(pid), "the same daemon served the soak");
         }
         s.stop();
