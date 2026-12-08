@@ -3224,6 +3224,20 @@ fn r7001_settled_checkpoints(
         assert_eq!(at["site_acked"], at["site_published"], "{c}");
         assert!(c["required_state_bytes"]["total"].as_u64().unwrap() > 0);
         assert!(c["owners"].as_array().unwrap().len() > 20, "{c}");
+        // the residual is what the live reading holds that nothing here names; the walk's own
+        // scratch came after that reading, so it is no part of it
+        let bytes = |at: &Value| at.as_i64().unwrap_or_else(|| panic!("a count: {c}"));
+        let named = bytes(&c["unique_requested_bytes"])
+            + bytes(&c["allocator_overhead_bytes"])
+            + bytes(&v["memory"]["capped_cache_bytes"])
+            + bytes(&c["counts"]["drift_bytes"])
+            + bytes(&c["site"]["total"]);
+        let live = v["memory"]["live_bytes"].as_i64();
+        assert_eq!(
+            c["residual_bytes"].as_i64(),
+            live.map(|live| live - named),
+            "{c}"
+        );
         c
     };
     let first = settled(&r7001_status(engine.as_ref(), cwd));
