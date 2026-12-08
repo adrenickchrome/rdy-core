@@ -1195,6 +1195,14 @@ mod census {
         }
     }
 
+    /// QA only: walks the materialization, graph and tension set an entry holds.
+    pub(crate) type InputWalk<'a> = dyn FnMut(
+            &mut dyn Visit,
+            &Arc<crate::Materialized>,
+            &Arc<rdy_graph::Graph>,
+            &Arc<crate::tensions::set::TensionSet>,
+        ) + 'a;
+
     impl Memoised {
         /// QA only: the log end of the state that worked this entry out.
         pub(crate) fn census_seq(&self) -> rdy_store::segment::Location {
@@ -1208,16 +1216,7 @@ mod census {
 
         /// QA only: the entry's own results and every input it keeps. `input` walks the
         /// materialization, graph and tension set it holds.
-        pub(crate) fn census(
-            &self,
-            v: &mut dyn Visit,
-            input: &mut dyn FnMut(
-                &mut dyn Visit,
-                &Arc<crate::Materialized>,
-                &Arc<rdy_graph::Graph>,
-                &Arc<crate::tensions::set::TensionSet>,
-            ),
-        ) {
+        pub(crate) fn census(&self, v: &mut dyn Visit, input: &mut InputWalk<'_>) {
             issues(v, &self.issues);
             if let Some(r) = self.rollup.get()
                 && arc(v, r)

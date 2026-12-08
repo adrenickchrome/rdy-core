@@ -241,6 +241,11 @@ impl<K: PartialEq, V: Clone> Slots<K, V> {
     }
 }
 
+/// QA only: walks the tensions of one landing detection.
+#[cfg(feature = "qa-memory-census")]
+pub(crate) type TensionWalk<'a> =
+    dyn FnMut(&mut dyn rdy_graph::census::Visit, &Arc<Vec<Arc<Tension>>>) + 'a;
+
 #[cfg(feature = "qa-memory-census")]
 impl ReadMemo {
     /// QA only: the four memos' entries. `input` walks a prospective canon and a landing
@@ -249,7 +254,7 @@ impl ReadMemo {
         &self,
         v: &mut dyn rdy_graph::census::Visit,
         canon: &mut dyn FnMut(&mut dyn rdy_graph::census::Visit, &Arc<Materialized>),
-        tensions: &mut dyn FnMut(&mut dyn rdy_graph::census::Visit, &Arc<Vec<Arc<Tension>>>),
+        tensions: &mut TensionWalk<'_>,
     ) {
         use rdy_graph::census::*;
         let order = self.order.lock();

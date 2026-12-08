@@ -297,7 +297,7 @@ fn fixed_cycle(s: &Served, targets: &[String], open: &mut Vec<Pending>, n: u64) 
     let k = (n - 1) % FIXED_VIEWS;
     let view = format!("fx-{k}");
     // every use of a view swaps its claim's word back
-    let (from, to) = if ((n - 1) / FIXED_VIEWS) % 2 == 0 {
+    let (from, to) = if ((n - 1) / FIXED_VIEWS).is_multiple_of(2) {
         ("alpha", "omega")
     } else {
         ("omega", "alpha")
