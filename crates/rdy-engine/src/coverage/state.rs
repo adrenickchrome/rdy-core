@@ -7,7 +7,7 @@ use super::score::{Rollup, RollupSums};
 use super::structural::{CxMemo, EntryCx, entry_of, structural_in, structural_of};
 use crate::error::E_BAD_INPUT;
 use crate::lexicon::Lexicon;
-use crate::read_state::Built;
+use crate::read_state::{Built, Entry};
 use crate::tensions::set::TensionSet;
 use crate::tensions::{SideRef, Tension, TensionStatus, tension_label};
 use crate::{Materialized, RdyError, ReadState, Scope};
@@ -71,8 +71,9 @@ const MEMO_SCOPES: usize = 8;
 #[derive(Default)]
 pub(crate) struct CoverageMemo {
     entries: Mutex<VecDeque<(String, Arc<Memoised>)>>,
-    /// Behind a lock only so a test can release what it carries
-    /// ([`CoverageMemo::release_carried`]); set once, when the state is made.
+    /// Set when the state is made. A read that puts its label's entry in `entries` takes that
+    /// label's carried entry out (r7002: the memo holds one entry a label); a test may release
+    /// them all ([`CoverageMemo::release_carried`]). Never locked while `entries` is.
     prev: Mutex<Vec<(String, Arc<Memoised>)>>,
     /// perf4: the block entries briefings of this state worked out on their own, by scope
     /// label (at most [`LOCAL_CAP`] a label), so a second briefing of the state reads them.
@@ -90,13 +91,15 @@ impl CoverageMemo {
     /// An empty memo that may carry from `prev`'s entries, and, for a label `prev` did not read,
     /// from the entry `prev` could carry from (a propose publishes before its landing, and
     /// nothing reads in between). A carry checks every input against the entry, so an older
-    /// entry is safe. At most [`MEMO_SCOPES`] labels, the latest kept.
-    pub(crate) fn after(prev: &CoverageMemo) -> CoverageMemo {
+    /// entry is safe. Only the labels `keeps` keeps (r7002: [`carries_label`], over the next
+    /// state's views), at most [`MEMO_SCOPES`] of them, the latest kept. `prev` is not changed.
+    pub(crate) fn after(prev: &CoverageMemo, keeps: impl Fn(&str) -> bool) -> CoverageMemo {
         let mut out: VecDeque<(String, Arc<Memoised>)> = prev
             .prev
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
+            .filter(|(l, _)| keeps(l))
             .cloned()
             .collect();
         for (label, m) in prev
@@ -104,6 +107,7 @@ impl CoverageMemo {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
+            .filter(|(l, _)| keeps(l))
         {
             out.retain(|(l, _)| l != label);
             out.push_back((label.clone(), Arc::clone(m)));
@@ -135,6 +139,18 @@ impl CoverageMemo {
     /// [`MEMO_SCOPES`]).
     pub(crate) fn carried(&self) -> usize {
         self.prev.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// r7002: takes the carried entry of `label` out, once the label has an entry of its own;
+    /// a reader that holds it keeps it. Dropped after the lock is let go.
+    fn consume(&self, label: &str) {
+        let gone = {
+            let mut prev = self.prev.lock().unwrap_or_else(|e| e.into_inner());
+            prev.iter()
+                .position(|(l, _)| l == label)
+                .map(|i| prev.remove(i))
+        };
+        drop(gone);
     }
 
     /// Tests only (`ReadState::coverage_labels_for_tests`): the labels this state worked out,
@@ -338,6 +354,19 @@ pub(super) fn memo_label(scope: &Scope) -> String {
         Scope::View(v) => format!("view/{v}"),
         Scope::Inflight => "inflight".to_string(),
     }
+}
+
+/// r7002: whether a state whose views are `views` carries the memo entry of `label` from the
+/// state before: canon's and the in-flight scope's always, a view's only while it is open and
+/// includes a change. An emptied, closed or absent view carries nothing; a later read of it
+/// works its coverage out again. Its ref stays as it is.
+pub(crate) fn carries_label(views: &imbl::HashMap<String, Arc<Entry>>, label: &str) -> bool {
+    let Some(name) = label.strip_prefix("view/") else {
+        return true;
+    };
+    views
+        .get(name)
+        .is_some_and(|e| !e.included.is_empty() && !e.head.as_ref().is_some_and(|h| h.closed))
 }
 
 /// Which tensions a scope counts (ledger Q5): canon counts those whose sides are all canon; a
@@ -597,14 +626,22 @@ impl ReadState {
             .entries
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some((_, hit)) = memo.iter().find(|(l, _)| *l == label) {
-            return Ok(Some(Arc::clone(hit)));
-        }
-        memo.push_back((label, Arc::clone(&built)));
-        while memo.len() > MEMO_SCOPES {
-            memo.pop_front();
-        }
-        Ok(Some(built))
+        // a reader that raced this one may have put the label's entry in first
+        let entry = match memo.iter().find(|(l, _)| *l == label) {
+            Some((_, hit)) => Arc::clone(hit),
+            None => {
+                memo.push_back((label.clone(), Arc::clone(&built)));
+                while memo.len() > MEMO_SCOPES {
+                    memo.pop_front();
+                }
+                built
+            }
+        };
+        drop(memo);
+        // r7002: the label has its entry now, so the carried one is superseded (a `Same` carry
+        // keeps it through that entry); `prev` is locked only once `entries` is let go
+        self.coverage_memo.consume(&label);
+        Ok(Some(entry))
     }
 
     /// The structural layer of `scope`, memoised on its build.

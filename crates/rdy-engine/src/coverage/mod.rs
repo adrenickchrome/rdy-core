@@ -27,7 +27,7 @@ pub use score::{
     AreaScore, CoverageReport, PAGES_CAP, PageScore, Rollup, gate_rollup, report_builds, rollup,
 };
 pub(crate) use score::{page_blocks, rollups_of};
-pub(crate) use state::{CandidateCoverage, CoverageMemo};
+pub(crate) use state::{CandidateCoverage, CoverageMemo, carries_label};
 pub use state::{
     CoverageSummary, coverage_error_text, issues_rebuilt_for_tests, local_entries,
     mention_dismissals_visited, rollup_walks, state_layer_builds, suspect_walks,

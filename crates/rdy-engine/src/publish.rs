@@ -483,9 +483,6 @@ impl Rdy {
         let may_keep_landing = matches!(delta, Delta::Seq)
             && crate::tensions::set::landing_reuse()
             && self.batch_keeps_landing();
-        // fix round 2 (FW-PF2): a first coverage read may carry the coverage the state before
-        // memoised (the carry checks what it read); a full publish starts over
-        let coverage_memo = crate::coverage::CoverageMemo::after(&prev.coverage_memo);
         // every publish but a full one carries the name, description and review rules from the
         // previous state
         let (
@@ -773,6 +770,13 @@ impl Rdy {
                 Arc::clone(&prev.inflight_cell),
             ),
         };
+        // fix round 2 (FW-PF2): a first coverage read may carry the coverage the state before
+        // memoised (the carry checks what it read); a full publish starts over. r7002: only for
+        // canon, the in-flight scope and the views that are open with a change in the next
+        // state
+        let coverage_memo = crate::coverage::CoverageMemo::after(&prev.coverage_memo, |label| {
+            crate::coverage::carries_label(&views, label)
+        });
         let mut next = ReadState {
             seq,
             check_records: crate::read_state::check_records(&self.store),
