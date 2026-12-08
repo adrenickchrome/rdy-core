@@ -99,7 +99,7 @@ pub mod census {
             let at = k as *const K as usize;
             if next != Some(at) {
                 v.unit(at, leaf, Sizing::Exact);
-                if leaves % BRANCH_FILL == 0 {
+                if leaves.is_multiple_of(BRANCH_FILL) {
                     firsts.push(at);
                 }
                 leaves += 1;
