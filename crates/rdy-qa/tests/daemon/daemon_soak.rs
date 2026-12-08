@@ -281,8 +281,29 @@ fn rewrite(s: &Served, view: &str, id: &str, from: &str, to: &str) {
     );
 }
 
+/// Confirms each open item of `view`'s change plan, as the human: an edited claim puts its
+/// neighbours on the plan, and an approval waits for them.
+fn confirm_plan(s: &Served, view: &str) {
+    let plan = ok(s, &["--json", "plan", "--view", view]);
+    let open: Vec<&str> = plan["items"]
+        .as_array()
+        .unwrap_or_else(|| panic!("plan items: {plan}"))
+        .iter()
+        .filter(|i| i["state"] == "open")
+        .map(|i| i["id"].as_str().expect("an item id"))
+        .collect();
+    if open.is_empty() {
+        return;
+    }
+    let mut args = vec!["--json", "plan", "confirm"];
+    args.extend(open);
+    args.extend(["--view", view, "--reason", "The neighbour still holds."]);
+    ok(s, &args);
+}
+
 /// One cycle of the fixed-size canon, `n` from 1: rewrite the next view's claim to the other
-/// word, propose that view, then land and read as a soak cycle does. Returns whether it landed.
+/// word, answer its plan, propose that view, then land and read as a soak cycle does. Returns
+/// whether it landed.
 fn fixed_cycle(s: &Served, targets: &[String], open: &mut Vec<Pending>, n: u64) -> bool {
     let k = (n - 1) % FIXED_VIEWS;
     let view = format!("fx-{k}");
@@ -293,6 +314,7 @@ fn fixed_cycle(s: &Served, targets: &[String], open: &mut Vec<Pending>, n: u64) 
         ("omega", "alpha")
     };
     rewrite(s, &view, &targets[k as usize], from, to);
+    confirm_plan(s, &view);
     let proposed = propose(s, &view, "Rewrites one claim.");
     land_and_read(s, open, proposed)
 }
