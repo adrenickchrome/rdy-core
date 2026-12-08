@@ -547,11 +547,12 @@ fn figures_host() -> Hosted {
     host(dir, r)
 }
 
-/// [`figures_host`], returned once its reconcile after ready has ended. That reconcile publishes
-/// when it logs a move, fails or recovers (one that changes nothing publishes nothing), and a
-/// publish wakes the site worker, which builds again each open target whose build the cap
-/// dropped: a test that counts builds must not meet it part way. The record write the reconcile
-/// ends with is held (a test hook, no sleep) until it is reached.
+/// [`figures_host`], returned once its reconcile after ready has ended and the site worker has
+/// finished every publish so far ([`settle_site`]). That reconcile publishes when it logs a
+/// move, fails or recovers (one that changes nothing publishes nothing), and a publish wakes the
+/// site worker, which builds again each open target whose build the cap dropped: a test that
+/// counts builds must not meet it part way. The record write the reconcile ends with is held (a
+/// test hook, no sleep) until it is reached.
 fn figures_host_settled() -> Hosted {
     let (dir, r) = figures_project();
     drop(r);
@@ -561,9 +562,20 @@ fn figures_host_settled() -> Hosted {
         .recv_timeout(Duration::from_secs(120))
         .expect("the reconcile after ready writes its record");
     drop(release);
-    // the writer serves in order: this runs after the reconcile and its publish
-    on_writer(&shared(&h), |_| ());
+    settle_site(&shared(&h));
     h
+}
+
+/// Returns once every publish so far has reached the site, the work its worker queued for them
+/// included. The writer serves in order and its acknowledgement publishes nothing: the count
+/// it gives holds the reconcile's publish, if any; then the worker's step for that count, its
+/// fan-out included, has returned (a count no publish reached is finished already).
+fn settle_site(sh: &Arc<Shared>) {
+    let published = sh.writer.acknowledge().unwrap();
+    assert!(
+        sh.site.await_worker(published),
+        "the site worker finished publish {published}"
+    );
 }
 
 /// The project of [`figures_host`].
@@ -753,7 +765,7 @@ fn slb1_open_targets_builds_count_in_the_byte_cap() {
 /// unchanged and `Reload` once a landing changes it.
 #[test]
 fn slb1_an_evicted_open_target_rebuilds_and_its_page_still_hears() {
-    let h = figures_host();
+    let h = figures_host_settled();
     let sh = shared(&h);
     sh.site.set_inactive_build_cap(Some(SLB1_CAP));
     let b = sh.site.refresh(&sh, &C).unwrap();
@@ -779,6 +791,105 @@ fn slb1_an_evicted_open_target_rebuilds_and_its_page_still_hears() {
     // the worker may build canon first; after this refresh a build of the landing has fanned out
     sh.site.refresh(&sh, &C).unwrap();
     assert_eq!(figures.rx.try_recv(), Ok(LiveEvent::Reload));
+}
+
+/// r700f: the settled fixture waits for the site worker, not only for the writer. A publish
+/// wakes the worker after three open targets made canon's build evictable, and the worker is
+/// held before it enumerates them; the settle reaches that unfinished publish and waits, and
+/// returns only once the worker's step for it has completed. From then on the counts are the
+/// test's own: canon, evicted again by explicit refreshes, builds exactly once more, its
+/// unchanged page hears nothing, and a later landing still reloads it.
+#[test]
+fn r700f_settled_fixture_drains_a_delayed_worker() {
+    enum Settle {
+        Waiting(u64),
+        Returned,
+    }
+    const HANG: Duration = Duration::from_secs(120);
+    let h = figures_host_settled();
+    let sh = shared(&h);
+    sh.site.set_inactive_build_cap(Some(SLB1_CAP));
+    let b = sh.site.refresh(&sh, &C).unwrap();
+    let mut figures = sub(&sh, &C, "figures.html", &b);
+    drop(b);
+    let mut others = Vec::new();
+    for v in 0..2 {
+        let b = sh.site.refresh(&sh, &tag(v)).unwrap();
+        others.push(sub(&sh, &tag(v), "index.html", &b));
+    }
+    assert_eq!(sh.site.held_builds(), 1, "canon's build was dropped");
+    assert_eq!(sh.site.streams(), 3);
+    // the worker is held before it enumerates the open targets
+    let (held_tx, held) = std::sync::mpsc::channel::<u64>();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let wait = std::sync::Mutex::new(wait);
+    sh.site
+        .set_before_worker_step(Some(Arc::new(move |generation| {
+            let _ = held_tx.send(generation);
+            wait.lock()
+                .unwrap()
+                .recv_timeout(HANG)
+                .expect("the test lets the worker go");
+        })));
+    // the publish: a clean republish of the same state, the only one since the start
+    let before = sh.writer.acknowledge().unwrap();
+    sh.writer.republish().unwrap();
+    let published = sh.writer.acknowledge().unwrap();
+    assert_eq!(published, before + 1, "the republish is the one publish");
+    assert_eq!(
+        held.recv_timeout(HANG).unwrap(),
+        published,
+        "the worker holds it"
+    );
+    // the settle reaches the unfinished publish
+    let (tx, settled) = std::sync::mpsc::channel();
+    let waiting = tx.clone();
+    sh.site.set_on_worker_wait(Some(Box::new(move |generation| {
+        let _ = waiting.send(Settle::Waiting(generation));
+    })));
+    let settler = {
+        let sh = Arc::clone(&sh);
+        std::thread::spawn(move || {
+            settle_site(&sh);
+            let _ = tx.send(Settle::Returned);
+        })
+    };
+    match settled.recv_timeout(HANG).unwrap() {
+        Settle::Waiting(generation) => {
+            assert!(generation >= published, "{generation} < {published}");
+            assert!(sh.site.worker_completed() < published, "the worker is held");
+            go.send(()).unwrap();
+            assert!(matches!(
+                settled.recv_timeout(HANG).unwrap(),
+                Settle::Returned
+            ));
+        }
+        Settle::Returned => {}
+    }
+    settler.join().unwrap();
+    assert!(
+        sh.site.worker_completed() >= published,
+        "the settle returned before the held worker completed publish {published} (completed {})",
+        sh.site.worker_completed()
+    );
+    sh.site.set_before_worker_step(None);
+    sh.site.set_on_worker_wait(None);
+    // the counts are the test's own: canon is evicted again by explicit refreshes
+    for v in 0..2 {
+        sh.site.refresh(&sh, &tag(v)).unwrap();
+    }
+    assert_eq!(sh.site.held_builds(), 1, "canon's build was dropped");
+    let builds = sh.site.builds();
+    sh.site.refresh(&sh, &C).unwrap();
+    assert_eq!(sh.site.builds(), builds + 1, "canon builds again, once");
+    assert_eq!(sh.site.held_builds(), 1);
+    assert_eq!(sh.site.streams(), 3);
+    assert!(empty(&mut figures), "an unchanged page gets nothing");
+    // a landing changes the page: the worker stays active, and the same stream hears it
+    on_writer(&sh, |r| edit_figures_prose(r, "Figures changed."));
+    sh.site.refresh(&sh, &C).unwrap();
+    assert_eq!(figures.rx.try_recv(), Ok(LiveEvent::Reload));
+    drop(others);
 }
 
 /// A page whose close makes the caps drop a build gives the allocator's free memory back once;

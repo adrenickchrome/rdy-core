@@ -130,6 +130,38 @@ type UiBarrier = Arc<dyn Fn() + Send + Sync>;
 /// A test's sink for the lines the site logs ([`LiveSite::set_log_hook`]), beside the log.
 pub type LogHook = Box<dyn Fn(&str) + Send + Sync>;
 
+/// Test hook: run by the site worker with the publish count it is about to serve, before its
+/// step enumerates any target ([`LiveSite::set_before_worker_step`]).
+pub type BeforeWorkerStep = Arc<dyn Fn(u64) + Send + Sync>;
+
+/// Test hook: run once, with the publish count it waits for, by a [`LiveSite::await_worker`]
+/// that has to wait ([`LiveSite::set_on_worker_wait`]).
+pub type OnWorkerWait = Box<dyn FnOnce(u64) + Send>;
+
+/// The longest [`LiveSite::await_worker`] waits: a hang guard, past which the wait fails.
+const WORKER_HANG: Duration = Duration::from_secs(120);
+
+/// What the site worker has finished, for a test that waits on it, and the hooks that hold it.
+/// One per site.
+#[derive(Default)]
+struct WorkerProbe {
+    done: Mutex<WorkerDone>,
+    changed: std::sync::Condvar,
+    before_step: Mutex<Option<BeforeWorkerStep>>,
+    on_wait: Mutex<Option<OnWorkerWait>>,
+}
+
+/// The publish counts the worker finished a step for, and whether it ended.
+#[derive(Default)]
+struct WorkerDone {
+    /// The last publish count whose step, fan-out included, returned.
+    completed: u64,
+    /// The last publish count whose step panicked.
+    failed: u64,
+    /// The worker's thread has ended.
+    ended: bool,
+}
+
 /// One build of a target: its pages, and the facts the same build captured, from one read
 /// state: the profile it resolved to (a profile target only), and the change summary page it
 /// generated (`changes.html`, or `changes-since.html` for canon's source), if any.
@@ -747,6 +779,8 @@ pub struct LiveSite {
     /// Test hook: the barrier of a UI subscribe after its stream is registered, before its last
     /// comparison.
     before_ui_compare: Mutex<Option<UiBarrier>>,
+    /// Test hooks: the worker's finished publishes, and a hold before its step.
+    worker_probe: WorkerProbe,
 }
 
 /// The cache key of the doc count of `scope` (a view or a proposal version), with the pack
@@ -922,6 +956,7 @@ impl LiveSite {
             log_hook: Mutex::new(None),
             history_ceiling: Mutex::new(None),
             before_ui_compare: Mutex::new(None),
+            worker_probe: WorkerProbe::default(),
         })
     }
 
@@ -2165,6 +2200,95 @@ impl LiveSite {
         if let Some(worker) = self.worker.get() {
             worker.unpark();
         }
+        // a test waiting on the worker fails at once
+        drop(lock(&self.worker_probe.done));
+        self.worker_probe.changed.notify_all();
+    }
+
+    /// Test hook: from now on, the worker runs `f` with the publish count it serves before each
+    /// step, before the step enumerates any target (`None` removes it). A barrier in `f` holds
+    /// the worker there, holding no lock.
+    #[doc(hidden)]
+    pub fn set_before_worker_step(&self, f: Option<BeforeWorkerStep>) {
+        *lock(&self.worker_probe.before_step) = f;
+    }
+
+    /// Test hook: the next [`Self::await_worker`] that has to wait runs `f` once, with the
+    /// publish count it waits for, before it waits (`None` removes it).
+    #[doc(hidden)]
+    pub fn set_on_worker_wait(&self, f: Option<OnWorkerWait>) {
+        *lock(&self.worker_probe.on_wait) = f;
+    }
+
+    /// Test hook: the last publish count whose worker step, fan-out included, has returned.
+    #[doc(hidden)]
+    pub fn worker_completed(&self) -> u64 {
+        lock(&self.worker_probe.done).completed
+    }
+
+    /// Test hook: waits until the worker has finished a step, fan-out included, for publish
+    /// count `generation` or a later one. A count no publish reached past what is finished
+    /// (`0` before any) is finished already. False when the step for it panicked, the site
+    /// closed, the worker ended, or the hang guard passed. Never call it on the writer or
+    /// holding a lock the worker takes.
+    #[doc(hidden)]
+    pub fn await_worker(&self, generation: u64) -> bool {
+        let probe = &self.worker_probe;
+        if lock(&probe.done).completed >= generation {
+            return true;
+        }
+        let hook = lock(&probe.on_wait).take();
+        if let Some(waiting) = hook {
+            waiting(generation);
+        }
+        let mut done = lock(&probe.done);
+        loop {
+            if done.completed >= generation {
+                return true;
+            }
+            if done.failed >= generation || done.ended || self.stopped.load(Ordering::SeqCst) {
+                return false;
+            }
+            let (next, waited) = probe
+                .changed
+                .wait_timeout(done, WORKER_HANG)
+                .unwrap_or_else(|e| e.into_inner());
+            done = next;
+            if waited.timed_out() && done.completed < generation {
+                return false;
+            }
+        }
+    }
+
+    /// The worker is about to step for publish count `generation`: runs the test hook, if set.
+    fn before_worker_step(&self, generation: u64) {
+        let hook = lock(&self.worker_probe.before_step).clone();
+        if let Some(hold) = hook {
+            hold(generation);
+        }
+    }
+
+    /// The worker's step for publish count `generation` has returned (`ok`) or panicked.
+    fn worker_finished(&self, generation: u64, ok: bool) {
+        {
+            let mut done = lock(&self.worker_probe.done);
+            if ok {
+                done.completed = done.completed.max(generation);
+            } else {
+                done.failed = done.failed.max(generation);
+            }
+        }
+        self.worker_probe.changed.notify_all();
+    }
+}
+
+/// Marks the worker ended when its thread leaves its loop, however it leaves.
+struct WorkerEnded(Arc<LiveSite>);
+
+impl Drop for WorkerEnded {
+    fn drop(&mut self) {
+        lock(&self.0.worker_probe.done).ended = true;
+        self.0.worker_probe.changed.notify_all();
     }
 }
 
@@ -2176,7 +2300,8 @@ pub fn spawn_site_worker(shared: Weak<Shared>, site: Arc<LiveSite>) -> JoinHandl
     let handle = std::thread::Builder::new()
         .name("rdy-site".into())
         .spawn(move || {
-            let site = worker;
+            let ended = WorkerEnded(worker);
+            let site = &ended.0;
             let mut last = 0;
             loop {
                 if site.stopped.load(Ordering::SeqCst) || shared.strong_count() == 0 {
@@ -2190,11 +2315,18 @@ pub fn spawn_site_worker(shared: Weak<Shared>, site: Arc<LiveSite>) -> JoinHandl
                 }
                 last = now;
                 let Some(sh) = shared.upgrade() else { return };
-                if let Err(p) = catch_unwind(AssertUnwindSafe(|| site.step(&sh))) {
+                let stepped = catch_unwind(AssertUnwindSafe(|| {
+                    site.before_worker_step(now);
+                    site.step(&sh)
+                }));
+                let ok = stepped.is_ok();
+                if let Err(p) = stepped {
                     log(&format!("site: a build panicked: {}", panic_text(&*p)));
                 }
                 #[cfg(feature = "qa-memory-census")]
                 site.census_ack(now);
+                // after the step and its fan-out returned, never when `last` moves
+                site.worker_finished(now, ok);
             }
         })
         .expect("the rdy-site thread could not be started");
@@ -2581,6 +2713,14 @@ mod tests {
                     }))
                     .unwrap();
                 landed.push(id.as_str().unwrap().to_string());
+                // the worker's step for this landing drops the review state the landing changed
+                // and leaves the emptied targets' slots, which only a later request's eviction
+                // sweeps: it ends before the requests below, so they sweep them in each landing
+                let published = sh.writer.acknowledge().unwrap();
+                assert!(
+                    site.await_worker(published),
+                    "{i}: the worker finished publish {published}"
+                );
                 let version = |id: &str| {
                     SiteTarget::Source(ScopeRef::Proposal(
                         rdy_engine::site_scope::proposal_ref(id)
@@ -2604,6 +2744,14 @@ mod tests {
             if !AT.contains(&i) {
                 continue;
             }
+            // each row is sampled once the worker has finished the work the last landing
+            // queued (done above; no publish since): a review target it has yet to drop is not
+            // one the site keeps
+            let published = sh.writer.acknowledge().unwrap();
+            assert!(
+                site.await_worker(published),
+                "{i}: the worker finished publish {published}"
+            );
             if let Some(w) = before.take() {
                 assert!(
                     w.upgrade().is_none(),

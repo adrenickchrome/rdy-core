@@ -8,8 +8,8 @@ use redb::{
 };
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 mod held;
 mod stage;
@@ -33,7 +33,29 @@ fn capped_builder() -> redb::Builder {
 
 /// Commits `w`. `durable` says whether `w` keeps redb's default durability (`Immediate`): such
 /// a commit is counted ([`crate::durable_count`]); one set to `Durability::None` is not.
-fn commit(w: redb::WriteTransaction, durable: bool) -> Result<(), StoreError> {
+fn commit(w: IndexWrite<'_>, durable: bool) -> Result<(), StoreError> {
+    let IndexWrite {
+        txn,
+        _gate: gate,
+        #[cfg(test)]
+        probe,
+    } = w;
+    #[cfg(test)]
+    if let Some(p) = &probe {
+        p(GateEvent::Dirty);
+    }
+    let out = commit_txn(txn, durable);
+    #[cfg(test)]
+    if let Some(p) = &probe {
+        p(GateEvent::Committed);
+    }
+    // the gate goes only once the commit has ended
+    drop(gate);
+    out
+}
+
+/// [`commit`] of a transaction no other handle shares yet (`Index::with_tables`).
+fn commit_txn(w: redb::WriteTransaction, durable: bool) -> Result<(), StoreError> {
     w.commit().map_err(db)?;
     if durable {
         crate::durable_count::index_committed();
@@ -451,6 +473,15 @@ pub struct Index {
 /// The index's database and the state every handle of it shares.
 struct IndexCore {
     db: Database,
+    /// The cache-metrics gate: held across each sample of the page cache's statistics
+    /// ([`Index::cache_bytes`]) and across each write transaction, from before it begins until
+    /// its commit, abort or drop has ended ([`Index::begin_write`]). redb publishes a write's
+    /// cache hit before its total, so a sample that met a write part way could read more hits
+    /// than writes and subtract past zero. Reads take no gate.
+    metrics: Mutex<()>,
+    /// Test hook: what the gate tells a test ([`GateEvent`]); none in normal execution.
+    #[cfg(test)]
+    probe: Mutex<Option<Probe>>,
     /// Whether the active redaction mask may hold a row: false only while it is empty, so the
     /// reads of a store with no applied redaction never open its tables.
     redacted: AtomicBool,
@@ -459,6 +490,62 @@ struct IndexCore {
     /// The file to overwrite with zeros once the database is closed (`erase_on_close`).
     /// Declared after `db`, so the database is closed, and has written all it writes, first.
     eraser: Eraser,
+}
+
+/// A write transaction of the index, with the cache-metrics gate held ([`IndexCore::metrics`]).
+/// The transaction is declared first, so it drops, and aborts, before the gate goes.
+struct IndexWrite<'a> {
+    txn: redb::WriteTransaction,
+    _gate: MutexGuard<'a, ()>,
+    #[cfg(test)]
+    probe: Option<Probe>,
+}
+
+impl std::ops::Deref for IndexWrite<'_> {
+    type Target = redb::WriteTransaction;
+    fn deref(&self) -> &redb::WriteTransaction {
+        &self.txn
+    }
+}
+
+impl std::ops::DerefMut for IndexWrite<'_> {
+    fn deref_mut(&mut self) -> &mut redb::WriteTransaction {
+        &mut self.txn
+    }
+}
+
+/// What the cache-metrics gate tells a test hook ([`Index::set_gate_probe_for_tests`]).
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GateEvent {
+    /// A taker found the gate held, and waits for it (told before it waits, never while it
+    /// holds the gate).
+    Contended,
+    /// A write transaction has written its rows and is about to commit.
+    Dirty,
+    /// That commit has ended; the gate is still held.
+    Committed,
+}
+
+#[cfg(test)]
+type Probe = Arc<dyn Fn(GateEvent) + Send + Sync>;
+
+impl IndexCore {
+    /// Takes the cache-metrics gate. A poisoned gate is taken as it is: it guards no data.
+    fn metrics_gate(&self) -> MutexGuard<'_, ()> {
+        #[cfg(test)]
+        {
+            let probe = self.probe.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(p) = probe {
+                match self.metrics.try_lock() {
+                    Ok(g) => return g,
+                    Err(std::sync::TryLockError::Poisoned(e)) => return e.into_inner(),
+                    Err(std::sync::TryLockError::WouldBlock) => p(GateEvent::Contended),
+                }
+            }
+        }
+        self.metrics.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 /// An index file that a removal replaced (D-6H0ZX), to overwrite with zeros once the database
@@ -1967,7 +2054,7 @@ impl Index {
                 }
             }
         }
-        commit(w, true)?;
+        commit_txn(w, true)?;
         let redacted = {
             let r = database.begin_read().map_err(db)?;
             let t = r.open_table(REDACTION_ACTIVE).map_err(db)?;
@@ -1976,6 +2063,9 @@ impl Index {
         Ok(Index {
             core: Arc::new(IndexCore {
                 db: database,
+                metrics: Mutex::new(()),
+                #[cfg(test)]
+                probe: Mutex::new(None),
                 redacted: AtomicBool::new(redacted),
                 reads: AtomicU64::new(0),
                 eraser: Eraser::default(),
@@ -2001,7 +2091,7 @@ impl Index {
     /// makes every earlier non-durable commit durable. It always writes, so redb never skips it
     /// as an empty commit.
     pub fn checkpoint(&self) -> Result<(), StoreError> {
-        let w = self.core.db.begin_write().map_err(db)?;
+        let w = self.begin_write()?;
         {
             let mut meta = w.open_table(META).map_err(db)?;
             let upto = match meta.get("indexed_upto").map_err(db)? {
@@ -2025,7 +2115,7 @@ impl Index {
         upto: Location,
         durability: Durability,
     ) -> Result<(), StoreError> {
-        let mut w = self.core.db.begin_write().map_err(db)?;
+        let mut w = self.begin_write()?;
         w.set_durability(durability).map_err(db)?;
         {
             let mut rows = WriteRows::new(&w);
@@ -2126,7 +2216,38 @@ impl Index {
     /// (after a commit with no durability), so the figure may exceed the bytes the cache's pages
     /// take, never fall short of them.
     pub fn cache_bytes(&self) -> usize {
-        self.core.db.cache_stats().used_bytes()
+        self.sample_cache(|db| db.cache_stats().used_bytes())
+    }
+
+    /// Runs `sample` on the database with the cache-metrics gate held, so no write transaction
+    /// is part way ([`IndexCore::metrics`]). The one door to the cache's statistics.
+    fn sample_cache<T>(&self, sample: impl FnOnce(&Database) -> T) -> T {
+        let _gate = self.core.metrics_gate();
+        sample(&self.core.db)
+    }
+
+    /// Begins a write transaction with the cache-metrics gate held, taken before the
+    /// transaction begins ([`IndexWrite`]). Every write of a shared index begins here.
+    fn begin_write(&self) -> Result<IndexWrite<'_>, StoreError> {
+        let gate = self.core.metrics_gate();
+        let txn = self.core.db.begin_write().map_err(db)?;
+        Ok(IndexWrite {
+            txn,
+            _gate: gate,
+            #[cfg(test)]
+            probe: self
+                .core
+                .probe
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+        })
+    }
+
+    /// Test hook: from now on, `probe` hears this index's gate events (`None` removes it).
+    #[cfg(test)]
+    pub(crate) fn set_gate_probe_for_tests(&self, probe: Option<Probe>) {
+        *self.core.probe.lock().unwrap_or_else(|e| e.into_inner()) = probe;
     }
 
     /// Writes `rows` rows of `size` bytes each to a table of their own, `per` rows to a durable
@@ -2137,7 +2258,7 @@ impl Index {
         const FILL: TableDefinition<u64, &[u8]> = TableDefinition::new("test_cache_fill");
         let value = vec![0x5a_u8; size];
         for start in (0..rows).step_by(per.max(1)) {
-            let w = self.core.db.begin_write().unwrap();
+            let w = self.begin_write().unwrap();
             {
                 let mut t = w.open_table(FILL).unwrap();
                 for i in start..(start + per).min(rows) {
@@ -2416,7 +2537,7 @@ impl Index {
     /// Test hook: overwrites the landed entry of `change` with raw bytes, so a test can damage it.
     #[doc(hidden)]
     pub fn set_landed_raw_for_tests(&self, change: &Hash, raw: &[u8]) -> Result<(), StoreError> {
-        let w = self.core.db.begin_write().map_err(db)?;
+        let w = self.begin_write()?;
         {
             let mut t = w.open_table(LANDED).map_err(db)?;
             t.insert(&change.0[..], raw).map_err(db)?;
@@ -2428,7 +2549,7 @@ impl Index {
     /// rule may lack it.
     #[doc(hidden)]
     pub fn remove_landed_for_tests(&self, change: &Hash) -> Result<(), StoreError> {
-        let w = self.core.db.begin_write().map_err(db)?;
+        let w = self.begin_write()?;
         {
             let mut t = w.open_table(LANDED).map_err(db)?;
             t.remove(&change.0[..]).map_err(db)?;
@@ -2439,7 +2560,7 @@ impl Index {
     /// Test hook: removes the landed rows' revision, as an index an earlier rdy wrote lacks it.
     #[doc(hidden)]
     pub fn forget_landed_revision_for_tests(&self) -> Result<(), StoreError> {
-        let w = self.core.db.begin_write().map_err(db)?;
+        let w = self.begin_write()?;
         {
             let mut t = w.open_table(META).map_err(db)?;
             t.remove(LANDED_REVISION_KEY).map_err(db)?;
@@ -2451,7 +2572,7 @@ impl Index {
     /// leaves it behind `indexed_upto`.
     #[doc(hidden)]
     pub fn set_landed_upto_for_tests(&self, upto: Location) -> Result<(), StoreError> {
-        let w = self.core.db.begin_write().map_err(db)?;
+        let w = self.begin_write()?;
         {
             let mut t = w.open_table(META).map_err(db)?;
             t.insert(LANDED_UPTO_KEY, &enc(&upto)[..]).map_err(db)?;
@@ -2944,7 +3065,7 @@ impl Index {
 
     /// Drops the signature table in a durable commit (`Store::drop_signature_table_for_tests`).
     pub(crate) fn drop_signature_table_for_tests(&self) -> Result<(), StoreError> {
-        let w = self.core.db.begin_write().map_err(db)?;
+        let w = self.begin_write()?;
         w.delete_table(SIGNATURES).map_err(db)?;
         commit(w, true)?;
         Ok(())
@@ -3043,7 +3164,7 @@ impl Index {
     /// diagram table is empty), the diagram cache's count is set to 0 in the same commit. The
     /// caller's next checkpoint keeps it.
     pub(crate) fn clear_erase_due(&self, new_file: bool) -> Result<(), StoreError> {
-        let mut w = self.core.db.begin_write().map_err(db)?;
+        let mut w = self.begin_write()?;
         w.set_durability(Durability::None).map_err(db)?;
         {
             let mut meta = w.open_table(META).map_err(db)?;
@@ -3062,7 +3183,7 @@ impl Index {
     #[cfg(test)]
     #[doc(hidden)]
     pub(crate) fn drop_diagram_table_for_tests(&self) -> Result<(), StoreError> {
-        let w = self.core.db.begin_write().map_err(db)?;
+        let w = self.begin_write()?;
         w.delete_table(DIAGRAMS).map_err(db)?;
         w.open_table(META)
             .map_err(db)?
@@ -3075,7 +3196,7 @@ impl Index {
     /// Writes one raw `meta` value in a durable commit (a test hook).
     #[cfg(test)]
     pub(crate) fn set_meta_for_tests(&self, key: &str, value: &[u8]) -> Result<(), StoreError> {
-        let w = self.core.db.begin_write().map_err(db)?;
+        let w = self.begin_write()?;
         w.open_table(META)
             .map_err(db)?
             .insert(key, value)
@@ -3103,7 +3224,7 @@ impl Index {
         if row > cap || self.overlay.is_some() {
             return Ok(());
         }
-        let mut w = self.core.db.begin_write().map_err(db)?;
+        let mut w = self.begin_write()?;
         w.set_durability(Durability::None).map_err(db)?;
         let kept = {
             let meta = w.open_table(META).map_err(db)?;
@@ -3152,7 +3273,7 @@ impl Index {
     /// Empties the diagram cache and sets its count to 0 in one durable commit (D-XM8MP, rule
     /// 13a: an open after an unclean shutdown).
     pub(crate) fn clear_diagrams(&self) -> Result<(), StoreError> {
-        let mut w = self.core.db.begin_write().map_err(db)?;
+        let mut w = self.begin_write()?;
         w.set_durability(Durability::Immediate).map_err(db)?;
         w.delete_table(DIAGRAMS).map_err(db)?;
         {
@@ -3194,7 +3315,7 @@ impl Index {
     /// hook that damages the index (a key that is not a version and a change).
     #[doc(hidden)]
     pub fn put_raw_producer_for_tests(&self, key: &[u8]) -> Result<(), StoreError> {
-        let w = self.core.db.begin_write().map_err(db)?;
+        let w = self.begin_write()?;
         {
             let mut t = w.open_table(PRODUCERS).map_err(db)?;
             t.insert(key, &[][..]).map_err(db)?;
@@ -3237,7 +3358,7 @@ impl Index {
         apply: &Hash,
         request: &Hash,
     ) -> Result<(), StoreError> {
-        let w = self.core.db.begin_write().map_err(db)?;
+        let w = self.begin_write()?;
         {
             let mut spans = w.open_table(REDACTION_SPANS).map_err(db)?;
             let mut v = Vec::with_capacity(64 + 69);
@@ -3263,7 +3384,7 @@ impl Index {
     /// path calls it: it is the test hook of an index that forgot the log's authorization.
     #[doc(hidden)]
     pub fn clear_redaction_rows_for_tests(&self) -> Result<(), StoreError> {
-        let w = self.core.db.begin_write().map_err(db)?;
+        let w = self.begin_write()?;
         for def in [
             REDACTION_APPLIED,
             REDACTION_ACTIVE,
@@ -3867,5 +3988,266 @@ impl IndexRead {
         f: impl FnMut(Location, Hash) -> Result<(), StoreError>,
     ) -> Result<(), StoreError> {
         for_each_carried_place_in(&self.txn, before, f)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// A hang guard only: no event within it fails the test. No timing decides a result.
+    const HANG: Duration = Duration::from_secs(120);
+    /// What the test sampler returns in place of redb's statistics.
+    const SENTINEL: usize = 0x5e47_1ae1;
+
+    /// What the test sees, in the order it happens.
+    #[derive(Debug, PartialEq)]
+    enum Seen {
+        Gate(GateEvent),
+        /// The test sampler ran; whether a writer held a dirty, uncommitted transaction then.
+        Sampled {
+            writer_active: bool,
+        },
+        /// The test sampler is in, holding the gate, and waits to be let go.
+        SamplerIn,
+    }
+
+    /// A writer of the shared index under test, run on its own thread.
+    type Writer = Box<dyn FnOnce() + Send>;
+
+    /// The index under test, a handle each thread can take, and the writer it runs.
+    struct Case {
+        name: &'static str,
+        index: Arc<dyn Fn() -> Arc<Index> + Send + Sync>,
+        write: Arc<dyn Fn() -> Writer + Send + Sync>,
+        _dirs: Vec<tempfile::TempDir>,
+        _store: Option<crate::Store>,
+    }
+
+    /// `apply` on an index of its own.
+    fn apply_case() -> Case {
+        let dir = tempfile::tempdir().unwrap();
+        let index = Arc::new(Index::open(&dir.path().join("index.redb")).unwrap());
+        let n = Arc::new(AtomicU64::new(0));
+        let handle = Arc::clone(&index);
+        let writer = Arc::clone(&index);
+        Case {
+            name: "apply",
+            index: Arc::new(move || Arc::clone(&handle)),
+            write: Arc::new(move || {
+                let (index, n) = (Arc::clone(&writer), Arc::clone(&n));
+                Box::new(move || {
+                    let i = n.fetch_add(1, Ordering::SeqCst);
+                    let loc = Location {
+                        segment: 0,
+                        offset: 64 * (i + 1),
+                    };
+                    let entry = IndexEntry::Object {
+                        kind: kinds::BLOCK,
+                        hash: Hash::of(format!("gate {i}").as_bytes()),
+                        loc,
+                    };
+                    index.apply(&[entry], loc).unwrap();
+                })
+            }),
+            _dirs: vec![dir],
+            _store: None,
+        }
+    }
+
+    /// A reader's `DiagramCache::put`, as a render thread puts a drawing, on a store's index.
+    fn diagram_case() -> Case {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::Store::create(&dir.path().join("s")).unwrap();
+        let reader = store.reader();
+        let index = Arc::new(Index {
+            core: Arc::clone(&reader.index().core),
+            overlay: None,
+        });
+        let n = Arc::new(AtomicU64::new(0));
+        Case {
+            name: "diagram put",
+            index: Arc::new(move || Arc::clone(&index)),
+            write: Arc::new(move || {
+                let (cache, n) = (reader.diagram_cache(), Arc::clone(&n));
+                Box::new(move || {
+                    let i = n.fetch_add(1, Ordering::SeqCst);
+                    let mut key = Hash::of(b"gate source").0.to_vec();
+                    key.extend(format!("/{i}").bytes());
+                    cache.put(&key, &crate::CachedDrawing::File(format!("<svg>{i}</svg>")));
+                })
+            }),
+            _dirs: vec![dir],
+            _store: Some(store),
+        }
+    }
+
+    /// Sends what the gate tells, sets the writer-active marker while a written transaction is
+    /// uncommitted, and, with `hold`, holds each writer at its commit until `release` gives.
+    fn probe(
+        tx: mpsc::Sender<Seen>,
+        active: Arc<AtomicBool>,
+        hold: Option<mpsc::Receiver<()>>,
+    ) -> Probe {
+        let hold = Mutex::new(hold);
+        Arc::new(move |e| {
+            match e {
+                GateEvent::Dirty => active.store(true, Ordering::SeqCst),
+                GateEvent::Committed => active.store(false, Ordering::SeqCst),
+                GateEvent::Contended => {}
+            }
+            let _ = tx.send(Seen::Gate(e));
+            if e == GateEvent::Dirty
+                && let Some(release) = &*hold.lock().unwrap()
+            {
+                release
+                    .recv_timeout(HANG)
+                    .expect("the test lets the writer go");
+            }
+        })
+    }
+
+    fn next(rx: &mpsc::Receiver<Seen>, case: &str) -> Seen {
+        rx.recv_timeout(HANG)
+            .unwrap_or_else(|e| panic!("{case}: no gate event: {e}"))
+    }
+
+    /// r700f: a sample of the index cache's statistics never meets a write transaction part
+    /// way, for `apply` and for a reader's diagram put. A writer holds a written, uncommitted
+    /// transaction; a sample admitted then would read redb's counters between a write hit and
+    /// its total. The sample waits (the gate says `Contended`) and runs once the commit has
+    /// ended, returning exactly what its sampler gave. The converse holds too: with the sampler
+    /// in, a writer waits before it begins. The gate events are the oracle, never a timeout.
+    #[test]
+    fn r700f_cache_sample_excludes_index_writes() {
+        for case in [apply_case(), diagram_case()] {
+            let name = case.name;
+            let index = (case.index)();
+            // a write before the probe: the index holds pages, so the samples below are real
+            (case.write)()();
+            // writer first: the sample waits for the commit
+            let active = Arc::new(AtomicBool::new(false));
+            let (tx, rx) = mpsc::channel();
+            let (release, held) = mpsc::channel();
+            index.set_gate_probe_for_tests(Some(probe(
+                tx.clone(),
+                Arc::clone(&active),
+                Some(held),
+            )));
+            let writer = std::thread::spawn((case.write)());
+            assert_eq!(next(&rx, name), Seen::Gate(GateEvent::Dirty), "{name}");
+            let sampler = {
+                let (index, active, tx) = ((case.index)(), Arc::clone(&active), tx.clone());
+                std::thread::spawn(move || {
+                    index.sample_cache(|_| {
+                        let writer_active = active.load(Ordering::SeqCst);
+                        let _ = tx.send(Seen::Sampled { writer_active });
+                        SENTINEL
+                    })
+                })
+            };
+            assert_eq!(
+                next(&rx, name),
+                Seen::Gate(GateEvent::Contended),
+                "{name}: the sample ran while the writer held a dirty transaction"
+            );
+            release.send(()).unwrap();
+            assert_eq!(next(&rx, name), Seen::Gate(GateEvent::Committed), "{name}");
+            assert_eq!(
+                next(&rx, name),
+                Seen::Sampled {
+                    writer_active: false
+                },
+                "{name}"
+            );
+            assert_eq!(sampler.join().unwrap(), SENTINEL, "{name}");
+            writer.join().unwrap();
+            // sampler first: the writer waits before it begins
+            let (tx, rx) = mpsc::channel();
+            index.set_gate_probe_for_tests(Some(probe(tx.clone(), Arc::clone(&active), None)));
+            let (let_go, wait) = mpsc::channel::<()>();
+            let sampler = {
+                let (index, active, tx) = ((case.index)(), Arc::clone(&active), tx.clone());
+                std::thread::spawn(move || {
+                    index.sample_cache(|_| {
+                        let writer_active = active.load(Ordering::SeqCst);
+                        let _ = tx.send(Seen::SamplerIn);
+                        wait.recv_timeout(HANG)
+                            .expect("the test lets the sampler go");
+                        let _ = tx.send(Seen::Sampled { writer_active });
+                        SENTINEL
+                    })
+                })
+            };
+            assert_eq!(next(&rx, name), Seen::SamplerIn, "{name}");
+            let writer = std::thread::spawn((case.write)());
+            assert_eq!(
+                next(&rx, name),
+                Seen::Gate(GateEvent::Contended),
+                "{name}: the writer began while the sample ran"
+            );
+            let_go.send(()).unwrap();
+            assert_eq!(
+                next(&rx, name),
+                Seen::Sampled {
+                    writer_active: false
+                },
+                "{name}"
+            );
+            assert_eq!(next(&rx, name), Seen::Gate(GateEvent::Dirty), "{name}");
+            assert_eq!(next(&rx, name), Seen::Gate(GateEvent::Committed), "{name}");
+            assert_eq!(sampler.join().unwrap(), SENTINEL, "{name}");
+            writer.join().unwrap();
+            index.set_gate_probe_for_tests(None);
+            // a transaction dropped without its commit lets the gate go
+            drop(index.begin_write().unwrap());
+            assert!(
+                index.core.metrics.try_lock().is_ok(),
+                "{name}: a dropped write keeps the gate"
+            );
+            // with the writers stopped, the real sampler reads the real cache
+            let bytes = index.cache_bytes();
+            assert!(bytes > 0, "{name}: the writes' pages are cached");
+            assert_eq!(bytes, index.core.db.cache_stats().used_bytes(), "{name}");
+        }
+        // the store's report: the map cache and the index cache, exactly
+        let case = diagram_case();
+        let reader = case._store.as_ref().unwrap().reader();
+        (case.write)()();
+        let index = reader.index_cache_bytes();
+        assert!(index > 0);
+        assert_eq!(
+            reader.capped_cache_bytes(),
+            reader.map_cache_bytes() + index
+        );
+    }
+
+    /// r700f: every write transaction of a shared index begins through [`Index::begin_write`],
+    /// which takes the gate, and the cache's statistics are read only through
+    /// [`Index::sample_cache`]. The one other begin is the initialization's, before the index
+    /// is shared.
+    #[test]
+    fn r700f_every_index_write_takes_the_cache_gate() {
+        let src = include_str!("index.rs");
+        let end = src.rfind(concat!("#[cfg(test)]\n", "mod tests {")).unwrap();
+        let src = &src[..end];
+        let begins: Vec<&str> = src
+            .match_indices(concat!(".begin", "_write()"))
+            .map(|(at, _)| {
+                let start = src[..at]
+                    .rfind(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'))
+                    .map_or(0, |i| i + 1);
+                &src[start..at]
+            })
+            .collect();
+        let helper = begins.iter().filter(|b| **b == "self.core.db").count();
+        let init = begins.iter().filter(|b| **b == "database").count();
+        let through = begins.iter().filter(|b| **b == "self").count();
+        assert_eq!((helper, init), (1, 1), "{begins:?}");
+        assert_eq!(helper + init + through, begins.len(), "{begins:?}");
+        assert!(through >= 16, "{begins:?}");
+        assert_eq!(src.matches(concat!(".cache", "_stats()")).count(), 1);
     }
 }

@@ -142,6 +142,15 @@ pub(super) fn status(cx: &OpContext, a: StatusArgs) -> Result<Value, RdyError> {
 }
 
 fn status_report(cx: &OpContext, a: &StatusArgs) -> Result<Value, RdyError> {
+    status_report_with(cx, a, daemon_memory)
+}
+
+/// [`status_report`] with `sample` taking the daemon's memory report: production passes
+/// [`daemon_memory`], a test its own sampler.
+fn status_report_with<S>(cx: &OpContext, a: &StatusArgs, sample: S) -> Result<Value, RdyError>
+where
+    S: FnOnce(&rdy_store::StoreReader) -> Value + Send + 'static,
+{
     let st = cx.engine.read();
     // every part below reads the index in this one transaction: each transaction of its own was
     // another meeting with the writer's locks of the index
@@ -292,31 +301,39 @@ fn status_report(cx: &OpContext, a: &StatusArgs) -> Result<Value, RdyError> {
     drop(held);
     // the byte report: one serialized census, so no write lands inside it (D-4YRQ4)
     if a.log_bytes {
-        let bytes = cx.engine.read_serialized(Box::new(|r| {
+        // the daemon's memory report (deep-gate soak): the allocator's live bytes (Linux with
+        // glibc, else null) and the bytes the capped caches say they hold. A run with no daemon
+        // has no long-lived process to report on, so it leaves it out. It is sampled in the same
+        // closure as the census, on the writer's reader, so no write lands between the two
+        let memory = cx.engine.daemon_identity().is_some();
+        let bytes = cx.engine.read_serialized(Box::new(move |r| {
             let mut v = json!({});
             super::project::add_log_bytes(&mut v, r)?;
+            if memory {
+                v["memory"] = sample(&r.store().reader());
+            }
             Ok(v)
         }))?;
         if let (Some(into), Value::Object(from)) = (v.as_object_mut(), bytes) {
             into.extend(from);
         }
-        // the daemon's memory report (deep-gate soak): the allocator's live bytes (Linux with
-        // glibc, else null) and the bytes the capped caches say they hold. A run with no daemon
-        // has no long-lived process to report on, so it leaves it out.
-        if cx.engine.daemon_identity().is_some() {
-            #[cfg(not(feature = "qa-memory-census"))]
-            {
-                v["memory"] = memory_report(st.reader());
-            }
-            // QA only: `status` puts the same numbers and the owner census here, from a
-            // checkpoint it takes once this report is built
-            #[cfg(feature = "qa-memory-census")]
-            {
-                v["memory"] = Value::Null;
-            }
-        }
     }
     Ok(v)
+}
+
+/// The memory a daemon's byte report carries: [`memory_report`]. QA only: `status` puts the
+/// same numbers and the owner census there, from a checkpoint it takes once the report is
+/// built, so the report holds null until then.
+fn daemon_memory(reader: &rdy_store::StoreReader) -> Value {
+    #[cfg(not(feature = "qa-memory-census"))]
+    {
+        memory_report(reader)
+    }
+    #[cfg(feature = "qa-memory-census")]
+    {
+        let _ = reader;
+        Value::Null
+    }
 }
 
 /// The daemon's memory report: the allocator's live bytes (Linux with glibc, else null) and the
@@ -535,6 +552,224 @@ pub(super) fn block(cx: &OpContext, a: BlockArgs) -> Result<Value, RdyError> {
 
 #[cfg(test)]
 mod tests {
+    use super::{OpContext, StatusArgs, status_report, status_report_with};
+    use rdy_engine::engine::{Engine, ReadFn, WriteFn};
+    use rdy_engine::semantic::lease::LeaseRegistry;
+    use rdy_engine::{BriefRegistry, OpenReport, RdyError, ReadState, Session};
+    use serde_json::{Value, json};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
+
+    /// A hang guard only: no answer within it fails the test.
+    const HANG: Duration = Duration::from_secs(120);
+
+    /// The competing write: told to go, it publishes, and says so.
+    type Compete = (mpsc::Sender<()>, mpsc::Receiver<()>);
+
+    /// A real daemon engine behind a seam: whether the daemon serves it, whether a serialized
+    /// read is running its closure now, the serialized reads asked, and a competing write that
+    /// publishes after the serialized call returns and before its caller resumes.
+    struct Interleave {
+        inner: Arc<dyn Engine>,
+        daemon: bool,
+        in_closure: Arc<AtomicBool>,
+        serialized: AtomicUsize,
+        compete: Mutex<Option<Compete>>,
+    }
+
+    impl Engine for Interleave {
+        fn read(&self) -> Arc<ReadState> {
+            self.inner.read()
+        }
+        fn write(&self, f: WriteFn) -> Result<Value, RdyError> {
+            self.inner.write(f)
+        }
+        fn read_serialized(&self, f: ReadFn) -> Result<Value, RdyError> {
+            self.serialized.fetch_add(1, Ordering::SeqCst);
+            let inside = Arc::clone(&self.in_closure);
+            let out = self.inner.read_serialized(Box::new(move |r| {
+                inside.store(true, Ordering::SeqCst);
+                let out = f(r);
+                inside.store(false, Ordering::SeqCst);
+                out
+            }));
+            let compete = self.compete.lock().unwrap().take();
+            if let Some((go, published)) = compete {
+                go.send(()).unwrap();
+                published
+                    .recv_timeout(HANG)
+                    .expect("the competing write publishes");
+            }
+            out
+        }
+        fn open_report(&self) -> OpenReport {
+            self.inner.open_report()
+        }
+        fn root(&self) -> PathBuf {
+            self.inner.root()
+        }
+        fn daemon_identity(&self) -> Option<(String, String)> {
+            self.daemon.then(|| ("0.0.0".into(), "test".into()))
+        }
+        fn briefs(&self) -> Arc<BriefRegistry> {
+            self.inner.briefs()
+        }
+        fn leases(&self) -> Arc<LeaseRegistry> {
+            self.inner.leases()
+        }
+    }
+
+    /// One sample the injected sampler took: whether it ran inside the serialized closure, and
+    /// the map and index cache bytes it read then.
+    type Sample = (bool, usize, usize);
+
+    /// A sampler that reads the real caches through the reader it is given (the index's under
+    /// its cache-metrics gate), records them with the serialized-phase marker, and reports their
+    /// exact sum.
+    fn sampler(
+        inside: Arc<AtomicBool>,
+        samples: Arc<Mutex<Vec<Sample>>>,
+    ) -> impl FnOnce(&rdy_store::StoreReader) -> Value + Send + 'static {
+        move |reader| {
+            let (map, index) = (reader.map_cache_bytes(), reader.index_cache_bytes());
+            samples
+                .lock()
+                .unwrap()
+                .push((inside.load(Ordering::SeqCst), map, index));
+            json!({"live_bytes": null, "capped_cache_bytes": map + index})
+        }
+    }
+
+    fn run_status(e: &Interleave, log_bytes: bool, samples: &Arc<Mutex<Vec<Sample>>>) -> Value {
+        let session = Session::agent("agent:status".into(), None, rdy_model::Role::Reader).unwrap();
+        let cwd = e.root();
+        let cx = OpContext {
+            engine: e,
+            session: &session,
+            human: "human:t",
+            cwd: &cwd,
+            agent: &rdy_engine::signing_crypto::UnavailableAgent,
+        };
+        let s = sampler(Arc::clone(&e.in_closure), Arc::clone(samples));
+        status_report_with(&cx, &StatusArgs { log_bytes }, s).unwrap()
+    }
+
+    /// r700f: a daemon's byte report takes its memory sample on the writer, inside the one
+    /// serialized closure that walks the log, so no write lands between the census and the
+    /// sample. The seam lets a real write publish right after that closure and before the status
+    /// resumes: the one sample is taken inside the closure, before that write, and the reply
+    /// carries exactly the sum it read, the index's share nonzero. A plain status takes no
+    /// sample and no serialized read; a status with no daemon has no memory report.
+    #[test]
+    fn r700f_status_memory_sample_stays_on_the_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let sh = crate::Shared::new(rdy_engine::Rdy::init(dir.path(), "rdy-standard").unwrap());
+        let inner = sh.engine();
+        let (go, wait) = mpsc::channel::<()>();
+        let (done, published) = mpsc::channel::<()>();
+        let writer = {
+            let inner = Arc::clone(&inner);
+            std::thread::spawn(move || {
+                wait.recv_timeout(HANG)
+                    .expect("the status lets the write go");
+                inner
+                    .write(Box::new(|r| {
+                        r.store_mut().put_blob(b"the competing write")?;
+                        Ok(Value::Null)
+                    }))
+                    .unwrap();
+                done.send(()).unwrap();
+            })
+        };
+        let e = Interleave {
+            inner: Arc::clone(&inner),
+            daemon: true,
+            in_closure: Arc::new(AtomicBool::new(false)),
+            serialized: AtomicUsize::new(0),
+            compete: Mutex::new(Some((go, published))),
+        };
+        let before = sh.writer.acknowledge().unwrap();
+        let samples = Arc::new(Mutex::new(vec![]));
+        let v = run_status(&e, true, &samples);
+        writer.join().unwrap();
+        // the serialized read publishes once, as every writer message does, and the competing
+        // write once more, before the status resumed
+        assert_eq!(sh.writer.acknowledge().unwrap(), before + 2);
+        assert_eq!(e.serialized.load(Ordering::SeqCst), 1);
+        let taken = samples.lock().unwrap().clone();
+        assert_eq!(taken.len(), 1, "one sample: {taken:?}");
+        let (inside, map, index) = taken[0];
+        assert!(
+            inside,
+            "the memory sample ran outside the serialized byte report"
+        );
+        assert!(index > 0, "the index cache holds the writes' pages");
+        assert_eq!(
+            v["memory"]["capped_cache_bytes"].as_u64(),
+            Some((map + index) as u64),
+            "{v}"
+        );
+        assert!(v.get("log_bytes").is_some(), "{v}");
+        // a plain status: a read of the published state, with no sample and no serialized read
+        let plain = Interleave {
+            inner: Arc::clone(&inner),
+            daemon: true,
+            in_closure: Arc::new(AtomicBool::new(false)),
+            serialized: AtomicUsize::new(0),
+            compete: Mutex::new(None),
+        };
+        let samples = Arc::new(Mutex::new(vec![]));
+        let v = run_status(&plain, false, &samples);
+        assert_eq!(plain.serialized.load(Ordering::SeqCst), 0);
+        assert!(samples.lock().unwrap().is_empty());
+        assert!(
+            v.get("memory").is_none() && v.get("log_bytes").is_none(),
+            "{v}"
+        );
+        // no daemon: the byte report, and no memory report
+        let direct = Interleave {
+            daemon: false,
+            ..plain
+        };
+        let v = run_status(&direct, true, &samples);
+        assert_eq!(direct.serialized.load(Ordering::SeqCst), 1);
+        assert!(samples.lock().unwrap().is_empty());
+        assert!(
+            v.get("memory").is_none() && v.get("log_bytes").is_some(),
+            "{v}"
+        );
+        // the production sampler: the exact map-plus-index sum, under a daemon
+        let session = Session::agent("agent:status".into(), None, rdy_model::Role::Reader).unwrap();
+        let cwd = direct.root();
+        let daemon = Interleave {
+            daemon: true,
+            ..direct
+        };
+        let cx = OpContext {
+            engine: &daemon,
+            session: &session,
+            human: "human:t",
+            cwd: &cwd,
+            agent: &rdy_engine::signing_crypto::UnavailableAgent,
+        };
+        let v = status_report(&cx, &StatusArgs { log_bytes: true }).unwrap();
+        #[cfg(not(feature = "qa-memory-census"))]
+        {
+            let r = inner.read();
+            let r = r.reader();
+            assert_eq!(
+                v["memory"]["capped_cache_bytes"].as_u64(),
+                Some((r.map_cache_bytes() + r.index_cache_bytes()) as u64),
+                "{v}"
+            );
+        }
+        #[cfg(feature = "qa-memory-census")]
+        assert_eq!(v["memory"], Value::Null, "{v}");
+        drop(sh);
+    }
+
     /// r6913: the memory report's capped caches count the index database's page cache beside
     /// the landing-map cache: a store's first writes leave pages in the index cache, and the
     /// report says so.
