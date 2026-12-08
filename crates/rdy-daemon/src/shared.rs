@@ -321,9 +321,10 @@ pub(crate) mod census {
             })
     }
 
-    /// The allocator's live bytes, as the checkpoint of `engine`'s project reads them.
-    pub(crate) fn live_bytes(engine: &dyn Engine) -> Result<Option<u64>, RdyError> {
-        Ok(served(engine)?.site.census_live())
+    /// The allocator's live bytes, as the checkpoint of `engine`'s project reads them. None for
+    /// a project that nothing serves, whose status has no memory report and takes none.
+    pub(crate) fn live_bytes(engine: &dyn Engine) -> Option<u64> {
+        served(engine).ok().and_then(|sh| sh.site.census_live())
     }
 
     /// The JSON values of `v` and the bytes its strings and keys hold.

@@ -115,7 +115,7 @@ pub(super) fn status(cx: &OpContext, a: StatusArgs) -> Result<Value, RdyError> {
         const ATTEMPTS: u64 = 4;
         let mut attempt = 1;
         loop {
-            let start = crate::shared::census::live_bytes(cx.engine)?;
+            let start = crate::shared::census::live_bytes(cx.engine);
             let report = status_report(cx, &a)?;
             // a reply with no memory report takes no checkpoint
             if report.get("memory").is_none() {
