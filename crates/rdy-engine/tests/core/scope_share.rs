@@ -2,6 +2,7 @@
 //! carries canon's graph and lexicon across the blocks that differ, so it holds no private copy
 //! of the whole project. Each such scope must equal a build of it from the store alone: the same
 //! blocks, the same graph and the same lexicon.
+use rdy_engine::coverage::issues_rebuilt_for_tests;
 use rdy_engine::tensions::drift::{
     CacheCaps, CacheStats, DRIFT_CACHE_BYTES, DRIFT_CACHE_ENTRIES, drift_cache_caps_for_tests,
     drift_cache_lifetimes_for_tests,
@@ -615,4 +616,166 @@ fn r6901_temporary_canon_cache_is_released() {
     let now = st.drift_cache_stats().expect("built");
     eprintln!("carried cache {carried:?} -> {now:?}; temporaries {before:?} -> {after:?}");
     assert!(now.entries() <= DRIFT_CACHE_ENTRIES && now.bytes <= DRIFT_CACHE_BYTES);
+}
+
+// r7002: a published state carries the coverage the state before memoised, so that the first
+// read of a scope may carry it instead of building it in full. A label this state has worked
+// out again holds no carried entry beside its current one, and a view with no change (emptied
+// by its landing, closed, or with no ref) carries nothing into the next state. An active view
+// nobody read keeps its carry until it is read.
+
+/// r7002: a project with one landed doc.
+fn r7002_project() -> (tempfile::TempDir, Rdy) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut r = Rdy::init(dir.path(), "rdy-standard").unwrap();
+    write(&mut r, "work", doc_ops(0));
+    land(&mut r, "work");
+    (dir, r)
+}
+
+/// The labels of the published state's coverage memo: those it worked out, and those it may
+/// carry from.
+fn memo_labels(r: &Rdy) -> (Vec<String>, Vec<String>) {
+    r.read().coverage_labels_for_tests()
+}
+
+/// Whether the published state may carry from an entry of `label`.
+fn carries(r: &Rdy, label: &str) -> bool {
+    memo_labels(r).1.iter().any(|l| l == label)
+}
+
+/// The one memo entry of `label` the published state holds.
+fn only_entry(r: &Rdy, label: &str) -> std::sync::Weak<dyn std::any::Any + Send + Sync> {
+    let mut held = r.read().coverage_entries_for_tests(label);
+    assert_eq!(held.len(), 1, "{label}: one entry");
+    held.remove(0)
+}
+
+/// r7002: once canon's coverage is read again after a landing changed it, the state holds no
+/// carried canon entry beside its current one, and nothing holds the old entry. A carry that
+/// keeps the entry before whole (nothing it read changed) keeps it through one memo edge.
+#[test]
+fn r7002_ready_coverage_has_no_previous_edge() {
+    let (_d, mut r) = r7002_project();
+    let first = r.read().coverage_issues(&Scope::Canon).unwrap();
+    // a changed five-block doc lands
+    r.new_doc(&writer(), "five", "five", None, Some("Five"))
+        .unwrap();
+    land(&mut r, "five");
+    let carried = only_entry(&r, "canon");
+    assert!(carries(&r, "canon"), "{:?}", memo_labels(&r));
+    // every old reader dropped
+    drop(first);
+    let again = r.read().coverage_issues(&Scope::Canon).unwrap();
+    let (current, previous) = memo_labels(&r);
+    let both: Vec<&String> = previous.iter().filter(|l| current.contains(l)).collect();
+    assert!(both.is_empty(), "superseded carry: {both:?}");
+    assert_eq!(
+        r.read().coverage_entries_for_tests("canon").len(),
+        1,
+        "one entry"
+    );
+    assert!(
+        carried.upgrade().is_none(),
+        "the changed label's old entry has no owner"
+    );
+    assert_eq!(
+        *again,
+        issues_rebuilt_for_tests(&r.read(), &Scope::Canon).unwrap()
+    );
+
+    // a write in a view leaves canon as it was: its entry is carried whole
+    let kept = only_entry(&r, "canon");
+    write(&mut r, "side", doc_ops(1));
+    let builds = rdy_engine::coverage::state_layer_builds();
+    let same = r.read().coverage_issues(&Scope::Canon).unwrap();
+    assert_eq!(rdy_engine::coverage::state_layer_builds(), builds);
+    assert!(Arc::ptr_eq(&same, &again), "the entry before, whole");
+    assert!(!carries(&r, "canon"), "{:?}", memo_labels(&r));
+    let held = only_entry(&r, "canon");
+    assert!(held.ptr_eq(&kept), "the same entry");
+    drop((same, again));
+    assert_eq!(kept.strong_count(), 1, "one memo edge owns it");
+}
+
+/// r7002: a view whose coverage was read and that then has no change carries none of it into
+/// the next state: emptied by its landing, closed by hand, or with no ref at all. A state read
+/// before keeps its own result until it is dropped.
+#[test]
+fn r7002_empty_closed_and_absent_views_leave_no_carried_inputs() {
+    // emptied by its landing
+    let (_d, mut r) = r7002_project();
+    write(&mut r, "side", doc_ops(1));
+    let side = Scope::View("side".into());
+    let held = r.read();
+    let read = held.coverage_issues(&side).unwrap();
+    let entry = only_entry(&r, "view/side");
+    land(&mut r, "side");
+    assert!(
+        r.read().included("side").is_empty(),
+        "the landing empties it"
+    );
+    assert!(r.read().has_view("side"));
+    write(&mut r, "other", doc_ops(2));
+    assert!(!carries(&r, "view/side"), "{:?}", memo_labels(&r));
+    assert!(Arc::ptr_eq(&held.coverage_issues(&side).unwrap(), &read));
+    assert!(entry.upgrade().is_some(), "the held state keeps its own");
+    drop((held, read));
+    assert!(entry.upgrade().is_none(), "nothing else holds it");
+    // read again, it is worked out for the empty view
+    assert_eq!(
+        *r.read().coverage_issues(&side).unwrap(),
+        issues_rebuilt_for_tests(&r.read(), &side).unwrap()
+    );
+
+    // closed by hand
+    let (_d, mut r) = r7002_project();
+    write(&mut r, "shut", doc_ops(1));
+    let shut = Scope::View("shut".into());
+    r.read().coverage_issues(&shut).unwrap();
+    let entry = only_entry(&r, "view/shut");
+    r.view_close(&writer(), &["shut".to_string()], "").unwrap();
+    assert!(r.read().view_head("shut").is_some_and(|h| h.closed));
+    assert!(!carries(&r, "view/shut"), "{:?}", memo_labels(&r));
+    write(&mut r, "other", doc_ops(2));
+    assert!(!carries(&r, "view/shut"), "{:?}", memo_labels(&r));
+    assert!(entry.upgrade().is_none(), "nothing holds it");
+    assert_eq!(r.read().view_names(), vec!["other", "shut", "work"]);
+
+    // no ref: the view reads canon
+    let (_d, mut r) = r7002_project();
+    let ghost = Scope::View("ghost".into());
+    r.read().coverage_issues(&ghost).unwrap();
+    let entry = only_entry(&r, "view/ghost");
+    write(&mut r, "other", doc_ops(2));
+    assert!(!r.read().has_view("ghost"));
+    assert!(!carries(&r, "view/ghost"), "{:?}", memo_labels(&r));
+    assert!(entry.upgrade().is_none(), "nothing holds it");
+}
+
+/// r7002: an active view whose coverage nobody reads keeps its carry through publishes that do
+/// not touch it (a write and a propose in another view); its next read carries it, equals a
+/// full build, and leaves no carried entry beside the current one.
+#[test]
+fn r7002_active_unread_carry_survives_intermediate_publishes() {
+    let (_d, mut r) = r7002_project();
+    write(&mut r, "active", doc_ops(1));
+    let active = Scope::View("active".into());
+    r.read().coverage_issues(&active).unwrap();
+    write(&mut r, "other", doc_ops(2));
+    assert!(carries(&r, "view/active"), "{:?}", memo_labels(&r));
+    propose(&mut r, "other");
+    assert!(carries(&r, "view/active"), "{:?}", memo_labels(&r));
+    let builds = rdy_engine::coverage::state_layer_builds();
+    let got = r.read().coverage_issues(&active).unwrap();
+    assert_eq!(
+        rdy_engine::coverage::state_layer_builds(),
+        builds,
+        "carried, not built in full"
+    );
+    assert_eq!(*got, issues_rebuilt_for_tests(&r.read(), &active).unwrap());
+    let (current, previous) = memo_labels(&r);
+    assert!(current.iter().any(|l| l == "view/active"), "{current:?}");
+    assert!(!previous.iter().any(|l| l == "view/active"), "{previous:?}");
+    assert_eq!(r.read().coverage_entries_for_tests("view/active").len(), 1);
 }

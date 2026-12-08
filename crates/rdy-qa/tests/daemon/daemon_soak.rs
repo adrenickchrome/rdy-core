@@ -859,6 +859,73 @@ mod census {
         s.stop();
     }
 
+    /// r7002: in the daemon that serves the soak's own sequence, at every settled landing after
+    /// status: no coverage label has a carried entry beside a current one, and no view with no
+    /// change (emptied by its landing, closed or with no ref) carries any. The proposal caches
+    /// stay capped, canon grows by five blocks a landing, four proposals stay pending and every
+    /// view's ref stays listed.
+    #[test]
+    fn r7002_served_soak_drops_inactive_coverage_carry() {
+        const LANDED: u64 = 10;
+        let s = Served::seeded(small);
+        ok(&s, &["--json", "suspects"]);
+        let (mut open, mut landed, mut n) = (vec![], 0, 0);
+        let pid = s.daemon_pid().expect("a served daemon");
+        let dir = tempfile::tempdir().unwrap();
+        let mut records = Records::create(dir.path(), "pin", Canon::Growing, Traffic::Original);
+        while landed < LANDED {
+            n += 1;
+            if !cycle(&s, &mut open, n) {
+                continue;
+            }
+            landed += 1;
+            let c = observe(&s, pid, n, landed, &mut records)
+                .census
+                .expect("the instrumented build's census");
+            for (key, want) in [
+                ("coverage_superseded_carry", 0),
+                ("coverage_empty_carry", 0),
+                ("coverage_closed_carry", 0),
+                ("coverage_absent_carry", 0),
+                ("canon_blocks", SMALL_BLOCKS + 5 * landed),
+                ("pending_proposals", OPEN_VIEWS as u64),
+                ("open_views", landed + 5),
+                ("open_empty_views", landed + 1),
+                ("closed_views", 0),
+            ] {
+                assert_eq!(count(&c, key), want, "{key} at landing {landed}");
+            }
+            let edges = &c["coverage_edges"];
+            assert_eq!(edges["superseded_labels"], 0, "{landed}: {edges}");
+            assert_eq!(edges["inactive_labels"], 0, "{landed}: {edges}");
+            let labels = c["coverage_labels"].as_array().expect("coverage labels");
+            let of = |carry: &str| -> BTreeSet<&str> {
+                labels
+                    .iter()
+                    .filter(|l| l["carry"] == carry)
+                    .map(|l| l["label"].as_str().expect("a label"))
+                    .collect()
+            };
+            let (current, previous) = (of("current"), of("previous"));
+            assert!(
+                current.is_disjoint(&previous),
+                "{landed}: {current:?} {previous:?}"
+            );
+            for l in labels.iter().filter(|l| l["carry"] == "previous") {
+                assert!(
+                    matches!(l["status"].as_str(), Some("canon" | "inflight" | "active")),
+                    "{landed}: {l}"
+                );
+            }
+            assert!(count(&c, "proposal_lru") <= 4 && count(&c, "landing_lru") <= 4);
+            let views = view_names(&s);
+            for k in 1..=n {
+                assert!(views.contains(&format!("soak-{k}")), "{landed}: {views:?}");
+            }
+        }
+        s.stop();
+    }
+
     /// Whether the counts of a canon of fixed size are those at its warm-up.
     fn fixed_shape(warm: &Value, now: &Value) -> Result<(), String> {
         for key in [

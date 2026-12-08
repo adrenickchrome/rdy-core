@@ -2089,6 +2089,92 @@ fn r6913_owner_of_reads_native_backtraces() {
 /// and reads on one handle, with no CLI, no daemon and a small seed. Counts and bytes only. The
 /// daemon's differences from it are the reply's own coverage reads, the status reads, the site
 /// worker, the build features, the allocator and the fixture's scale.
+/// r7002: a reader held across both releases of carried coverage (a label worked out again,
+/// a view emptied by its landing) keeps its own results and its first error. Its old memo
+/// entries live only through it: the published state holds no edge to them, so dropping the
+/// reader frees them, at least the bytes the census charged to it alone.
+#[test]
+fn r7002_last_reader_owns_evicted_coverage_inputs() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let mut r = Rdy::init(dir.path(), "rdy-standard").unwrap();
+    write(&mut r, "work", doc_ops(0, 6));
+    let (first, _) = land(&mut r, "work");
+    write(&mut r, "work", doc_ops(1, 6));
+    land(&mut r, "work");
+    write(&mut r, "side", doc_ops(2, 6));
+    let (canon, side) = (Scope::Canon, Scope::View("side".into()));
+    let past = r.read().resolve_scope(&first).unwrap();
+
+    let old = r.read();
+    let (canon_old, side_old) = (
+        old.coverage_issues(&canon).unwrap(),
+        old.coverage_issues(&side).unwrap(),
+    );
+    let error = old.coverage_issues(&past).unwrap_err();
+    let entry = |label: &str| {
+        let mut held = old.coverage_entries_for_tests(label);
+        assert_eq!(held.len(), 1, "{label}: one entry");
+        held.remove(0)
+    };
+    let (canon_entry, side_entry) = (entry("canon"), entry("view/side"));
+
+    // the view lands (it is emptied), then canon is read again
+    land(&mut r, "side");
+    let st = r.read();
+    assert!(st.included("side").is_empty());
+    st.coverage_issues(&canon).unwrap();
+    let (current, previous) = st.coverage_labels_for_tests();
+    assert!(
+        !previous
+            .iter()
+            .any(|l| current.contains(l) || l == "view/side"),
+        "{current:?} {previous:?}"
+    );
+    drop(st);
+
+    // the held reader's results and first error are its own
+    assert!(std::sync::Arc::ptr_eq(
+        &old.coverage_issues(&canon).unwrap(),
+        &canon_old
+    ));
+    assert!(std::sync::Arc::ptr_eq(
+        &old.coverage_issues(&side).unwrap(),
+        &side_old
+    ));
+    let again = old.coverage_issues(&past).unwrap_err();
+    assert_eq!((again.code, &again.message), (error.code, &error.message));
+    for (label, e) in [("canon", &canon_entry), ("view/side", &side_entry)] {
+        assert_eq!(
+            e.strong_count(),
+            1,
+            "{label}: the held reader alone owns it"
+        );
+    }
+
+    #[cfg(feature = "qa-memory-census")]
+    let charged = {
+        let c = r.memory_census(std::slice::from_ref(&old), &|| None);
+        let e = c.coverage_edges;
+        assert_eq!((e.superseded_labels, e.inactive_labels), (0, 0), "{e:?}");
+        assert_eq!(e.both_freed_bytes, 0, "{e:?}");
+        let row = c
+            .owners
+            .iter()
+            .find(|o| o.owner == "held_readers")
+            .expect("a held readers row")
+            .clone();
+        assert!(row.exclusive_bytes > 0, "{row:?}");
+        row.exclusive_bytes - row.modelled_bytes
+    };
+    let freed = freed_by(|| drop((canon_old, side_old, old)));
+    assert!(canon_entry.upgrade().is_none() && side_entry.upgrade().is_none());
+    eprintln!("r7002: dropping the held reader freed {freed}");
+    assert!(freed > 0);
+    #[cfg(feature = "qa-memory-census")]
+    assert!(freed as u64 >= charged, "freed {freed}, charged {charged}");
+}
+
 #[cfg(feature = "qa-memory-census")]
 mod r7001 {
     use super::*;

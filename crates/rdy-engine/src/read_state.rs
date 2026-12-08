@@ -1989,6 +1989,24 @@ enum CellKind {
 }
 
 impl ReadState {
+    /// Test hook (r7002): the labels of this state's coverage memo (`canon`, `inflight`,
+    /// `view/<name>`): those it worked out, oldest first, and those it may carry from.
+    #[doc(hidden)]
+    pub fn coverage_labels_for_tests(&self) -> (Vec<String>, Vec<String>) {
+        self.coverage_memo.labels()
+    }
+
+    /// Test hook (r7002): a weak handle on each coverage memo entry of `label` this state
+    /// holds: the one it worked out first, then the one it may carry from. A handle that no
+    /// longer upgrades is an entry nothing holds.
+    #[doc(hidden)]
+    pub fn coverage_entries_for_tests(
+        &self,
+        label: &str,
+    ) -> Vec<std::sync::Weak<dyn std::any::Any + Send + Sync>> {
+        self.coverage_memo.weak_entries(label)
+    }
+
     /// Tests only: the cell kinds a state holds, as [`ReadState::emptied_for_tests`] names them.
     /// - `tension set`: the event-derived tension set, and the tension inputs each build
     ///   memoises (canon's tension index and the canon part);

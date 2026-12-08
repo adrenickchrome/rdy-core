@@ -136,6 +136,55 @@ impl CoverageMemo {
     pub(crate) fn carried(&self) -> usize {
         self.prev.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
+
+    /// Tests only (`ReadState::coverage_labels_for_tests`): the labels this state worked out,
+    /// oldest first, and those it may carry from.
+    pub(crate) fn labels(&self) -> (Vec<String>, Vec<String>) {
+        let current = self
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(l, _)| l.clone())
+            .collect();
+        let carried = self
+            .prev
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(l, _)| l.clone())
+            .collect();
+        (current, carried)
+    }
+
+    /// Tests only (`ReadState::coverage_entries_for_tests`): a weak handle on each entry of
+    /// `label` this memo holds, the one it worked out first, then the one it may carry from.
+    pub(crate) fn weak_entries(
+        &self,
+        label: &str,
+    ) -> Vec<std::sync::Weak<dyn std::any::Any + Send + Sync>> {
+        let weak = |m: &Arc<Memoised>| -> std::sync::Weak<dyn std::any::Any + Send + Sync> {
+            let w: std::sync::Weak<Memoised> = Arc::downgrade(m);
+            w
+        };
+        let mut out: Vec<_> = self
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(l, _)| l == label)
+            .map(|(_, m)| weak(m))
+            .collect();
+        out.extend(
+            self.prev
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .filter(|(l, _)| l == label)
+                .map(|(_, m)| weak(m)),
+        );
+        out
+    }
 }
 
 /// One scope's memoised coverage: its issues, their rollup and summary once read, and what
@@ -516,6 +565,8 @@ impl ReadState {
         if !full && !prev.is_some_and(|p| self.may_carry(scope, p)) {
             return Ok(None);
         }
+        #[cfg(test)]
+        seam::inputs()?;
         let inputs = Inputs::of(self, scope, prev.map(|p| &p.inputs))?;
         let built = match prev.and_then(|p| self.carried_issues(scope, p, &inputs)) {
             Some(Carried::Same) => Arc::clone(prev.expect("a carry needs the entry before")),
@@ -539,6 +590,8 @@ impl ReadState {
                 seq: self.seq,
             }),
         };
+        #[cfg(test)]
+        seam::before_install();
         let mut memo = self
             .coverage_memo
             .entries
@@ -1260,5 +1313,247 @@ mod census {
                 }
             }
         }
+    }
+}
+
+/// The unit tests' seams in a memo read (r7002), each for the calling thread only.
+#[cfg(test)]
+mod seam {
+    use crate::RdyError;
+    use std::cell::{Cell, RefCell};
+
+    thread_local! {
+        /// Set: the next read of a scope's inputs fails, once.
+        pub(super) static FAIL_INPUTS: Cell<bool> = const { Cell::new(false) };
+        /// Run once an entry is worked out, before it is put in the memo.
+        pub(super) static BEFORE_INSTALL: RefCell<Option<Box<dyn FnMut()>>> =
+            const { RefCell::new(None) };
+    }
+
+    pub(super) fn inputs() -> Result<(), RdyError> {
+        if FAIL_INPUTS.replace(false) {
+            return Err(RdyError::new(
+                crate::E_INTERNAL,
+                "test: the inputs cannot be read",
+                "test",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn before_install() {
+        BEFORE_INSTALL.with_borrow_mut(|f| {
+            if let Some(f) = f {
+                f();
+            }
+        });
+    }
+}
+
+/// r7002: a read consumes the carried entry of its label only once its own entry is in the
+/// memo; a read that fails or that only a full build would answer keeps it. Readers that race
+/// leave one entry, and a publish during a read carries what the state held when it was made.
+#[cfg(test)]
+mod r7002_tests {
+    use super::*;
+    use crate::{Rdy, Session, WriteRequest};
+    use rdy_model::Role;
+    use serde_json::{Value, json};
+    use std::sync::Barrier;
+
+    fn writer() -> Session {
+        Session::human("human:founder".into(), Role::Writer).unwrap()
+    }
+
+    fn approver() -> Session {
+        Session::human("human:founder".into(), Role::Approver).unwrap()
+    }
+
+    fn put(r: &mut Rdy, view: &str, ops: Value) {
+        r.write(
+            &writer(),
+            WriteRequest {
+                view: view.into(),
+                ops: serde_json::from_value(ops).unwrap(),
+                justification: None,
+                message: format!("write to {view}"),
+            },
+        )
+        .unwrap_or_else(|e| panic!("write to {view}: {e}"));
+    }
+
+    fn doc(n: usize) -> Value {
+        json!([
+            {"op": "create", "type": "doc", "id": "$d", "fields": {"title": format!("Guide {n}"), "doc_type": "page"}},
+            {"op": "create", "type": "section", "id": "$s", "parent": "$d", "fields": {"title": "Terms"}},
+            {"op": "create", "type": "claim", "parent": "$s", "body": format!("Fees of plan {n} are charged monthly.")},
+            {"op": "create", "type": "claim", "parent": "$s", "body": format!("Refunds of plan {n} take a week.")}
+        ])
+    }
+
+    fn land(r: &mut Rdy, view: &str) {
+        let p = r
+            .propose(&writer(), view, "t", Some("test summary"))
+            .unwrap();
+        r.land(&approver(), &p.id).unwrap();
+    }
+
+    fn has(labels: &[String], label: &str) -> bool {
+        labels.iter().any(|l| l == label)
+    }
+
+    /// A project whose published state may carry canon's entry from before a landing that
+    /// changed canon, and has not read canon itself.
+    fn carrying() -> (tempfile::TempDir, Rdy) {
+        let d = tempfile::tempdir().unwrap();
+        let mut r = Rdy::init(d.path(), "rdy-standard").unwrap();
+        put(&mut r, "work", doc(0));
+        land(&mut r, "work");
+        r.read().coverage_issues(&Scope::Canon).unwrap();
+        put(&mut r, "work", doc(1));
+        land(&mut r, "work");
+        let (current, carried) = r.read().coverage_memo.labels();
+        assert!(
+            has(&carried, "canon") && !has(&current, "canon"),
+            "{current:?} {carried:?}"
+        );
+        (d, r)
+    }
+
+    /// r7002: a read whose inputs fail returns the error and keeps the carried entry; the next
+    /// read carries from it (no full build) and consumes it.
+    #[test]
+    fn r7002_a_failed_read_keeps_the_carried_entry() {
+        let (_d, r) = carrying();
+        let st = r.read();
+        let held = st.coverage_memo.weak_entries("canon");
+        seam::FAIL_INPUTS.set(true);
+        let e = st.coverage_issues(&Scope::Canon).unwrap_err();
+        assert_eq!(e.code, crate::E_INTERNAL);
+        let (current, carried) = st.coverage_memo.labels();
+        assert!(has(&carried, "canon") && !has(&current, "canon"));
+        assert!(held[0].upgrade().is_some());
+        let builds = state_layer_builds();
+        let got = st.coverage_issues(&Scope::Canon).unwrap();
+        assert_eq!(state_layer_builds(), builds, "carried, not built in full");
+        assert_eq!(*got, issues_rebuilt_for_tests(&st, &Scope::Canon).unwrap());
+        let (current, carried) = st.coverage_memo.labels();
+        assert!(has(&current, "canon") && !has(&carried, "canon"));
+        assert!(held[0].upgrade().is_none(), "the carried entry is consumed");
+    }
+
+    /// r7002: a cheap read that only a full build would answer (the carried entry read other
+    /// dismissals) returns nothing and keeps the carried entry; a full read then consumes it.
+    #[test]
+    fn r7002_a_cheap_miss_keeps_the_carried_entry() {
+        let (_d, r) = carrying();
+        let st = r.read();
+        {
+            let mut prev = st.coverage_memo.prev.lock().unwrap();
+            let (_, was) = prev.iter_mut().find(|(l, _)| l == "canon").unwrap();
+            let i = &was.inputs;
+            *was = Arc::new(Memoised {
+                issues: Arc::clone(&was.issues),
+                sums: OnceLock::new(),
+                rollup: OnceLock::new(),
+                summary: OnceLock::new(),
+                inputs: Inputs {
+                    structural: Arc::clone(&i.structural),
+                    m: Arc::clone(&i.m),
+                    g: Arc::clone(&i.g),
+                    tensions: Arc::clone(&i.tensions),
+                    counted: Counted::Canon,
+                    dismissals: Arc::new(imbl::OrdMap::new()),
+                    mention_dismissals: Arc::clone(&i.mention_dismissals),
+                    suspects: i.suspects.clone(),
+                },
+                #[cfg(feature = "qa-memory-census")]
+                seq: was.seq,
+            });
+        }
+        let held = st.coverage_memo.weak_entries("canon");
+        assert!(
+            st.coverage_issues_if_cheap(&Scope::Canon)
+                .unwrap()
+                .is_none()
+        );
+        let (current, carried) = st.coverage_memo.labels();
+        assert!(has(&carried, "canon") && !has(&current, "canon"));
+        assert!(held[0].upgrade().is_some());
+        let got = st.coverage_issues(&Scope::Canon).unwrap();
+        assert_eq!(*got, issues_rebuilt_for_tests(&st, &Scope::Canon).unwrap());
+        let (current, carried) = st.coverage_memo.labels();
+        assert!(has(&current, "canon") && !has(&carried, "canon"));
+        assert!(held[0].upgrade().is_none(), "the carried entry is consumed");
+    }
+
+    /// r7002: two readers that work out the same label at once, both from the carried entry,
+    /// return the one entry the first put in the memo; the memo holds it once and the carried
+    /// entry no longer.
+    #[test]
+    fn r7002_concurrent_installers_leave_one_edge() {
+        let (_d, r) = carrying();
+        let st = r.read();
+        let held = st.coverage_memo.weak_entries("canon");
+        let both = Arc::new(Barrier::new(2));
+        let got: Vec<Arc<CoverageIssues>> = std::thread::scope(|s| {
+            let readers: Vec<_> = (0..2)
+                .map(|_| {
+                    let (st, both) = (&st, Arc::clone(&both));
+                    s.spawn(move || {
+                        seam::BEFORE_INSTALL.set(Some(Box::new(move || {
+                            both.wait();
+                        })));
+                        st.coverage_issues(&Scope::Canon).unwrap()
+                    })
+                })
+                .collect();
+            readers.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert!(Arc::ptr_eq(&got[0], &got[1]), "one entry for both");
+        let (current, carried) = st.coverage_memo.labels();
+        assert_eq!(current, vec!["canon".to_string()]);
+        assert!(!has(&carried, "canon"), "{carried:?}");
+        assert_eq!(st.coverage_memo.weak_entries("canon").len(), 1);
+        assert!(held[0].upgrade().is_none(), "the carried entry is consumed");
+    }
+
+    /// r7002: a publish while a read of the published state is between working out its entry
+    /// and putting it in the memo: neither waits on the other, the next state carries the
+    /// entry the read started from, and the read's consumption leaves the next state's memo as
+    /// it was made.
+    #[test]
+    fn r7002_a_publish_during_a_read_keeps_both_states_whole() {
+        let (_d, mut r) = carrying();
+        let st = r.read();
+        let held = st.coverage_memo.weak_entries("canon");
+        let (paused, go) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
+        std::thread::scope(|s| {
+            let reader = {
+                let (st, paused, go) = (&st, Arc::clone(&paused), Arc::clone(&go));
+                s.spawn(move || {
+                    seam::BEFORE_INSTALL.set(Some(Box::new(move || {
+                        paused.wait();
+                        go.wait();
+                    })));
+                    st.coverage_issues(&Scope::Canon).unwrap()
+                })
+            };
+            paused.wait();
+            put(&mut r, "other", doc(2));
+            let next = r.read();
+            assert!(has(&next.coverage_memo.labels().1, "canon"));
+            go.wait();
+            reader.join().unwrap();
+            let (current, carried) = st.coverage_memo.labels();
+            assert!(has(&current, "canon") && !has(&carried, "canon"));
+            let (current, carried) = next.coverage_memo.labels();
+            assert!(has(&carried, "canon") && !has(&current, "canon"));
+            let theirs = next.coverage_memo.weak_entries("canon");
+            assert!(
+                theirs[0].ptr_eq(&held[0]),
+                "the entry the read started from"
+            );
+        });
     }
 }
