@@ -354,9 +354,11 @@ pub(crate) mod census {
                 && (after, acked_after) == (published, acked);
             let moved = seq != status_seq;
             let drift = census.counts.drift_bytes as u64;
+            // the walk's scratch came after the live reading `now`, so it is no part of it; the
+            // capped caches' and the site's counts are their owners' own and may count a page
+            // twice, so the residual can read low but never high on their account
             let accounted = census.unique_requested_bytes
                 + census.allocator_overhead_bytes
-                + census.scratch_bytes.unwrap_or(0)
                 + capped as u64
                 + drift
                 + ledger.total;
