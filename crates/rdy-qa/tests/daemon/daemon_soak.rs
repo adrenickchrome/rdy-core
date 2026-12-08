@@ -222,45 +222,55 @@ fn soak1_daemon_memory_stays_bounded_over_landings() {
 /// that with four proposals pending one view is always free, and no two views touch one claim.
 const FIXED_VIEWS: u64 = 5;
 
-/// A claim's body with `word`, one of two words of one length.
-fn fixed_body(word: &str) -> String {
-    format!("The fixed canon claim reads {word}.")
+/// The fixed claims' sentences: five subjects with no word in common, so that no edit of one
+/// is a tension or a neighbour of another.
+const FIXED_SUBJECTS: [&str; FIXED_VIEWS as usize] = [
+    "Harbor cranes lift containers",
+    "Orchard bees visit blossoms",
+    "Glacier ice stores winters",
+    "Violin strings wear slowly",
+    "Bakery ovens warm early",
+];
+
+/// Claim `k`'s body with `word`, one of two words of one length.
+fn fixed_body(k: u64, word: &str) -> String {
+    format!("{} {word}.", FIXED_SUBJECTS[k as usize])
 }
 
-/// Rewrites [`FIXED_VIEWS`] seeded claims to the first body and lands them; returns their ids.
+/// Writes and lands [`FIXED_VIEWS`] docs of one claim each, and returns the claims' ids.
 fn fixed_targets(project: &std::path::Path) -> Vec<String> {
     let mut r = rdy_engine::Rdy::open(project).expect("open the seeded project");
-    let canon = r
-        .read()
-        .materialized(&rdy_engine::Scope::Canon)
-        .expect("canon");
-    let targets: Vec<String> = canon
-        .iter()
-        .filter(|b| b.block_type == "claim")
-        .take(FIXED_VIEWS as usize)
-        .map(|b| b.id.to_string())
+    let ops = (0..FIXED_VIEWS)
+        .flat_map(|k| {
+            let (d, s, c) = (format!("$d{k}"), format!("$s{k}"), format!("$c{k}"));
+            [
+                serde_json::json!({"op": "create", "type": "doc", "id": d, "fields":
+                    {"name": format!("fixed-{k}"), "title": format!("Fixed {k}"), "doc_type": "page"}}),
+                serde_json::json!({"op": "create", "type": "section", "id": s, "parent": d,
+                    "fields": {"title": "S"}}),
+                serde_json::json!({"op": "create", "type": "claim", "id": c, "parent": s,
+                    "body": fixed_body(k, "alpha")}),
+            ]
+        })
         .collect();
-    assert_eq!(targets.len() as u64, FIXED_VIEWS, "the seed has claims");
-    let ops = targets
-        .iter()
-        .map(|id| serde_json::json!({"op": "update", "id": id, "body": fixed_body("alpha")}))
-        .collect();
-    drop(canon);
-    r.write(
-        &rdy_qa::fixtures::writer(),
-        rdy_engine::WriteRequest {
-            view: "targets".into(),
-            ops: serde_json::from_value(serde_json::Value::Array(ops)).expect("ops"),
-            justification: None,
-            message: String::new(),
-        },
-    )
-    .expect("write the fixed claims");
+    let written = r
+        .write(
+            &rdy_qa::fixtures::writer(),
+            rdy_engine::WriteRequest {
+                view: "targets".into(),
+                ops: serde_json::from_value(serde_json::Value::Array(ops)).expect("ops"),
+                justification: None,
+                message: String::new(),
+            },
+        )
+        .expect("write the fixed claims");
     rdy_qa::fixtures::land_with_a_tie(&mut r, "targets");
-    targets
+    (0..FIXED_VIEWS)
+        .map(|k| written.created[&format!("$c{k}")].clone())
+        .collect()
 }
 
-/// `rdy edit <id> --view <view>` as the human, swapping `from` for `to` in the claim's body.
+/// `rdy edit <id> --view <view>` as the human, swapping the claim's body `from` for `to`.
 fn rewrite(s: &Served, view: &str, id: &str, from: &str, to: &str) {
     use crate::daemon_children::child_fixture;
     let mut cmd = rdy_qa::fixtures::rdy_command();
@@ -271,7 +281,7 @@ fn rewrite(s: &Served, view: &str, id: &str, from: &str, to: &str) {
         .env_remove("RDY_RUN")
         .env_remove("RDY_NO_DAEMON")
         .envs(s.env_pairs());
-    let script = format!("replace {}\t{}\n", fixed_body(from), fixed_body(to));
+    let script = format!("replace {from}\t{to}\n");
     child_fixture::set_editor(&mut cmd, &script);
     let out = child_fixture::edit_output(&mut cmd).expect("run rdy edit");
     assert!(
@@ -281,29 +291,8 @@ fn rewrite(s: &Served, view: &str, id: &str, from: &str, to: &str) {
     );
 }
 
-/// Confirms each open item of `view`'s change plan, as the human: an edited claim puts its
-/// neighbours on the plan, and an approval waits for them.
-fn confirm_plan(s: &Served, view: &str) {
-    let plan = ok(s, &["--json", "plan", "--view", view]);
-    let open: Vec<&str> = plan["items"]
-        .as_array()
-        .unwrap_or_else(|| panic!("plan items: {plan}"))
-        .iter()
-        .filter(|i| i["state"] == "open")
-        .map(|i| i["id"].as_str().expect("an item id"))
-        .collect();
-    if open.is_empty() {
-        return;
-    }
-    let mut args = vec!["--json", "plan", "confirm"];
-    args.extend(open);
-    args.extend(["--view", view, "--reason", "The neighbour still holds."]);
-    ok(s, &args);
-}
-
 /// One cycle of the fixed-size canon, `n` from 1: rewrite the next view's claim to the other
-/// word, answer its plan, propose that view, then land and read as a soak cycle does. Returns
-/// whether it landed.
+/// word, propose that view, then land and read as a soak cycle does. Returns whether it landed.
 fn fixed_cycle(s: &Served, targets: &[String], open: &mut Vec<Pending>, n: u64) -> bool {
     let k = (n - 1) % FIXED_VIEWS;
     let view = format!("fx-{k}");
@@ -313,8 +302,8 @@ fn fixed_cycle(s: &Served, targets: &[String], open: &mut Vec<Pending>, n: u64) 
     } else {
         ("omega", "alpha")
     };
-    rewrite(s, &view, &targets[k as usize], from, to);
-    confirm_plan(s, &view);
+    let (from, to) = (fixed_body(k, from), fixed_body(k, to));
+    rewrite(s, &view, &targets[k as usize], &from, &to);
     let proposed = propose(s, &view, "Rewrites one claim.");
     land_and_read(s, open, proposed)
 }
