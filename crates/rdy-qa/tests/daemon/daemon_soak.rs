@@ -426,13 +426,19 @@ mod census {
         assert_eq!(count(&zero, "canon_blocks"), SMALL_BLOCKS);
         assert_eq!(count(&zero, "pending_proposals"), 0);
         let (mut open, mut landed, mut n) = (vec![], 0, 0);
+        let mut previous = Owners::new();
         while landed < LANDED {
             n += 1;
             if !cycle(&s, &mut open, n) {
                 continue;
             }
             landed += 1;
-            let (_, c) = census(&s);
+            let (c, sample) = measure(&s, landed, &mut previous);
+            // the closure rule's reading is there wherever the allocator's live bytes are
+            assert_eq!(
+                sample.is_some(),
+                cfg!(all(target_os = "linux", target_env = "gnu"))
+            );
             for (key, want) in [
                 ("canon_blocks", SMALL_BLOCKS + 5 * landed),
                 ("pending_proposals", OPEN_VIEWS as u64),
@@ -552,10 +558,56 @@ mod census {
         s.stop();
     }
 
+    /// Each owner's entries and bytes at the last highlighted landing.
+    type Owners = BTreeMap<String, (i64, i64)>;
+
+    /// One sample of the growing canon: the census, and the closure rule's reading of it (`None`
+    /// where the daemon reports no live bytes). It prints the reading, and at a highlighted
+    /// landing the whole census and each owner's change since the one before.
+    fn measure(s: &Served, landing: u64, previous: &mut Owners) -> (Value, Option<ClosureSample>) {
+        let (v, c) = census(s);
+        let live = v["memory"]["live_bytes"].as_u64();
+        let cache = v["memory"]["capped_cache_bytes"]
+            .as_u64()
+            .expect("capped cache bytes");
+        let required = c["required_state_bytes"]["total"]
+            .as_u64()
+            .expect("the required state");
+        eprintln!(
+            "census landing {landing}: live {live:?} cache {cache} required {required} residual {}",
+            c["residual_bytes"]
+        );
+        if HIGHLIGHTED.contains(&landing) {
+            eprintln!("census at {landing}: {c}");
+            for row in c["owners"].as_array().expect("owners") {
+                let owner = row["owner"].as_str().expect("an owner").to_string();
+                let now = (
+                    row["entries"].as_i64().expect("entries"),
+                    row["inclusive_bytes"].as_i64().expect("bytes"),
+                );
+                let was = previous.insert(owner.clone(), now).unwrap_or(now);
+                eprintln!(
+                    "owner {owner} at {landing}: {} entries ({:+}), {} bytes ({:+}), {} alone",
+                    now.0,
+                    now.0 - was.0,
+                    now.1,
+                    now.1 - was.1,
+                    row["exclusive_bytes"]
+                );
+            }
+        }
+        let sample = live.map(|live| ClosureSample {
+            landing,
+            live,
+            cache,
+            required: Some(required),
+        });
+        (c, sample)
+    }
+
     /// The growing canon's closure run (D-J4WJW): the soak's own sequence, with net memory less
     /// the required state flat after landing 5 and that counter growing by at most 64 KiB a
-    /// landing. It prints every sample, and at the highlighted landings the whole census and
-    /// each owner's change since the one before.
+    /// landing.
     #[test]
     fn r7001_growing_canon_soak_closure() {
         const NAME: &str = "r7001_growing_canon_soak_closure";
@@ -572,59 +624,17 @@ mod census {
             s.stop();
             return;
         };
-        let mut samples = vec![];
-        let mut previous: BTreeMap<String, (i64, i64)> = BTreeMap::new();
-        let mut measure = |s: &Served, landing: u64| {
-            let (v, c) = census(s);
-            assert_eq!(s.daemon_pid(), Some(pid), "the same daemon served the soak");
-            let live = v["memory"]["live_bytes"].as_u64().expect("live bytes");
-            let cache = v["memory"]["capped_cache_bytes"]
-                .as_u64()
-                .expect("capped cache bytes");
-            let required = c["required_state_bytes"]["total"]
-                .as_u64()
-                .expect("the required state");
-            let sample = ClosureSample {
-                landing,
-                live,
-                cache,
-                required: Some(required),
-            };
-            eprintln!(
-                "census landing {landing}: live {live} cache {cache} required {required} \
-                 residual {}",
-                c["residual_bytes"]
-            );
-            if HIGHLIGHTED.contains(&landing) {
-                eprintln!("census at {landing}: {c}");
-                for row in c["owners"].as_array().expect("owners") {
-                    let owner = row["owner"].as_str().expect("an owner").to_string();
-                    let now = (
-                        row["entries"].as_i64().expect("entries"),
-                        row["inclusive_bytes"].as_i64().expect("bytes"),
-                    );
-                    let was = previous.insert(owner.clone(), now).unwrap_or(now);
-                    eprintln!(
-                        "owner {owner} at {landing}: {} entries ({:+}), {} bytes ({:+}), {} \
-                         alone",
-                        now.0,
-                        now.0 - was.0,
-                        now.1,
-                        now.1 - was.1,
-                        row["exclusive_bytes"]
-                    );
-                }
-            }
-            samples.push(sample);
-        };
-        measure(&s, 0);
+        let mut previous = Owners::new();
+        let mut samples: Vec<ClosureSample> = vec![];
+        samples.extend(measure(&s, 0, &mut previous).1);
         let (mut open, mut landed, mut n) = (vec![], 0, 0);
         while landed < landings() {
             n += 1;
             if cycle(&s, &mut open, n) {
                 landed += 1;
             }
-            measure(&s, landed);
+            samples.extend(measure(&s, landed, &mut previous).1);
+            assert_eq!(s.daemon_pid(), Some(pid), "the same daemon served the soak");
         }
         s.stop();
         match closure(&samples, Canon::Growing) {
