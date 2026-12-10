@@ -107,7 +107,7 @@ fn workspace_root() -> PathBuf {
 /// `release_0590_contract.rs`, `release_0610_contract.rs` and `release_0630_contract.rs` pin; `release_0640_contract.rs` pins `rdy-0640-v1.json`, `release_0650_contract.rs` pins `rdy-0650-v1.json`, `release_0660_contract.rs` pins `rdy-0660-v1.json`, `release_0670_contract.rs` pins `rdy-0670-v1.json` and `release_0680_contract.rs` the current one; `m5a-v1.json`, frozen beside it, is pinned by
 /// `release_m5a_contract.rs`. A later contract change is a successor fixture.
 fn fixture_path() -> PathBuf {
-    qa_root().join("fixtures/contracts/rdy-0700-v1.json")
+    qa_root().join("fixtures/contracts/m5c-v1.json")
 }
 
 fn capture_mode() -> bool {

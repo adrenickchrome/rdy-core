@@ -1,0 +1,238 @@
+use rdy_schema::PackSet;
+use rdy_schema::filter::{self, Field, LinkKind};
+use rdy_schema::query::{self, Column, Stage};
+
+fn pack() -> rdy_schema::Pack {
+    PackSet::with_builtin().resolve("rdy-standard").unwrap()
+}
+fn ok(s: &str) -> query::Query {
+    query::parse(s, &pack()).unwrap_or_else(|e| panic!("{s:?}: {e}"))
+}
+fn error(s: &str) -> String {
+    query::parse(s, &pack()).unwrap_err().to_string()
+}
+
+#[test]
+fn qly1_all_stages_have_typed_asts_and_absolute_spans() {
+    let q = ok(
+        "type = claim | where has key | follow out contains 1..3 as Next | select start.id Next.id Next.fields.Owner | distinct Next.id | sort Next.id desc | limit 3",
+    );
+    assert_eq!(
+        q.filter.expr,
+        filter::parse("type = claim", &pack()).unwrap().expr
+    );
+    assert_eq!(q.filter_span, 0..12);
+    assert_eq!(q.stages.len(), 6);
+    assert!(matches!(&q.stages[0].value, Stage::Where(_)));
+    assert!(
+        matches!(&q.stages[1].value, Stage::Follow { kind: LinkKind::Contains, min: 1, max: 3, name, .. } if name.as_str() == "next")
+    );
+    assert!(
+        matches!(&q.stages[2].value, Stage::Select(cols) if cols.len() == 3 && cols[2].value.field == Field::Custom("Owner".into()))
+    );
+    assert!(matches!(&q.stages[3].value, Stage::Distinct(_)));
+    assert!(matches!(&q.stages[4].value, Stage::Sort(_)));
+    assert!(matches!(&q.stages[5].value, Stage::Limit(3)));
+    for s in &q.stages {
+        assert_eq!(
+            &q.text
+                .chars()
+                .skip(s.span.start)
+                .take(s.span.end - s.span.start)
+                .collect::<String>()[..1],
+            "|"
+        );
+    }
+}
+#[test]
+fn qly1_lone_pipe_separator_preserves_filter_values_and_quotes() {
+    for text in ["key = a|b", "key = |", "key = \"a | b\"", "key = | | count"] {
+        let q = ok(text);
+        assert_eq!(
+            q.filter.expr,
+            filter::parse(
+                if text.ends_with(" | count") {
+                    "key = |"
+                } else {
+                    text
+                },
+                &pack()
+            )
+            .unwrap()
+            .expr
+        );
+        assert_eq!(q.stages.len(), usize::from(text.ends_with(" | count")));
+    }
+    assert_eq!(ok("key = a|b | count").stages.len(), 1);
+    assert_eq!(ok("key = \"|\" | count").stages.len(), 1);
+    assert!(error("(key = a | count)").contains("expected"));
+}
+#[test]
+fn qly1_no_stage_ast_matches_every_existing_filter_case() {
+    for text in [
+        "key = a",
+        "out contains (has key)",
+        "planned = true",
+        "since >= 1.2.0",
+        "fields.Owner = Nick",
+        "key = |",
+        "not (suspect = true or coverage < 40)",
+    ] {
+        let q = ok(text);
+        let f = filter::parse(text, &pack()).unwrap();
+        assert_eq!(q.filter, f);
+        assert_eq!(q.needs(), f.needs());
+    }
+}
+#[test]
+fn qly1_pack_filters_still_refuse_stages() {
+    assert!(filter::parse("type = claim | count", &pack()).is_err());
+    assert!(ok("type = claim | count").stages.len() == 1);
+}
+#[test]
+fn qly1_cli_classification_needs_no_pack_and_keeps_filter_errors() {
+    assert!(query::classify_stages("type = private | count"));
+    assert!(query::classify_stages("out myCustomLink | limit 2"));
+    assert!(!query::classify_stages("type = private"));
+    assert!(!query::classify_stages("typ = claim"));
+    assert!(!query::classify_stages("key = |"));
+    assert_eq!(
+        filter::parse("typ = claim", &pack())
+            .unwrap_err()
+            .to_string(),
+        "filter: unknown field typ; did you mean type? at column 1"
+    );
+}
+#[test]
+fn qly1_keywords_fold_but_values_and_custom_names_keep_case() {
+    let q = ok(
+        "key = Nick | FoLlOw OUT CONTAINS AS MyName | SeLeCt MyName.fields.Owner | SoRt MyName.fields.Owner DESC",
+    );
+    assert!(matches!(&q.stages[0].value, Stage::Follow { name, .. } if name.as_str() == "myname"));
+    assert!(
+        matches!(&q.stages[1].value, Stage::Select(v) if v[0].value.field == Field::Custom("Owner".into()))
+    );
+    assert!(matches!(&q.stages[2].value, Stage::Sort(v) if v[0].descending));
+}
+#[test]
+fn qly1_names_at_and_past_limits() {
+    ok("key = x | follow out contains as A");
+    ok(&format!(
+        "key = x | follow out contains as {}",
+        "A".repeat(32)
+    ));
+    for name in ["0bad".to_string(), "bad-name".into(), "a".repeat(33)] {
+        assert!(
+            error(&format!("key = x | follow out contains as {name}"))
+                .contains("a name starts with a letter")
+        );
+    }
+    assert!(error("key = x | follow out contains as start").contains("name start is taken"));
+    assert!(error("key = x | follow out contains as count").contains("name count is taken"));
+    assert!(error("key = x | follow out contains as").contains("expected a name"));
+}
+#[test]
+fn qly1_columns_reuse_field_name_bounds() {
+    ok(&format!("key = x | select fields.{}", "A".repeat(64)));
+    for name in ["", "a$b", &"a".repeat(65)] {
+        assert!(
+            error(&format!("key = x | select fields.{name}"))
+                .contains("fields.<name> takes a name of 1 to 64")
+        );
+    }
+}
+#[test]
+fn qly1_query_length_at_and_past_4000() {
+    let q = "key = x | select id".to_string();
+    let at = format!("{}{}", q, " ".repeat(4000 - q.chars().count()));
+    assert_eq!(at.chars().count(), 4000);
+    ok(&at);
+    assert_eq!(
+        error(&(at + "é")),
+        "query: the query is longer than 4000 characters at column 1"
+    );
+}
+#[test]
+fn qly1_stage_count_at_and_past_16() {
+    let base = format!("key = x{}", " | limit 1".repeat(16));
+    assert_eq!(ok(&base).stages.len(), 16);
+    assert!(error(&(base + " | limit 1")).contains("more than 16 stages at column"));
+}
+#[test]
+fn qly1_filter_bounds_hold_in_start_and_where() {
+    let long = |n: usize| format!("key = \"{}\"", "x".repeat(n - 8));
+    ok(&format!("{} | count", long(2000)));
+    assert!(error(&format!("{} | count", long(2001))).contains("filter is longer than 2000"));
+    ok(&format!("key = x | where {}", long(2000)));
+    assert!(
+        error(&format!("key = x | where {}", long(2001))).contains("filter is longer than 2000")
+    );
+    let nest = |n| format!("{}key = x{}", "(".repeat(n), ")".repeat(n));
+    ok(&format!("key = x | where {}", nest(16)));
+    assert!(error(&format!("key = x | where {}", nest(17))).contains("nesting deeper than 16"));
+}
+#[test]
+fn qly1_follow_ranges_at_and_past_limits() {
+    for r in ["1..1", "1..3", "3..3"] {
+        ok(&format!("key = x | follow out contains {r}"));
+    }
+    for r in ["0..1", "1..4", "3..2", "1..", "x..2"] {
+        assert!(
+            error(&format!("key = x | follow out contains {r}"))
+                .contains("a range is <min>..<max> with 1 <= min <= max <= 3")
+        );
+    }
+}
+#[test]
+fn qly1_limit_at_and_past_bounds() {
+    for n in ["1", "250000"] {
+        ok(&format!("key = x | limit {n}"));
+    }
+    for n in ["0", "250001", "-1", "999999999999999999999"] {
+        let s = format!("key = x | limit {n}");
+        let e = query::parse(&s, &pack()).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "query: limit takes a whole number from 1 to 250000 at column 17"
+        );
+        assert_eq!(
+            e.fix(),
+            "read the query guide in rdy_schema, or run rdy q --help"
+        );
+    }
+}
+#[test]
+fn qly1_value_stage_validation_matches_the_ruling() {
+    let s = "key = x | select count";
+    let e = query::parse(s, &pack()).unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "query: count is a column only after a count stage at column 18"
+    );
+    assert_eq!(
+        e.fix(),
+        "read the query guide in rdy_schema, or run rdy q --help"
+    );
+    assert!(
+        error("key = x | select id | where has key")
+            .contains("where needs a block; put it before select and count")
+    );
+    assert!(error("key = x | count | count").contains("count cannot follow select or count"));
+    assert!(error("key = x | select id id").contains("column id is repeated"));
+    assert!(error("key = x | count | select id").contains("select cannot follow select or count"));
+    assert!(matches!(
+        ok("key = x | count | sort count")
+            .stages
+            .last()
+            .unwrap()
+            .value,
+        Stage::Sort(_)
+    ));
+    let q = ok("suspect = true | where coverage = 50 | select tension");
+    let needs = q.needs();
+    assert!(needs.suspect && needs.coverage && needs.tension);
+    assert!(matches!(
+        Column::parse("fields.Owner").unwrap().field,
+        Field::Custom(_)
+    ));
+}
