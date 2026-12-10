@@ -1938,6 +1938,47 @@ fn tcw_capacity_setup(
     (src, v1_target, v1_paths, h, target, path)
 }
 
+/// A holder has a landing without its parent, so its indexed depth is unresolved.
+fn tcw_unresolved_held_landing() -> (Src, Store, Hash) {
+    let src = source();
+    let mut s = Store::open(&src.path).unwrap();
+    let last = tcw_land(&mut s, 0, 2);
+    let tag = tcw_tag(&mut s, "v1.1", last);
+    let landing = s.reader().landing(&last).unwrap();
+    drop(s);
+    let (_, mut h) = holder(&src, "h");
+    h.write(vec![(kinds::LANDING, enc(&landing))]).unwrap();
+    assert_eq!(h.reader().landing_depth(&last).unwrap(), None);
+    (Src { tag, ..src }, h, last)
+}
+
+#[test]
+fn tcw_missing_prev_never_arriving_refuses_before_capacity_and_append() {
+    let (src, mut h, held) = tcw_unresolved_held_landing();
+    let known = [key(kinds::LANDING, held)].into_iter().collect();
+    let (target, path, _, _) = tcw_next(&src, 1, &known, "unresolved-descendant");
+    let end = h.log_end();
+    let _c = Capacity::set(3, 1_000_000, 1_000_000);
+    let e = stream_err(take(&mut h, &open(&[path]), &target).unwrap_err());
+    assert_eq!(e.code, "E_UNRESOLVED_REF");
+    assert!(e.message.contains("stream prerequisite"));
+    assert_eq!(h.log_end(), end);
+}
+
+#[test]
+fn tcw_capacity_refuses_missing_prev_arrival_with_waiting_descendant() {
+    let (src, mut h, held) = tcw_unresolved_held_landing();
+    let (target, path, _, _) = tcw_next(&src, 1, &BTreeSet::new(), "missing-prev-plus-descendant");
+    assert_eq!(h.reader().landing_depth(&held).unwrap(), None);
+    let end = h.log_end();
+    let _c = Capacity::set(3, 1_000_000, 1_000_000);
+    capacity_err(
+        take(&mut h, &open(&[path]), &target).unwrap_err(),
+        "holder check exceeds 3 landing depth",
+    );
+    assert_eq!(h.log_end(), end);
+}
+
 #[test]
 fn tcw_capacity_guard_refuses_one_past_each_bound_and_accepts_at_it() {
     let (src, v1_target, v1_paths, mut h, target, path) = tcw_capacity_setup(10);
