@@ -59,10 +59,26 @@ fn qly2_scan_where_and_value_stages_charge_each_input_row() {
 
 #[test]
 fn qly2_cap_failure_precedes_all_partial_results() {
-    let mut budget = rdy_engine::query_rows::QueryBudget::default();
-    assert!(budget.charge(4_000_000, 2).is_ok());
-    let err = budget.charge(1, 2).unwrap_err();
-    assert_eq!(err.code, E_LIMIT);
+    let blocks = fanout(501);
+    with_blocks(
+        blocks.clone(),
+        "type = claim | follow out describes",
+        |result| {
+            assert_eq!(result.unwrap().rows.len(), 500);
+        },
+    );
+    with_blocks(
+        blocks,
+        "type = claim | follow out describes | follow out describes | limit 1",
+        |result| {
+            let err = result.expect_err("a later stage must not return even partial rows");
+            assert_eq!(err.code, E_LIMIT);
+            assert_eq!(
+                err.message,
+                "query holds more than 250000 rows after stage 3"
+            );
+        },
+    );
 }
 
 fn id(n: usize) -> String {

@@ -160,32 +160,114 @@ fn qly2_one_snapshot_serves_every_stage_and_no_query_writes() {
 }
 #[test]
 fn qly2_coverage_columns_and_filters_share_scope_refusals() {
-    let (_dir, rdy, _, _) = sample();
+    let (_dir, mut rdy, a, _) = sample();
+    let first = land(&mut rdy, "work").unwrap();
+    write(
+        &mut rdy,
+        "next",
+        json!([
+            {"op":"create","type":"doc","fields":{"name":"next","title":"Next","doc_type":"page"}}
+        ]),
+    )
+    .unwrap();
+    land(&mut rdy, "next").unwrap();
+    write(&mut rdy, "proposal", json!([
+        {"op":"create","type":"doc","fields":{"name":"proposal","title":"Proposal","doc_type":"page"}}
+    ])).unwrap();
+    let proposal = rdy
+        .propose(
+            &writer(),
+            "proposal",
+            "Proposal",
+            Some(rdy_qa::intake::TEST_SUMMARY),
+        )
+        .unwrap();
+    let pref = rdy.resolve_proposal(&proposal.id).unwrap();
     let state = rdy.read();
-    let scope = Scope::Canon;
+    let past = state.resolve_scope(&format!("landing:{first}")).unwrap();
+    let proposed = state.resolve_scope(&format!("proposal:{pref}")).unwrap();
+    assert!(matches!(past, Scope::At(_)));
+    assert!(matches!(proposed, Scope::Proposal(_)));
     let filter = query::parse("coverage >= 0", state.pack()).unwrap();
-    let column = query::parse("type = claim | select coverage", state.pack()).unwrap();
-    assert_eq!(
-        state
-            .evaluate_query_rows(&scope, &filter)
-            .err()
-            .map(|e| e.code),
-        state
-            .evaluate_query_rows(&scope, &column)
-            .err()
-            .map(|e| e.code)
+    let column = query::parse(&format!("id = {a} | select coverage"), state.pack()).unwrap();
+    for (scope, message, fix) in [
+        (
+            past,
+            format!("coverage is computed for the current state only, not at landing:{first}"),
+            "ask for canon or a view; coverage over time is not part of rdy core",
+        ),
+        (
+            proposed,
+            format!(
+                "coverage is computed for canon and views, not for proposal:{}",
+                pref.version.short()
+            ),
+            "ask for the proposal's view, or canon",
+        ),
+    ] {
+        for parsed in [&filter, &column] {
+            let err = state.evaluate_query_rows(&scope, parsed).unwrap_err();
+            assert_eq!(err.code, rdy_engine::E_BAD_INPUT);
+            assert_eq!(err.message, message);
+            assert_eq!(err.fix, fix);
+        }
+    }
+    assert!(
+        !state
+            .evaluate_query_rows(&Scope::Canon, &filter)
+            .unwrap()
+            .rows
+            .is_empty()
     );
+    let current = state.evaluate_query_rows(&Scope::Canon, &column).unwrap();
+    assert_eq!(current.rows.len(), 1);
+    assert!(current.rows[0].values[0].is_number());
 }
 #[test]
 fn qly2_tension_matches_the_legacy_now_read() {
-    let (_dir, rdy, _, _) = sample();
+    let (_dir, mut rdy) = project();
+    let spec = rdy_qa::edit_loop::spec_doc(&mut rdy);
+    rdy_qa::tensions::put(
+        &mut rdy,
+        "a",
+        rdy_qa::tensions::upd(&spec.a, "Shared word: alpha."),
+    );
+    rdy_qa::tensions::put(
+        &mut rdy,
+        "b",
+        rdy_qa::tensions::upd(&spec.a, "Shared word: beta."),
+    );
+    let tension = rdy_qa::tensions::one(&rdy, rdy_engine::tensions::TensionKind::EditCollision);
+    assert!(tension.blocks().contains(&spec.a));
     let state = rdy.read();
-    let scope = Scope::View("work".into());
+    let scope = Scope::View("a".into());
     let parsed = query::parse("tension = true", state.pack()).unwrap();
     let result = state.evaluate_query_rows(&scope, &parsed).unwrap();
+    let legacy = state.query(&scope, "tension = true").unwrap();
     assert_eq!(
-        result.rows.len(),
-        state.query(&scope, "tension = true").unwrap().total
+        legacy
+            .matches
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>(),
+        [spec.a.as_str()]
+    );
+    assert_eq!(
+        result
+            .rows
+            .iter()
+            .map(|r| r.values[0].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [spec.a.as_str()]
+    );
+    let projected = query::parse(
+        &format!("id = {} | select id tension", spec.a),
+        state.pack(),
+    )
+    .unwrap();
+    assert_eq!(
+        state.evaluate_query_rows(&scope, &projected).unwrap().rows[0].values,
+        vec![json!(spec.a.to_string()), json!(true)]
     );
 }
 
