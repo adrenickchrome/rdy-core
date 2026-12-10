@@ -478,6 +478,40 @@ fn run_case(
     }
 }
 
+/// Deterministic fetch regressions for the payloads the chain pre-pass used to seek past.
+/// Both released formats contain a large frame, a dropped frame and a project file.
+#[test]
+fn fetch_refuses_flipped_payloads_in_formats_3_and_4() {
+    let fetcher = Fetcher::new();
+    for (stem, format) in [("v3-s18", 3), ("v4-f1-e1", 4)] {
+        let set = DumpSet::released(stem, format);
+        let repo = repo_of(&set);
+        let intact = &set.files[0];
+        // Pick an offset inside each kind, not a record head. The middle of a large frame
+        // exercises the path that used to skip ordinary payload bytes.
+        for region in [
+            Region::BigPayload,
+            Region::DroppedPayload,
+            Region::FilePayload,
+            Region::BatchPayload,
+            Region::AnyPayload,
+        ] {
+            let (from, to) = *ranges(intact, region).first().expect("fixture has region");
+            let mut damaged = intact.clone();
+            damaged[(from + to) / 2] ^= 1;
+            let out = tempfile::tempdir().expect("fetch target");
+            let got = fetcher.fetch(&repo, &damaged, out.path());
+            let failure = got.expect_err("fetch must reject a flipped payload bit");
+            assert_eq!(failure.code, "E_DUMP", "{stem} {region:?}: {failure:?}");
+            assert!(
+                tree(out.path()).is_empty(),
+                "{stem} {region:?}: left a file"
+            );
+        }
+    }
+    fetcher.hub.finish();
+}
+
 /// A flipped bit anywhere in a dump (header, record heads, payloads, trailer) is refused by
 /// `rdy load` (whole, to a stop, and as a chain), by the check of a fetched dump and by
 /// `rdy clone`, and a refusal leaves the target as it was.
