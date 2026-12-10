@@ -97,7 +97,7 @@ const LATER: [(&str, &str); 8] = [
 
 /// The latest successor of [`CURRENT`], which every selector names now; [`CURRENT`] is frozen
 /// since its first successor.
-const SELECTED: &str = "rdy-0680-v1.json";
+const SELECTED: &str = "rdy-0700-v1.json";
 
 /// The source file of each current-fixture selector, from the workspace root.
 const SELECTORS: [&str; 3] = [
@@ -331,6 +331,7 @@ fn hpt5_predecessors_keep_their_bytes() {
         .chain(LATER.iter())
         .map(|(n, _)| *n)
         .chain([CURRENT, SELECTED])
+        .chain(["rdy-0680-v1.json"])
         .collect();
     want.sort();
     assert_eq!(
