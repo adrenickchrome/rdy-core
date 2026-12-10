@@ -238,6 +238,129 @@ class GateBuild(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.helper = load_helper()
 
+    def real_warm_launch(self, work, cargo_home=None):
+        """Real Cargo compiles the gate and its test inventory, even through the qa alias."""
+        bin_dir = self.tmp / 'cargo-bin'
+        bin_dir.mkdir()
+        wrapper = bin_dir / 'cargo'
+        actual = shutil.which('cargo')
+        wrapper.write_text('#!/bin/sh\nprintf "%%s\\n" "$*" >> "$GATE_FIXTURE_CARGO_LOG"\nif [ "$1" = qa ]; then shift; "%s" test --profile gate --no-run --locked >/dev/null || exit $?; exec "%s" qa "$@"; fi\nexec "%s" "$@"\n'
+                           % ((actual,) * 3))
+        wrapper.chmod(0o755)
+        target = self.tmp / 'warm-target'
+        receipt = self.tmp / 'receipt.json'
+        job = dict(GITHUB_REPOSITORY='owner/repo', GITHUB_WORKSPACE=str(work), GITHUB_JOB='linux',
+                   GITHUB_RUN_ATTEMPT='1')
+
+        def launch(run, marker=None):
+            extra = dict(job, GITHUB_RUN_ID=run, GATE_FIXTURE_CARGO_LOG=str(self.tmp / 'cargo-calls'))
+            if cargo_home is not None:
+                extra['CARGO_HOME'] = str(cargo_home)
+            if marker is not None:
+                extra['GATE_FIXTURE_MARKER'] = str(marker)
+            return run_helper(work, ['--target-dir', str(target), '--warm-job-target', '--receipt',
+                                     str(receipt), 'cargo', 'qa', '--tier', 'release'],
+                              clean_env(PATH=str(bin_dir) + os.pathsep + os.environ['PATH'], **extra))
+        return launch, target, receipt
+
+    @unittest.skipIf(WINDOWS, 'real Cargo fixture uses a POSIX shell wrapper')
+    def test_r710g2_external_source_symlink_refuses_before_cargo(self):
+        work = make_fixture(self.tmp)
+        source = work / 'src/main.rs'
+        outside = self.tmp / 'external.rs'
+        outside.write_text(source.read_text())
+        source.unlink()
+        source.symlink_to(outside)
+        git(work, 'add', '-A')
+        git(work, 'commit', '-q', '-m', 'external source link')
+        launch, target, receipt = self.real_warm_launch(work)
+        marker = self.tmp / 'gate-marker'
+        old = outside.stat()
+        outside.write_text(FIXTURE_MAIN % 'new')
+        os.utime(outside, ns=(old.st_atime_ns, old.st_mtime_ns))
+        self.assertEqual(git(work, 'status', '--porcelain'), '')
+        cold = launch('1', marker)
+        self.assertEqual(cold.returncode, self.helper.REFUSED, cold.stdout + cold.stderr)
+        self.assertIn('external source link', cold.stderr)
+        self.assertFalse(marker.exists())
+        self.assertFalse(target.exists() and list(target.iterdir()))
+        self.assertFalse((self.tmp / 'cargo-calls').exists(), 'Cargo ran before the link refusal')
+
+        # An internal source link is allowed, but its target's bytes must enter the digest.
+        source.unlink()
+        internal = work / 'src/linked.rs'
+        internal.write_text(FIXTURE_MAIN % 'old')
+        source.symlink_to('linked.rs')
+        git(work, 'add', '-A')
+        git(work, 'commit', '-q', '-m', 'internal source link')
+        git(work, 'config', 'core.trustctime', 'false')
+        stamp_ns = internal.stat().st_mtime_ns - 3600 * 10**9
+        os.utime(internal, ns=(stamp_ns, stamp_ns))
+        git(work, 'update-index', '--refresh')
+        # A refused cold claim left an empty target behind, so use a fresh runner target.
+        if target.exists():
+            shutil.rmtree(target)
+        cold = launch('2', marker)
+        self.assertEqual(cold.returncode, 0, cold.stdout + cold.stderr)
+        self.assertEqual(marker.read_text(), 'old')
+        marker.unlink()
+        old = internal.stat()
+        internal.write_text(FIXTURE_MAIN % 'new')
+        os.utime(internal, ns=(old.st_atime_ns, old.st_mtime_ns))
+        self.assertEqual(git(work, 'status', '--porcelain'), '')
+        denied = launch('3', marker)
+        self.assertEqual(denied.returncode, self.helper.REFUSED, denied.stdout + denied.stderr)
+        self.assertIn('source_digest', denied.stderr)
+        self.assertFalse(marker.exists())
+        self.assertEqual([r['mode'] for r in launches(receipt)][-1], 'first')
+
+    @unittest.skipIf(WINDOWS, 'real Cargo fixture uses a POSIX shell wrapper')
+    def test_r710g2_cargo_home_configuration_refuses_before_gate(self):
+        work = make_fixture(self.tmp)
+        home = self.tmp / 'cargo-home'
+        home.mkdir()
+        launch, target, receipt = self.real_warm_launch(work, home)
+        marker = self.tmp / 'gate-marker'
+        cold = launch('1', marker)
+        self.assertEqual(cold.returncode, 0, cold.stdout + cold.stderr)
+        self.assertEqual(marker.read_text(), 'old')
+        cargo_calls = (self.tmp / 'cargo-calls').read_text()
+        config = home / 'config.toml'
+        for run, text in [('2', '[build]\nrustflags = ["--cfg", "changed_one"]\n'),
+                          ('3', '[build]\nrustflags = ["--cfg", "changed_two"]\n')]:
+            with self.subTest(run=run):
+                before = config.stat() if config.exists() else None
+                config.write_text(text)
+                if before:
+                    os.utime(config, ns=(before.st_atime_ns, before.st_mtime_ns))
+                marker.unlink(missing_ok=True)
+                denied = launch(run, marker)
+                self.assertEqual(denied.returncode, self.helper.REFUSED, denied.stdout + denied.stderr)
+                self.assertIn('cargo configuration', denied.stderr)
+                self.assertFalse(marker.exists(), 'gate invoked after configuration changed')
+                self.assertEqual((self.tmp / 'cargo-calls').read_text(), cargo_calls,
+                                 'Cargo ran before the config refusal')
+                self.assertEqual([r['mode'] for r in launches(receipt)][-1], 'first')
+        config.unlink()
+        # Cargo also accepts the older extensionless name, including under CARGO_HOME.
+        legacy = home / 'config'
+        legacy.write_text('[build]\nrustflags = ["--cfg", "legacy"]\n')
+        denied = launch('4', marker)
+        self.assertEqual(denied.returncode, self.helper.REFUSED, denied.stdout + denied.stderr)
+        self.assertIn('cargo configuration', denied.stderr)
+        self.assertEqual((self.tmp / 'cargo-calls').read_text(), cargo_calls)
+        legacy.unlink()
+        # Parent .cargo files are also in Cargo's search path, outside the Git checkout.
+        parent_config = self.tmp / '.cargo/config.toml'
+        parent_config.parent.mkdir()
+        parent_config.write_text('[build]\nrustflags = ["--cfg", "parent"]\n')
+        denied = launch('5', marker)
+        self.assertEqual(denied.returncode, self.helper.REFUSED, denied.stdout + denied.stderr)
+        self.assertIn('cargo configuration', denied.stderr)
+        self.assertFalse(marker.exists())
+        self.assertEqual((self.tmp / 'cargo-calls').read_text(), cargo_calls)
+        self.assertTrue(json.loads(Path(str(target) + '.owner.json').read_text())['warm_ready'])
+
     def test_r710g_release_runners_opt_in_to_verified_warm_path(self):
         doc = yaml.safe_load((WORKFLOWS / 'gate.yml').read_text())
         for name, job in doc['jobs'].items():

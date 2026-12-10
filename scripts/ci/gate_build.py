@@ -408,11 +408,20 @@ def source_digest(cwd, env, exclude):
     digest = hashlib.sha256()
     for name in sorted(set(p for p in listed.stdout.split(b'\0') if p)):
         path = os.path.join(cwd, os.fsdecode(name))
+        if os.path.islink(path):
+            # Git hashes the link text, but Cargo reads the target. A target outside this checkout
+            # (or in a skipped output directory) is never a verified source input.
+            if not inside(path, cwd) or any(inside(path, root) for root in exclude):
+                raise Refusal('the checkout has an external source link: %s' % os.fsdecode(name))
         if any(inside(path, root) for root in exclude):
             continue
         digest.update(name + b'\0')
         if os.path.islink(path):
             digest.update(b'link\0' + os.fsencode(os.readlink(path)))
+            if not os.path.isfile(path):
+                raise Refusal('the checkout has an unreadable source link: %s' % os.fsdecode(name))
+            with open(path, 'rb') as f:
+                digest.update(b'content\0' + hashlib.sha256(f.read()).digest())
         elif os.path.isfile(path):
             with open(path, 'rb') as f:
                 digest.update(b'file\0' + hashlib.sha256(f.read()).digest())
@@ -424,6 +433,37 @@ def source_digest(cwd, env, exclude):
 
 def build_env(env):
     return {name: env[name] for name in sorted(env) if BUILD_ENV.match(name) and name != 'CARGO_TARGET_DIR'}
+
+def cargo_configuration(cwd, env):
+    """Digest Cargo's per-directory and home config inputs, including absent files.
+
+    Cargo reads config.toml (or the older config) from .cargo in each parent and from
+    CARGO_HOME. Record both names: adding a previously absent file changes this identity.
+    No configuration contents or paths are written to the receipt or refusal text.
+    """
+    home = os.path.abspath(os.path.expanduser(env.get('CARGO_HOME') or '~/.cargo'))
+    dirs = [home]
+    parent = os.path.realpath(cwd)
+    while True:
+        dirs.append(os.path.join(parent, '.cargo'))
+        above = os.path.dirname(parent)
+        if above == parent:
+            break
+        parent = above
+    inputs = []
+    for directory in dirs:
+        for name in ('config', 'config.toml'):
+            path = os.path.join(directory, name)
+            if not os.path.lexists(path):
+                digest = None
+            else:
+                if is_link(path) or not stat.S_ISREG(os.stat(path).st_mode):
+                    raise Refusal('Cargo configuration is not a plain file')
+                digest = sha256_of(path)
+                if digest is None:
+                    raise Refusal('Cargo configuration cannot be read')
+            inputs.append([os.path.normcase(os.path.realpath(path)), digest])
+    return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode('utf-8')).hexdigest()
 
 
 def owner_path(target):
@@ -525,7 +565,7 @@ def now_text():
 
 # The fields of the ownership record that a retry recomputes and must find unchanged.
 OWNED_FIELDS = ('target_dir', 'workspace', 'job', 'checkout_sha', 'source_tree', 'source_digest', 'toolchain',
-                'host', 'qa_alias', 'build_env', 'selection', 'lockfile_sha256')
+                'host', 'qa_alias', 'build_env', 'cargo_configuration', 'selection', 'lockfile_sha256')
 
 
 def check_retry(owner, current, report):
@@ -607,11 +647,16 @@ def launch(args, env=None, cwd=None):
         env['CARGO_TARGET_DIR'] = target
         env['RUSTC_WRAPPER'] = ''
         env['RUSTC_WORKSPACE_WRAPPER'] = ''
+        configuration = cargo_configuration(cwd, env)
+        if (owner is not None and owner.get('workspace') == os.path.realpath(cwd)
+                and owner.get('cargo_configuration') != configuration):
+            raise Refusal('the cargo configuration is not the verified build\'s')
         sha, tree, dirty, untracked = checkout(cwd, env)
         record.update(checkout_sha=sha, source_tree=tree, dirty=dirty, untracked=len(untracked))
         if dirty:
             raise Refusal('the checkout has changed tracked files, so commit %s does not name the source: %s'
                           % (sha, ', '.join(dirty[:20])))
+        sources = source_digest(cwd, env, [target, os.path.join(cwd, 'target')])
         rustc_vv = output([rustc, '-vV'], cwd, env)
         sysroot = output([rustc, '--print', 'sysroot'], cwd, env).strip()
         compiler = os.path.join(sysroot, 'bin', 'rustc.exe' if os.name == 'nt' else 'rustc')
@@ -620,12 +665,13 @@ def launch(args, env=None, cwd=None):
         report = os.path.join(os.path.realpath(cwd), 'target', 'qa', 'report.json')
         current = {'target_dir': target, 'workspace': os.path.realpath(cwd),
                    'job': {name: env.get(name) for name in JOB_VARS}, 'checkout_sha': sha, 'source_tree': tree,
-                   'source_digest': source_digest(cwd, env, [target, os.path.join(cwd, 'target')]),
+                   'source_digest': sources,
                    'toolchain': {'rustc': rustc_vv.strip(), 'cargo': output([cargo, '-V'], cwd, env).strip(),
                                  'rustc_path': os.path.realpath(rustc), 'rustc_sha256': sha256_of(rustc),
                                  'sysroot': sysroot, 'compiler_sha256': sha256_of(compiler),
                                  'cargo_path': os.path.realpath(cargo), 'cargo_sha256': sha256_of(cargo)},
-                   'host': host, 'qa_alias': alias, 'build_env': build_env(env), 'selection': selection(command),
+                   'host': host, 'qa_alias': alias, 'build_env': build_env(env),
+                   'cargo_configuration': configuration, 'selection': selection(command),
                    'lockfile_sha256': sha256_of(os.path.join(cwd, 'Cargo.lock'))}
         record.update(toolchain=current['toolchain'], host=host, target=host, qa_alias=alias,
                       profile=(alias_option(alias, '--profile') or [None])[-1],
@@ -667,6 +713,9 @@ def launch(args, env=None, cwd=None):
                 raise Refusal('the warm test inventory differs from the passing build')
             if owner['artifact_digest'] != target_digest(target):
                 raise Refusal('the warm artifacts changed while listing the test inventory')
+            if cargo_configuration(cwd, env) != configuration or sources != source_digest(
+                    cwd, env, [target, os.path.join(cwd, 'target')]):
+                raise Refusal('the warm build inputs changed while listing the test inventory')
             record['mode'] = 'warm-reuse'
         elif os.listdir(target):
             raise Refusal('the target directory %s is not empty before the launch' % target)
@@ -716,6 +765,9 @@ def launch(args, env=None, cwd=None):
                     owner['test_inventory_count'] = len(owner['test_inventory'])
                     owner['test_inventory_sha256'] = inventory_digest(owner['test_inventory'])
                     owner['artifact_digest'] = target_digest(target)
+                    if cargo_configuration(cwd, env) != configuration or sources != source_digest(
+                            cwd, env, [target, os.path.join(cwd, 'target')]):
+                        raise Refusal('the warm build inputs changed during the gate')
                     owner['warm_ready'] = True
                 except (OSError, Refusal) as e:
                     print('gate_build: warm inventory or artifacts cannot be recorded: %s' % e, file=sys.stderr)
