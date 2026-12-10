@@ -12,7 +12,7 @@ reused only after checking source bytes, build inputs and every artifact's conte
 or untrusted warm state refuses before Cargo; it never falls back to a clean build. Signed builds
 must use a clean target, and --signed-build refuses combination with warm mode.
 
-Before Cargo or the gate runs, the first launch:
+Before Cargo or the gate runs, a clean first launch:
   - refuses a target directory that already exists, empty or not, or that is a link or a reparse point;
   - creates the directory itself (an exclusive create), and checks that it is a plain, empty directory;
   - refuses a variable that moves the build's outputs, wraps the compiler, picks another target triple
@@ -29,6 +29,11 @@ the compiled outputs, created exclusively and replaced atomically). It binds the
 job (repository, workspace, run, attempt and job), the content of every source file, the toolchain, the
 Cargo flags and the gate's selection, and, once the gate ends, its status and the digest of its report.
 A record that cannot be written leaves the gate running and its retry refused.
+After a passing warm-enabled cold gate, Cargo names the complete selected test executables using
+the gate's same profile and platform tier. The helper refuses warm readiness if discovery would
+rebuild after the gate, then records each binary's full `--list` and `--list --ignored` output and
+counts. On reuse it re-lists every recorded binary and refuses a missing or different inventory
+before launching `cargo qa`; it also checks the artifact digest again after listing.
 
 `--retry-job-target` is the one same-job retry of the failed binaries (`--retry-failed`): it reuses the
 first launch's target, and only that. Before Cargo runs it refuses a missing or changed record, another
@@ -50,6 +55,7 @@ so the gate's own status stays the step's.
 Exit status: the gate's own status, or 2 for a refusal (the gate's status for a usage error).
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import csv
 import datetime
 import hashlib
@@ -275,6 +281,91 @@ def warm_command(command):
             kept.append(word)
             i += 1
     return kept
+
+
+def inventory_build_command(command, cwd):
+    """Cargo's gate test selection, including the Windows platform-tier selection."""
+    args = ['test', '--workspace']
+    if option_values(command, '--platform-tier') == ['windows']:
+        with open(os.path.join(cwd, 'crates', 'rdy-qa', 'gate-allowances.json'), encoding='utf-8') as f:
+            keys = json.load(f)['platforms']['windows']
+        packages = sorted({key.split('/')[0] for key in keys})
+        tests = sorted({key.split('/')[2] for key in keys if key.split('/')[1] == 'test'})
+        args = ['test']
+        for package in packages:
+            args.extend(['-p', package])
+        args.extend(['--lib', '--bins'])
+        for name in tests:
+            args.extend(['--test', name])
+    return args + ['--profile', 'gate', '--no-run', '--locked', '--message-format=json']
+
+
+def listed_test_count(text):
+    lines = text.splitlines()
+    if not lines:
+        raise Refusal('the warm test inventory has no --list summary')
+    summary = re.fullmatch(r'(\d+) tests?, (\d+) benchmarks?', lines[-1])
+    entries = [line for line in lines[:-1] if line.endswith((': test', ': benchmark'))]
+    if summary is None or len(entries) != int(summary[1]) + int(summary[2]):
+        raise Refusal('the warm test inventory has a mismatched --list count')
+    return int(summary[1])
+
+
+def list_inventory(target, rows, cwd, env):
+    """Re-list every selected executable, including the ignored subset, before gate execution."""
+    if not isinstance(rows, list) or not rows:
+        raise Refusal('the warm test inventory is missing')
+    def one(row):
+        if (not isinstance(row, dict) or set(row) != {'key', 'path', 'listing', 'count',
+                                                     'ignored_listing', 'ignored_count'}
+                or not isinstance(row.get('key'), str) or not isinstance(row.get('path'), str)
+                or not isinstance(row.get('listing'), str) or not isinstance(row.get('ignored_listing'), str)
+                or type(row.get('count')) is not int or type(row.get('ignored_count')) is not int):
+            raise Refusal('the warm test inventory has an invalid binary')
+        path = os.path.join(target, row['path'])
+        if (os.path.isabs(row['path']) or '..' in row['path'].split(os.sep)
+                or not inside(path, target) or not os.path.isfile(path) or is_link(path)):
+            raise Refusal('the warm test inventory has a missing or linked binary')
+        listing = output([path, '--list'], cwd, env)
+        ignored = output([path, '--list', '--ignored'], cwd, env)
+        return dict(key=row['key'], path=row['path'], listing=listing,
+                    count=listed_test_count(listing), ignored_listing=ignored,
+                    ignored_count=listed_test_count(ignored))
+    # Windows process startup is expensive; use the same bounded parallel shape as the gate's listing.
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        return list(pool.map(one, rows))
+
+
+def collect_inventory(cargo, target, command, cwd, env):
+    """Ask Cargo for the exact selected test executables, then list each whole harness."""
+    artifacts = output([cargo] + inventory_build_command(command, cwd), cwd, env)
+    rows = []
+    for line in artifacts.splitlines():
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        if item.get('reason') != 'compiler-artifact' or item.get('profile', {}).get('test') is not True:
+            continue
+        if item.get('fresh') is not True:
+            raise Refusal('the warm test inventory rebuilt after the passing gate')
+        path = item.get('executable')
+        if not path:
+            continue
+        path = os.path.realpath(path)
+        if not inside(path, target):
+            raise Refusal('the warm test inventory has a binary outside the target')
+        rows.append({'key': '%s/%s/%s' % (item['package_id'], item['target']['kind'][0],
+                                          item['target']['name']), 'path': os.path.relpath(path, target),
+                     'listing': '', 'count': 0, 'ignored_listing': '', 'ignored_count': 0})
+    rows.sort(key=lambda row: (row['key'], row['path']))
+    if len({row['key'] for row in rows}) != len(rows):
+        raise Refusal('the warm test inventory has duplicate binaries')
+    return list_inventory(target, rows, cwd, env)
+
+
+def inventory_digest(rows):
+    return hashlib.sha256(json.dumps(rows, sort_keys=True, ensure_ascii=True).encode('utf-8')).hexdigest()
 
 
 def check_warm(owner, current, target, command):
@@ -567,6 +658,15 @@ def launch(args, env=None, cwd=None):
                 raise Refusal('the job-ownership record %s cannot be updated: %s' % (owner_file, e))
         elif reused:
             check_warm(owner, current, target, command)
+            inventory = owner.get('test_inventory') if owner is not None else None
+            if (not isinstance(inventory, list) or not inventory
+                    or owner.get('test_inventory_count') != len(inventory)
+                    or owner.get('test_inventory_sha256') != inventory_digest(inventory)):
+                raise Refusal('the warm test inventory record is missing or corrupt')
+            if list_inventory(target, inventory, cwd, env) != inventory:
+                raise Refusal('the warm test inventory differs from the passing build')
+            if owner['artifact_digest'] != target_digest(target):
+                raise Refusal('the warm artifacts changed while listing the test inventory')
             record['mode'] = 'warm-reuse'
         elif os.listdir(target):
             raise Refusal('the target directory %s is not empty before the launch' % target)
@@ -581,7 +681,8 @@ def launch(args, env=None, cwd=None):
         owner = dict(current, schema=OWNER_SCHEMA, target_identity=record['target_identity'], command=command,
                      state='claimed', status=None, report=report, report_sha256=None, retries=0,
                      claimed_at=record['started_at'], warm_ready=False,
-                     warm_command=warm_command(command) if warm else None, artifact_digest=None)
+                     warm_command=warm_command(command) if warm else None, artifact_digest=None,
+                     test_inventory=None, test_inventory_count=None, test_inventory_sha256=None)
         try:
             write_owner(owner_file, owner, create=not reused)
         except OSError as e:
@@ -610,10 +711,14 @@ def launch(args, env=None, cwd=None):
             owner.update(state='completed', status=status, report_sha256=sha256_of(report), ended_at=now_text())
             if warm and status == 0:
                 try:
+                    inventory = collect_inventory(cargo, target, command, cwd, env)
+                    owner['test_inventory'] = inventory
+                    owner['test_inventory_count'] = len(owner['test_inventory'])
+                    owner['test_inventory_sha256'] = inventory_digest(owner['test_inventory'])
                     owner['artifact_digest'] = target_digest(target)
                     owner['warm_ready'] = True
                 except (OSError, Refusal) as e:
-                    print('gate_build: warm artifacts cannot be recorded: %s' % e, file=sys.stderr)
+                    print('gate_build: warm inventory or artifacts cannot be recorded: %s' % e, file=sys.stderr)
         try:
             write_owner(owner_file, owner, create=False)
         except OSError as e:

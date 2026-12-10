@@ -1,12 +1,9 @@
-"""The gate's clean-target launch (scripts/ci/gate_build.py).
+"""The gate's clean, verified warm and same-job retry launches (scripts/ci/gate_build.py).
 
-Every gate job's first launch builds in a new, empty target directory that the launch creates itself: no
-compiled output survives from an earlier job, run or attempt, so no mtime, size or Cargo freshness bit can
-make an old binary pass for the current source. The job's one retry of its failed binaries reuses only
-that job's target, after the helper checks the job, the source content, the toolchain, the flags, the
-selection and the first report. The tests build a small real Cargo fixture; they never mock Cargo to show
-that the new source runs or that a changed source refuses the retry. The control-flow cases use a stand-in
-`cargo` and `rustc` on PATH.
+The clean first launch claims an empty target. A passing warm-enabled launch records content identities
+and the complete test inventory, including ignored tests; a later launch verifies both before the gate.
+The job's failed-binary retry still checks the run identity and first report. Real Cargo fixtures exercise
+source freshness and inventory, while the other control-flow cases use stand-in tools on PATH.
 
 The helper has no bootstrap build: the optional shared-graph cut is not selected, so its on-path case is
 inapplicable and only the off path is pinned here.
@@ -269,7 +266,7 @@ class GateBuild(unittest.TestCase):
         bin_dir = self.tmp / 'cargo-bin'
         bin_dir.mkdir()
         wrapper = bin_dir / 'cargo'
-        wrapper.write_text('#!/bin/sh\nif [ "$1" = qa ]; then shift; exec "%s" test --profile gate -- --nocapture; fi\n'
+        wrapper.write_text('#!/bin/sh\nif [ "$1" = qa ]; then [ -z "$GATE_FIXTURE_MARKER" ] || touch "$GATE_FIXTURE_MARKER"; shift; exec "%s" test --profile gate -- --nocapture; fi\n'
                            'exec "%s" "$@"\n' % ((shutil.which('cargo'),) * 2))
         wrapper.chmod(0o755)
         target = self.tmp / 'test-target'
@@ -283,8 +280,11 @@ class GateBuild(unittest.TestCase):
                               clean_env(PATH=str(bin_dir) + os.pathsep + os.environ['PATH'],
                                         **dict(job, GITHUB_RUN_ID=run)))
 
+        cold_start = time.monotonic()
         cold = launch('10')
+        cold_secs = time.monotonic() - cold_start
         self.assertEqual(cold.returncode, 0, cold.stdout + cold.stderr)
+        self.assertTrue(json.loads(Path(str(target) + '.owner.json').read_text())['warm_ready'], cold.stderr)
         binaries = list((target / 'gate' / 'deps').glob('qa_gate-*' + EXE))
         binaries = [p for p in binaries if p.is_file() and os.access(p, os.X_OK)]
         self.assertEqual(len(binaries), 1, binaries)
@@ -294,12 +294,56 @@ class GateBuild(unittest.TestCase):
         self.assertIn('tests::passes: test', cold_list.stdout)
         self.assertIn('tests::skipped: test', cold_list.stdout)
         self.assertIn('1 passed; 0 failed; 1 ignored', cold.stdout)
+        warm_start = time.monotonic()
         warm = launch('11')
+        warm_secs = time.monotonic() - warm_start
         self.assertEqual(warm.returncode, 0, warm.stdout + warm.stderr)
         warm_list = subprocess.run([str(binary), '--list'], cwd=work, capture_output=True, text=True, check=True)
         self.assertEqual(warm_list.stdout, cold_list.stdout)
         self.assertEqual((binary.stat().st_ino, binary.stat().st_mtime_ns), before)
         self.assertIn('1 passed; 0 failed; 1 ignored', warm.stdout)
+
+        owner = Path(str(target) + '.owner.json')
+        saved = json.loads(owner.read_text())
+        inventory = saved['test_inventory']
+        self.assertEqual(len(inventory), 1)
+        self.assertIn('tests::passes: test', inventory[0]['listing'])
+        self.assertIn('tests::skipped: test', inventory[0]['listing'])
+        self.assertIn('tests::skipped: test', inventory[0]['ignored_listing'])
+        self.assertEqual(inventory[0]['count'], 2)
+        self.assertEqual(inventory[0]['ignored_count'], 1)
+        self.assertEqual(saved['test_inventory_count'], len(inventory))
+        print('fixture inventory: %d binary, %d tests, %d ignored; cold %.3f s, warm %.3f s'
+              % (len(inventory), inventory[0]['count'], inventory[0]['ignored_count'], cold_secs, warm_secs),
+              file=sys.stderr)
+        for changed in ('listing', 'count', 'ignored_listing', 'ignored_count'):
+            with self.subTest(changed=changed):
+                altered = json.loads(json.dumps(saved))
+                altered['test_inventory'][0][changed] = (altered['test_inventory'][0][changed] + 1
+                                                         if 'count' in changed else 'mismatch\n')
+                altered['test_inventory_sha256'] = self.helper.inventory_digest(altered['test_inventory'])
+                owner.write_text(json.dumps(altered))
+                owner.chmod(0o600)
+                marker = work / 'gate-marker'
+                marker.unlink(missing_ok=True)
+                denied = run_helper(work, ['--target-dir', str(target), '--warm-job-target',
+                                           '--receipt', str(receipt), 'cargo', 'qa', '--tier', 'release'],
+                                    clean_env(PATH=str(bin_dir) + os.pathsep + os.environ['PATH'],
+                                              GATE_FIXTURE_MARKER=str(marker),
+                                              **dict(job, GITHUB_RUN_ID='12')))
+                self.assertEqual(denied.returncode, self.helper.REFUSED, denied.stdout + denied.stderr)
+                self.assertIn('inventory', denied.stderr)
+                self.assertFalse(marker.exists(), 'the gate command launched')
+        owner.write_text(json.dumps(dict(saved, test_inventory=[])))
+        owner.chmod(0o600)
+        denied = launch('12')
+        self.assertEqual(denied.returncode, self.helper.REFUSED, denied.stdout + denied.stderr)
+        self.assertIn('inventory', denied.stderr)
+        owner.write_text(json.dumps(saved))
+        owner.chmod(0o600)
+        owner.unlink()
+        denied = launch('13')
+        self.assertEqual(denied.returncode, self.helper.REFUSED, denied.stdout + denied.stderr)
 
     def test_r710g_warm_refuses_changed_toolchain_and_nonprivate_record(self):
         stand = StandIn(self.tmp / 'stand')
@@ -314,7 +358,7 @@ class GateBuild(unittest.TestCase):
         calls = len(stand.launched())
         changed = launch(FAKE_RUSTC_VERSION='9.9.9')
         self.assertEqual(changed.returncode, self.helper.REFUSED, changed.stderr)
-        self.assertIn('toolchain', changed.stderr)
+        self.assertIn('not a completed passing build', changed.stderr)
         self.assertEqual(len(stand.launched()), calls)
         if not WINDOWS:
             owner = Path(str(target) + '.owner.json')
@@ -335,7 +379,18 @@ class GateBuild(unittest.TestCase):
         receipt = self.tmp / 'receipt.json'
         job = dict(GITHUB_REPOSITORY='owner/repo', GITHUB_WORKSPACE=str(work), GITHUB_RUN_ID='7',
                    GITHUB_RUN_ATTEMPT='1', GITHUB_JOB='linux')
-        env = clean_env(**job)
+        if WINDOWS:
+            self.skipTest('real Cargo inventory fixture uses a POSIX shell wrapper; Windows runner pending')
+        # Model qa-gate's test discovery as part of the gate command, not before the gate clock.
+        bin_dir = self.tmp / 'cargo-bin'
+        bin_dir.mkdir()
+        wrapper = bin_dir / 'cargo'
+        actual_cargo = shutil.which('cargo')
+        wrapper.write_text('#!/bin/sh\nif [ "$1" = qa ]; then shift; "%s" test --profile gate --no-run --locked >/dev/null || exit $?; exec "%s" qa "$@"; fi\nexec "%s" "$@"\n'
+                           % ((actual_cargo,) * 3))
+        wrapper.chmod(0o755)
+        path = str(bin_dir) + os.pathsep + os.environ['PATH']
+        env = clean_env(PATH=path, **job)
 
         def launch(environment=env, command=None, signed=False):
             return run_helper(work, ['--target-dir', str(target), '--warm-job-target']
@@ -347,7 +402,7 @@ class GateBuild(unittest.TestCase):
         exe = target / 'gate' / ('qa-gate' + EXE)
         first = (exe.stat().st_ino, exe.stat().st_mtime_ns)
         cold_list = subprocess.run([str(exe), '--list'], cwd=work, capture_output=True, text=True, check=True)
-        warm_env = clean_env(**dict(job, GITHUB_RUN_ID='8'))
+        warm_env = clean_env(PATH=path, **dict(job, GITHUB_RUN_ID='8'))
         warm = launch(warm_env)
         self.assertEqual(warm.returncode, 0, warm.stdout + warm.stderr)
         self.assertEqual((exe.stat().st_ino, exe.stat().st_mtime_ns), first)
@@ -379,9 +434,17 @@ class GateBuild(unittest.TestCase):
         lock.write_text(original_lock + '# changed\n')
         refused('checkout')
         lock.write_text(original_lock)
-        refused('build_env', clean_env(RUSTFLAGS='-C debuginfo=0', **dict(job, GITHUB_RUN_ID='8')))
+        if not WINDOWS:
+            alternate = self.tmp / 'alternate-bin'
+            alternate.mkdir()
+            alternate_rustc = alternate / 'rustc'
+            alternate_rustc.write_text('#!/bin/sh\nexec "%s" "$@"\n' % shutil.which('rustc'))
+            alternate_rustc.chmod(0o755)
+            refused('toolchain', clean_env(PATH=str(alternate) + os.pathsep + path,
+                                           **dict(job, GITHUB_RUN_ID='8')))
+        refused('build_env', clean_env(PATH=path, RUSTFLAGS='-C debuginfo=0', **dict(job, GITHUB_RUN_ID='8')))
         refused('selection', command=['cargo', 'qa', '--tier', 'release', '--only', 'cli'])
-        refused('job', clean_env(**dict(job, GITHUB_RUN_ID='8', GITHUB_JOB='macos')))
+        refused('job', clean_env(PATH=path, **dict(job, GITHUB_RUN_ID='8', GITHUB_JOB='macos')))
         refused('clean-only', signed=True)
         signed_target = self.tmp / 'signed-clean'
         signed_run = run_helper(work, ['--target-dir', str(signed_target), '--signed-build', '--receipt',
