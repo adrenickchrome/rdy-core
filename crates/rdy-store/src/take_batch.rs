@@ -1033,6 +1033,10 @@ fn check_capacity(
         CAPACITY_FIX, depth_limit, edges_limit, exceeds_text, objects_limit,
     };
     let bounds = HolderCapacity::current();
+    // A project's partial-history frontier deliberately has a missing prev. Its state take
+    // has no complete holder chain to bound; holder takes must never use that exception.
+    let partial_project = after.has(crate::format::FEATURE_PARTIAL_HISTORY)
+        && reader.mode().map_err(|e| store_error(e, None))? == crate::holder::StoreMode::Project;
     let refuse = |limit: String| StreamError::capacity(exceeds_text(&limit), CAPACITY_FIX);
     let deltas = after.has(crate::format::FEATURE_SNAPSHOT_DELTA);
     let (held_objects, held_edges) = reader
@@ -1076,6 +1080,16 @@ fn check_capacity(
     let too_deep = || refuse(depth_limit(bounds.landing_depth as usize));
     let mut depth: std::collections::HashMap<Hash, u64> = std::collections::HashMap::new();
     for key in writes.keys().filter(|k| k.kind == kinds::LANDING) {
+        // Resolving a held wait can make an existing descendant deeper than any new landing.
+        // Until those descendants are included in the prospective bound, refuse the take.
+        if !partial_project
+            && reader
+                .index()
+                .landing_has_waits(&key.hash)
+                .map_err(|e| store_error(e, Some(*key)))?
+        {
+            return Err(too_deep());
+        }
         let mut chain: Vec<Hash> = Vec::new();
         let mut cur = Some(key.hash);
         let mut base = 0u64;
@@ -1089,10 +1103,14 @@ fn check_capacity(
                 hash: h,
             };
             if !writes.contains_key(&k) {
-                base = reader
+                base = match reader
                     .landing_depth(&h)
                     .map_err(|e| store_error(e, Some(k)))?
-                    .unwrap_or(0);
+                {
+                    Some(d) => d,
+                    None if partial_project => 0,
+                    None => return Err(too_deep()),
+                };
                 break;
             }
             chain.push(h);
