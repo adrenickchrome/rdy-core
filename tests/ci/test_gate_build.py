@@ -264,6 +264,120 @@ class GateBuild(unittest.TestCase):
         return launch, target, receipt
 
     @unittest.skipIf(WINDOWS, 'real Cargo fixture uses a POSIX shell wrapper')
+    def test_r710g3_gate_boundary_mutation_refuses_current_launch(self):
+        # The wrapper changes an input only when the gate command starts, after the helper's
+        # last preflight digest. Both replacements retain the old size and mtime, so Cargo
+        # can run the old binary successfully despite reading changed source/config bytes.
+        for kind in ('source', 'config'):
+            with self.subTest(kind=kind):
+                root = self.tmp / kind
+                root.mkdir()
+                work = make_fixture(root)
+                home = root / 'cargo-home'
+                home.mkdir()
+                if kind == 'source':
+                    source = work / 'src/main.rs'
+                    victim = work / 'src/linked.rs'
+                    victim.write_text(source.read_text())
+                    source.unlink()
+                    source.symlink_to('linked.rs')
+                    git(work, 'add', '-A')
+                    git(work, 'commit', '-q', '-m', 'internal link')
+                    git(work, 'config', 'core.trustctime', 'false')
+                else:
+                    victim = home / 'config.toml'
+                    victim.write_text('[build]\nrustflags = ["--cfg", "before"]\n')
+                bin_dir = root / 'bin'
+                bin_dir.mkdir()
+                wrapper = bin_dir / 'cargo'
+                actual = shutil.which('cargo')
+                wrapper.write_text(
+                    '#!/bin/sh\nif [ "$1" = qa ]; then\n'
+                    '  if [ -n "$GATE_SWAP_SOURCE" ]; then cp -p "$GATE_SWAP_SOURCE" "$GATE_SWAP_DEST"; fi\n'
+                    '  shift\n  "%s" test --profile gate --no-run --locked >/dev/null || exit $?\n'
+                    '  exec "%s" qa "$@"\nfi\nexec "%s" "$@"\n' % ((actual,) * 3))
+                wrapper.chmod(0o755)
+                target = root / 'warm-target'
+                receipt = root / 'receipt.json'
+                marker = root / 'marker'
+                job = dict(GITHUB_REPOSITORY='owner/repo', GITHUB_WORKSPACE=str(work),
+                           GITHUB_JOB='linux', GITHUB_RUN_ATTEMPT='1')
+
+                def launch(run, **extra):
+                    env = clean_env(PATH=str(bin_dir) + os.pathsep + os.environ['PATH'],
+                                    CARGO_HOME=str(home), GATE_FIXTURE_MARKER=str(marker),
+                                    **dict(job, GITHUB_RUN_ID=run), **extra)
+                    return run_helper(work, ['--target-dir', str(target), '--warm-job-target',
+                                             '--receipt', str(receipt), 'cargo', 'qa', '--tier', 'release'], env)
+
+                if kind == 'source':
+                    stamp = victim.stat().st_mtime_ns - 3600 * 10**9
+                    os.utime(victim, ns=(stamp, stamp))
+                    git(work, 'update-index', '--refresh')
+                cold = launch('1')
+                self.assertEqual(cold.returncode, 0, cold.stdout + cold.stderr)
+                self.assertEqual(marker.read_text(), 'old')
+                self.assertTrue(json.loads(Path(str(target) + '.owner.json').read_text())['warm_ready'])
+                marker.unlink()
+                altered = root / 'altered'
+                altered.write_text(FIXTURE_MAIN % 'new' if kind == 'source'
+                                   else '[build]\nrustflags = ["--cfg", "after_"]\n')
+                old = victim.stat()
+                self.assertEqual(altered.stat().st_size, old.st_size)
+                os.utime(altered, ns=(old.st_atime_ns, old.st_mtime_ns))
+                swapped = launch('2', GATE_SWAP_SOURCE=str(altered), GATE_SWAP_DEST=str(victim))
+                self.assertEqual(marker.read_text(), 'old', swapped.stdout + swapped.stderr)
+                self.assertEqual(swapped.returncode, self.helper.REFUSED, swapped.stdout + swapped.stderr)
+                self.assertIn('warm build inputs changed during the gate', swapped.stderr)
+                row = launches(receipt)[-1]
+                self.assertEqual(row['mode'], 'warm-reuse')
+                self.assertEqual(row['status'], self.helper.REFUSED)
+                self.assertIn('warm build inputs changed during the gate', row['refusal'])
+                owner = json.loads(Path(str(target) + '.owner.json').read_text())
+                self.assertFalse(owner['warm_ready'])
+                self.assertEqual(owner['status'], self.helper.REFUSED)
+
+    @unittest.skipIf(WINDOWS, 'real Cargo fixture uses a POSIX shell wrapper')
+    def test_r710g3_gate_boundary_mutation_keeps_child_failure(self):
+        work = make_fixture(self.tmp)
+        source = work / 'src/main.rs'
+        bin_dir = self.tmp / 'bin'
+        bin_dir.mkdir()
+        wrapper = bin_dir / 'cargo'
+        actual = shutil.which('cargo')
+        wrapper.write_text('#!/bin/sh\nif [ "$1" = qa ]; then\n'
+                           '  if [ -n "$GATE_SWAP_SOURCE" ]; then cp -p "$GATE_SWAP_SOURCE" src/main.rs; exit 17; fi\n'
+                           '  shift\n  "%s" test --profile gate --no-run --locked >/dev/null || exit $?\n'
+                           '  exec "%s" qa "$@"\nfi\nexec "%s" "$@"\n' % ((actual,) * 3))
+        wrapper.chmod(0o755)
+        target = self.tmp / 'warm-target'
+        receipt = self.tmp / 'receipt.json'
+        job = dict(GITHUB_REPOSITORY='owner/repo', GITHUB_WORKSPACE=str(work),
+                   GITHUB_JOB='linux', GITHUB_RUN_ATTEMPT='1')
+
+        def launch(run, **extra):
+            env = clean_env(PATH=str(bin_dir) + os.pathsep + os.environ['PATH'],
+                            **dict(job, GITHUB_RUN_ID=run), **extra)
+            return run_helper(work, ['--target-dir', str(target), '--warm-job-target',
+                                     '--receipt', str(receipt), 'cargo', 'qa', '--tier', 'release'], env)
+
+        cold = launch('1')
+        self.assertEqual(cold.returncode, 0, cold.stdout + cold.stderr)
+        altered = self.tmp / 'altered'
+        altered.write_text(FIXTURE_MAIN % 'new')
+        old = source.stat()
+        self.assertEqual(altered.stat().st_size, old.st_size)
+        os.utime(altered, ns=(old.st_atime_ns, old.st_mtime_ns))
+        failed = launch('2', GATE_SWAP_SOURCE=str(altered))
+        self.assertEqual(failed.returncode, 17, failed.stdout + failed.stderr)
+        row = launches(receipt)[-1]
+        self.assertEqual(row['status'], 17)
+        self.assertIn('warm build inputs changed during the gate', row['refusal'])
+        owner = json.loads(Path(str(target) + '.owner.json').read_text())
+        self.assertFalse(owner['warm_ready'])
+        self.assertEqual(owner['status'], 17)
+
+    @unittest.skipIf(WINDOWS, 'real Cargo fixture uses a POSIX shell wrapper')
     def test_r710g2_external_source_symlink_refuses_before_cargo(self):
         work = make_fixture(self.tmp)
         source = work / 'src/main.rs'

@@ -29,6 +29,8 @@ the compiled outputs, created exclusively and replaced atomically). It binds the
 job (repository, workspace, run, attempt and job), the content of every source file, the toolchain, the
 Cargo flags and the gate's selection, and, once the gate ends, its status and the digest of its report.
 A record that cannot be written leaves the gate running and its retry refused.
+An in-flight input mutation can reach Cargo; if the post-gate content check detects it, that
+launch fails, records the mismatch and cannot become a warm source, even when Cargo returned zero.
 After a passing warm-enabled cold gate, Cargo names the complete selected test executables using
 the gate's same profile and platform tier. The helper refuses warm readiness if discovery would
 rebuild after the gate, then records each binary's full `--list` and `--list --ignored` output and
@@ -68,6 +70,7 @@ import subprocess
 import sys
 
 REFUSED = 2
+WARM_INPUT_MISMATCH = 'the warm build inputs changed during the gate'
 
 # Variables that would put the outputs elsewhere, run a compiler wrapper or cache, or build for another
 # triple than the host.
@@ -465,6 +468,19 @@ def cargo_configuration(cwd, env):
             inputs.append([os.path.normcase(os.path.realpath(path)), digest])
     return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode('utf-8')).hexdigest()
 
+def verify_gate_inputs(cwd, env, target, current):
+    """Recheck the warm build inputs after Cargo; stat and mtimes are not evidence."""
+    toolchain = current['toolchain']
+    if (cargo_configuration(cwd, env) != current['cargo_configuration']
+            or source_digest(cwd, env, [target, os.path.join(cwd, 'target')]) != current['source_digest']
+            or sha256_of(os.path.join(cwd, 'Cargo.lock')) != current['lockfile_sha256']
+            or build_env(env) != current['build_env']
+            or sha256_of(toolchain['cargo_path']) != toolchain['cargo_sha256']
+            or sha256_of(toolchain['rustc_path']) != toolchain['rustc_sha256']
+            or sha256_of(os.path.join(toolchain['sysroot'], 'bin',
+                                      'rustc.exe' if os.name == 'nt' else 'rustc')) != toolchain['compiler_sha256']):
+        raise Refusal(WARM_INPUT_MISMATCH)
+
 
 def owner_path(target):
     return target + OWNER_SUFFIX
@@ -751,30 +767,53 @@ def launch(args, env=None, cwd=None):
     status = subprocess.call([cargo] + command[1:], cwd=cwd, env=env)
     if status < 0:
         status = 128 - status
+    def input_mismatch():
+        nonlocal status
+        if record['refusal'] is None:
+            print('gate_build: refused: %s' % WARM_INPUT_MISMATCH, file=sys.stderr)
+        record['refusal'] = WARM_INPUT_MISMATCH
+        status = status or REFUSED
+        record['status'] = status
+        if owner is not None:
+            owner['status'] = status
+
+    # A gate that ran against changed inputs cannot pass, even if Cargo exits zero. Check
+    # before discovery (which itself invokes Cargo), then again after discovery. A failing
+    # child keeps its own nonzero exit status, but the receipt still names the mismatch.
+    if warm:
+        try:
+            verify_gate_inputs(cwd, env, target, current)
+        except (OSError, Refusal):
+            input_mismatch()
     record['status'] = status
-    write_receipt(receipt, record, index)
     if owner is not None:
         if retry:
             owner.update(state='retried', retry_status=status, retry_ended_at=now_text())
         else:
             owner.update(state='completed', status=status, report_sha256=sha256_of(report), ended_at=now_text())
             if warm and status == 0:
+                inventory_ready = False
                 try:
                     inventory = collect_inventory(cargo, target, command, cwd, env)
                     owner['test_inventory'] = inventory
                     owner['test_inventory_count'] = len(owner['test_inventory'])
                     owner['test_inventory_sha256'] = inventory_digest(owner['test_inventory'])
                     owner['artifact_digest'] = target_digest(target)
-                    if cargo_configuration(cwd, env) != configuration or sources != source_digest(
-                            cwd, env, [target, os.path.join(cwd, 'target')]):
-                        raise Refusal('the warm build inputs changed during the gate')
-                    owner['warm_ready'] = True
+                    inventory_ready = True
                 except (OSError, Refusal) as e:
-                    print('gate_build: warm inventory or artifacts cannot be recorded: %s' % e, file=sys.stderr)
+                    print('gate_build: warm inventory or artifacts cannot be recorded: %s' % e,
+                          file=sys.stderr)
+                try:
+                    verify_gate_inputs(cwd, env, target, current)
+                except (OSError, Refusal):
+                    input_mismatch()
+                else:
+                    owner['warm_ready'] = inventory_ready
         try:
             write_owner(owner_file, owner, create=False)
         except OSError as e:
             print('gate_build: could not update the job-ownership record %s: %s' % (owner_file, e), file=sys.stderr)
+    write_receipt(receipt, record, index)
     return status
 
 
