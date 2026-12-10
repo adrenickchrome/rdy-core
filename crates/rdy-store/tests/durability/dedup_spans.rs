@@ -1441,6 +1441,98 @@ fn row(prev: &[u8; 32], body: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Damaged length prefixes with a checked successor never authorize a map cut.
+#[test]
+fn damaged_interior_spanmap_length_never_cuts_valid_successors() {
+    let work = tempfile::tempdir().unwrap();
+    let rows = [0, 1, 2].map(|offset| dedup::SpanMapRecordV1::Through {
+        end: rdy_store::segment::Location { segment: 0, offset },
+    });
+    let good = journal(&rows);
+    let first = dedup::FILE_HEADER as usize;
+    let first_len = u32::from_le_bytes(good[first..first + 4].try_into().unwrap());
+    let second = first + 4 + first_len as usize + 32;
+    let second_len = u32::from_le_bytes(good[second..second + 4].try_into().unwrap());
+    for (row, at, len) in [("first", first, first_len), ("second", second, second_len)] {
+        for (name, damaged) in [
+            ("shrunk", len - 1),
+            ("enlarged", len + 1),
+            ("flipped", len ^ 0x10),
+            ("oversized", dedup::MAX_ROW_BYTES as u32 + 1),
+            ("max", u32::MAX),
+        ] {
+            let path = work.path().join(format!("{row}-{name}"));
+            std::fs::create_dir(&path).unwrap();
+            let mut bytes = good.clone();
+            bytes[at..at + 4].copy_from_slice(&damaged.to_le_bytes());
+            std::fs::write(path.join(SPANMAP_FILE), &bytes).unwrap();
+            assert!(
+                matches!(
+                    SpanMap::load(&path, MapOpen::Writable),
+                    Err(StoreError::DedupCorrupt)
+                ),
+                "{row}-{name}"
+            );
+            assert_eq!(
+                std::fs::read(path.join(SPANMAP_FILE)).unwrap(),
+                bytes,
+                "{row}-{name}"
+            );
+            assert!(
+                std::fs::read_dir(&path)
+                    .unwrap()
+                    .all(|e| !dedup::is_quarantine_name(&e.unwrap().file_name().to_string_lossy())),
+                "{row}-{name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn genuine_spanmap_torn_tails_still_quarantine_at_eof() {
+    let work = tempfile::tempdir().unwrap();
+    let rows = [dedup::SpanMapRecordV1::Through {
+        end: rdy_store::segment::Location {
+            segment: 0,
+            offset: 0,
+        },
+    }];
+    let good = journal(&rows);
+    for (name, suffix) in [
+        ("short-prefix", vec![1, 2]),
+        (
+            "short-body",
+            [3u32.to_le_bytes().as_slice(), &[1, 2]].concat(),
+        ),
+        ("bad-digest", {
+            let mut row = journal(&[dedup::SpanMapRecordV1::Through {
+                end: rdy_store::segment::Location {
+                    segment: 0,
+                    offset: 1,
+                },
+            }])[dedup::FILE_HEADER as usize..]
+                .to_vec();
+            *row.last_mut().unwrap() ^= 0x80;
+            row
+        }),
+    ] {
+        let path = work.path().join(name);
+        std::fs::create_dir(&path).unwrap();
+        let mut bytes = good.clone();
+        bytes.extend_from_slice(&suffix);
+        std::fs::write(path.join(SPANMAP_FILE), &bytes).unwrap();
+        let map = SpanMap::load(&path, MapOpen::Writable).unwrap();
+        assert_eq!(map.rows(), 1, "{name}");
+        assert_eq!(
+            std::fs::read(path.join(SPANMAP_FILE)).unwrap(),
+            good,
+            "{name}"
+        );
+        let quarantine = map.quarantined().expect("torn tail quarantined");
+        assert_eq!(std::fs::read(quarantine).unwrap(), suffix, "{name}");
+    }
+}
+
 /// r5902: map damage and limits fail closed. Punched bytes with no map, and a row whose source
 /// header is absent or wrong, fail the read-time checks; open reads no frame header to load the
 /// map. A bad header, interior damage, a forward source, an overlap and an out-of-bounds range
