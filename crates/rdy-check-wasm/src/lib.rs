@@ -11,6 +11,7 @@ mod result;
 mod run;
 
 pub use compile::compile_module;
+pub use instance::{TestGrowthOom, oom_in_next_growth_for_tests};
 pub use result::decode_result;
 pub use run::{TestPanic, panic_in_next_run_for_tests, run_block};
 

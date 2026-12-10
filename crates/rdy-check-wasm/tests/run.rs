@@ -5,8 +5,8 @@
 use guest::*;
 use rdy_check_wasm::config::{BLOCK_FUEL, INPUT_BYTES_MAX, OUTPUT_BYTES_MAX};
 use rdy_check_wasm::{
-    CheckResult, CompiledModule, RunFailure, RunOutcome, TestPanic, compile_module, decode_result,
-    panic_in_next_run_for_tests, run_block,
+    CheckResult, CompiledModule, RunFailure, RunOutcome, TestGrowthOom, TestPanic, compile_module,
+    decode_result, oom_in_next_growth_for_tests, panic_in_next_run_for_tests, run_block,
 };
 
 /// A small encoder of check modules and of the instructions their two functions run.
@@ -417,6 +417,39 @@ fn wck5_memory_grow_at_and_past_256_pages() {
     let mut g = Guest::new().check(&[], &code);
     g.tables.push([vec![FUNCREF], limits(0, None)].concat());
     assert_eq!(result(&g.compile(), b"{}"), Ok(CheckResult::Pass));
+}
+
+#[test]
+fn wck5_host_oom_during_growth_is_not_a_guest_result() {
+    let grow_memory = [i32c(1), memory_grow(), vec![DROP]].concat();
+    let grow_table = [ref_null_func(), i32c(1), table_grow(), vec![DROP]].concat();
+    for (kind, grow) in [
+        (TestGrowthOom::Memory, grow_memory),
+        (TestGrowthOom::Table, grow_table),
+    ] {
+        for in_alloc in [true, false] {
+            let mut guest = if in_alloc {
+                Guest::new().alloc(&[], &[grow.clone(), i32c(1024)].concat())
+            } else {
+                Guest::new().check(&[], &[grow.clone(), out(0, PASS.len() as u32)].concat())
+            };
+            if kind == TestGrowthOom::Table {
+                guest.tables.push([vec![FUNCREF], limits(1, None)].concat());
+            }
+            let module = guest.compile();
+            assert_eq!(run(&module, b"{}").result, Ok(CheckResult::Pass));
+            oom_in_next_growth_for_tests(kind);
+            assert_eq!(
+                run(&module, b"{}"),
+                RunOutcome {
+                    result: Err(RunFailure::HostFault),
+                    fuel: 0,
+                },
+                "{kind:?} in_alloc={in_alloc}"
+            );
+            assert_eq!(run(&module, b"{}").result, Ok(CheckResult::Pass));
+        }
+    }
 }
 
 /// A module whose `rdy_check_v1` calls function 2, `f(n)`, with the `i32` at the start of its
