@@ -346,8 +346,8 @@ pub struct MoveBatch {
     head: Hash,
     head_kind: u8,
     checked_at: Location,
-    /// Canonical root of the holder that checked this plan; locations alone are not store IDs.
-    checked_store: std::path::PathBuf,
+    /// Identity of the holder that checked this plan; paths and locations can be reused.
+    checked_store: crate::fileid::FileId,
     /// A pushed history that carries a removal (D-FNRXT): its batch files and target. The move
     /// takes it through the store's checked take, with the move's refs in the same batch
     /// ([`Store::move_canon_with`]); `records` then holds its present records only.
@@ -926,7 +926,7 @@ impl StoreReader {
             head,
             head_kind,
             checked_at,
-            checked_store: self.dir().canonicalize()?,
+            checked_store: crate::fileid::FileId::lstat(&self.dir().canonicalize()?)?,
             history: None,
             facts,
         })
@@ -982,7 +982,7 @@ impl StoreReader {
             head,
             head_kind,
             checked_at,
-            checked_store: self.dir().canonicalize()?,
+            checked_store: crate::fileid::FileId::lstat(&self.dir().canonicalize()?)?,
             history: Some(Arc::new(HistoryFiles {
                 files,
                 target: crate::take_batch::HistoryTarget {
@@ -1824,7 +1824,8 @@ fn prepare_over<E>(
     tag_rule: impl FnOnce(&StoreReader, &[CarriedTag]) -> Result<Vec<Hash>, E>,
 ) -> Result<PreparedMove, TakeError<E>> {
     let rechecked;
-    let same_store = reader.dir().canonicalize()? == batch.checked_store;
+    let same_store =
+        crate::fileid::FileId::lstat(&reader.dir().canonicalize()?)? == batch.checked_store;
     let plan = if same_store && (batch.history.is_some() || checked_at == batch.checked_at) {
         batch
     } else if let Some(history) = &batch.history {
