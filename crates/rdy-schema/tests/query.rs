@@ -45,6 +45,31 @@ fn qly1_all_stages_have_typed_asts_and_absolute_spans() {
     }
 }
 #[test]
+fn qly1_leading_whitespace_keeps_filter_spans_in_source_characters() {
+    let text = "  key = x";
+    let no_stage = ok(text);
+    assert_eq!(no_stage.filter, filter::parse(text, &pack()).unwrap());
+    assert_eq!(no_stage.filter_span, 0..text.chars().count());
+    assert!(no_stage.stages.is_empty());
+
+    for (text, expected) in [
+        ("  key = x | count", 2..9),
+        (" \u{2003}key = x  | count", 2..9),
+    ] {
+        let q = ok(text);
+        assert_eq!(q.filter_span, expected);
+        assert_eq!(q.stages.len(), 1);
+        assert_eq!(q.filter.text.trim(), "key = x");
+        assert_eq!(
+            text.chars()
+                .skip(q.filter_span.start)
+                .take(q.filter_span.end - q.filter_span.start)
+                .collect::<String>(),
+            "key = x"
+        );
+    }
+}
+#[test]
 fn qly1_lone_pipe_separator_preserves_filter_values_and_quotes() {
     for text in ["key = a|b", "key = |", "key = \"a | b\"", "key = | | count"] {
         let q = ok(text);

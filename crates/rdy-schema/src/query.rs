@@ -294,7 +294,7 @@ fn parse_inner(text: &str, pack: Option<&Pack>) -> Result<Query, QueryError> {
     // The first expression consumes values (including bare pipes) before looking for a separator.
     let (prefix, end) = filter::parse_prefix(text, pack).map_err(|e| from_filter(e, 0))?;
     let start = text.find(|c: char| !c.is_whitespace()).unwrap_or(0);
-    let filter_span = chars(text, start)..chars(text, start + prefix.text.trim_end().len());
+    let filter_span = chars(text, start)..chars(text, prefix.text.len());
     let mut query = Query {
         text: text.into(),
         filter: prefix,
