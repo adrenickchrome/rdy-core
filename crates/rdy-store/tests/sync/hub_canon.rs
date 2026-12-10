@@ -249,6 +249,35 @@ fn format_has_hub(dir: &Path) -> bool {
 }
 
 #[test]
+fn scc1_checked_move_is_bound_to_its_holder_even_at_equal_log_location() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut src = Src::new(dir.path(), "src");
+    let (a_head, a_records) = src.land(None, "b-00001", "one");
+    let (_, b_records) = src.land(None, "b-00002", "two");
+    let mut a = holder(dir.path(), "a");
+    let mut b = holder(dir.path(), "b");
+    a.write(a_records).unwrap();
+    b.write(b_records).unwrap();
+    let batch = a.reader().check_move_batch(vec![], a_head).unwrap();
+    assert_eq!(batch.checked_at(), b.log_end());
+    assert!(!b.reader().has_kind(kinds::LANDING, &a_head).unwrap());
+    let before = state(&b);
+    let message = refused(b.move_canon(&batch, &CanonMove::Seed, None, AT));
+    assert!(message.contains("pushed head"), "{message}");
+    assert_eq!(state(&b), before);
+    assert_eq!(b.canon_head().unwrap(), None);
+    b.check_holder().unwrap();
+
+    // The same checked plan remains valid on its originating holder at that location.
+    assert_eq!(a.log_end(), batch.checked_at());
+    assert_eq!(
+        a.move_canon(&batch, &CanonMove::Seed, None, AT).unwrap(),
+        Moved::Moved { tip: a_head }
+    );
+    a.check_holder().unwrap();
+}
+
+#[test]
 fn scc1_feature_first_ref_and_rollback_are_one_batch() {
     let dir = tempfile::tempdir().unwrap();
     let mut src = Src::new(dir.path(), "src");
