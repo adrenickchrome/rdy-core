@@ -1629,7 +1629,8 @@ fn cp8_cursor_reuses_briefing_tail_and_digest_width() {
     bad(format!("plan1:1,1:{digest}:{sel}"));
     bad(format!("plan1:x:{digest}:{sel}"));
     bad(format!("plan1:1:{}:{sel}", &digest[..15]));
-    bad(format!("plan1:1:{}:{sel}", digest.to_uppercase()));
+    // Force an uppercase hex letter even when the live digest has only digits.
+    bad(format!("plan1:1:A{}:{sel}", &digest[1..]));
     bad(format!("plan1:1:{digest}:canon"));
     bad(format!(
         "plan1:1:{digest}:proposal:P-{}",
