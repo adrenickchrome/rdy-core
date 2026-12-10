@@ -230,3 +230,71 @@ fn qly2_portable_dump_loads_and_keeps_logical_rows() {
             .collect::<Vec<_>>()
     );
 }
+
+fn fanout_id(n: usize) -> String {
+    let digits: String = (0..5)
+        .rev()
+        .map(|shift| rdy_model::CROCKFORD[(n >> (shift * 5)) & 31] as char)
+        .collect();
+    format!("c-{digits}")
+}
+
+fn prose_id(n: usize) -> String {
+    fanout_id(n).replacen("c-", "p-", 1)
+}
+
+fn stored_fanout(targets: usize) -> (tempfile::TempDir, Rdy) {
+    let (dir, mut rdy) = project();
+    let mut ops = vec![
+        json!({"op":"create", "type":"doc", "id":"$d", "fields":{"name":"fanout", "title":"Fanout", "doc_type":"page"}}),
+        json!({"op":"create", "type":"section", "id":"$s", "parent":"$d", "fields":{"title":"Fanout"}}),
+    ];
+    for n in 0..targets {
+        ops.push(json!({"op":"create", "type":"prose", "id":prose_id(501+n), "parent":"$s", "body":"Target."}));
+    }
+    let hub = prose_id(500);
+    ops.push(json!({"op":"create", "type":"prose", "id":hub, "parent":"$s",
+        "body":"Hub.", "links":{"describes":(0..targets).map(|n| prose_id(501+n)).collect::<Vec<_>>()}}));
+    for n in 0..500 {
+        ops.push(
+            json!({"op":"create", "type":"claim", "id":fanout_id(n), "parent":"$s",
+            "body":"Start.", "links":{"describes":[hub]}}),
+        );
+    }
+    write(&mut rdy, "work", serde_json::Value::Array(ops)).unwrap();
+    (dir, rdy)
+}
+
+#[test]
+fn qly2_store_backed_fanout_reaches_exact_caps_and_refuses_next_row_or_step() {
+    let (_dir, rdy) = stored_fanout(500);
+    let query = "type = claim | follow out describes | follow out describes";
+    assert_eq!(run(&rdy, query).rows.len(), 250_000);
+    // The store's doc and section add two scan steps to the pure 1,001-block recipe.
+    let text = format!(
+        "{query}{} | limit 247997 | sort id",
+        " | sort id".repeat(12)
+    );
+    let result = run(&rdy, &text);
+    assert_eq!(result.steps, 4_000_000);
+    assert_eq!(result.rows.len(), 247_997);
+    let state = rdy.read();
+    let scope = Scope::View("work".into());
+    let parsed = query::parse(&text.replace("limit 247997", "limit 247998"), state.pack()).unwrap();
+    let err = state.evaluate_query_rows(&scope, &parsed).unwrap_err();
+    assert_eq!(err.code, rdy_engine::E_LIMIT);
+    assert_eq!(
+        err.message,
+        "query used all of its 4000000 steps at stage 17"
+    );
+
+    let (_dir, rdy) = stored_fanout(501);
+    let state = rdy.read();
+    let parsed = query::parse(&format!("{query} | limit 1"), state.pack()).unwrap();
+    let err = state.evaluate_query_rows(&scope, &parsed).unwrap_err();
+    assert_eq!(err.code, rdy_engine::E_LIMIT);
+    assert_eq!(
+        err.message,
+        "query holds more than 250000 rows after stage 3"
+    );
+}

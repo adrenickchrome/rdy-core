@@ -19,6 +19,9 @@
     "edges": 1000,
     "query": "type = <start-type> | follow out <link> | follow out <link> | twelve sort id stages | limit 247999 | sort id",
     "step_arithmetic": "1001 + 1000 + 500000 + 12*250000 + 250000 + 247999 = 4000000",
-    "past_limit": "limit 248000 costs 4000001 steps"
+    "past_limit": "limit 248000 costs 4000001 steps",
+    "store_backed_parents": "standard pack requires one doc and one section, adding two scan steps",
+    "store_backed_step_arithmetic": "1003 + 1000 + 500000 + 12*250000 + 250000 + 247997 = 4000000",
+    "store_backed_past_limit": "limit 247998 costs 4000001 steps"
   }
 }
