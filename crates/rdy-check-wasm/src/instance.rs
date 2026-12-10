@@ -1,13 +1,103 @@
 //! A fresh store and instance for one judged block. The store's limits are set before the module
 //! is instantiated, so its one memory and its one table never grow past the sandbox's caps. A
-//! failed growth returns -1 to the guest; it never traps.
+//! growth past those caps returns -1 to the guest; host allocation failure aborts the run.
 use crate::RunFailure;
 use crate::config::{MEMORY_BYTES_MAX, TABLE_ELEMENTS_MAX, TABLES_MAX};
-use wasmi::{Instance, Module, Store, StoreLimits, StoreLimitsBuilder, TrapCode};
+use std::cell::Cell;
+use wasmi::errors::{LimiterError, MemoryError, TableError};
+use wasmi::{Instance, Module, ResourceLimiter, Store, StoreLimits, StoreLimitsBuilder, TrapCode};
+
+/// Tests only: simulate the allocator's failure after the sandbox admits a growth.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TestGrowthOom {
+    Memory,
+    Table,
+}
+
+thread_local! {
+    static NEXT_GROWTH_OOM: Cell<Option<TestGrowthOom>> = const { Cell::new(None) };
+}
+
+#[doc(hidden)]
+pub fn oom_in_next_growth_for_tests(kind: TestGrowthOom) {
+    NEXT_GROWTH_OOM.with(|slot| slot.set(Some(kind)));
+}
+
+fn inject_oom(kind: TestGrowthOom) -> bool {
+    NEXT_GROWTH_OOM.with(|slot| {
+        if slot.get() == Some(kind) {
+            slot.set(None);
+            true
+        } else {
+            false
+        }
+    })
+}
+
+/// Keep sandbox refusals guest-visible while distinguishing an exhausted host allocator.
+pub(crate) struct SandboxLimits {
+    limits: StoreLimits,
+    pub(crate) host_oom: bool,
+}
+
+impl ResourceLimiter for SandboxLimits {
+    fn memory_growing(
+        &mut self,
+        current: usize,
+        desired: usize,
+        maximum: Option<usize>,
+    ) -> Result<bool, LimiterError> {
+        let allowed = self.limits.memory_growing(current, desired, maximum)?;
+        if allowed && current > 0 && desired > current && inject_oom(TestGrowthOom::Memory) {
+            self.memory_grow_failed(&MemoryError::OutOfSystemMemory)?;
+        }
+        Ok(allowed)
+    }
+
+    fn table_growing(
+        &mut self,
+        current: usize,
+        desired: usize,
+        maximum: Option<usize>,
+    ) -> Result<bool, LimiterError> {
+        let allowed = self.limits.table_growing(current, desired, maximum)?;
+        if allowed && current > 0 && desired > current && inject_oom(TestGrowthOom::Table) {
+            self.table_grow_failed(&TableError::OutOfSystemMemory)?;
+        }
+        Ok(allowed)
+    }
+
+    fn memory_grow_failed(&mut self, error: &MemoryError) -> Result<(), LimiterError> {
+        if matches!(error, MemoryError::OutOfSystemMemory) {
+            self.host_oom = true;
+            return Err(LimiterError::ResourceLimiterDeniedAllocation);
+        }
+        self.limits.memory_grow_failed(error)
+    }
+
+    fn table_grow_failed(&mut self, error: &TableError) -> Result<(), LimiterError> {
+        if matches!(error, TableError::OutOfSystemMemory) {
+            self.host_oom = true;
+            return Err(LimiterError::ResourceLimiterDeniedAllocation);
+        }
+        self.limits.table_grow_failed(error)
+    }
+
+    fn instances(&self) -> usize {
+        self.limits.instances()
+    }
+    fn tables(&self) -> usize {
+        self.limits.tables()
+    }
+    fn memories(&self) -> usize {
+        self.limits.memories()
+    }
+}
 
 /// A store that holds one instance of a check module, and that instance.
 pub(crate) struct Fresh {
-    pub(crate) store: Store<StoreLimits>,
+    pub(crate) store: Store<SandboxLimits>,
     pub(crate) instance: Instance,
 }
 
@@ -29,7 +119,13 @@ pub(crate) fn fresh_instance(module: &Module, fuel: u64) -> Result<Fresh, NotMad
         .memories(1)
         .trap_on_grow_failure(false)
         .build();
-    let mut store = Store::new(module.engine(), limits);
+    let mut store = Store::new(
+        module.engine(),
+        SandboxLimits {
+            limits,
+            host_oom: false,
+        },
+    );
     store.limiter(|limits| limits);
     store.set_fuel(fuel).map_err(|_| NotMade {
         failure: RunFailure::HostFault,
@@ -38,9 +134,17 @@ pub(crate) fn fresh_instance(module: &Module, fuel: u64) -> Result<Fresh, NotMad
     match Instance::new(&mut store, module, &[]) {
         Ok(instance) => Ok(Fresh { store, instance }),
         Err(e) => {
-            let failure = failure(&e);
+            let failure = if store.data().host_oom {
+                RunFailure::HostFault
+            } else {
+                failure(&e)
+            };
             Err(NotMade {
-                fuel: used(&store, fuel, failure == RunFailure::OutOfFuel),
+                fuel: if failure == RunFailure::HostFault {
+                    0
+                } else {
+                    used(&store, fuel, failure == RunFailure::OutOfFuel)
+                },
                 failure,
             })
         }
@@ -61,7 +165,7 @@ pub(crate) fn failure(e: &wasmi::Error) -> RunFailure {
 
 /// The fuel that a run in `store`, started with `allowance`, used. A run `out_of_fuel` used all
 /// of its allowance, whatever the store has left.
-pub(crate) fn used(store: &Store<StoreLimits>, allowance: u64, out_of_fuel: bool) -> u64 {
+pub(crate) fn used(store: &Store<SandboxLimits>, allowance: u64, out_of_fuel: bool) -> u64 {
     if out_of_fuel {
         return allowance;
     }
