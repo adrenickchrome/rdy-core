@@ -245,9 +245,9 @@ pub use views::{ConflictInfo, ConflictSide, OwnerInfo, ResolveResult, ViewHeadIn
 pub use wc::project::Projection;
 pub use write::{
     JsonFieldError, LINK_KEY_TAIL, LinkInput, MAX_REFLECTS_SELECTOR_CHARS, MAX_REFLECTS_SOURCES,
-    OP_FIX, OpInput, ParsedJustification, ReflectsArg, ReflectsInput, WriteRequest, WriteResult,
-    editorial_class, is_reserved_view, json_to_field, one_justification_error, parse_justification,
-    parse_op, parse_ops, reserved_view_error,
+    OP_FIX, OpInput, ParsedJustification, ReflectsArg, ReflectsInput, W_REPIN_NOOP, WriteRequest,
+    WriteResult, editorial_class, is_reserved_view, json_to_field, one_justification_error,
+    parse_justification, parse_op, parse_ops, reserved_view_error,
 };
 
 pub use config::{

@@ -56,6 +56,9 @@ enum LinkScalar {
 /// Ruling Q2: the keys a link object takes (a closed set).
 const LINK_KEYS: [&str; 2] = ["target", "part"];
 
+/// A repin that leaves every selected pin current was skipped.
+pub const W_REPIN_NOOP: &str = "W_REPIN_NOOP";
+
 /// llst1: a link kind's value: one target string, or a list of entries.
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -1564,6 +1567,7 @@ type Built = (
     Vec<crate::reaffirm::Reaffirmed>,
     BTreeSet<BlockId>,
     Option<ReflectsBuilt>,
+    Vec<Issue>,
 );
 
 /// rf8: what a `reflects` write resolved in its overlay: the normalized justification the change
@@ -1994,6 +1998,7 @@ fn build_ops(
     let mut rekey_only = RekeyOnly::new();
     let mut prior: Vec<Prior> = vec![];
     let mut noop_rebalances: Vec<String> = vec![];
+    let mut noop_repins: Vec<Issue> = vec![];
     let mut repinned: Vec<BlockId> = vec![];
     // trk1: frozen decisions this write changes only in tracking fields
     let mut tracking_edits: BTreeSet<BlockId> = BTreeSet::new();
@@ -2586,8 +2591,7 @@ fn build_ops(
                 let wanted: Vec<BlockId> = selected.iter().map(|(t, _)| t.clone()).collect();
                 let mut block = cur.clone();
                 block.pins.extend(selected);
-                // like a no-op rebalance, a repin that changes no pin is refused, per op; a code
-                // repin records the code state, which is a change of its own (p-6XMAK)
+                // A code repin records code state even when no design pin changes (p-6XMAK).
                 if block.pins == cur.pins && !code {
                     let what = if targets_given {
                         wanted
@@ -2598,12 +2602,16 @@ fn build_ops(
                     } else {
                         "everything it cites".to_string()
                     };
-                    return Err(bad(
-                        format!(
+                    noop_repins.push(Issue {
+                        severity: rdy_schema::Severity::Warning,
+                        code: W_REPIN_NOOP,
+                        block: Some(id.clone()),
+                        message: format!(
                             "{id} already pins the current version of {what}; nothing to repin"
                         ),
-                        "read rdy_suspects and the block's own pins before retrying. Drop this repin from the write. A superseded or revoked target needs a changed citation; a reaffirm does not change the target's content version.",
-                    ));
+                        fix: "read rdy_suspects and the block's own pins before retrying. A superseded or revoked target needs a changed citation; a reaffirm does not change the target's content version.".into(),
+                    });
+                    continue;
                 }
                 // a repin from a conflict's side carries the side's name and key
                 let was = ov.get(&id);
@@ -2759,12 +2767,24 @@ fn build_ops(
         assigned.insert(block.id.to_string(), k);
     }
 
-    // only rebalances that changed nothing: refuse rather than commit an empty change
+    // Only skipped operations: refuse rather than commit an empty change, but keep repin
+    // warnings on the rebalance refusal when both kinds of no-op occur together.
     if ops.is_empty() && !noop_rebalances.is_empty() {
-        return Err(bad(
+        let mut e = bad(
             format!("nothing to rebalance under {}", noop_rebalances.join(", ")),
             "the children's keys are already short and in order; no write is needed",
-        ));
+        );
+        e.issues = noop_repins;
+        return Err(e);
+    }
+
+    // A write needs an actual op; report skipped repins on the refusal instead of committing
+    // an empty change. Mixed writes return these warnings with the committed sibling ops.
+    if ops.is_empty() && !noop_repins.is_empty() {
+        let first = &noop_repins[0];
+        let mut e = bad(first.message.clone(), first.fix.clone());
+        e.issues = noop_repins;
+        return Err(e);
     }
 
     // sus3: a repin to a block whose content this write also changes would pin a version that
@@ -3007,6 +3027,7 @@ fn build_ops(
         reaffirmed,
         code_repins,
         reflects,
+        noop_repins,
     ))
 }
 
@@ -3727,26 +3748,35 @@ impl Rdy {
             links.briefing = Some(rec.token);
         }
         let reaffirmable = |id: &BlockId| crate::reaffirm::reaffirmable(&st, &scope, id);
-        let (mut ops, created, touched, names, keys, reaffirmed, code_repins, reflected) =
-            build_ops(
-                &self.pack,
-                &self.store,
-                &m,
-                session,
-                req.ops,
-                &ViewConflicts {
-                    view: &req.view,
-                    list: &conflicts,
-                    included: &included,
-                    reaffirmable: &reaffirmable,
-                },
-                req.justification.as_ref(),
-                rdy_keys,
-                &selection,
-                reflects.as_ref(),
-                &ForeignCite::new(&st, &m),
-                st.require_complete_history().err().as_ref(),
-            )?;
+        let (
+            mut ops,
+            created,
+            touched,
+            names,
+            keys,
+            reaffirmed,
+            code_repins,
+            reflected,
+            noop_repins,
+        ) = build_ops(
+            &self.pack,
+            &self.store,
+            &m,
+            session,
+            req.ops,
+            &ViewConflicts {
+                view: &req.view,
+                list: &conflicts,
+                included: &included,
+                reaffirmable: &reaffirmable,
+            },
+            req.justification.as_ref(),
+            rdy_keys,
+            &selection,
+            reflects.as_ref(),
+            &ForeignCite::new(&st, &m),
+            st.require_complete_history().err().as_ref(),
+        )?;
         let no_code = BTreeSet::new();
         // D-01QX5: the code state of each reflects block this write creates, re-globs or
         // repins with `code: true`, read from the linked checkouts' committed trees; rf8: and
@@ -3846,6 +3876,7 @@ impl Rdy {
         warnings.extend(brief_warnings);
         warnings.extend(code_warnings);
         warnings.extend(selector_warnings);
+        warnings.extend(noop_repins);
         // ab2 (D-YAY1G): the as-built override warnings of the written blocks, the blocks that
         // cite a written decision and the blocks under a written section or doc
         {

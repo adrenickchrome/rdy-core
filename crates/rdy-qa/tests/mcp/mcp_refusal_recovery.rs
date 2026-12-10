@@ -233,9 +233,10 @@ fn r5909_mcp_and_cli_follow_refusal_fixes() {
     write(&mut st, json!([{"op": "repin", "id": b, "targets": [a]}])).unwrap();
     let e = write(&mut st, json!([{"op": "repin", "id": b, "targets": [a]}])).unwrap_err();
     assert_eq!(e.code, "E_BAD_INPUT");
+    assert!(e.issues.iter().any(|i| i.code == rdy_engine::W_REPIN_NOOP));
     assert_eq!(
         e.fix,
-        "read rdy_suspects and the block's own pins before retrying. Drop this repin from the write. A superseded or revoked target needs a changed citation; a reaffirm does not change the target's content version."
+        "read rdy_suspects and the block's own pins before retrying. A superseded or revoked target needs a changed citation; a reaffirm does not change the target's content version."
     );
 
     // W-core-16: null does not clear a field; unset does
