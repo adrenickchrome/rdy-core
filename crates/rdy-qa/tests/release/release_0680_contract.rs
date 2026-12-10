@@ -1,6 +1,7 @@
 //! r68011 (D-TXFHR, D-E30RA): the contract fixture of release 0.68.0.
 //!
-//! `rdy-0680-v1.json` is the current fixture. It started as a byte copy of `rdy-0670-v1.json`,
+//! `rdy-0680-v1.json` was current until `rdy-0700-v1.json` succeeded it. It began as
+//! a byte copy of `rdy-0670-v1.json`,
 //! the fixture release 0.67.0 shipped with, which is frozen from here on, and every selector
 //! names the successor. The tests here keep every earlier fixture as it was, pin the leaf delta
 //! from the predecessor to the changes of this release, and pin that nothing vanishes: no
@@ -22,6 +23,9 @@ const PREDECESSOR_SHA: &str = "ae12effedbadf18ebc3c09c47bd1fbd77a7ccadefe15e889e
 
 /// This release's fixture, which every selector names.
 const SELECTED: &str = "rdy-0680-v1.json";
+
+/// The current successor, selected by the CLI and release capture.
+const SUCCESSOR: &str = "rdy-0700-v1.json";
 
 /// The source file of each current-fixture selector, from the workspace root.
 const SELECTORS: [&str; 3] = [
@@ -268,8 +272,8 @@ fn r68011_contract_0680_names_its_predecessor() {
         let text =
             std::fs::read_to_string(root().join(file)).unwrap_or_else(|e| panic!("{file}: {e}"));
         assert!(
-            text.contains(&format!("fixtures/contracts/{SELECTED}\"")),
-            "{file} selects {SELECTED}"
+            text.contains(&format!("fixtures/contracts/{SUCCESSOR}\"")),
+            "{file} selects {SUCCESSOR}"
         );
         for earlier in PREVIOUSLY_SELECTED {
             assert!(
@@ -296,7 +300,11 @@ fn r68011_contract_0680_names_its_predecessor() {
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     names.sort();
-    let mut want: Vec<&str> = FROZEN.iter().map(|(n, _)| *n).chain([SELECTED]).collect();
+    let mut want: Vec<&str> = FROZEN
+        .iter()
+        .map(|(n, _)| *n)
+        .chain([SELECTED, SUCCESSOR])
+        .collect();
     want.sort();
     assert_eq!(
         names, want,

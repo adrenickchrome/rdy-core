@@ -32,7 +32,7 @@ const PREDECESSOR_SHA: &str = "012ff9ed50f654618517e629e3dcfa6c8e28935bf311c880d
 const CURRENT: &str = "sync-client-v1.json";
 
 /// The successors of [`CURRENT`], in order; the last is the fixture the selectors name now.
-const LATER: [&str; 13] = [
+const LATER: [&str; 14] = [
     "sync-client-b-v1.json",
     "m5b-v1.json",
     "hub-forks-v1.json",
@@ -46,6 +46,7 @@ const LATER: [&str; 13] = [
     "rdy-0660-v1.json",
     "rdy-0670-v1.json",
     "rdy-0680-v1.json",
+    "rdy-0700-v1.json",
 ];
 
 /// The source file of each current-fixture selector, from the workspace root.

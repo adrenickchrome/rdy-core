@@ -2723,6 +2723,21 @@ impl Index {
             .transpose()
     }
 
+    /// Whether held landings await this landing's depth. A batch introducing it must account
+    /// for those descendants before treating its own depths as the holder's maximum.
+    pub(crate) fn landing_has_waits(&self, landing: &Hash) -> Result<bool, StoreError> {
+        let r = self.view()?;
+        let t = r.table(LANDING_WAITS).map_err(db)?;
+        let mut hi = [0xFFu8; 65];
+        hi[..32].copy_from_slice(&landing.0);
+        Ok(t.range(&landing.0[..]..&hi[..])
+            .map_err(db)?
+            .next()
+            .transpose()
+            .map_err(db)?
+            .is_some())
+    }
+
     /// The snapshot delta of `landing` and its location, if one is indexed ([`SNAPSHOT_DELTAS`]).
     pub fn snapshot_delta(&self, landing: &Hash) -> Result<Option<(Hash, Location)>, StoreError> {
         snapshot_delta_in(&self.view()?, landing)

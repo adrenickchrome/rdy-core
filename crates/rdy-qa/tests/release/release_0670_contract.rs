@@ -29,7 +29,7 @@ const SELECTED_SHA: &str = "ae12effedbadf18ebc3c09c47bd1fbd77a7ccadefe15e889eff2
 /// The successor of [`SELECTED`], which every selector names now. It only feeds the selector
 /// and folder-inventory checks: [`SELECTED`], [`PREDECESSOR`] and [`RELEASE_DELTA`] keep pinning
 /// the 0.66.0 to 0.67.0 step.
-const SUCCESSOR: &str = "rdy-0680-v1.json";
+const SUCCESSOR: &str = "rdy-0700-v1.json";
 
 /// The wire fixtures that a later release recaptured (0.68.0): their files are no longer the
 /// copies whose digest this release's fixture captured.
@@ -292,6 +292,7 @@ fn r67018_contract_0670_names_its_predecessor() {
         .iter()
         .map(|(n, _)| *n)
         .chain([SELECTED, SUCCESSOR])
+        .chain(["rdy-0680-v1.json"])
         .collect();
     want.sort();
     assert_eq!(
