@@ -111,9 +111,15 @@ fn r5909_mcp_and_cli_follow_refusal_fixes() {
     let (ok, e) = s.json(&["--json", "repin", &b, "--view", "w"]);
     assert!(!ok, "{e}");
     assert_eq!(e["code"], "E_BAD_INPUT");
+    assert!(
+        e["issues"]
+            .as_array()
+            .is_some_and(|issues| issues.iter().any(|issue| issue["code"] == "W_REPIN_NOOP")),
+        "{e}"
+    );
     assert_eq!(
         e["fix"],
-        "read rdy_suspects and the block's own pins before retrying. Drop this repin from the write. A superseded or revoked target needs a changed citation; a reaffirm does not change the target's content version."
+        "read rdy_suspects and the block's own pins before retrying. A superseded or revoked target needs a changed citation; a reaffirm does not change the target's content version."
     );
     // a repin of the block that does not hold the citation
     let (ok, e) = s.json(&["--json", "repin", &a, "--targets", &b, "--view", "w"]);
