@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""Launches the gate (`cargo qa ...`) in a new, empty target directory of its own.
+"""Launches the gate (`cargo qa ...`) in a clean or verified warm target.
 
 usage: gate_build.py --target-dir <new dir> [--receipt <file>] cargo qa <gate arguments...>
+       gate_build.py --target-dir <owned dir> --warm-job-target cargo qa --tier release ...
        gate_build.py --target-dir <the first launch's dir> --retry-job-target cargo qa ... --retry-failed <report>
        gate_build.py capacity-summary --samples <csv> [--pool <json>] [--report <json>] [--out <json>]
 
-The first launch of a gate job builds from nothing: no compiled output survives from an earlier job,
-workflow run or run attempt. Cargo trusts a file's mtime, so an old executable beside a same-length
-source change with an old mtime would pass for the new source. This script never reuses another job's
-outputs, and so never has to decide whether they are current.
+Without --warm-job-target, each first launch builds from nothing. In warm mode a missing target is
+claimed cleanly, and a target from a previously successful run of the same logical runner job is
+reused only after checking source bytes, build inputs and every artifact's content and inode. Changed
+or untrusted warm state refuses before Cargo; it never falls back to a clean build. Signed builds
+must use a clean target, and --signed-build refuses combination with warm mode.
 
 Before Cargo or the gate runs, the first launch:
   - refuses a target directory that already exists, empty or not, or that is a link or a reparse point;
@@ -97,6 +99,10 @@ def parse(argv):
                         help='the launch receipt, appended to (default target/qa/gate-launch.json)')
     parser.add_argument('--retry-job-target', action='store_true',
                         help="the one retry of this job's failed binaries, in its first launch's target")
+    parser.add_argument('--warm-job-target', action='store_true',
+                        help='reuse a completed, content-verified gate build for this logical runner job')
+    parser.add_argument('--signed-build', action='store_true',
+                        help='require a new clean target; never reuse warm output')
     parser.add_argument('command', nargs=argparse.REMAINDER, help='cargo qa <gate arguments...>')
     args = parser.parse_args(argv)
     if args.command[:1] == ['--']:
@@ -216,6 +222,87 @@ def identity(path):
     return [st.st_dev, st.st_ino]
 
 
+def target_digest(root):
+    """Content and inode identities of every artifact; never follow links or special files."""
+    digest = hashlib.sha256()
+    def walk_error(error):
+        raise Refusal('the warm target cannot be read: %s' % error)
+
+    for base, dirs, files in os.walk(root, followlinks=False, onerror=walk_error):
+        for name in sorted(dirs + files):
+            path = os.path.join(base, name)
+            st = os.lstat(path)
+            if stat.S_ISLNK(st.st_mode) or getattr(st, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                raise Refusal('the warm target contains a linked artifact: %s' % path)
+            if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
+                raise Refusal('the warm target contains a special artifact: %s' % path)
+            digest.update(os.fsencode(os.path.relpath(path, root)) + b'\0')
+            digest.update(json.dumps([st.st_dev, st.st_ino, st.st_mode, st.st_size]).encode() + b'\0')
+            if stat.S_ISREG(st.st_mode):
+                try:
+                    with open(path, 'rb') as f:
+                        for chunk in iter(lambda: f.read(1024 * 1024), b''):
+                            digest.update(chunk)
+                except OSError as e:
+                    raise Refusal('the warm artifact %s cannot be read: %s' % (path, e))
+            digest.update(b'\n')
+    return digest.hexdigest()
+
+
+def trusted_owner(path):
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        raise Refusal('no warm ownership record %s' % path)
+    if is_link(path) or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        raise Refusal('the warm ownership record %s is not a private plain file' % path)
+    if os.name != 'nt' and (st.st_uid != os.getuid() or st.st_mode & 0o077):
+        raise Refusal('the warm ownership record %s is not owned privately by this runner' % path)
+    return read_owner(path)
+
+
+def warm_command(command):
+    """The full gate selection, excluding only the two clock values."""
+    kept = []
+    i = 0
+    while i < len(command):
+        word = command[i]
+        if word in ('--budget-secs', '--ceiling-secs', '--tmp-root'):
+            i += 2
+        elif word.startswith(('--budget-secs=', '--ceiling-secs=', '--tmp-root=')):
+            i += 1
+        else:
+            kept.append(word)
+            i += 1
+    return kept
+
+
+def check_warm(owner, current, target, command):
+    if owner.get('state') != 'completed' or owner.get('status') != 0 or not owner.get('warm_ready'):
+        raise Refusal('the warm ownership record is not a completed passing build')
+    if any(current['toolchain'].get(name) is None for name in ('rustc_sha256', 'cargo_sha256', 'compiler_sha256')):
+        raise Refusal('the warm toolchain executable cannot be content-verified')
+    for field in OWNED_FIELDS:
+        expected = current[field]
+        saved = owner.get(field)
+        if field == 'job':
+            # Runs and attempts differ; the repository, workspace and logical job must not.
+            expected = {k: v for k, v in expected.items() if k not in ('GITHUB_RUN_ID', 'GITHUB_RUN_ATTEMPT')}
+            saved = {k: v for k, v in saved.items() if k not in ('GITHUB_RUN_ID', 'GITHUB_RUN_ATTEMPT')} if isinstance(saved, dict) else saved
+        if field == 'selection':
+            # The test scratch root is per-run, not a Cargo input or a test filter.
+            expected = {k: v for k, v in expected.items() if k != '--tmp-root'}
+            saved = {k: v for k, v in saved.items() if k != '--tmp-root'} if isinstance(saved, dict) else saved
+        if saved != expected:
+            raise Refusal('the warm %s is not the verified build\'s' % field)
+    if owner.get('warm_command') != warm_command(command):
+        raise Refusal('the warm selection is not the verified build\'s')
+    if owner.get('target_identity') != identity(target):
+        raise Refusal('the warm target directory was replaced')
+    if not owner.get('artifact_digest') or owner['artifact_digest'] != target_digest(target):
+        raise Refusal('the warm artifacts were missing, replaced or changed')
+
+
 def source_digest(cwd, env, exclude):
     """The sha256 of the content of every tracked and untracked (not ignored) file of the checkout, by
     path: Git's cached stat information, mtimes and sizes play no part. Files under `exclude` (the owned
@@ -256,11 +343,11 @@ def write_owner(path, record, create):
     """Creates the ownership record exclusively, or replaces it atomically."""
     text = json.dumps(record, indent=2, sort_keys=True) + '\n'
     if create:
-        with open(path, 'x', encoding='utf-8') as f:
+        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w', encoding='utf-8') as f:
             f.write(text)
         return
     tmp = path + '.tmp'
-    with open(tmp, 'w', encoding='utf-8') as f:
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w', encoding='utf-8') as f:
         f.write(text)
     os.replace(tmp, path)
 
@@ -380,6 +467,8 @@ def launch(args, env=None, cwd=None):
     env = dict(os.environ if env is None else env)
     cwd = os.getcwd() if cwd is None else cwd
     retry = bool(getattr(args, 'retry_job_target', False))
+    warm = bool(getattr(args, 'warm_job_target', False))
+    reused = False
     receipt = os.path.abspath(os.path.join(cwd, args.receipt))
     command = list(args.command)
     record = {'started_at': now_text(), 'mode': 'retry' if retry else 'first',
@@ -390,7 +479,14 @@ def launch(args, env=None, cwd=None):
         target = target_path(os.path.join(cwd, args.target_dir))
         owner_file = owner_path(target)
         record.update(target_dir=target, owner_record=owner_file)
-        if not retry:
+        if retry and warm:
+            raise Refusal('a failed-binary retry cannot be a cross-run warm launch')
+        if args.signed_build and warm:
+            raise Refusal('a signed build is clean-only: no warm target may be used')
+        if warm and ('--tier' not in command or option_values(command, '--tier') != ['release']):
+            raise Refusal('warm reuse is only for the release gate')
+        reused = warm and os.path.lexists(target)
+        if not retry and not reused:
             refuse_existing(target)
             if os.path.lexists(owner_file):
                 raise Refusal('the job-ownership record %s already exists: every first launch claims a new '
@@ -406,8 +502,8 @@ def launch(args, env=None, cwd=None):
         rustc = shutil.which('rustc', path=env.get('PATH'))
         if cargo is None or rustc is None:
             raise Refusal('cargo or rustc is missing from PATH')
-        if retry:
-            owner = read_owner(owner_file)
+        if retry or reused:
+            owner = trusted_owner(owner_file) if reused else read_owner(owner_file)
             if not os.path.lexists(target) or is_link(target) or not os.path.isdir(target):
                 raise Refusal('the target directory %s is gone or not a plain directory' % target)
             if identity(target) != owner.get('target_identity'):
@@ -426,13 +522,18 @@ def launch(args, env=None, cwd=None):
             raise Refusal('the checkout has changed tracked files, so commit %s does not name the source: %s'
                           % (sha, ', '.join(dirty[:20])))
         rustc_vv = output([rustc, '-vV'], cwd, env)
+        sysroot = output([rustc, '--print', 'sysroot'], cwd, env).strip()
+        compiler = os.path.join(sysroot, 'bin', 'rustc.exe' if os.name == 'nt' else 'rustc')
         alias = qa_alias(cwd)
         host = host_of(rustc_vv)
         report = os.path.join(os.path.realpath(cwd), 'target', 'qa', 'report.json')
         current = {'target_dir': target, 'workspace': os.path.realpath(cwd),
                    'job': {name: env.get(name) for name in JOB_VARS}, 'checkout_sha': sha, 'source_tree': tree,
                    'source_digest': source_digest(cwd, env, [target, os.path.join(cwd, 'target')]),
-                   'toolchain': {'rustc': rustc_vv.strip(), 'cargo': output([cargo, '-V'], cwd, env).strip()},
+                   'toolchain': {'rustc': rustc_vv.strip(), 'cargo': output([cargo, '-V'], cwd, env).strip(),
+                                 'rustc_path': os.path.realpath(rustc), 'rustc_sha256': sha256_of(rustc),
+                                 'sysroot': sysroot, 'compiler_sha256': sha256_of(compiler),
+                                 'cargo_path': os.path.realpath(cargo), 'cargo_sha256': sha256_of(cargo)},
                    'host': host, 'qa_alias': alias, 'build_env': build_env(env), 'selection': selection(command),
                    'lockfile_sha256': sha256_of(os.path.join(cwd, 'Cargo.lock'))}
         record.update(toolchain=current['toolchain'], host=host, target=host, qa_alias=alias,
@@ -464,9 +565,14 @@ def launch(args, env=None, cwd=None):
                 write_owner(owner_file, owner, create=False)
             except OSError as e:
                 raise Refusal('the job-ownership record %s cannot be updated: %s' % (owner_file, e))
+        elif reused:
+            check_warm(owner, current, target, command)
+            record['mode'] = 'warm-reuse'
         elif os.listdir(target):
             raise Refusal('the target directory %s is not empty before the launch' % target)
-    except Refusal as e:
+        elif warm:
+            record['mode'] = 'warm-cold'
+    except (Refusal, OSError) as e:
         record['refusal'] = str(e)
         write_receipt(receipt, record)
         print('gate_build: refused: %s' % e, file=sys.stderr)
@@ -474,17 +580,23 @@ def launch(args, env=None, cwd=None):
     if not retry:
         owner = dict(current, schema=OWNER_SCHEMA, target_identity=record['target_identity'], command=command,
                      state='claimed', status=None, report=report, report_sha256=None, retries=0,
-                     claimed_at=record['started_at'])
+                     claimed_at=record['started_at'], warm_ready=False,
+                     warm_command=warm_command(command) if warm else None, artifact_digest=None)
         try:
-            write_owner(owner_file, owner, create=True)
+            write_owner(owner_file, owner, create=not reused)
         except OSError as e:
+            if reused:
+                record['refusal'] = 'the warm ownership record %s cannot be claimed: %s' % (owner_file, e)
+                write_receipt(receipt, record)
+                print('gate_build: refused: %s' % record['refusal'], file=sys.stderr)
+                return REFUSED
             # Fail closed: the gate runs, and its retry is refused for want of the record.
             print('gate_build: no job-ownership record %s (%s): this launch cannot be retried in its target'
                   % (owner_file, e), file=sys.stderr)
             owner = None
             record['owner_record'] = None
     index = write_receipt(receipt, record)
-    where = 'its first launch\'s target' if retry else 'the new empty target'
+    where = 'its first launch\'s target' if retry else 'the verified warm target' if reused else 'the new empty target'
     print('gate_build: %s in %s %s, at %s' % (' '.join(command), where, target, sha), flush=True)
     status = subprocess.call([cargo] + command[1:], cwd=cwd, env=env)
     if status < 0:
@@ -496,6 +608,12 @@ def launch(args, env=None, cwd=None):
             owner.update(state='retried', retry_status=status, retry_ended_at=now_text())
         else:
             owner.update(state='completed', status=status, report_sha256=sha256_of(report), ended_at=now_text())
+            if warm and status == 0:
+                try:
+                    owner['artifact_digest'] = target_digest(target)
+                    owner['warm_ready'] = True
+                except (OSError, Refusal) as e:
+                    print('gate_build: warm artifacts cannot be recorded: %s' % e, file=sys.stderr)
         try:
             write_owner(owner_file, owner, create=False)
         except OSError as e:

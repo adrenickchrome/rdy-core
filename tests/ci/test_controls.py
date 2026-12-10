@@ -1828,7 +1828,7 @@ class GateWorkflowPolicy(unittest.TestCase):
             [i] = [i for i, line in enumerate(lines) if line.startswith(text)]
             return i
 
-        sampler, launch = at('$sampler = Start-Job '), at('python -B scripts/ci/gate_build.py --target-dir $target cargo qa ')
+        sampler, launch = at('$sampler = Start-Job '), at('python -B scripts/ci/gate_build.py --target-dir $target --warm-job-target cargo qa ')
         # a launch that never reports a status is a failure
         self.assertLess(at('$status = 1'), launch)
         self.assertEqual(lines[launch + 1], '$status = $LASTEXITCODE')
@@ -1943,7 +1943,7 @@ class GateWorkflowPolicy(unittest.TestCase):
                             self.assertRegex(step['run'], r'--target-dir "?\$(env:)?GATE_TARGET"? --retry-job-target ')
                             self.assertNotIn('RUNNER_TEMP', step['run'])
                         else:
-                            self.assertRegex(step['run'], r'RUNNER_TEMP.*gate-build-')
+                            self.assertRegex(step['run'], r'CARGO_HOME.*gate-build-')
                             self.assertNotIn('--retry-job-target', step['run'])
                             self.assertRegex(step['run'], r'GATE_TARGET=\$target')
                 self.assertIn('HOME=', home['run'])
