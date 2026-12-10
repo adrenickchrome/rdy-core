@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "dump": "m5c-store-v1.rdydump",
+  "dump_sha256": "b6059342b098c1bd3f0cdd7e36251fb1fff184f7599f7aed0273bb0052d849be",
+  "logical_content_blake3": "f327b49245e1f62f87bd269bb617241532d1def814a3822e3d93f7caf6caa53d",
+  "logical_content_rule": "BLAKE3 over compact JSON of ordered [id,type,summary] value rows from the work view, type = claim",
+  "scope": "view:work",
+  "ids_in_reading_order": ["c-J771M", "c-B4SZD"],
+  "queries": [
+    "type = claim",
+    "type = claim | select id type summary",
+    "type = claim | follow out describes | select start.id id depth via",
+    "type = claim | count"
+  ],
+  "fanout_cost_recipe": {
+    "starts": 500,
+    "hub_targets": 500,
+    "blocks": 1001,
+    "edges": 1000,
+    "query": "type = <start-type> | follow out <link> | follow out <link> | twelve sort id stages | limit 247999 | sort id",
+    "step_arithmetic": "1001 + 1000 + 500000 + 12*250000 + 250000 + 247999 = 4000000",
+    "past_limit": "limit 248000 costs 4000001 steps"
+  }
+}
