@@ -1816,8 +1816,9 @@ fn r6901_retained_bytes_census() {
         );
         assert!(
             unnamed.is_empty(),
-            "{kind:?}: {} allocations of the 72 landings stay live after every release with no named owner",
-            unnamed.len()
+            "{kind:?}: {} allocations of the 72 landings stay live after every release with no named owner; first allocation: {:#?}",
+            unnamed.len(),
+            unnamed.first()
         );
     }
 }
