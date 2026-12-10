@@ -149,7 +149,12 @@ impl Store {
         }
         check_source_key(&entry.source)?;
         let name = source_ref(&entry.source);
-        let held = self.source_view(&name)?;
+        let (held, chain_len) = self.source_view_with_count(&name)?;
+        if chain_len == MAX_CHAIN {
+            return Err(refused(format!(
+                "source {name} holds the maximum of {MAX_CHAIN} entries"
+            )));
+        }
         if let Some(view) = &held {
             if view.revoked {
                 return Err(refused(format!(
@@ -377,8 +382,16 @@ impl StoreReader {
     /// (an entry of another source or repo, a revocation before the newest entry, a removal, a
     /// chain past [`MAX_CHAIN`]) is `StoreError::Decode`.
     pub fn source_view(&self, name: &str) -> Result<Option<SourceView>, StoreError> {
+        self.source_view_with_count(name).map(|(view, _)| view)
+    }
+
+    /// The same bounded read, with the traversed entry count for pre-append validation.
+    fn source_view_with_count(
+        &self,
+        name: &str,
+    ) -> Result<(Option<SourceView>, usize), StoreError> {
         let Some(value) = self.get_ref(name)? else {
-            return Ok(None);
+            return Ok((None, 0));
         };
         let head = hash_from(&value, "foreign source ref")?;
         // newest first: the hashes alone, so the walk holds one entry at a time
@@ -412,6 +425,7 @@ impl StoreReader {
             };
             chain.push(h);
         }
+        let count = chain.len();
         let mut view: Option<SourceView> = None;
         for h in chain.into_iter().rev() {
             let e = self.foreign_entry(&h)?;
@@ -482,7 +496,7 @@ impl StoreReader {
                 ForeignEvent::Removal { .. } => unreachable!("the walk refused it"),
             }
         }
-        Ok(view)
+        Ok((view, count))
     }
 
     /// The current delivered view of `repo`: per block, the newest version in log order that a
@@ -667,6 +681,87 @@ mod tests {
         // at the bound it is taken
         let at = empty_delivery("s".repeat(crate::bounded::MAX_TEXT_BYTES));
         s.put_foreign(&at, &[]).unwrap();
+    }
+
+    /// Fill a source through the test seam so the quadratic writer walk is reserved for the
+    /// boundary itself. Both failed append variants must leave the last readable head intact.
+    #[test]
+    fn chain_bound_refuses_delivery_and_revocation_without_writing() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("s");
+        let mut s = Store::create(&path).unwrap();
+        let mut entry = empty_delivery("site".into());
+        let name = source_ref(&entry.source);
+        let mut head = s.put_foreign(&entry, &[]).unwrap();
+        for _ in (1..MAX_CHAIN - 999).step_by(1_000) {
+            let mut items = Vec::new();
+            for _ in 0..1_000 {
+                if let ForeignEvent::Delivery { prev, .. } = &mut entry.event {
+                    *prev = Some(head);
+                }
+                let item = codec::item_new(kinds::FOREIGN, &entry);
+                head = Hash::of(&item.1);
+                items.push(item);
+            }
+            s.write_guarded_for_tests(items).unwrap();
+            s.seal(vec![]).unwrap();
+        }
+        // The loop stops at 99,001 entries; fill up to 99,999 with a short batch.
+        let mut items = Vec::new();
+        for _ in 0..998 {
+            if let ForeignEvent::Delivery { prev, .. } = &mut entry.event {
+                *prev = Some(head);
+            }
+            let item = codec::item_new(kinds::FOREIGN, &entry);
+            head = Hash::of(&item.1);
+            items.push(item);
+        }
+        s.write_guarded_for_tests(items).unwrap();
+        s.seal(vec![]).unwrap();
+        s.set_refs_unchecked_for_tests(vec![(name.clone(), head.0.to_vec())])
+            .unwrap();
+        s.seal(vec![]).unwrap();
+        assert_eq!(
+            s.reader().source_view_with_count(&name).unwrap().1,
+            MAX_CHAIN - 1
+        );
+
+        if let ForeignEvent::Delivery { prev, .. } = &mut entry.event {
+            *prev = Some(head);
+        }
+        head = s.put_foreign(&entry, &[]).unwrap();
+        assert_eq!(
+            s.reader().source_view_with_count(&name).unwrap().1,
+            MAX_CHAIN
+        );
+        let end = s.log_end();
+        if let ForeignEvent::Delivery { prev, .. } = &mut entry.event {
+            *prev = Some(head);
+        }
+        for next in [
+            entry.clone(),
+            ForeignEntry {
+                repo: entry.repo,
+                source: entry.source.clone(),
+                event: ForeignEvent::Revoked { prev: head },
+            },
+        ] {
+            let err = s.put_foreign(&next, &[]).unwrap_err();
+            assert!(matches!(err, StoreError::Refused(_)), "{err:?}");
+            assert_eq!(s.log_end(), end);
+            assert_eq!(s.reader().source_view(&name).unwrap().unwrap().head, head);
+        }
+        assert_eq!(s.reader().check_objects().unwrap().foreign, MAX_CHAIN);
+        s.close().unwrap();
+        let reopened = Store::open(&path).unwrap();
+        assert_eq!(
+            reopened.reader().source_view(&name).unwrap().unwrap().head,
+            head
+        );
+        assert_eq!(
+            reopened.reader().check_objects().unwrap().foreign,
+            MAX_CHAIN
+        );
     }
 
     /// `append_foreign` starts a held batch that its writer seals; an open held batch refuses
