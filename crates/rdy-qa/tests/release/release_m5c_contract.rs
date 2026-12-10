@@ -36,5 +36,9 @@ fn qly1_successor_starts_from_the_integrated_fixture() {
                 )),
             "{selector}"
         );
+        assert!(
+            !source.contains(&format!("fixtures/contracts/{PREDECESSOR}\"")),
+            "{selector} still selects the frozen predecessor"
+        );
     }
 }

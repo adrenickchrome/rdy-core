@@ -38,7 +38,7 @@ const NEXT: &str = "rdy-0660-v1.json";
 const AFTER_NEXT: &str = "rdy-0670-v1.json";
 
 /// The latest successor, which every selector names now.
-const LATEST: &str = "rdy-0700-v1.json";
+const LATEST: &str = "m5c-v1.json";
 
 /// The source file of each current-fixture selector, from the workspace root.
 const SELECTORS: [&str; 3] = [
@@ -293,6 +293,7 @@ fn r64010_successor_keeps_every_frozen_fixture() {
         .map(|(n, _)| *n)
         .chain([SELECTED, SUCCESSOR, NEXT, AFTER_NEXT, LATEST])
         .chain(["rdy-0680-v1.json"])
+        .chain(["rdy-0700-v1.json"])
         .collect();
     want.sort();
     assert_eq!(

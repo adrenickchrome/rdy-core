@@ -175,6 +175,7 @@ fn vxs1_successor_starts_from_the_integrated_fixture() {
         .chain(FORMER)
         .chain([SUCCESSOR])
         .chain(["rdy-0680-v1.json"])
+        .chain(["m5c-v1.json"])
         .collect();
     want.sort();
     assert_eq!(
@@ -186,7 +187,7 @@ fn vxs1_successor_starts_from_the_integrated_fixture() {
         let text =
             std::fs::read_to_string(root.join(file)).unwrap_or_else(|e| panic!("{file}: {e}"));
         assert!(
-            text.contains(&format!("fixtures/contracts/{SUCCESSOR}\"")),
+            text.contains("fixtures/contracts/m5c-v1.json\""),
             "{file} selects {SUCCESSOR}"
         );
         for earlier in [PREDECESSOR, CURRENT].into_iter().chain(FORMER) {

@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 const PREDECESSOR: &str = "rdy-0680-v1.json";
 const PREDECESSOR_SHA: &str = "c9cc376db709c283a8ce5adb5bb16213134e34292f6df5c2941f0a032c2639e4";
 const SUCCESSOR: &str = "rdy-0700-v1.json";
+const SUCCESSOR_SHA: &str = "f2c019deb1d7b489c424db7b6d3372bed5072e454a92a4a301c64dec8191d78e";
 
 fn contracts() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/contracts")
@@ -21,6 +22,8 @@ fn read(name: &str) -> Value {
 fn r7001_predecessor_is_frozen_and_successor_selected() {
     let bytes = std::fs::read(contracts().join(PREDECESSOR)).unwrap();
     assert_eq!(format!("{:x}", Sha256::digest(&bytes)), PREDECESSOR_SHA);
+    let successor = std::fs::read(contracts().join(SUCCESSOR)).unwrap();
+    assert_eq!(format!("{:x}", Sha256::digest(&successor)), SUCCESSOR_SHA);
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     for selector in [
         "crates/rdy-qa/tests/release/release_contract.rs",
@@ -29,12 +32,16 @@ fn r7001_predecessor_is_frozen_and_successor_selected() {
     ] {
         let text = std::fs::read_to_string(root.join(selector)).unwrap();
         assert!(
-            text.contains(&format!("fixtures/contracts/{SUCCESSOR}\"")),
-            "{selector}"
+            text.contains("fixtures/contracts/m5c-v1.json\""),
+            "{selector} selects the current successor"
         );
         assert!(
             !text.contains(&format!("fixtures/contracts/{PREDECESSOR}\"")),
             "{selector}"
+        );
+        assert!(
+            !text.contains(&format!("fixtures/contracts/{SUCCESSOR}\"")),
+            "{selector} must not select the frozen 0.70.0 fixture"
         );
     }
 }
