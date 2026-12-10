@@ -56,6 +56,9 @@ enum LinkScalar {
 /// Ruling Q2: the keys a link object takes (a closed set).
 const LINK_KEYS: [&str; 2] = ["target", "part"];
 
+/// A repin that leaves every selected pin current was skipped.
+pub const W_REPIN_NOOP: &str = "W_REPIN_NOOP";
+
 /// llst1: a link kind's value: one target string, or a list of entries.
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -2601,7 +2604,7 @@ fn build_ops(
                     };
                     noop_repins.push(Issue {
                         severity: rdy_schema::Severity::Warning,
-                        code: "W_REPIN_NOOP",
+                        code: W_REPIN_NOOP,
                         block: Some(id.clone()),
                         message: format!(
                             "{id} already pins the current version of {what}; nothing to repin"
@@ -2764,12 +2767,15 @@ fn build_ops(
         assigned.insert(block.id.to_string(), k);
     }
 
-    // only rebalances that changed nothing: refuse rather than commit an empty change
+    // Only skipped operations: refuse rather than commit an empty change, but keep repin
+    // warnings on the rebalance refusal when both kinds of no-op occur together.
     if ops.is_empty() && !noop_rebalances.is_empty() {
-        return Err(bad(
+        let mut e = bad(
             format!("nothing to rebalance under {}", noop_rebalances.join(", ")),
             "the children's keys are already short and in order; no write is needed",
-        ));
+        );
+        e.issues = noop_repins;
+        return Err(e);
     }
 
     // A write needs an actual op; report skipped repins on the refusal instead of committing

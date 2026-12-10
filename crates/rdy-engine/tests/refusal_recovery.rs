@@ -419,16 +419,13 @@ fn r5909_placeholders_and_repin_recover_without_partial_write() {
         json!([{"op": "create", "type": "claim", "parent": s.sec, "body": format!("Uses {{{{{intro}}}}} again.")}]),
     );
 
-    // a repin of pins that are already current is refused whole, with the read-first fix
-    let current = "read rdy_suspects and the block's own pins before retrying. Drop this repin from the write. A superseded or revoked target needs a changed citation; a reaffirm does not change the target's content version.";
+    // A pure no-op repin cannot commit an empty change; it refuses without a partial write.
+    let current = "read rdy_suspects and the block's own pins before retrying. A superseded or revoked target needs a changed citation; a reaffirm does not change the target's content version.";
     let before = r.store().log_end();
     let e = try_write(
         &mut r,
         "r",
-        json!([
-            {"op": "create", "type": "claim", "parent": s.sec, "body": "Extra."},
-            {"op": "repin", "id": s.b, "targets": [s.a]}
-        ]),
+        json!([{"op": "repin", "id": s.b, "targets": [s.a]}]),
     )
     .unwrap_err();
     assert_eq!(
@@ -443,6 +440,8 @@ fn r5909_placeholders_and_repin_recover_without_partial_write() {
             current
         )
     );
+    assert_eq!(e.issues.len(), 1);
+    assert_eq!(e.issues[0].code, rdy_engine::W_REPIN_NOOP);
     assert_eq!(r.store().log_end(), before, "the whole write refuses");
     // the wrong side: a does not cite b
     let e = try_write(

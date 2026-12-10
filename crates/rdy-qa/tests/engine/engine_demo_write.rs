@@ -418,9 +418,9 @@ fn df1_a_repin_from_a_conflict_side_and_a_repin_to_it_stay_refused() {
 
 /// F5's guards: a move of t, or a re-key of t that a create placed on an order-key tie makes,
 /// keeps t's content (D-TX3KH: the order key is out of the content hash), so c's pin on t stays
-/// current and a repin to t in that write stays refused, as a repin that changes no pin.
+/// current and a repin to t warns and skips while the sibling op commits.
 #[test]
-fn df1_a_move_or_a_rekey_and_a_repin_to_it_stay_refused() {
+fn df1_a_move_or_a_rekey_and_a_repin_to_it_warn_and_commit() {
     let (_d, mut r) = project();
     let (_doc, s, _one) = seed_doc(&mut r, "seed");
     land(&mut r, "seed").unwrap();
@@ -457,7 +457,8 @@ fn df1_a_move_or_a_rekey_and_a_repin_to_it_stay_refused() {
     // with two tied siblings, a create after the smaller id re-keys the larger one
     let (lo, hi) = if t1 < t2 { (t1, t2) } else { (t2, t1) };
     let hi_id = BlockId::parse(&hi).unwrap();
-    let e = write(
+    let before = r.store().view("x").map_or(0, |v| v.changes.len());
+    let result = write(
         &mut r,
         "x",
         json!([
@@ -465,12 +466,13 @@ fn df1_a_move_or_a_rekey_and_a_repin_to_it_stay_refused() {
             {"op": "repin", "id": c, "targets": [hi]}
         ]),
     )
-    .unwrap_err();
-    // D-TX3KH (ok2): a re-key or a move keeps the target's content, so c's pin on it stays
-    // current and the repin, which would change no pin, is refused as one
-    already_pinned(&e, &c, &hi_id);
+    .unwrap();
+    // D-TX3KH (ok2): the re-key lands, while the unchanged pin produces a warning.
+    already_pinned_warning(&result, &c, &hi_id);
+    assert_eq!(r.store().view("x").unwrap().changes.len(), before + 1);
     // a move of the target, then a repin to it
-    let e = write(
+    let before = r.store().view("x").unwrap().changes.len();
+    let result = write(
         &mut r,
         "x",
         json!([
@@ -478,18 +480,23 @@ fn df1_a_move_or_a_rekey_and_a_repin_to_it_stay_refused() {
             {"op": "repin", "id": c, "targets": [hi]}
         ]),
     )
-    .unwrap_err();
-    already_pinned(&e, &c, &hi_id);
+    .unwrap();
+    already_pinned_warning(&result, &c, &hi_id);
+    assert_eq!(r.store().view("x").unwrap().changes.len(), before + 1);
 }
 
-/// The refusal of a repin by `c` to `t` that changes no pin (D-TX3KH: a move or a re-key of `t`
-/// keeps its content).
-fn already_pinned(e: &RdyError, c: &str, t: &BlockId) {
-    assert_eq!(e.code, "E_BAD_INPUT", "{e}");
+/// A move or re-key keeps the target's content, so a skipped repin warns on the committed write.
+fn already_pinned_warning(result: &WriteResult, c: &str, t: &BlockId) {
+    let warning = result
+        .warnings
+        .iter()
+        .find(|w| w.code == rdy_engine::W_REPIN_NOOP)
+        .expect("no-op repin warning");
     assert_eq!(
-        e.message,
+        warning.message,
         format!("{c} already pins the current version of {t}; nothing to repin")
     );
+    assert_eq!(warning.block.as_ref(), Some(&BlockId::parse(c).unwrap()));
 }
 
 const NOT_A_DECISION_FIX: &str = "name the decision (D-…), or give an editorial reason";

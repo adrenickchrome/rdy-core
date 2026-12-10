@@ -186,6 +186,25 @@ fn sus3_noop_repin_warns_and_does_not_discard_sibling_write() {
     assert!(warning.message.contains("nothing to repin"));
 }
 
+#[test]
+fn sus3_noop_rebalance_and_noop_repin_refuse_with_repin_issue() {
+    let (_d, mut r) = project();
+    let (s, _t, c) = claim_on_term(&mut r);
+    let before = r.store().view("work").unwrap().changes.len();
+    let e = write(
+        &mut r,
+        "work",
+        json!([{"op": "rebalance", "parent": s}, {"op": "repin", "id": c}]),
+    )
+    .unwrap_err();
+    assert_eq!(e.code, "E_BAD_INPUT", "{e}");
+    assert!(e.message.contains("nothing to rebalance"), "{e}");
+    assert_eq!(e.issues.len(), 1, "{e:?}");
+    assert_eq!(e.issues[0].code, "W_REPIN_NOOP");
+    assert_eq!(e.issues[0].block, Some(BlockId::parse(&c).unwrap()));
+    assert_eq!(r.store().view("work").unwrap().changes.len(), before);
+}
+
 /// A repin that would change no pin is refused per op, like a no-op rebalance, not committed as
 /// an empty change.
 #[test]
