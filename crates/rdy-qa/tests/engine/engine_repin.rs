@@ -147,6 +147,45 @@ fn sus3_the_repin_op_is_documented() {
     );
 }
 
+#[test]
+fn sus3_noop_repin_warns_and_does_not_discard_sibling_write() {
+    let (_d, mut r) = project();
+    let (_s, t, c) = claim_on_term(&mut r);
+    let scope = Scope::View("work".into());
+    let cid = BlockId::parse(&c).unwrap();
+    let before = r.store().view("work").unwrap().changes.len();
+    let result = write(
+        &mut r,
+        "work",
+        json!([
+            {"op": "repin", "id": c},
+            {"op": "update", "id": t, "body": "Balances in pence."}
+        ]),
+    )
+    .unwrap();
+    assert_eq!(r.store().view("work").unwrap().changes.len(), before + 1);
+    assert_eq!(
+        r.read()
+            .block(&scope, &BlockId::parse(&t).unwrap())
+            .unwrap()
+            .body,
+        "Balances in pence."
+    );
+    assert_eq!(
+        r.read().context(&scope, &cid).unwrap().suspects.len(),
+        1,
+        "skipped repin must not clear the now-stale pin"
+    );
+    let warning = result
+        .warnings
+        .iter()
+        .find(|w| w.code == "W_REPIN_NOOP")
+        .expect("structured warning");
+    assert_eq!(warning.severity, rdy_schema::Severity::Warning);
+    assert_eq!(warning.block.as_ref(), Some(&cid));
+    assert!(warning.message.contains("nothing to repin"));
+}
+
 /// A repin that would change no pin is refused per op, like a no-op rebalance, not committed as
 /// an empty change.
 #[test]
@@ -171,7 +210,7 @@ fn sus3_a_repin_that_changes_no_pin_is_refused() {
     let e = write(&mut r, "work", json!([{"op": "repin", "id": t}])).unwrap_err();
     assert_eq!(e.code, "E_BAD_INPUT", "{e}");
     assert_eq!(r.store().view("work").unwrap().changes.len(), before);
-    // one op that would change a pin does not excuse a sibling that would not
+    // a changed pin still lands when a sibling repin has nothing to change
     write(
         &mut r,
         "work",
@@ -179,16 +218,35 @@ fn sus3_a_repin_that_changes_no_pin_is_refused() {
     )
     .unwrap();
     let before = r.store().view("work").unwrap().changes.len();
-    let e = write(
+    let result = write(
         &mut r,
         "work",
         json!([{"op": "repin", "id": c}, {"op": "repin", "id": t}]),
     )
-    .unwrap_err();
-    assert_eq!(e.code, "E_BAD_INPUT", "{e}");
-    assert!(e.message.contains(&t), "names the no-op block: {e}");
-    assert_eq!(r.store().view("work").unwrap().changes.len(), before);
-    // the repin that does change a pin still lands
-    write(&mut r, "work", json!([{"op": "repin", "id": c}])).unwrap();
+    .unwrap();
+    assert_eq!(
+        result
+            .warnings
+            .iter()
+            .filter(|w| w.code == "W_REPIN_NOOP")
+            .count(),
+        1
+    );
+    assert_eq!(
+        result
+            .warnings
+            .iter()
+            .find(|w| w.code == "W_REPIN_NOOP")
+            .unwrap()
+            .block,
+        Some(BlockId::parse(&t).unwrap())
+    );
     assert_eq!(r.store().view("work").unwrap().changes.len(), before + 1);
+    assert!(
+        r.read()
+            .context(&Scope::View("work".into()), &BlockId::parse(&c).unwrap())
+            .unwrap()
+            .suspects
+            .is_empty()
+    );
 }
