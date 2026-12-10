@@ -1271,10 +1271,11 @@ const OWNERS: &[Owner] = &[
         owner: "store's features (recorded on first use)",
     },
     // a held batch's frames, kept by the store as its last batch once sealed
-    // (`Store::last_batch`): one batch's
+    // (`Store::last_batch`): one batch's. `acknowledge` collects its logical kinds
+    // into that field; the older append path used `append_held`.
     Owner {
         module: "rdy_store::store",
-        names: &["append_held"],
+        names: &["append_held", "acknowledge"],
         but: &[],
         owner: "store's last batch (its frames)",
     },
@@ -1816,8 +1817,9 @@ fn r6901_retained_bytes_census() {
         );
         assert!(
             unnamed.is_empty(),
-            "{kind:?}: {} allocations of the 72 landings stay live after every release with no named owner",
-            unnamed.len()
+            "{kind:?}: {} allocations of the 72 landings stay live after every release with no named owner; first allocation: {:#?}",
+            unnamed.len(),
+            unnamed.first()
         );
     }
 }
@@ -2130,6 +2132,12 @@ fn r6913_owner_of_reads_native_backtraces() {
         )),
         "redb::db::flush"
     );
+    // Windows nightly: the Vec<Hash> grow uses a raw v0 symbol and the store
+    // frames have no source lines. The surviving buffer belongs to last_batch.
+    let windows = format!(
+        "{recorder_linux}   8: RNvXs_NtNtCs89r4j2vouvF_5alloc3vec11spec_extendINtB6_3VecThNtNtCsi8QCe405YKw_9rdy_model4hash4HashEE\n   9: <rdy_store::store::Store>::acknowledge\n  10: <rdy_store::store::Store>::set_tracking\n  11: <rdy_store::store::Store>::open_batch\n  12: <rdy_store::store::Store>::write\n  13: <rdy_store::store::Store>::view_append\n  14: <rdy_engine::Rdy>::view_close\n"
+    );
+    assert_eq!(owner_of(&windows), Some("store's last batch (its frames)"));
 }
 
 /// r7001: the engine control of the daemon's memory census. It runs the soak's logical changes

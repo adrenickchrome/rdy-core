@@ -88,13 +88,19 @@ fn run_caught(module: &wasmi::Module, input: &[u8], allowance: u64) -> RunOutcom
         }
     };
     let result = calls(&mut store, &instance, input);
+    if store.data().host_oom {
+        return RunOutcome {
+            result: Err(RunFailure::HostFault),
+            fuel: 0,
+        };
+    }
     let fuel = instance::used(&store, allowance, result == Err(RunFailure::OutOfFuel));
     RunOutcome { result, fuel }
 }
 
 /// The two calls in `store`, and the result they give.
 fn calls(
-    store: &mut wasmi::Store<wasmi::StoreLimits>,
+    store: &mut wasmi::Store<instance::SandboxLimits>,
     instance: &wasmi::Instance,
     input: &[u8],
 ) -> Result<CheckResult, RunFailure> {

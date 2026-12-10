@@ -200,6 +200,13 @@ pub(crate) fn check_file(file: &Path, name: &Path) -> Result<CheckedDump, RdyErr
     if plan.mode() == StoreMode::Holder && plan.files().iter().any(|f| !f.files.is_empty()) {
         return Err(holder_files());
     }
+    // The chain pre-pass seeks past ordinary frame and project-file payloads. A fetch has no
+    // ingest pass after this check, so read the whole file to verify every record's own hash
+    // before the partial dump can be linked into place.
+    let f = open_dump(file)?;
+    let (mut reader, _, _) =
+        DumpReader::open(BufReader::new(f)).map_err(|e| read_error(name, e))?;
+    while reader.next().map_err(|e| read_error(name, e))?.is_some() {}
     let e = &plan.envelopes()[0];
     Ok(CheckedDump {
         bytes,

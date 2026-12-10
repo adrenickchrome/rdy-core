@@ -393,6 +393,33 @@ fn read_row(buf: &[u8], at: usize, prev: &[u8; 32]) -> RowRead {
     }
 }
 
+/// Detect a valid successor without trusting the damaged row's length prefix. A row digest
+/// covers the body, not its length: recover the row boundary from the bounded body sizes and
+/// require both its stored digest and the successor's chain to check before refusing a cut.
+fn valid_row_after_damaged_length(buf: &[u8], at: usize, prev: &[u8; 32]) -> bool {
+    for n in 0..=MAX_ROW_BYTES {
+        let Some(body_end) = at.checked_add(4 + n) else {
+            break;
+        };
+        let Some(digest_end) = body_end.checked_add(32) else {
+            break;
+        };
+        let (Some(body), Some(stored)) = (buf.get(at + 4..body_end), buf.get(body_end..digest_end))
+        else {
+            break;
+        };
+        if stored == row_digest(prev, body)
+            && matches!(
+                read_row(buf, digest_end, stored.try_into().expect("32 bytes")),
+                RowRead::Valid(..)
+            )
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// True if any complete row that chains from its predecessor starts in `buf[at..]`, following
 /// the length prefixes of the rows from `at`: an invalid row followed by a valid one is damage,
 /// not a torn tail. `prevs` are the two digests the invalid row before `at` may stand for (its
@@ -509,13 +536,25 @@ impl SpanMap {
                     at += n as usize;
                 }
                 RowRead::Invalid(stored, computed, n) => {
-                    if valid_row_follows(&buf, at + n as usize, [stored, computed]) {
+                    if valid_row_follows(&buf, at + n as usize, [stored, computed])
+                        || valid_row_after_damaged_length(&buf, at, &prev)
+                    {
                         return Err(corrupt());
                     }
                     break;
                 }
-                RowRead::Oversized => return Err(StoreError::DedupLimit),
-                RowRead::Short => break,
+                RowRead::Oversized => {
+                    if valid_row_after_damaged_length(&buf, at, &prev) {
+                        return Err(corrupt());
+                    }
+                    return Err(StoreError::DedupLimit);
+                }
+                RowRead::Short => {
+                    if valid_row_after_damaged_length(&buf, at, &prev) {
+                        return Err(corrupt());
+                    }
+                    break;
+                }
             }
         }
         map.digest = prev;
