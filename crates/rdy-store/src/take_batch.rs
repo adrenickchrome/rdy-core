@@ -1029,9 +1029,7 @@ fn check_capacity(
     generated: &BTreeMap<ObjectKey, Vec<u8>>,
     after: &StoreFeatures,
 ) -> Result<(), StreamError> {
-    use crate::check_holder::{
-        CAPACITY_FIX, depth_limit, edges_limit, exceeds_text, objects_limit,
-    };
+    use crate::check_holder::{CAPACITY_FIX, edges_limit, exceeds_text, objects_limit};
     let bounds = HolderCapacity::current();
     let refuse = |limit: String| StreamError::capacity(exceeds_text(&limit), CAPACITY_FIX);
     let deltas = after.has(crate::format::FEATURE_SNAPSHOT_DELTA);
@@ -1072,44 +1070,259 @@ fn check_capacity(
     if edges > bounds.edges {
         return Err(refuse(edges_limit(bounds.edges as usize)));
     }
-    // each new landing's depth: its chain through the batch's new landings down to a held one
-    let too_deep = || refuse(depth_limit(bounds.landing_depth as usize));
+    let landings: std::collections::HashSet<Hash> = writes
+        .keys()
+        .filter(|k| k.kind == kinds::LANDING)
+        .map(|k| k.hash)
+        .collect();
+    check_landing_depth(
+        bounds.landing_depth,
+        &landings,
+        |h| {
+            let k = ObjectKey {
+                kind: kinds::LANDING,
+                hash: *h,
+            };
+            reader.landing_depth(h).map_err(|e| store_error(e, Some(k)))
+        },
+        |h| {
+            reader
+                .has_kind(kinds::LANDING, h)
+                .map_err(|e| store_error(e, None))
+        },
+        |h| {
+            reader
+                .index()
+                .landing_waiting(h)
+                .map_err(|e| store_error(e, None))
+        },
+        |h| {
+            let k = ObjectKey {
+                kind: kinds::LANDING,
+                hash: *h,
+            };
+            Ok(stream_source::typed::<rdy_model::LandingRecord>(source, k)?.and_then(|l| l.prev))
+        },
+    )
+}
+
+/// Resolve each new chain against the indexed held depth. A held landing with no indexed
+/// depth is waiting on an unknown predecessor; its depth cannot be treated as a root's.
+fn check_landing_depth(
+    limit: u64,
+    landings: &std::collections::HashSet<Hash>,
+    mut held_depth: impl FnMut(&Hash) -> Result<Option<u64>, StreamError>,
+    mut held_exists: impl FnMut(&Hash) -> Result<bool, StreamError>,
+    mut waiting: impl FnMut(&Hash) -> Result<Vec<Hash>, StreamError>,
+    mut new_prev: impl FnMut(&Hash) -> Result<Option<Hash>, StreamError>,
+) -> Result<(), StreamError> {
+    use crate::check_holder::{CAPACITY_FIX, depth_limit, exceeds_text};
+    let too_deep =
+        || StreamError::capacity(exceeds_text(&depth_limit(limit as usize)), CAPACITY_FIX);
     let mut depth: std::collections::HashMap<Hash, u64> = std::collections::HashMap::new();
-    for key in writes.keys().filter(|k| k.kind == kinds::LANDING) {
+    for landing in landings {
         let mut chain: Vec<Hash> = Vec::new();
-        let mut cur = Some(key.hash);
+        let mut cur = Some(*landing);
         let mut base = 0u64;
         while let Some(h) = cur {
             if let Some(d) = depth.get(&h) {
                 base = *d;
                 break;
             }
-            let k = ObjectKey {
-                kind: kinds::LANDING,
-                hash: h,
-            };
-            if !writes.contains_key(&k) {
-                base = reader
-                    .landing_depth(&h)
-                    .map_err(|e| store_error(e, Some(k)))?
-                    .unwrap_or(0);
+            if !landings.contains(&h) {
+                // An indexed landing with no depth waits on an unknown predecessor.
+                // A truly absent predecessor is permitted for a partial-history fetch.
+                base = match held_depth(&h)? {
+                    Some(d) => d,
+                    None if held_exists(&h)? => return Err(too_deep()),
+                    None => 0,
+                };
                 break;
             }
             chain.push(h);
-            if chain.len() as u64 > bounds.landing_depth {
+            if chain.len() as u64 > limit {
                 return Err(too_deep());
             }
-            cur = stream_source::typed::<rdy_model::LandingRecord>(source, k)?.and_then(|l| l.prev);
+            cur = new_prev(&h)?;
         }
         for (i, h) in chain.iter().rev().enumerate() {
-            let d = base + i as u64 + 1;
-            if d > bounds.landing_depth {
+            let d = base.saturating_add(i as u64 + 1);
+            if d > limit {
                 return Err(too_deep());
             }
             depth.insert(*h, d);
         }
     }
+    // A take can provide the missing predecessor of held landings without writing any
+    // descendant itself. Folding the index would then give those held landings real depths:
+    // charge that prospective chain too, before appending anything.
+    let mut todo: Vec<(Hash, u64)> = depth.iter().map(|(h, d)| (*h, *d)).collect();
+    while let Some((parent, d)) = todo.pop() {
+        for child in waiting(&parent)? {
+            if depth.contains_key(&child) {
+                continue;
+            }
+            let child_depth = d.saturating_add(1);
+            if child_depth > limit {
+                return Err(too_deep());
+            }
+            depth.insert(child, child_depth);
+            todo.push((child, child_depth));
+        }
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod unresolved_depth_tests {
+    use super::*;
+    use crate::index::{Index, IndexEntry};
+    use crate::segment::Location;
+
+    #[test]
+    fn held_landing_waiting_on_never_arriving_prev_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = Index::open(&dir.path().join("index.redb")).unwrap();
+        let missing = Hash::of(b"never-arriving-prev");
+        let held = Hash::of(b"held-waiting");
+        let child = Hash::of(b"new-child");
+        index
+            .apply(
+                &[IndexEntry::LandingDepth {
+                    landing: held,
+                    prev: Some(missing),
+                }],
+                Location {
+                    segment: 0,
+                    offset: 1,
+                },
+            )
+            .unwrap();
+        assert!(index.landing_depth(&held).unwrap().is_none());
+        assert!(!index.dump().unwrap().landing_waits.is_empty());
+        let err = check_landing_depth(
+            2,
+            &[child].into(),
+            |h| index.landing_depth(h).map_err(|e| store_error(e, None)),
+            |h| {
+                assert_eq!(*h, held);
+                Ok(true)
+            },
+            |h| index.landing_waiting(h).map_err(|e| store_error(e, None)),
+            |h| {
+                assert_eq!(*h, child);
+                Ok(Some(held))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "E_LIMIT");
+        assert_eq!(err.message, "holder check exceeds 2 landing depth");
+        assert_eq!(
+            err.fix,
+            "keep the project; this holder takes no more history until its limit is raised"
+        );
+    }
+
+    #[test]
+    fn supplied_missing_prev_and_descendant_cannot_bypass_held_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = Index::open(&dir.path().join("index.redb")).unwrap();
+        let missing = Hash::of(b"supplied-prev");
+        let held = Hash::of(b"held-waiting");
+        let descendant = Hash::of(b"new-descendant");
+        index
+            .apply(
+                &[IndexEntry::LandingDepth {
+                    landing: held,
+                    prev: Some(missing),
+                }],
+                Location {
+                    segment: 0,
+                    offset: 1,
+                },
+            )
+            .unwrap();
+        assert_eq!(index.landing_depth(&held).unwrap(), None);
+        let new = [missing, descendant].into();
+        let err = check_landing_depth(
+            2,
+            &new,
+            |h| index.landing_depth(h).map_err(|e| store_error(e, None)),
+            |h| {
+                assert_eq!(*h, held);
+                Ok(true)
+            },
+            |h| index.landing_waiting(h).map_err(|e| store_error(e, None)),
+            |h| {
+                Ok(if *h == missing {
+                    None
+                } else {
+                    assert_eq!(*h, descendant);
+                    Some(held)
+                })
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "E_LIMIT");
+        assert_eq!(err.message, "holder check exceeds 2 landing depth");
+    }
+    #[test]
+    fn supplied_prev_resolves_held_descendants_past_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = Index::open(&dir.path().join("index.redb")).unwrap();
+        let root = Hash::of(b"supplied-root");
+        let child = Hash::of(b"held-child");
+        let grandchild = Hash::of(b"held-grandchild");
+        index
+            .apply(
+                &[
+                    IndexEntry::LandingDepth {
+                        landing: child,
+                        prev: Some(root),
+                    },
+                    IndexEntry::LandingDepth {
+                        landing: grandchild,
+                        prev: Some(child),
+                    },
+                ],
+                Location {
+                    segment: 0,
+                    offset: 1,
+                },
+            )
+            .unwrap();
+        assert_eq!(index.landing_waiting(&root).unwrap(), vec![child]);
+        assert_eq!(index.landing_waiting(&child).unwrap(), vec![grandchild]);
+        let err = check_landing_depth(
+            2,
+            &[root].into(),
+            |h| index.landing_depth(h).map_err(|e| store_error(e, None)),
+            |_| Ok(false),
+            |h| index.landing_waiting(h).map_err(|e| store_error(e, None)),
+            |_| Ok(None),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "E_LIMIT");
+        assert_eq!(err.message, "holder check exceeds 2 landing depth");
+    }
+
+    #[test]
+    fn truly_absent_prev_remains_valid_for_partial_history() {
+        let missing = Hash::of(b"partial-history-frontier");
+        let child = Hash::of(b"partial-history-child");
+        check_landing_depth(
+            1,
+            &[child].into(),
+            |_| Ok(None),
+            |h| {
+                assert_eq!(*h, missing);
+                Ok(false)
+            },
+            |_| Ok(vec![]),
+            |_| Ok(Some(missing)),
+        )
+        .unwrap();
+    }
 }
 
 /// Step 8 of an upload: the relay answers, the caller's check and the surviving tag. `facts`

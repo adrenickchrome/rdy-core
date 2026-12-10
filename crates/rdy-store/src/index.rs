@@ -2723,6 +2723,21 @@ impl Index {
             .transpose()
     }
 
+    /// Held landings waiting for `prev` to get a depth. The range is keyed by
+    /// predecessor || child, so an unrelated unresolved chain is not scanned.
+    pub(crate) fn landing_waiting(&self, prev: &Hash) -> Result<Vec<Hash>, StoreError> {
+        let r = self.view()?;
+        let t = r.table(LANDING_WAITS).map_err(db)?;
+        let mut hi = [0xFFu8; 65];
+        hi[..32].copy_from_slice(&prev.0);
+        let mut waiting = Vec::new();
+        for item in t.range(&prev.0[..]..&hi[..]).map_err(db)? {
+            let (key, _) = item.map_err(db)?;
+            waiting.push(hash_from(&key.value()[32..], "landing wait entry")?);
+        }
+        Ok(waiting)
+    }
+
     /// The snapshot delta of `landing` and its location, if one is indexed ([`SNAPSHOT_DELTAS`]).
     pub fn snapshot_delta(&self, landing: &Hash) -> Result<Option<(Hash, Location)>, StoreError> {
         snapshot_delta_in(&self.view()?, landing)
