@@ -59,7 +59,7 @@ fn qly6_each_guide_example_parses() {
     for example in [
         "type = decision and status = live | follow in implements | count by start.key | sort count desc | limit 10",
         "path ^= reference and planned = true | follow out decided_by as d | select path id d.id d.key d.status",
-        "id = D-ZX5S6 | follow in references 1..3 | select id path depth via",
+        "id = D-W2HXR | follow in references 1..3 | select id path depth via",
         "type = decision | count by status",
     ] {
         assert!(

@@ -1,17 +1,500 @@
 {
   "dump_sha256": "b6059342b098c1bd3f0cdd7e36251fb1fff184f7599f7aed0273bb0052d849be",
   "logical_content_blake3": "f327b49245e1f62f87bd269bb617241532d1def814a3822e3d93f7caf6caa53d",
-  "native_targets": ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"],
+  "native_targets": [
+    "aarch64-apple-darwin",
+    "x86_64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc"
+  ],
   "dump": {
-    "type = claim | count by summary | sort summary": [{"columns": ["summary", "count"], "rows": [["A.", 1], ["B.", 1]], "steps": 7, "total": 2}],
-    "type = claim | follow out describes | select start.id id depth via": [{"columns": ["start.id", "id", "depth", "via"], "rows": [["c-B4SZD", "c-J771M", 1, []]], "steps": 6, "total": 1}],
-    "type = claim | select fields.list fields.obj fields.missing | distinct | limit 1": [{"columns": ["fields.list", "fields.obj", "fields.missing"], "rows": [[null, null, null]], "steps": 8, "total": 1}],
-    "type = claim | where type = claim | select id summary fields.missing": [{"columns": ["id", "summary", "fields.missing"], "rows": [["c-J771M", "B.", null], ["c-B4SZD", "A.", null]], "steps": 7, "total": 2}]
+    "type = claim | count by summary | sort summary": [
+      {
+        "columns": [
+          "summary",
+          "count"
+        ],
+        "rows": [
+          [
+            "A.",
+            1
+          ],
+          [
+            "B.",
+            1
+          ]
+        ],
+        "steps": 7,
+        "total": 2
+      }
+    ],
+    "type = claim | follow out describes | select start.id id depth via": [
+      {
+        "columns": [
+          "start.id",
+          "id",
+          "depth",
+          "via"
+        ],
+        "rows": [
+          [
+            "c-B4SZD",
+            "c-J771M",
+            1,
+            []
+          ]
+        ],
+        "steps": 6,
+        "total": 1
+      }
+    ],
+    "type = claim | select fields.list fields.obj fields.missing | distinct | limit 1": [
+      {
+        "columns": [
+          "fields.list",
+          "fields.obj",
+          "fields.missing"
+        ],
+        "rows": [
+          [
+            null,
+            null,
+            null
+          ]
+        ],
+        "steps": 8,
+        "total": 1
+      }
+    ],
+    "type = claim | where type = claim | select id summary fields.missing": [
+      {
+        "columns": [
+          "id",
+          "summary",
+          "fields.missing"
+        ],
+        "rows": [
+          [
+            "c-J771M",
+            "B.",
+            null
+          ],
+          [
+            "c-B4SZD",
+            "A.",
+            null
+          ]
+        ],
+        "steps": 7,
+        "total": 2
+      }
+    ]
   },
   "caps": {
-    "step_success": {"steps": 4000000, "rows": 247997, "stage": 17},
-    "row_success": {"steps": 502003, "rows": 250000},
-    "step_refusal": {"code": "E_LIMIT", "message": "query used all of its 4000000 steps at stage 17", "fix": "narrow the first filter, follow fewer hops, or limit rows before a follow"},
-    "row_refusal": {"code": "E_LIMIT", "message": "query holds more than 250000 rows after stage 3", "fix": "narrow the first filter, follow fewer hops, or limit rows before a follow"}
+    "input_digest_500": "942f64325949c6ec8722cf3d3b243eb9079aa0d251ebd0c90c023a0e82114d1e",
+    "input_digest_501": "62b170d380682aaf3a5738ffe484e8012af8797808e8307d9e0ee0b7301bb203",
+    "step_success": {
+      "steps": 4000000,
+      "rows": 247997,
+      "stage": 17
+    },
+    "row_success": {
+      "steps": 502003,
+      "rows": 250000
+    },
+    "step_refusal": {
+      "code": "E_LIMIT",
+      "message": "query used all of its 4000000 steps at stage 17",
+      "fix": "narrow the first filter, follow fewer hops, or limit rows before a follow"
+    },
+    "row_refusal": {
+      "code": "E_LIMIT",
+      "message": "query holds more than 250000 rows after stage 3",
+      "fix": "narrow the first filter, follow fewer hops, or limit rows before a follow"
+    }
+  },
+  "recipe": {
+    "id = c-00001 | follow out describes 1..2 | select id depth via lifecycle | sort depth": [
+      {
+        "columns": [
+          "id",
+          "depth",
+          "via",
+          "lifecycle"
+        ],
+        "rows": [
+          [
+            "c-00002",
+            1,
+            [],
+            "draft"
+          ],
+          [
+            "c-00003",
+            1,
+            [],
+            "draft"
+          ],
+          [
+            "c-00004",
+            2,
+            [
+              "c-00002"
+            ],
+            "draft"
+          ]
+        ],
+        "steps": 40,
+        "total": 3
+      }
+    ],
+    "type = claim | count by summary | sort summary": [
+      {
+        "columns": [
+          "summary",
+          "count"
+        ],
+        "rows": [
+          [
+            "Target.",
+            1
+          ],
+          [
+            "Tie.",
+            24
+          ]
+        ],
+        "steps": 54,
+        "total": 2
+      }
+    ],
+    "type = claim | select id summary lifecycle fields.list fields.obj fields.missing | sort summary": [
+      {
+        "columns": [
+          "id",
+          "summary",
+          "lifecycle",
+          "fields.list",
+          "fields.obj",
+          "fields.missing"
+        ],
+        "next": "8ead45061ab8c468480392677703d165de051eee6ce2df202e70378a2c009faa:3",
+        "rows": [
+          [
+            "c-00004",
+            "Target.",
+            "draft",
+            null,
+            null,
+            null
+          ],
+          [
+            "c-00001",
+            "Tie.",
+            "draft",
+            [
+              "nested",
+              {
+                "a": true,
+                "b": [
+                  2,
+                  1
+                ]
+              }
+            ],
+            {
+              "a": {
+                "nested": "yes"
+              },
+              "z": [
+                false,
+                null
+              ]
+            },
+            null
+          ],
+          [
+            "c-00002",
+            "Tie.",
+            "draft",
+            [
+              1
+            ],
+            null,
+            null
+          ]
+        ],
+        "steps": 77,
+        "total": 25
+      },
+      {
+        "columns": [
+          "id",
+          "summary",
+          "lifecycle",
+          "fields.list",
+          "fields.obj",
+          "fields.missing"
+        ],
+        "next": "8ead45061ab8c468480392677703d165de051eee6ce2df202e70378a2c009faa:8",
+        "rows": [
+          [
+            "c-00003",
+            "Tie.",
+            "draft",
+            [
+              2
+            ],
+            null,
+            null
+          ],
+          [
+            "c-00005",
+            "Tie.",
+            "draft",
+            null,
+            null,
+            null
+          ],
+          [
+            "c-00006",
+            "Tie.",
+            "draft",
+            null,
+            null,
+            null
+          ],
+          [
+            "c-00007",
+            "Tie.",
+            "draft",
+            null,
+            null,
+            null
+          ],
+          [
+            "c-00008",
+            "Tie.",
+            "draft",
+            null,
+            null,
+            null
+          ]
+        ],
+        "steps": 77,
+        "total": 25
+      },
+      {
+        "columns": [
+          "id",
+          "summary",
+          "lifecycle",
+          "fields.list",
+          "fields.obj",
+          "fields.missing"
+        ],
+        "next": "8ead45061ab8c468480392677703d165de051eee6ce2df202e70378a2c009faa:13",
+        "rows": [
+          [
+            "c-00009",
+            "Tie.",
+            "draft",
+            null,
+            null,
+            null
+          ],
+          [
+            "c-00010",
+            "Tie.",
+            "draft",
+            null,
+            null,
+            null
+          ],
+          [
+            "c-00011",
+            "Tie.",
+            "draft",
+            null,
+            null,
+            null
+          ],
+          [
+            "c-00012",
+            "Tie.",
+            "draft",
+            null,
+            null,
+            null
+          ],
+          [
+            "c-00013",
+            "Tie.",
+            "draft",
+            null,
+            null,
+            null
+          ]
+        ],
+        "steps": 77,
+        "total": 25
+      },
+      {
+        "columns": [
+          "id",
+          "summary",
+          "lifecycle",
+          "fields.list",
+          "fields.obj",
+          "fields.missing"
+        ],
+        "next": "8ead45061ab8c468480392677703d165de051eee6ce2df202e70378a2c009faa:18",
+        "rows": [
+          [
+            "c-00014",
+            "Tie.",
+            "draft",
+            null,
+            null,
+            null
+          ],
+          [
+            "c-00015",
+            "Tie.",
+            "draft",
+            null,
+            null,
+            null
+          ],
+          [
+            "c-00016",
+            "Tie.",
+            "draft",
+            null,
+            null,
+            null
+          ],
+          [
+            "c-00017",
+            "Tie.",
+            "draft",
+            null,
+            null,
+            null
+          ],
+          [
+            "c-00018",
+            "Tie.",
+            "draft",
+            null,
+            null,
+            null
+          ]
+        ],
+        "steps": 77,
+        "total": 25
+      },
+      {
+        "columns": [
+          "id",
+          "summary",
+          "lifecycle",
+          "fields.list",
+          "fields.obj",
+          "fields.missing"
+        ],
+        "next": "8ead45061ab8c468480392677703d165de051eee6ce2df202e70378a2c009faa:23",
+        "rows": [
+          [
+            "c-00019",
+            "Tie.",
+            "draft",
+            null,
+            null,
+            null
+          ],
+          [
+            "c-00020",
+            "Tie.",
+            "draft",
+            null,
+            null,
+            null
+          ],
+          [
+            "c-00021",
+            "Tie.",
+            "draft",
+            null,
+            null,
+            null
+          ],
+          [
+            "c-00022",
+            "Tie.",
+            "draft",
+            null,
+            null,
+            null
+          ],
+          [
+            "c-00023",
+            "Tie.",
+            "draft",
+            null,
+            null,
+            null
+          ]
+        ],
+        "steps": 77,
+        "total": 25
+      },
+      {
+        "columns": [
+          "id",
+          "summary",
+          "lifecycle",
+          "fields.list",
+          "fields.obj",
+          "fields.missing"
+        ],
+        "rows": [
+          [
+            "c-00024",
+            "Tie.",
+            "draft",
+            null,
+            null,
+            null
+          ],
+          [
+            "c-00025",
+            "Tie.",
+            "draft",
+            null,
+            null,
+            null
+          ]
+        ],
+        "steps": 77,
+        "total": 25
+      }
+    ],
+    "type = claim | select summary | sort summary | distinct": [
+      {
+        "columns": [
+          "summary"
+        ],
+        "rows": [
+          [
+            "Target."
+          ],
+          [
+            "Tie."
+          ]
+        ],
+        "steps": 102,
+        "total": 2
+      }
+    ]
   }
 }

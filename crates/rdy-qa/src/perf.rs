@@ -7483,7 +7483,7 @@ pub const QUERY_OPS: [&str; 5] = [
 const QUERY_EXAMPLES: [&str; 3] = [
     "type = decision and status = live | follow in implements | count by start.key | sort count desc | limit 10",
     "path ^= reference and planned = true | follow out decided_by as d | select path id d.id d.key d.status",
-    "id = D-ZX5S6 | follow in references 1..3 | select id path depth via",
+    "id = D-W2HXR | follow in references 1..3 | select id path depth via",
 ];
 
 fn query_examples_fixture(parent: &std::path::Path, claims_per_doc: usize) -> Rdy {
@@ -7494,11 +7494,11 @@ fn query_examples_fixture(parent: &std::path::Path, claims_per_doc: usize) -> Rd
     let mut ops = vec![
         json!({"op":"create","type":"doc","id":"$d","fields":{"name":"reference","title":"Reference","doc_type":"page"}}),
         json!({"op":"create","type":"section","id":"$s","parent":"$d","fields":{"title":"Reference"}}),
-        json!({"op":"create","type":"decision","id":"D-ZX5S6","parent":"$s","fields":{"statement":"Implement the reference.","status":"proposed"}}),
-        json!({"op":"create","type":"note","parent":"$s","body":"Planned implementation.","fields":{"planned":true},"links":{"decided_by":["D-ZX5S6"]}}),
-        json!({"op":"create","type":"note","parent":"$s","body":"Per {{D-ZX5S6}}."}),
+        json!({"op":"create","type":"decision","id":"D-W2HXR","parent":"$s","fields":{"statement":"Implement the reference.","status":"proposed"}}),
+        json!({"op":"create","type":"note","parent":"$s","body":"Planned implementation.","fields":{"planned":true},"links":{"decided_by":["D-W2HXR"]}}),
+        json!({"op":"create","type":"note","parent":"$s","body":"Per {{D-W2HXR}}."}),
     ];
-    ops.extend((0..85).map(|n| json!({"op":"create","type":"note","parent":"$s","body":format!("Implementer {n}."),"links":{"implements":["D-ZX5S6"]}})));
+    ops.extend((0..85).map(|n| json!({"op":"create","type":"note","parent":"$s","body":format!("Implementer {n}."),"links":{"implements":["D-W2HXR"]}})));
     write(&mut r, "work", serde_json::Value::Array(ops)).expect("question examples");
     land(&mut r, "work").expect("accept example decision");
     assert_eq!(

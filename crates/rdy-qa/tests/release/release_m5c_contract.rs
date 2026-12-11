@@ -7,7 +7,7 @@ const PREDECESSOR_SHA: &str = "f2c019deb1d7b489c424db7b6d3372bed5072e454a92a4a30
 // Initial byte-copy receipt. Later captures may append to the successor, without moving this.
 const INITIAL_COPY_SHA: &str = PREDECESSOR_SHA;
 const SUCCESSOR: &str = "m5c-v1.json";
-const M5C_FINAL_SHA: &str = "754a7590ab0b23265460e96b7f6c10b844f2c8393aeded636484e05bdaf846be";
+const M5C_FINAL_SHA: &str = "8d2c5957a2c7e7f072d761ee3ec38d00c415edaa9f7d6903617c0620c9f1be41";
 const M5C_ALLOWED_DELTA: &[&str] = &[
     "added /cli/runtime/probes/q staged empty",
     "added /cli/runtime/probes/q staged refused",

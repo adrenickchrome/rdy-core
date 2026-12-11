@@ -19,6 +19,28 @@
     "type = claim | count by summary | sort summary",
     "type = claim | select fields.list fields.obj fields.missing | distinct | limit 1"
   ],
+  "recipe_pack": "name: query-determinism\nversion: \"1\"\nextends: rdy-standard\nblock_types:\n  claim:\n    prefix: c\n    traits: [normative, describes]\n    body: required\n    fields:\n      list: { kind: list }\n      obj: { kind: map }\n",
+  "recipe_ops": [
+    {"op":"create","type":"doc","id":"d-00001","fields":{"name":"recipe","title":"Recipe","doc_type":"page"}},
+    {"op":"create","type":"section","id":"s-00001","parent":"d-00001","fields":{"title":"Recipe","lifecycle":"draft"}},
+    {"op":"create","type":"claim","id":"c-00001","parent":"s-00001","body":"Tie.","fields":{"list":["nested",{"b":[2,1],"a":true}],"obj":{"z":[false,null],"a":{"nested":"yes"}}},"links":{"describes":["c-00002","c-00003"]}},
+    {"op":"create","type":"claim","id":"c-00002","parent":"s-00001","body":"Tie.","links":{"describes":["c-00004"]}},
+    {"op":"create","type":"claim","id":"c-00003","parent":"s-00001","body":"Tie.","links":{"describes":["c-00004"]}},
+    {"op":"create","type":"claim","id":"c-00004","parent":"s-00001","body":"Target."},
+    {"op":"create","type":"claim","id":"c-00005","parent":"s-00001","body":"Tie."}
+  ],
+  "recipe_extra_ties": {"first": 6, "count": 20, "id_format": "c-{n:05}", "parent": "s-00001", "body": "Tie."},
+  "recipe_map_permutation": "{\"z\":[false,null],\"a\":{\"nested\":\"yes\"}}",
+  "recipe_updates": [
+    {"op":"update","id":"c-00002","fields":{"list":[1]}},
+    {"op":"update","id":"c-00003","fields":{"list":[2]}}
+  ],
+  "recipe_queries": [
+    "type = claim | select id summary lifecycle fields.list fields.obj fields.missing | sort summary",
+    "id = c-00001 | follow out describes 1..2 | select id depth via lifecycle | sort depth",
+    "type = claim | count by summary | sort summary",
+    "type = claim | select summary | sort summary | distinct"
+  ],
   "cap_cases": {
     "steps": {"hub_targets": 500, "limit": 247997, "past_limit": 247998, "sort_stages": 12, "steps": 4000000, "refusal_stage": 17},
     "rows": {"hub_targets": 501, "row_cap": 250000, "refusal_stage": 3}
