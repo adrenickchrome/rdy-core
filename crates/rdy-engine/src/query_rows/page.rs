@@ -104,7 +104,7 @@ fn page_rows(
         Vec::new(),
         Some(cursor::make(&token, total)),
     ));
-    let mut rows = Vec::new();
+    let mut rows: Vec<&QueryRow> = Vec::new();
     let mut joined = 0usize;
     let mut fit_with_next = 0;
     let mut whole = fits(fixed);
@@ -118,11 +118,11 @@ fn page_rows(
         if fits(with_next.saturating_add(next_len)) {
             fit_with_next = rows.len() + 1;
         }
-        rows.push(row.values.clone());
+        rows.push(row);
         joined = next_len;
     }
     if whole {
-        return Ok(reply(&result, rows, None));
+        return Ok(reply(&result, materialize(&rows), None));
     }
     if !fits(with_next) {
         return Err(RdyError::new(
@@ -141,9 +141,15 @@ fn page_rows(
     rows.truncate(fit_with_next);
     Ok(reply(
         &result,
-        rows,
+        materialize(&rows),
         Some(cursor::make(&token, start + fit_with_next)),
     ))
+}
+
+fn materialize(rows: &[&QueryRow]) -> Vec<Vec<Value>> {
+    rows.iter()
+        .map(|row| row.values.iter().map(|v| (**v).clone()).collect())
+        .collect()
 }
 
 impl ReadState {
@@ -152,7 +158,7 @@ impl ReadState {
         let query = rdy_schema::query::parse(text, self.pack())
             .map_err(|e| RdyError::new(E_BAD_INPUT, e.to_string(), e.fix()))?;
         let result = self.evaluate_query_rows(scope, &query)?;
-        let rows = result.rows.iter().map(|r| r.values.clone()).collect();
+        let rows = materialize(&result.rows.iter().collect::<Vec<_>>());
         Ok(reply(&result, rows, None))
     }
 

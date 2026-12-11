@@ -5,9 +5,12 @@ use crate::filter::FilterContext;
 use rdy_model::BlockId;
 use rdy_schema::filter::{Dir, Expr, Field, LinkKind};
 use rdy_schema::query::{Column, Query, SortColumn, Spanned, Stage};
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Deref;
+use std::sync::Arc;
 
 pub const MAX_STEPS: usize = 4_000_000;
 mod page;
@@ -55,7 +58,48 @@ pub struct Binding {
     pub via: Vec<BlockId>,
 }
 
-pub type QueryValue = Value;
+/// An immutable JSON value shared between rows until a reply is serialized.
+#[derive(Clone, Debug)]
+pub struct QueryValue(Arc<Value>);
+impl QueryValue {
+    fn owned(value: Value) -> Self {
+        Self(Arc::new(value))
+    }
+}
+impl Deref for QueryValue {
+    type Target = Value;
+    fn deref(&self) -> &Value {
+        &self.0
+    }
+}
+impl PartialEq<Value> for QueryValue {
+    fn eq(&self, other: &Value) -> bool {
+        **self == *other
+    }
+}
+impl Serialize for QueryValue {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.as_ref().serialize(serializer)
+    }
+}
+
+#[derive(Default)]
+struct ValueCache(HashMap<(BlockId, String), QueryValue>);
+impl ValueCache {
+    fn get(&mut self, ctx: &FilterContext<'_>, binding: &Binding, field: &Field) -> QueryValue {
+        let key = (binding.id.clone(), format!("{field:?}"));
+        self.0
+            .entry(key)
+            .or_insert_with(|| {
+                QueryValue::owned(
+                    ctx.materialized()
+                        .get(&binding.id)
+                        .map_or(Value::Null, |block| ctx.query_value(field, block)),
+                )
+            })
+            .clone()
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct QueryRow {
@@ -148,13 +192,19 @@ impl OrderedAdjacency {
     }
 }
 
-fn value(ctx: &FilterContext<'_>, row: &QueryRow, column: &Column, emitted: &[String]) -> Value {
+fn value(
+    ctx: &FilterContext<'_>,
+    row: &QueryRow,
+    column: &Column,
+    emitted: &[String],
+    cache: &mut ValueCache,
+) -> QueryValue {
     if !emitted.is_empty() {
         return emitted
             .iter()
             .position(|s| *s == column.label())
             .and_then(|i| row.values.get(i).cloned())
-            .unwrap_or(Value::Null);
+            .unwrap_or_else(|| QueryValue::owned(Value::Null));
     }
     let binding = column
         .binding
@@ -162,17 +212,16 @@ fn value(ctx: &FilterContext<'_>, row: &QueryRow, column: &Column, emitted: &[St
         .and_then(|name| row.bindings.iter().find(|b| b.name == name.as_str()))
         .or_else(|| row.bindings.last());
     let Some(binding) = binding else {
-        return Value::Null;
+        return QueryValue::owned(Value::Null);
     };
     match &column.field {
-        Field::Custom(name) if column.computed && name == "depth" => json!(binding.depth),
-        Field::Custom(name) if column.computed && name == "via" => {
-            json!(binding.via.iter().map(BlockId::as_str).collect::<Vec<_>>())
+        Field::Custom(name) if column.computed && name == "depth" => {
+            QueryValue::owned(json!(binding.depth))
         }
-        _ => ctx
-            .materialized()
-            .get(&binding.id)
-            .map_or(Value::Null, |block| ctx.query_value(&column.field, block)),
+        Field::Custom(name) if column.computed && name == "via" => QueryValue::owned(json!(
+            binding.via.iter().map(BlockId::as_str).collect::<Vec<_>>()
+        )),
+        _ => cache.get(ctx, binding, &column.field),
     }
 }
 
@@ -216,7 +265,7 @@ fn compare(a: &Value, b: &Value) -> Ordering {
         _ => a.to_string().as_bytes().cmp(b.to_string().as_bytes()),
     })
 }
-fn cmp_tuple(a: &[Value], b: &[Value]) -> Ordering {
+fn cmp_tuple(a: &[QueryValue], b: &[QueryValue]) -> Ordering {
     a.iter()
         .zip(b)
         .map(|(a, b)| compare(a, b))
@@ -288,33 +337,38 @@ pub(crate) fn follow_rows(
     Ok(output)
 }
 
-pub fn project_rows(
+fn project_rows(
     mut rows: Vec<QueryRow>,
     columns: &[Spanned<Column>],
     ctx: &FilterContext<'_>,
     budget: &mut QueryBudget,
+    cache: &mut ValueCache,
 ) -> Result<Vec<QueryRow>, RdyError> {
     for row in &mut rows {
         budget.charge(1, budget.stage)?;
         row.values = columns
             .iter()
-            .map(|c| value(ctx, row, &c.value, &[]))
+            .map(|c| value(ctx, row, &c.value, &[], cache))
             .collect();
     }
     Ok(rows)
 }
 
-pub fn count_rows(
+fn count_rows(
     rows: Vec<QueryRow>,
     by: &[Spanned<Column>],
     ctx: &FilterContext<'_>,
     budget: &mut QueryBudget,
+    cache: &mut ValueCache,
 ) -> Result<Vec<QueryRow>, RdyError> {
-    let mut groups: Vec<(Vec<Value>, QueryRow, usize)> = Vec::new();
+    let mut groups: Vec<(Vec<QueryValue>, QueryRow, usize)> = Vec::new();
     let mut positions = BTreeMap::<String, usize>::new();
     for row in rows {
         budget.charge(1, budget.stage)?;
-        let keys: Vec<Value> = by.iter().map(|c| value(ctx, &row, &c.value, &[])).collect();
+        let keys: Vec<QueryValue> = by
+            .iter()
+            .map(|c| value(ctx, &row, &c.value, &[], cache))
+            .collect();
         let serialized = serde_json::to_string(&keys).expect("JSON values serialize");
         if let Some(&position) = positions.get(&serialized) {
             let (_, representative, count) = &mut groups[position];
@@ -345,7 +399,7 @@ pub fn count_rows(
     Ok(groups
         .into_iter()
         .map(|(mut keys, mut row, count)| {
-            keys.push(json!(count));
+            keys.push(QueryValue::owned(json!(count)));
             row.values = keys;
             row
         })
@@ -385,6 +439,7 @@ pub fn evaluate_rows(query: &Query, ctx: &FilterContext<'_>) -> Result<RowResult
         }
     }
     let mut emitted = Vec::<String>::new();
+    let mut cache = ValueCache::default();
     for (i, stage) in query.stages.iter().enumerate() {
         budget.stage = i + 2;
         rows = match &stage.value {
@@ -408,12 +463,12 @@ pub fn evaluate_rows(query: &Query, ctx: &FilterContext<'_>) -> Result<RowResult
                 follow_rows(rows, &stage.value, &order, &adjacency, &mut budget)?
             }
             Stage::Select(columns) => {
-                let projected = project_rows(rows, columns, ctx, &mut budget)?;
+                let projected = project_rows(rows, columns, ctx, &mut budget, &mut cache)?;
                 emitted = columns.iter().map(|c| c.value.label()).collect();
                 projected
             }
             Stage::Count(columns) => {
-                let counted = count_rows(rows, columns, ctx, &mut budget)?;
+                let counted = count_rows(rows, columns, ctx, &mut budget, &mut cache)?;
                 emitted = columns
                     .iter()
                     .map(|c| c.value.label())
@@ -426,25 +481,25 @@ pub fn evaluate_rows(query: &Query, ctx: &FilterContext<'_>) -> Result<RowResult
                 let mut seen = BTreeSet::new();
                 for row in rows {
                     budget.charge(1, budget.stage)?;
-                    let keys: Vec<Value> = if columns.is_empty() {
+                    let keys: Vec<QueryValue> = if columns.is_empty() {
                         if !emitted.is_empty() {
                             row.values.clone()
                         } else {
                             row.bindings
                                 .iter()
                                 .map(|b| {
-                                    json!([
+                                    QueryValue::owned(json!([
                                         b.id.as_str(),
                                         b.depth,
                                         b.via.iter().map(BlockId::as_str).collect::<Vec<_>>()
-                                    ])
+                                    ]))
                                 })
                                 .collect()
                         }
                     } else {
                         columns
                             .iter()
-                            .map(|c| value(ctx, &row, &c.value, &emitted))
+                            .map(|c| value(ctx, &row, &c.value, &emitted, &mut cache))
                             .collect()
                     };
                     if seen.insert(serde_json::to_string(&keys).expect("JSON values serialize")) {
@@ -459,7 +514,7 @@ pub fn evaluate_rows(query: &Query, ctx: &FilterContext<'_>) -> Result<RowResult
                     budget.charge(1, budget.stage)?;
                     let keys = sorts
                         .iter()
-                        .map(|s| value(ctx, &row, &s.column.value, &emitted))
+                        .map(|s| value(ctx, &row, &s.column.value, &emitted, &mut cache))
                         .collect::<Vec<_>>();
                     decorated.push((row, keys));
                 }
@@ -507,14 +562,14 @@ pub fn evaluate_rows(query: &Query, ctx: &FilterContext<'_>) -> Result<RowResult
                 .bindings
                 .iter()
                 .take(row.bindings.len() - 1)
-                .map(|b| json!(b.id.as_str()))
+                .map(|b| QueryValue::owned(json!(b.id.as_str())))
                 .collect();
-            let b = m.get(row.current()).expect("scope block");
+            let b = row.bindings.last().expect("scope block");
             row.values.extend([
-                ctx.query_value(&Field::Id, b),
-                ctx.query_value(&Field::Type, b),
-                ctx.query_value(&Field::Path, b),
-                ctx.query_value(&Field::Custom("summary".into()), b),
+                cache.get(ctx, b, &Field::Id),
+                cache.get(ctx, b, &Field::Type),
+                cache.get(ctx, b, &Field::Path),
+                cache.get(ctx, b, &Field::Custom("summary".into())),
             ]);
         }
     }
@@ -524,7 +579,7 @@ pub fn evaluate_rows(query: &Query, ctx: &FilterContext<'_>) -> Result<RowResult
         steps: budget.steps,
     })
 }
-fn compare_sorts(a: &[Value], b: &[Value], sorts: &[SortColumn]) -> Ordering {
+fn compare_sorts(a: &[QueryValue], b: &[QueryValue], sorts: &[SortColumn]) -> Ordering {
     a.iter()
         .zip(b)
         .zip(sorts)
@@ -542,7 +597,7 @@ fn compare_sorts(a: &[Value], b: &[Value], sorts: &[SortColumn]) -> Ordering {
 
 #[cfg(test)]
 mod tests {
-    use super::{compare, compare_sorts};
+    use super::{QueryValue, compare, compare_sorts};
     use rdy_schema::query::{Column, SortColumn, Spanned};
     use serde_json::json;
     use std::cmp::Ordering;
@@ -591,15 +646,27 @@ mod tests {
                 descending,
             }];
             assert_eq!(
-                compare_sorts(&[json!(null)], &[json!(1)], &sorts),
+                compare_sorts(
+                    &[QueryValue::owned(json!(null))],
+                    &[QueryValue::owned(json!(1))],
+                    &sorts
+                ),
                 Ordering::Greater
             );
             assert_eq!(
-                compare_sorts(&[json!(1)], &[json!(null)], &sorts),
+                compare_sorts(
+                    &[QueryValue::owned(json!(1))],
+                    &[QueryValue::owned(json!(null))],
+                    &sorts
+                ),
                 Ordering::Less
             );
             assert_eq!(
-                compare_sorts(&[json!(1)], &[json!(1)], &sorts),
+                compare_sorts(
+                    &[QueryValue::owned(json!(1))],
+                    &[QueryValue::owned(json!(1))],
+                    &sorts
+                ),
                 Ordering::Equal
             );
         }

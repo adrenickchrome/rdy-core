@@ -46,23 +46,47 @@ fn cut(rdy: &Rdy, text: &str) -> usize {
 
 #[test]
 fn qly3_sort_is_stable_and_null_is_last_both_ways() {
-    let (_d, r, ids) = setup();
-    for direction in ["asc", "desc"] {
+    let (_d, mut r) = project();
+    let created = write(
+        &mut r,
+        "work",
+        json!([
+            {"op":"create","type":"question","id":"$z","fields":{"title":"Z","prompt":"Z?"}},
+            {"op":"create","type":"question","id":"$n1","fields":{"prompt":"Null 1?"}},
+            {"op":"create","type":"question","id":"$a1","fields":{"title":"A","prompt":"A 1?"}},
+            {"op":"create","type":"question","id":"$a2","fields":{"title":"A","prompt":"A 2?"}},
+            {"op":"create","type":"question","id":"$n2","fields":{"prompt":"Null 2?"}}
+        ]),
+    )
+    .unwrap();
+    for (direction, expected) in [
+        ("asc", ["$a1", "$a2", "$z", "$n1", "$n2"]),
+        ("desc", ["$z", "$a1", "$a2", "$n1", "$n2"]),
+    ] {
         let result = page(
             &r,
-            &format!("type = claim | sort key {direction}"),
+            &format!("type = question | sort fields.title {direction} | select id fields.title"),
             None,
             100_000,
         )
         .unwrap();
+        assert_eq!(result.columns, ["id", "fields.title"]);
+        assert_eq!(result.total, expected.len());
         assert_eq!(
-            result
-                .rows
+            result.rows,
+            expected
                 .iter()
-                .take(3)
-                .map(|v| v[0].as_str().unwrap())
-                .collect::<Vec<_>>(),
-            ids.iter().map(String::as_str).collect::<Vec<_>>()
+                .map(|label| {
+                    vec![
+                        json!(created.created[*label]),
+                        match *label {
+                            "$z" => json!("Z"),
+                            "$a1" | "$a2" => json!("A"),
+                            _ => Value::Null,
+                        },
+                    ]
+                })
+                .collect::<Vec<_>>()
         );
     }
 }
@@ -76,21 +100,80 @@ fn qly3_group_order_and_distinct_first_rows_are_exact() {
 }
 #[test]
 fn qly3_follow_uses_reading_order_and_first_shortest_via() {
-    let (_d, r, _) = setup();
+    let (_d, mut r) = project();
+    let created = write(&mut r, "work", json!([
+        {"op":"create","type":"doc","id":"$d","fields":{"name":"walk","title":"Walk","doc_type":"page"}},
+        {"op":"create","type":"claim","id":"$start","parent":"$d","body":"Start."},
+        {"op":"create","type":"claim","id":"$early","parent":"$d","body":"Early."},
+        {"op":"create","type":"claim","id":"$late","parent":"$d","body":"Late."},
+        {"op":"create","type":"claim","id":"$target","parent":"$d","body":"Converged."},
+        {"op":"create","type":"claim","id":"$direct","parent":"$d","body":"Direct."}
+    ])).unwrap();
+    write(&mut r, "work", json!([
+        {"op":"update","id":created.created["$start"],"links":{"describes":[created.created["$late"],created.created["$early"],created.created["$direct"]]}},
+        {"op":"update","id":created.created["$early"],"links":{"describes":[created.created["$target"],created.created["$direct"]]}},
+        {"op":"update","id":created.created["$late"],"links":{"describes":[created.created["$target"]]}}
+    ])).unwrap();
     let reply = page(
         &r,
-        "type = doc | follow out contains 1..2 | select depth via",
+        &format!(
+            "id = {} | follow out describes 1..2 | select id depth via",
+            created.created["$start"]
+        ),
         None,
         100_000,
     )
     .unwrap();
-    assert!(!reply.rows.is_empty());
-    assert!(
-        reply
-            .rows
-            .iter()
-            .all(|v| v[0] == json!(1) && v[1] == json!([]))
+    assert_eq!(reply.columns, ["id", "depth", "via"]);
+    assert_eq!(reply.total, 4);
+    assert_eq!(
+        reply.rows,
+        [
+            vec![json!(created.created["$early"]), json!(1), json!([])],
+            vec![json!(created.created["$late"]), json!(1), json!([])],
+            vec![json!(created.created["$direct"]), json!(1), json!([])],
+            vec![
+                json!(created.created["$target"]),
+                json!(2),
+                json!([created.created["$early"]])
+            ],
+        ]
     );
+}
+#[test]
+fn qly3_fanout_shares_authored_values_until_the_page_is_emitted() {
+    let (_d, mut r) = project();
+    let title = "É\n".repeat(4_000);
+    let mut ops = vec![
+        json!({"op":"create","type":"doc","id":"$d","fields":{"name":"shared","title":"Shared","doc_type":"page"}}),
+        json!({"op":"create","type":"question","id":"$target","parent":"$d",
+            "fields":{"prompt":"Shared?","title":title}}),
+    ];
+    for n in 0..24 {
+        ops.push(
+            json!({"op":"create","type":"claim","id":format!("c-{n:05}"),
+            "parent":"$d","body":"Source.","links":{"describes":["$target"]}}),
+        );
+    }
+    write(&mut r, "work", Value::Array(ops)).unwrap();
+    let state = r.read();
+    let text = "type = claim | follow out describes | select fields.title";
+    let query = rdy_schema::query::parse(text, state.pack()).unwrap();
+    let result = state
+        .evaluate_query_rows(&Scope::View("work".into()), &query)
+        .unwrap();
+    assert_eq!(result.rows.len(), 24);
+    let first = &result.rows[0].values[0];
+    for row in &result.rows[1..] {
+        assert!(
+            std::ptr::eq(&**first, &*row.values[0]),
+            "follow rows must share authored JSON"
+        );
+    }
+    let first_page = page(&r, text, None, 4_200).unwrap();
+    assert_eq!(first_page.rows.len(), 1);
+    assert_eq!(first_page.rows[0], vec![json!(title)]);
+    assert!(first_page.next.is_some());
 }
 #[test]
 fn qly3_unchanged_scope_pages_keep_columns_total_steps_and_whole_rows() {
@@ -156,7 +239,11 @@ fn qly3_empty_metadata_and_one_row_budget_refusals_are_exact() {
         )
     );
     let empty = page(&r, "type = decision | select id", None, 100_000).unwrap();
+    assert_eq!(empty.columns, ["id"]);
     assert!(empty.rows.is_empty());
+    assert_eq!(empty.total, 0);
+    assert_eq!(empty.steps, 34);
+    assert_eq!(empty.next, None);
 }
 #[test]
 fn qly3_cursor_ignores_display_edits_but_tracks_row_identity() {

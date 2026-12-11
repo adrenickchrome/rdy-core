@@ -400,7 +400,7 @@ fn qly3_each_stage_matches_its_rows_and_steps_golden() {
         ),
         (
             "select",
-            "type = claim | select id type summary key coverage planned",
+            "type = claim | select fields.text fields.neg fields.max fields.list fields.obj fields.flag fields.missing",
         ),
         ("count", "type = claim | count"),
         ("count-by", "type = claim | count by summary"),
@@ -409,10 +409,14 @@ fn qly3_each_stage_matches_its_rows_and_steps_golden() {
             "sort",
             "type = claim | select id summary | sort summary desc",
         ),
-        ("limit", "type = claim | limit 1"),
+        ("limit", "type = decision | limit 1"),
     ] {
-        let reply = rdy.read().query_rows(&scope, query).unwrap();
-        let actual = json!({"columns":reply.columns,"rows":reply.rows,"total":reply.total,"steps":reply.steps});
+        let actual = if name == "select" {
+            rich_values_golden_row(query)
+        } else {
+            let reply = rdy.read().query_rows(&scope, query).unwrap();
+            json!({"columns":reply.columns,"rows":reply.rows,"total":reply.total,"steps":reply.steps})
+        };
         let golden = root.join(format!("tests/golden/query-m5c/{name}.json"));
         let expected: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&golden).unwrap()).unwrap();
@@ -423,4 +427,74 @@ fn qly3_each_stage_matches_its_rows_and_steps_golden() {
             serde_json::to_string(&actual).unwrap()
         );
     }
+}
+
+/// Synthetic authored facts cover kinds the released two-row dump does not contain.
+fn rich_values_golden_row(text: &str) -> serde_json::Value {
+    use rdy_engine::Materialized;
+    use rdy_engine::filter::{FilterContext, FilterInputs};
+    use rdy_graph::Graph;
+    use rdy_model::{Block, BlockId, FieldValue, StateSnapshot};
+    use rdy_schema::PackSet;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
+
+    let fields = BTreeMap::from([
+        ("text".into(), FieldValue::Str("雪é\n\u{0001}\t".into())),
+        ("neg".into(), FieldValue::Int(i64::MIN)),
+        ("max".into(), FieldValue::Int(i64::MAX)),
+        (
+            "list".into(),
+            FieldValue::List(vec![
+                FieldValue::Int(-7),
+                FieldValue::Bool(false),
+                FieldValue::Null,
+            ]),
+        ),
+        (
+            "obj".into(),
+            FieldValue::Map(BTreeMap::from([
+                (
+                    "z".into(),
+                    FieldValue::List(vec![FieldValue::Str("é".into()), FieldValue::Int(2)]),
+                ),
+                ("a".into(), FieldValue::Str("\u{000b}".into())),
+            ])),
+        ),
+        ("flag".into(), FieldValue::Bool(true)),
+    ]);
+    let id = BlockId::parse("C-AAAAA").unwrap();
+    let block = Block {
+        id: id.clone(),
+        block_type: "claim".into(),
+        parent: None,
+        order: "a".into(),
+        fields,
+        body: "Value.".into(),
+        links: BTreeMap::new(),
+        pins: BTreeMap::new(),
+        foreign: Default::default(),
+        read_identity: None,
+    };
+    let pack = PackSet::with_builtin().resolve("rdy-standard").unwrap();
+    let m = Materialized::build(StateSnapshot::default(), BTreeMap::from([(id, block)]));
+    let graph = Graph::build_with(m.iter(), Arc::new(pack.tracking()));
+    let areas = pack.area_matcher();
+    let empty = BTreeSet::new();
+    let scores = BTreeMap::new();
+    let ctx = FilterContext::from_parts(FilterInputs {
+        pack: &pack,
+        m: &m,
+        graph: &graph,
+        areas: &areas,
+        suspects: &empty,
+        tensions: &empty,
+        coverage: &scores,
+    });
+    let parsed = query::parse(text, &pack).unwrap();
+    let result = rdy_engine::evaluate_rows(&parsed, &ctx).unwrap();
+    let serialized_rows =
+        serde_json::to_string(&result.rows.iter().map(|r| &r.values).collect::<Vec<_>>()).unwrap();
+    let rows: serde_json::Value = serde_json::from_str(&serialized_rows).unwrap();
+    json!({"columns":result.columns,"rows":rows,"total":result.rows.len(),"steps":result.steps,"serialized_rows":serialized_rows})
 }

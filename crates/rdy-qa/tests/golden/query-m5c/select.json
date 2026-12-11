@@ -1,30 +1,7 @@
 {
-  "columns": [
-    "id",
-    "type",
-    "summary",
-    "key",
-    "coverage",
-    "planned"
-  ],
-  "rows": [
-    [
-      "c-J771M",
-      "claim",
-      "B.",
-      null,
-      75,
-      false
-    ],
-    [
-      "c-B4SZD",
-      "claim",
-      "A.",
-      null,
-      75,
-      false
-    ]
-  ],
-  "steps": 5,
-  "total": 2
+  "columns": ["fields.text", "fields.neg", "fields.max", "fields.list", "fields.obj", "fields.flag", "fields.missing"],
+  "rows": [["雪é\n\u0001\t", -9223372036854775808, 9223372036854775807, [-7, false, null], {"a": "\u000b", "z": ["é", 2]}, true, null]],
+  "serialized_rows": "[[\"雪é\\n\\u0001\\t\",-9223372036854775808,9223372036854775807,[-7,false,null],{\"a\":\"\\u000b\",\"z\":[\"é\",2]},true,null]]",
+  "steps": 2,
+  "total": 1
 }
