@@ -60,6 +60,35 @@ const REPLACED_IN_0610: [(&str, &str, &[&str]); 6] = [
     ),
 ];
 
+/// The four rdy_query sentences replaced in M5c in both signed description fixtures.
+/// Each replacement must appear in full help; no other tool's old copy is exempt.
+const REPLACED_IN_M5C: [(&str, &str, &[&str]); 4] = [
+    (
+        "rdy_query",
+        "Filter blocks with an expression, such as type = decision and status = live.",
+        &[
+            "Filter blocks with an expression, such as type = decision and status = live, or run a query: a filter, then stages after a lone |.",
+        ],
+    ),
+    (
+        "rdy_query",
+        "Returns matches {id, block_type, path, summary} in reading order, and total.",
+        &["filter returns matches {id, block_type, path, summary} in reading order, and total."],
+    ),
+    (
+        "rdy_query",
+        "max_tokens defaults to 4000; a cut result carries next: pass it as page with the same filter and scope.",
+        &[
+            "max_tokens defaults to 4000; a cut result carries next: pass it as page with the same request.",
+        ],
+    ),
+    (
+        "rdy_query",
+        "next from the previous page, with the same filter and scope.",
+        &["next from the previous page, with the same filter or query and scope."],
+    ),
+];
+
 /// A connection on a fresh project, bound to an agent session; the project directory lives as
 /// long as the connection.
 fn session() -> (tempfile::TempDir, McpClient) {
@@ -232,6 +261,7 @@ fn r6202_old_descriptions_are_preserved() {
     let (_dir, mut c) = session();
     let mut missing = vec![];
     let mut stale = vec![];
+    let mut m5c_seen = [0; REPLACED_IN_M5C.len()];
     for (version, text) in [("0.60.0", DESCRIPTIONS_0600), ("0.61.0", DESCRIPTIONS_0610)] {
         let old = fixture(text);
         assert_eq!(old.len(), TOOLS, "{version}");
@@ -239,9 +269,17 @@ fn r6202_old_descriptions_are_preserved() {
             let help = help_text(&c.tool_help(&tool));
             let ruleset = ruleset_text(&tool);
             for sentence in descriptions.iter().flat_map(|d| sentences(d)) {
+                let m5c_replaced = REPLACED_IN_M5C
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (t, s, _))| *t == tool && *s == sentence);
+                if let Some((i, _)) = m5c_replaced {
+                    m5c_seen[i] += 1;
+                }
                 let replaced = REPLACED_IN_0610
                     .iter()
-                    .find(|(t, s, _)| version == "0.60.0" && *t == tool && *s == sentence);
+                    .find(|(t, s, _)| version == "0.60.0" && *t == tool && *s == sentence)
+                    .or_else(|| m5c_replaced.map(|(_, entry)| entry));
                 match replaced {
                     Some((_, _, with)) => {
                         if help.contains(&sentence) {
@@ -259,6 +297,11 @@ fn r6202_old_descriptions_are_preserved() {
             }
         }
     }
+    assert_eq!(
+        m5c_seen,
+        [2; REPLACED_IN_M5C.len()],
+        "each M5c replacement belongs to both signed fixtures"
+    );
     assert!(
         missing.is_empty(),
         "sentences in neither full help nor the owning ruleset:\n{}",
