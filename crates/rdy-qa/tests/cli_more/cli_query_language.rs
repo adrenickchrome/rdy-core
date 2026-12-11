@@ -4,7 +4,6 @@ use rdy_engine::Rdy;
 use rdy_qa::daemon::{Hosted, Served};
 use rdy_qa::fixtures::{land, write};
 use rdy_qa::mcp::McpClient;
-use rdy_qa::skip::{self, Why};
 use serde_json::{Value, json};
 use std::process::Output;
 
@@ -257,15 +256,8 @@ fn qly5_existing_flags_and_positional_identity_stay_equal() {
 }
 
 #[test]
+#[ignore = "needs RDY_PREDECESSOR_BIN, the path of the rdy 0.70.0 binary"]
 fn qly5_live_predecessor_comparison_when_available() {
-    if std::env::var_os("RDY_PREDECESSOR_BIN").is_none() {
-        skip::skip(
-            "qly5_live_predecessor_comparison_when_available",
-            Why::Prerequisite,
-            "RDY_PREDECESSOR_BIN is not set",
-        );
-        return;
-    }
     let (s, _) = project();
     for args in [
         vec!["q", "type = claim"],

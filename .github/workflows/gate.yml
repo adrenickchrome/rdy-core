@@ -11,8 +11,9 @@
 #
 # Each release commit has one target per runner job under its persistent Cargo home. The first
 # launch claims it clean; another run of the same commit reuses it only after gate_build.py checks
-# ownership, source bytes, toolchain, selection and artifact contents. A refusal never falls back
-# to a stale target. The failed-binary retry stays bound to its run and report digest. Reports
+# ownership, source bytes, toolchain, selection and artifact contents. Changed or untrusted state
+# refuses; a trusted record of a launch that did not become warm-ready is cleaned for an empty
+# first launch, never reused. The failed-binary retry stays bound to its run and report digest. Reports
 # and launch receipts stay in the workspace's target/qa.
 #
 # Before the founder registers the runners, a manual run with `hosted: true` proves the workflow on

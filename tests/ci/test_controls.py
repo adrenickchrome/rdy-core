@@ -1780,9 +1780,9 @@ class GateWorkflowPolicy(unittest.TestCase):
             self.assertTrue(removal['if'].startswith('always()'), name)
 
     def test_r690g_release_test_inventory_is_unchanged(self):
-        # The gate repair cuts build work only: the gate selects the same tests in the same profile, with the
-        # same tiers, prerequisites and retry, and the candidate runs none of them. No target is kept: each
-        # launch builds in a new empty one (scripts/ci/gate_build.py).
+        # The gate selects the same tests in the same profile, with the same tiers, prerequisites
+        # and retry; the candidate runs none of them. A later launch at the same commit may reuse
+        # a passing verified target; the first launch at a new commit still builds cold.
         self.assertIsNotNone(tomllib, TOML_MISSING)
         config = tomllib.loads((ROOT / '.cargo/config.toml').read_text())
         self.assertEqual(config['alias'], {'qa': 'run -p rdy-qa --features gate-graph --profile gate --bin qa-gate --'})

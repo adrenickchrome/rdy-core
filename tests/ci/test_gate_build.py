@@ -180,6 +180,12 @@ if 'FAKE_FAILED' in os.environ and '--retry-failed' not in args:
     os.makedirs(os.path.join('target', 'qa'), exist_ok=True)
     with open(os.path.join('target', 'qa', 'report.json'), 'w') as f:
         json.dump({'failed_binaries': [b for b in os.environ['FAKE_FAILED'].split(',') if b]}, f)
+if args[:1] == ['qa'] and 'FAKE_GATE_PROBE' in os.environ:
+    with open(os.environ['FAKE_GATE_PROBE'], 'a') as f:
+        f.write(json.dumps({'target': os.environ['CARGO_TARGET_DIR'],
+                            'contents': os.listdir(os.environ['CARGO_TARGET_DIR'])}) + '\n')
+    with open(os.path.join(os.environ['CARGO_TARGET_DIR'], 'gate-ran'), 'w') as f:
+        f.write('new run')
 sys.exit(int(os.environ.get('FAKE_STATUS', '0')))
 '''
 
@@ -237,6 +243,93 @@ class GateBuild(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix='gate-build-'))
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.helper = load_helper()
+
+    def test_r710g_failed_warm_source_starts_clean_and_retries(self):
+        for prior in ('failed', 'claimed', 'retried', 'no-inventory'):
+            with self.subTest(prior=prior):
+                stand = StandIn(self.tmp / prior)
+                target = self.tmp / prior / 'warm'
+                receipt = self.tmp / prior / 'receipt.json'
+                probe = self.tmp / prior / 'probe.jsonl'
+                job = dict(GITHUB_REPOSITORY='owner/repo', GITHUB_WORKSPACE=str(stand.work),
+                           GITHUB_JOB='linux', GITHUB_RUN_ID='1', GITHUB_RUN_ATTEMPT='1')
+
+                def launch(run='1', attempt='1', **extra):
+                    return run_helper(stand.work, ['--target-dir', str(target), '--warm-job-target',
+                                                    '--receipt', str(receipt), 'cargo', 'qa', '--tier', 'release'],
+                                      stand.env(FAKE_GATE_PROBE=str(probe),
+                                                **dict(job, GITHUB_RUN_ID=run,
+                                                       GITHUB_RUN_ATTEMPT=attempt, **extra)))
+
+                first = launch(FAKE_STATUS='1', FAKE_FAILED='rdy-qa/test/io') if prior != 'no-inventory' else launch()
+                self.assertEqual(first.returncode, 0 if prior == 'no-inventory' else 1, first.stderr)
+                owner_path = Path(str(target) + '.owner.json')
+                owner = json.loads(owner_path.read_text())
+                self.assertFalse(owner['warm_ready'])
+                if prior == 'claimed':
+                    owner['state'] = 'claimed'
+                    owner_path.write_text(json.dumps(owner))
+                    owner_path.chmod(0o600)
+                if prior == 'retried':
+                    retried = run_helper(stand.work, ['--target-dir', str(target), '--retry-job-target',
+                                                      '--receipt', str(receipt), 'cargo', 'qa', '--tier', 'release',
+                                                      '--retry-failed', 'target/qa/report.json'], stand.env(**job))
+                    self.assertEqual(retried.returncode, 0, retried.stderr)
+                before = listing(target)
+                self.assertIn('gate-ran', before)
+                (target / 'old-output').write_text('must not survive')
+                for run, attempt in (('1', '2'), ('2', '1')):
+                    result = launch(run=run, attempt=attempt, FAKE_STATUS='1', FAKE_FAILED='rdy-qa/test/io')
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    row = launches(receipt)[-1]
+                    self.assertEqual(row['mode'], 'warm-clean-after-unready')
+                    self.assertTrue(row['clean_after_unready'])
+                    self.assertEqual(row['target_dir'], str(target))
+                    self.assertFalse((target / 'old-output').exists())
+                    (target / 'old-output').write_text('must not survive')
+                probes = [json.loads(line) for line in probe.read_text().splitlines()]
+                self.assertEqual([p['contents'] for p in probes], [[], [], []])
+                # The new launch's failed-binary retry is still bound to this path and report.
+                retried = run_helper(stand.work, ['--target-dir', str(target), '--retry-job-target',
+                                                  '--receipt', str(receipt), 'cargo', 'qa', '--tier', 'release',
+                                                  '--retry-failed', 'target/qa/report.json'],
+                                     stand.env(**dict(job, GITHUB_RUN_ID='2')))
+                self.assertEqual(retried.returncode, 0, retried.stdout + retried.stderr)
+                self.assertEqual(stand.launched()[-1]['target'], str(target))
+
+    def test_r710g_unready_refuses_changed_inputs_and_failed_cleanup(self):
+        stand = StandIn(self.tmp / 'stand')
+        target = self.tmp / 'warm'
+        receipt = self.tmp / 'receipt.json'
+        args = self.helper.parse(['--target-dir', str(target), '--warm-job-target', '--receipt',
+                                  str(receipt), 'cargo', 'qa', '--tier', 'release'])
+        self.assertEqual(self.helper.launch(args, env=stand.env(FAKE_STATUS='1'), cwd=str(stand.work)), 1)
+        original = listing(target)
+        owner = Path(str(target) + '.owner.json')
+        saved = owner.read_bytes()
+        calls = len(stand.launched())
+        for env, reason in ((stand.env(FAKE_RUSTC_VERSION='changed'), 'toolchain'),
+                            (stand.env(GITHUB_JOB='other'), 'job')):
+            with self.subTest(reason=reason):
+                out = run_helper(stand.work, ['--target-dir', str(target), '--warm-job-target',
+                                              '--receipt', str(receipt), 'cargo', 'qa', '--tier', 'release'], env)
+                self.assertEqual(out.returncode, self.helper.REFUSED, out.stderr)
+                self.assertIn(reason, out.stderr)
+                self.assertEqual(listing(target), original)
+                self.assertEqual(owner.read_bytes(), saved)
+                self.assertEqual(len(stand.launched()), calls)
+        real = self.helper.shutil.rmtree
+        def cannot_remove(path):
+            raise OSError('cannot remove')
+        self.helper.shutil.rmtree = cannot_remove
+        try:
+            status = self.helper.launch(args, env=stand.env(), cwd=str(stand.work))
+        finally:
+            self.helper.shutil.rmtree = real
+        self.assertEqual(status, self.helper.REFUSED)
+        self.assertEqual(listing(target), original)
+        self.assertEqual(owner.read_bytes(), saved)
+        self.assertEqual(len(stand.launched()), calls)
 
     def real_warm_launch(self, work, cargo_home=None):
         """Real Cargo compiles the gate and its test inventory, even through the qa alias."""
@@ -595,7 +688,7 @@ class GateBuild(unittest.TestCase):
         calls = len(stand.launched())
         changed = launch(FAKE_RUSTC_VERSION='9.9.9')
         self.assertEqual(changed.returncode, self.helper.REFUSED, changed.stderr)
-        self.assertIn('not a completed passing build', changed.stderr)
+        self.assertIn('toolchain', changed.stderr)
         self.assertEqual(len(stand.launched()), calls)
         if not WINDOWS:
             owner = Path(str(target) + '.owner.json')

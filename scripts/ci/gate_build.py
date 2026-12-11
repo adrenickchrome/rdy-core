@@ -9,7 +9,8 @@ usage: gate_build.py --target-dir <new dir> [--receipt <file>] cargo qa <gate ar
 Without --warm-job-target, each first launch builds from nothing. In warm mode a missing target is
 claimed cleanly, and a target from a previously successful run of the same logical runner job is
 reused only after checking source bytes, build inputs and every artifact's content and inode. Changed
-or untrusted warm state refuses before Cargo; it never falls back to a clean build. Signed builds
+or untrusted warm state refuses before Cargo. A trusted record of an unfinished or failed launch
+allows a new empty claim of the same path; no earlier output is reused. Signed builds
 must use a clean target, and --signed-build refuses combination with warm mode.
 
 Before Cargo or the gate runs, a clean first launch:
@@ -374,6 +375,12 @@ def inventory_digest(rows):
 def check_warm(owner, current, target, command):
     if owner.get('state') != 'completed' or owner.get('status') != 0 or not owner.get('warm_ready'):
         raise Refusal('the warm ownership record is not a completed passing build')
+    check_warm_inputs(owner, current, target, command)
+    if not owner.get('artifact_digest') or owner['artifact_digest'] != target_digest(target):
+        raise Refusal('the warm artifacts were missing, replaced or changed')
+
+def check_warm_inputs(owner, current, target, command):
+    """Verify ownership and build inputs even when the previous output cannot be reused."""
     if any(current['toolchain'].get(name) is None for name in ('rustc_sha256', 'cargo_sha256', 'compiler_sha256')):
         raise Refusal('the warm toolchain executable cannot be content-verified')
     for field in OWNED_FIELDS:
@@ -393,8 +400,27 @@ def check_warm(owner, current, target, command):
         raise Refusal('the warm selection is not the verified build\'s')
     if owner.get('target_identity') != identity(target):
         raise Refusal('the warm target directory was replaced')
-    if not owner.get('artifact_digest') or owner['artifact_digest'] != target_digest(target):
-        raise Refusal('the warm artifacts were missing, replaced or changed')
+
+def clean_unready(target, owner_file, owner):
+    """Discard only a still-owned plain directory before a fresh exclusive claim."""
+    if (owner.get('state') not in ('claimed', 'completed', 'retrying', 'retried')
+            or type(owner.get('warm_ready')) is not bool
+            or (owner.get('status') is not None and type(owner['status']) is not int)):
+        raise Refusal('the non-warm ownership record has an invalid launch state')
+    if (is_link(target) or not os.path.isdir(target) or identity(target) != owner['target_identity']
+            or trusted_owner(owner_file) != owner):
+        raise Refusal('the non-warm target or ownership record changed before cleaning')
+    try:
+        shutil.rmtree(target)
+        if os.path.lexists(target):
+            raise Refusal('the non-warm target remains after cleaning')
+        if trusted_owner(owner_file) != owner:
+            raise Refusal('the non-warm ownership record changed while cleaning')
+        os.unlink(owner_file)
+        if os.path.lexists(owner_file):
+            raise Refusal('the non-warm ownership record remains after cleaning')
+    except OSError as e:
+        raise Refusal('the non-warm target cannot be cleaned: %s' % e)
 
 
 def source_digest(cwd, env, exclude):
@@ -616,6 +642,7 @@ def launch(args, env=None, cwd=None):
     retry = bool(getattr(args, 'retry_job_target', False))
     warm = bool(getattr(args, 'warm_job_target', False))
     reused = False
+    clean_after_unready = False
     receipt = os.path.abspath(os.path.join(cwd, args.receipt))
     command = list(args.command)
     record = {'started_at': now_text(), 'mode': 'retry' if retry else 'first',
@@ -719,7 +746,18 @@ def launch(args, env=None, cwd=None):
             except OSError as e:
                 raise Refusal('the job-ownership record %s cannot be updated: %s' % (owner_file, e))
         elif reused:
-            check_warm(owner, current, target, command)
+            if owner.get('state') != 'completed' or owner.get('status') != 0 or not owner.get('warm_ready'):
+                check_warm_inputs(owner, current, target, command)
+                clean_unready(target, owner_file, owner)
+                claim(target)
+                reused = False
+                clean_after_unready = True
+                record['target_identity'] = identity(target)
+                record['clean_after_unready'] = True
+                record['mode'] = 'warm-clean-after-unready'
+            else:
+                check_warm(owner, current, target, command)
+        if reused and not retry:
             inventory = owner.get('test_inventory') if owner is not None else None
             if (not isinstance(inventory, list) or not inventory
                     or owner.get('test_inventory_count') != len(inventory)
@@ -733,9 +771,9 @@ def launch(args, env=None, cwd=None):
                     cwd, env, [target, os.path.join(cwd, 'target')]):
                 raise Refusal('the warm build inputs changed while listing the test inventory')
             record['mode'] = 'warm-reuse'
-        elif os.listdir(target):
+        elif not retry and os.listdir(target):
             raise Refusal('the target directory %s is not empty before the launch' % target)
-        elif warm:
+        elif warm and not retry and not clean_after_unready:
             record['mode'] = 'warm-cold'
     except (Refusal, OSError) as e:
         record['refusal'] = str(e)
