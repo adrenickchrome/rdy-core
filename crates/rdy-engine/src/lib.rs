@@ -221,7 +221,9 @@ pub use query::{
     summary_in,
 };
 pub use query::{RedactionRef, source_body};
-pub use query_rows::{Binding, QueryBudget, QueryRow, QueryValue, RowResult, evaluate_rows};
+pub use query_rows::{
+    Binding, QueryBudget, QueryRow, QueryRowsReply, QueryValue, RowResult, evaluate_rows,
+};
 pub use rdy_store::Relay;
 pub use rdy_store::dump_chain::{BatchMarker, ChainEnd, DumpKind};
 pub use read_state::{

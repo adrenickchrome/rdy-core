@@ -1,0 +1,30 @@
+{
+  "columns": [
+    "id",
+    "type",
+    "summary",
+    "key",
+    "coverage",
+    "planned"
+  ],
+  "rows": [
+    [
+      "c-J771M",
+      "claim",
+      "B.",
+      null,
+      75,
+      false
+    ],
+    [
+      "c-B4SZD",
+      "claim",
+      "A.",
+      null,
+      75,
+      false
+    ]
+  ],
+  "steps": 5,
+  "total": 2
+}

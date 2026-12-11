@@ -10,6 +10,8 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub const MAX_STEPS: usize = 4_000_000;
+mod page;
+pub use page::QueryRowsReply;
 pub const MAX_ROWS: usize = 250_000;
 const FIX: &str = "narrow the first filter, follow fewer hops, or limit rows before a follow";
 
@@ -60,7 +62,7 @@ pub struct QueryRow {
     pub bindings: Vec<Binding>,
     pub values: Vec<QueryValue>,
     /// Count groups preserve contributing identities without copying whole input rows.
-    pub contributors: Vec<Vec<BlockId>>,
+    pub contributors: Vec<Vec<Binding>>,
 }
 impl QueryRow {
     fn current(&self) -> &BlockId {
@@ -195,11 +197,15 @@ fn compare(a: &Value, b: &Value) -> Ordering {
     rank(a).cmp(&rank(b)).then_with(|| match (a, b) {
         (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
         (Value::Number(a), Value::Number(b)) => {
-            match (a.as_i64(), b.as_i64(), a.as_u64(), b.as_u64()) {
-                (Some(a), Some(b), _, _) => a.cmp(&b),
-                (_, _, Some(a), Some(b)) => a.cmp(&b),
-                (Some(a), _, _, Some(_)) if a < 0 => Ordering::Less,
-                (_, Some(b), Some(_), _) if b < 0 => Ordering::Greater,
+            match (
+                a.as_i64()
+                    .map(i128::from)
+                    .or_else(|| a.as_u64().map(i128::from)),
+                b.as_i64()
+                    .map(i128::from)
+                    .or_else(|| b.as_u64().map(i128::from)),
+            ) {
+                (Some(a), Some(b)) => a.cmp(&b),
                 _ => a
                     .as_f64()
                     .partial_cmp(&b.as_f64())
@@ -313,19 +319,13 @@ pub fn count_rows(
         if let Some(&position) = positions.get(&serialized) {
             let (_, representative, count) = &mut groups[position];
             *count += 1;
-            representative
-                .contributors
-                .push(row.bindings.iter().map(|b| b.id.clone()).collect());
+            representative.contributors.push(row.bindings);
         } else {
             budget.rows(groups.len() + 1, budget.stage)?;
             let mut representative = row;
-            representative.contributors.push(
-                representative
-                    .bindings
-                    .iter()
-                    .map(|b| b.id.clone())
-                    .collect(),
-            );
+            representative
+                .contributors
+                .push(representative.bindings.clone());
             positions.insert(serialized, groups.len());
             groups.push((keys, representative, 1));
         }
@@ -542,7 +542,8 @@ fn compare_sorts(a: &[Value], b: &[Value], sorts: &[SortColumn]) -> Ordering {
 
 #[cfg(test)]
 mod tests {
-    use super::compare;
+    use super::{compare, compare_sorts};
+    use rdy_schema::query::{Column, SortColumn, Spanned};
     use serde_json::json;
     use std::cmp::Ordering;
 
@@ -555,5 +556,52 @@ mod tests {
         assert_eq!(compare(&json!(-1), &json!(u64::MAX)), Ordering::Less);
         assert_eq!(compare(&json!(1.5), &json!(2)), Ordering::Less);
         assert_eq!(compare(&json!(2), &json!(1.5)), Ordering::Greater);
+    }
+    #[test]
+    fn sorts_every_value_kind_and_canonical_json_bytes_without_float_rounding() {
+        let ordered = [
+            json!(false),
+            json!(true),
+            json!(i64::MIN),
+            json!(i64::MAX),
+            json!(u64::MAX),
+            json!("A"),
+            json!("é"),
+            json!([1, 2]),
+            json!({"z":1,"a":"\n"}),
+            json!(null),
+        ];
+        for pair in ordered.windows(2) {
+            assert_eq!(compare(&pair[0], &pair[1]), Ordering::Less);
+        }
+        assert_eq!(
+            json!({"z":1,"a":"\n"}).to_string(),
+            "{\"a\":\"\\n\",\"z\":1}"
+        );
+        assert_eq!(json!(["\u{0001}"]).to_string(), "[\"\\u0001\"]");
+    }
+    #[test]
+    fn null_is_last_for_both_sort_directions() {
+        for descending in [false, true] {
+            let sorts = [SortColumn {
+                column: Spanned {
+                    value: Column::parse("id").unwrap(),
+                    span: 0..2,
+                },
+                descending,
+            }];
+            assert_eq!(
+                compare_sorts(&[json!(null)], &[json!(1)], &sorts),
+                Ordering::Greater
+            );
+            assert_eq!(
+                compare_sorts(&[json!(1)], &[json!(null)], &sorts),
+                Ordering::Less
+            );
+            assert_eq!(
+                compare_sorts(&[json!(1)], &[json!(1)], &sorts),
+                Ordering::Equal
+            );
+        }
     }
 }

@@ -380,3 +380,47 @@ fn qly2_store_backed_fanout_reaches_exact_caps_and_refuses_next_row_or_step() {
         "query holds more than 250000 rows after stage 3"
     );
 }
+
+#[test]
+fn qly3_each_stage_matches_its_rows_and_steps_golden() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    rdy_engine::load::load(
+        &root.join("fixtures/query/m5c-store-v1.rdydump"),
+        dir.path(),
+    )
+    .unwrap();
+    let rdy = Rdy::open(dir.path()).unwrap();
+    let scope = Scope::View("work".into());
+    for (name, query) in [
+        ("where", "type = claim | where type = claim"),
+        (
+            "follow",
+            "type = claim | follow out describes | select start.id id depth via",
+        ),
+        (
+            "select",
+            "type = claim | select id type summary key coverage planned",
+        ),
+        ("count", "type = claim | count"),
+        ("count-by", "type = claim | count by summary"),
+        ("distinct", "type = claim | select key | distinct"),
+        (
+            "sort",
+            "type = claim | select id summary | sort summary desc",
+        ),
+        ("limit", "type = claim | limit 1"),
+    ] {
+        let reply = rdy.read().query_rows(&scope, query).unwrap();
+        let actual = json!({"columns":reply.columns,"rows":reply.rows,"total":reply.total,"steps":reply.steps});
+        let golden = root.join(format!("tests/golden/query-m5c/{name}.json"));
+        let expected: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&golden).unwrap()).unwrap();
+        assert_eq!(
+            actual,
+            expected,
+            "{name}: {}",
+            serde_json::to_string(&actual).unwrap()
+        );
+    }
+}
