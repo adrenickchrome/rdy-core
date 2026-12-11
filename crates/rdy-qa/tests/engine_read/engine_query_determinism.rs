@@ -263,6 +263,7 @@ fn qly8_fresh_process_preserves_recipe_bytes() {
             "--exact",
             "--nocapture",
         ])
+        .env_remove("RUST_TEST_THREADS")
         .env("RDY_QUERY_CAPTURE_CHILD", "1")
         .output()
         .unwrap();
@@ -274,7 +275,10 @@ fn qly8_fresh_process_preserves_recipe_bytes() {
     let stdout = String::from_utf8(output.stdout).unwrap();
     let captured = stdout
         .lines()
-        .find_map(|line| line.strip_prefix("RDY_QUERY_CAPTURE:"))
+        .find_map(|line| {
+            line.split_once("RDY_QUERY_CAPTURE:")
+                .map(|(_, bytes)| bytes)
+        })
         .expect("child capture marker");
     assert_eq!(serde_json::from_str::<Value>(captured).unwrap(), expected);
     // The child above isolates a read context; this second child is the actual rdy
