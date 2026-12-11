@@ -1,11 +1,12 @@
 //! Portable query bytes over the frozen dump and the manifest's fan-out recipes.
 use rdy_engine::{Rdy, Scope};
-use rdy_qa::fixtures::{project, write};
+use rdy_qa::fixtures::{as_agent, project, write, write_as};
 use rdy_qa::mcp::McpClient;
 use rdy_qa::packs::use_pack;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::Path;
+use std::time::Duration;
 
 fn root() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf()
@@ -50,7 +51,11 @@ fn capture(r: &Rdy) -> Value {
 }
 
 fn capture_queries(r: &Rdy, queries: &Value, recipe: bool) -> Value {
-    let scope = Scope::View("work".into());
+    capture_queries_in_view(r, queries, recipe, "work")
+}
+
+fn capture_queries_in_view(r: &Rdy, queries: &Value, recipe: bool, view: &str) -> Value {
+    let scope = Scope::View(view.into());
     let queries = queries.as_array().unwrap();
     let mut out = serde_json::Map::new();
     for text in queries {
@@ -64,19 +69,19 @@ fn capture_queries(r: &Rdy, queries: &Value, recipe: bool) -> Value {
         let budget = budgets
             .find(|&n| {
                 state
-                    .query_rows_page(&scope, "work", text, None, n)
+                    .query_rows_page(&scope, view, text, None, n)
                     .is_ok_and(|page| page.next.is_some())
             })
             .unwrap_or(if recipe { 1000 } else { 40 });
         let first = state
-            .query_rows_page(&scope, "work", text, None, budget)
+            .query_rows_page(&scope, view, text, None, budget)
             .unwrap();
         let mut pages = vec![first.clone()];
         let mut next = first.next;
         while let Some(cursor) = next {
             let page = r
                 .read()
-                .query_rows_page(&scope, "work", text, Some(&cursor), budget)
+                .query_rows_page(&scope, view, text, Some(&cursor), budget)
                 .unwrap();
             next = page.next.clone();
             pages.push(page);
@@ -86,7 +91,35 @@ fn capture_queries(r: &Rdy, queries: &Value, recipe: bool) -> Value {
     Value::Object(out)
 }
 
-fn recipe_store(reverse_insertion: bool, reverse_map: bool) -> (tempfile::TempDir, Rdy) {
+fn recipe_ops_text(input: &Value, reverse_map: bool) -> String {
+    let mut ops = input["recipe_ops"].as_array().unwrap().clone();
+    let extra = &input["recipe_extra_ties"];
+    assert_eq!(extra["id_format"], "c-{n:05}");
+    for n in extra["first"].as_u64().unwrap()
+        ..extra["first"].as_u64().unwrap() + extra["count"].as_u64().unwrap()
+    {
+        ops.push(json!({"op":"create","type":"claim","id":format!("c-{n:05}"),"parent":extra["parent"],"body":extra["body"]}));
+    }
+    let canonical = serde_json::to_string(&ops[2]["fields"]["obj"]).unwrap();
+    let text = serde_json::to_string(&ops).unwrap();
+    if !reverse_map {
+        return text;
+    }
+    let authored = input["recipe_map_permutation"].as_str().unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&canonical).unwrap(),
+        serde_json::from_str::<Value>(authored).unwrap(),
+        "both key orders must describe the same map"
+    );
+    assert_eq!(
+        text.matches(&canonical).count(),
+        1,
+        "replace only the claim's map"
+    );
+    text.replacen(&canonical, authored, 1)
+}
+
+fn recipe_store(reverse_insertion: bool) -> (tempfile::TempDir, Rdy) {
     let input = manifest();
     let (dir, r) = project();
     drop(r);
@@ -97,22 +130,12 @@ fn recipe_store(reverse_insertion: bool, reverse_map: bool) -> (tempfile::TempDi
         "",
     );
     let mut r = Rdy::open(dir.path()).unwrap();
-    let mut ops = input["recipe_ops"].as_array().unwrap().clone();
-    let extra = &input["recipe_extra_ties"];
-    assert_eq!(extra["id_format"], "c-{n:05}");
-    for n in extra["first"].as_u64().unwrap()
-        ..extra["first"].as_u64().unwrap() + extra["count"].as_u64().unwrap()
-    {
-        ops.push(json!({"op":"create","type":"claim","id":format!("c-{n:05}"),"parent":extra["parent"],"body":extra["body"]}));
-    }
-    if reverse_map {
-        let authored = input["recipe_map_permutation"].as_str().unwrap();
-        let canonical = serde_json::to_string(&ops[2]["fields"]["obj"]).unwrap();
-        assert_ne!(authored, canonical, "the authored map order must change");
-        ops.iter_mut().find(|op| op["id"] == "c-00001").unwrap()["fields"]["obj"] =
-            serde_json::from_str(authored).unwrap();
-    }
-    write(&mut r, "work", Value::Array(ops)).unwrap();
+    write(
+        &mut r,
+        "work",
+        serde_json::from_str(&recipe_ops_text(&input, false)).unwrap(),
+    )
+    .unwrap();
     // Creation order is reading order. Permute later insertions into separate blocks instead.
     let mut updates = input["recipe_updates"].as_array().unwrap().clone();
     if reverse_insertion {
@@ -122,23 +145,96 @@ fn recipe_store(reverse_insertion: bool, reverse_map: bool) -> (tempfile::TempDi
     (dir, r)
 }
 
+fn raw_map_recipe_store(reverse_map: bool) -> (tempfile::TempDir, Rdy) {
+    let input = manifest();
+    let (dir, r) = project();
+    drop(r);
+    use_pack(
+        dir.path(),
+        "query-determinism",
+        input["recipe_pack"].as_str().unwrap(),
+        "",
+    );
+    // Both key orders cross the stdio JSON parser, rather than a Value-based helper.
+    let ops_text = recipe_ops_text(&input, reverse_map);
+    let mut mcp = McpClient::start(dir.path());
+    mcp.call(
+        "rdy_session",
+        json!({"actor":"agent:qly8", "run":"map-order", "role":"writer", "view":"map-order"}),
+    )
+    .ok();
+    let id = mcp.next_id();
+    mcp.send_raw(&format!(
+        r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"rdy_write","arguments":{{"view":"map-order","ops":{ops_text}}}}}}}"#
+    ));
+    let reply = mcp.recv(id, Duration::from_secs(60));
+    assert!(
+        reply.get("error").is_none() && reply["result"]["isError"] != true,
+        "{reply}"
+    );
+    assert!(
+        reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("change"),
+        "{reply}"
+    );
+    drop(mcp);
+    let mut r = Rdy::open(dir.path()).unwrap();
+    write_as(
+        &mut r,
+        &as_agent("agent:qly8", "map-order"),
+        "map-order",
+        input["recipe_updates"].clone(),
+    )
+    .unwrap();
+    (dir, r)
+}
+
 #[test]
 fn qly8_recipe_map_and_insertion_orders_keep_exact_bytes() {
     let input = manifest();
+    let first = recipe_ops_text(&input, false);
+    let permuted = recipe_ops_text(&input, true);
+    assert_ne!(
+        first, permuted,
+        "submitted stdio ops must differ in key order"
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&first).unwrap(),
+        serde_json::from_str::<Value>(&permuted).unwrap(),
+        "the two submitted ops must have identical logical content"
+    );
     let golden: Value = serde_json::from_slice(
         &std::fs::read(root().join("tests/golden/query-m5c/determinism.json")).unwrap(),
     )
     .unwrap();
-    let (_base_dir, base) = recipe_store(false, false);
+    let (_base_dir, base) = recipe_store(false);
     let expected =
         serde_json::to_vec(&capture_queries(&base, &input["recipe_queries"], true)).unwrap();
-    for (reverse_insertion, reverse_map) in [(true, false), (false, true)] {
-        let (_dir, r) = recipe_store(reverse_insertion, reverse_map);
-        assert_eq!(
-            serde_json::to_vec(&capture_queries(&r, &input["recipe_queries"], true)).unwrap(),
-            expected
-        );
-    }
+    let (_dir, inserted) = recipe_store(true);
+    assert_eq!(
+        serde_json::to_vec(&capture_queries(&inserted, &input["recipe_queries"], true)).unwrap(),
+        expected
+    );
+    let (_first_dir, first_store) = raw_map_recipe_store(false);
+    let (_permuted_dir, permuted_store) = raw_map_recipe_store(true);
+    assert_eq!(
+        serde_json::to_vec(&capture_queries_in_view(
+            &first_store,
+            &input["recipe_queries"],
+            true,
+            "map-order"
+        ))
+        .unwrap(),
+        serde_json::to_vec(&capture_queries_in_view(
+            &permuted_store,
+            &input["recipe_queries"],
+            true,
+            "map-order"
+        ))
+        .unwrap(),
+    );
     assert_eq!(
         capture_queries(&base, &input["recipe_queries"], true),
         golden["recipe"]
@@ -150,7 +246,7 @@ fn qly8_child_recipe_capture() {
     if std::env::var_os("RDY_QUERY_CAPTURE_CHILD").is_none() {
         return;
     }
-    let (_dir, r) = recipe_store(false, false);
+    let (_dir, r) = recipe_store(false);
     println!(
         "RDY_QUERY_CAPTURE:{}",
         capture_queries(&r, &manifest()["recipe_queries"], true)
@@ -159,7 +255,7 @@ fn qly8_child_recipe_capture() {
 
 #[test]
 fn qly8_fresh_process_preserves_recipe_bytes() {
-    let (_dir, r) = recipe_store(false, false);
+    let (_dir, r) = recipe_store(false);
     let expected = capture_queries(&r, &manifest()["recipe_queries"], true);
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
@@ -403,7 +499,7 @@ fn qly8_three_target_golden_has_no_tension_or_host_input() {
     assert_eq!(golden["native_targets"], m["native_targets"]);
     let (_dir, r) = loaded();
     assert_eq!(capture(&r), golden["dump"]);
-    let (_dir, recipe) = recipe_store(false, false);
+    let (_dir, recipe) = recipe_store(false);
     let pages = capture_queries(&recipe, &m["recipe_queries"], true);
     assert_eq!(pages, golden["recipe"]);
     assert!(pages.to_string().contains("\"next\""), "recipe must page");
