@@ -367,3 +367,43 @@ fn qly5_full_250000_rows_are_printed_without_a_cursor() {
     assert!(value.get("next").is_none());
     s.stop();
 }
+
+#[test]
+fn qly7_cli_query_refusals_keep_the_legacy_filter_branch() {
+    let (s, claim) = project();
+    let golden: Value =
+        serde_json::from_str(include_str!("../golden/query-m5c/refusals.json")).unwrap();
+    for case in golden["syntax"].as_array().unwrap() {
+        let text = case["query"].as_str().unwrap();
+        let message = case["message"].as_str().unwrap();
+        let fix = case["fix"].as_str().unwrap();
+        let code = case["code"].as_str().unwrap();
+        let plain = s.rdy(&["q", text]);
+        assert_eq!(plain.status.code(), Some(1), "{text}");
+        assert!(plain.stdout.is_empty(), "{text}");
+        assert_eq!(
+            plain.stderr,
+            format!("error {code}: {message}\nfix: {fix}\n").into_bytes(),
+            "{text}"
+        );
+        let json = s.rdy(&["--json", "q", text]);
+        assert_eq!(json.status.code(), Some(1), "{text}");
+        assert!(json.stdout.is_empty(), "{text}");
+        assert_eq!(
+            json.stderr,
+            format!(
+                "{{\"code\":{},\"message\":{},\"fix\":{}}}\n",
+                json!(code),
+                json!(message),
+                json!(fix)
+            )
+            .into_bytes(),
+            "{text}"
+        );
+    }
+    assert_predecessor_golden(&s, &claim, "invalid-text", &["q", "tpye = claim"]);
+    assert_predecessor_golden(&s, &claim, "invalid-json", &["--json", "q", "tpye = claim"]);
+    assert_predecessor_golden(&s, &claim, "pipe-text", &["q", "key = |"]);
+    assert_predecessor_golden(&s, &claim, "pipe-json", &["--json", "q", "key = |"]);
+    s.stop();
+}

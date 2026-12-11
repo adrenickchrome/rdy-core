@@ -264,3 +264,267 @@ fn qly4_query_preserves_ranked_search_and_module_schema_surfaces() {
     assert_eq!(row["total"], 1);
     assert!(row.get("checks").is_none(), "{row}");
 }
+
+fn refusals() -> Value {
+    serde_json::from_str(include_str!("../golden/query-m5c/refusals.json")).unwrap()
+}
+
+fn exact_refusal(reply: Reply, expected: &Value) {
+    let Reply::ToolError(error) = reply else {
+        panic!("expected a tool refusal, got {reply:?}");
+    };
+    assert_eq!(
+        error,
+        json!({
+            "code": expected["code"], "message": expected["message"],
+            "fix": expected["fix"], "issues": []
+        })
+    );
+}
+
+#[test]
+fn qly7_all_refusals_match_the_closed_golden() {
+    let (dir, r) = project();
+    drop(r);
+    let mut client = McpClient::start(dir.path());
+    client
+        .call(
+            "rdy_session",
+            json!({"actor":"agent:qly7", "run":"golden", "role":"reader", "view":"canon"}),
+        )
+        .ok();
+    let golden = refusals();
+    for case in golden["syntax"].as_array().unwrap() {
+        let args = json!({"query":case["query"]});
+        exact_refusal(client.call("rdy_query", args), case);
+    }
+    for case in golden["source"].as_array().unwrap() {
+        exact_refusal(client.call("rdy_query", case["args"].clone()), case);
+    }
+    exact_refusal(
+        client.call("rdy_query", json!({"query":"type = claim", "page":"bad"})),
+        &golden["cursor"],
+    );
+    exact_refusal(
+        client.call(
+            "rdy_query",
+            json!({"query":"type = claim", "max_tokens":100001}),
+        ),
+        &golden["tokens"],
+    );
+}
+
+#[test]
+fn qly7_combined_invalid_inputs_follow_the_ruled_precedence() {
+    let (dir, r) = project();
+    drop(r);
+    let mut client = McpClient::start(dir.path());
+    // The protocol's session check precedes the tool's token cap.
+    let Reply::ToolError(no_session) = client.call("rdy_query", json!({"max_tokens":100001}))
+    else {
+        panic!("missing session accepted")
+    };
+    assert_eq!(no_session["code"], "E_NO_SESSION");
+    client
+        .call(
+            "rdy_session",
+            json!({"actor":"agent:qly7", "run":"order", "role":"reader", "view":"canon"}),
+        )
+        .ok();
+    let golden = refusals();
+    exact_refusal(
+        client.call("rdy_query", json!({"max_tokens":100001})),
+        &golden["tokens"],
+    );
+    for args in [
+        json!({"query":"type = claim | select", "filter":"type = claim", "page":"bad", "scope":"view:missing"}),
+        json!({"query":null, "filter":null, "page":"bad"}),
+    ] {
+        let expected = if args["filter"].is_string() {
+            &golden["source"][1]
+        } else {
+            &golden["source"][0]
+        };
+        exact_refusal(client.call("rdy_query", args), expected);
+    }
+    // Scope precedes syntax; syntax precedes cursor parsing.
+    let missing = client.call(
+        "rdy_query",
+        json!({"query":"type = claim | select", "scope":"view:missing", "page":"bad"}),
+    );
+    assert_ne!(missing.code(), Some("E_BAD_INPUT"), "{missing:?}");
+    exact_refusal(
+        client.call(
+            "rdy_query",
+            json!({"query":"type = claim | select", "page":"bad"}),
+        ),
+        &golden["syntax"][2],
+    );
+    exact_refusal(
+        client.call("rdy_query", json!({"query":"type = claim", "page":"bad"})),
+        &golden["cursor"],
+    );
+    for args in [
+        json!({"query":"type = claim", "qurey":1}),
+        json!({"query":null, "other":0}),
+    ] {
+        let Reply::ToolError(error) = client.call("rdy_query", args) else {
+            panic!("unknown parameter accepted")
+        };
+        assert_eq!(error["code"], "E_BAD_INPUT");
+        assert!(error["fix"].as_str().unwrap().contains("query"), "{error}");
+    }
+}
+
+#[test]
+fn qly7_coverage_refuses_every_column_and_filter_read_in_past_scopes() {
+    let (dir, mut r) = project();
+    rdy_qa::fixtures::write(&mut r, "first", json!([{"op":"create","type":"doc","fields":{"name":"one","title":"One","doc_type":"page"}}])).unwrap();
+    let past = rdy_qa::fixtures::land(&mut r, "first").unwrap();
+    rdy_qa::fixtures::write(&mut r, "second", json!([{"op":"create","type":"doc","fields":{"name":"two","title":"Two","doc_type":"page"}}])).unwrap();
+    rdy_qa::fixtures::land(&mut r, "second").unwrap();
+    drop(r);
+    let mut client = McpClient::start(dir.path());
+    client
+        .call(
+            "rdy_session",
+            json!({"actor":"agent:qly7", "run":"coverage", "role":"reader", "view":"canon"}),
+        )
+        .ok();
+    for query_text in [
+        "coverage < 50 | select id",
+        "has coverage | count",
+        "type = doc | where coverage > 50",
+        "type = doc | select coverage",
+        "type = doc | count by coverage",
+        "type = doc | distinct coverage",
+        "type = doc | sort coverage",
+        "type = doc | follow out contains | select start.coverage",
+    ] {
+        let reply = client.call(
+            "rdy_query",
+            json!({"query":query_text, "scope":format!("landing:{past}")}),
+        );
+        let Reply::ToolError(e) = reply else {
+            panic!("{query_text}: {reply:?}")
+        };
+        assert_eq!(
+            e,
+            json!({
+                "code":"E_BAD_INPUT", "message":format!("coverage is computed for the current state only, not at landing:{past}"),
+                "fix":"ask for canon or a view; coverage over time is not part of rdy core", "issues":[]
+            }),
+            "{query_text}"
+        );
+    }
+}
+
+#[test]
+fn qly7_cursors_refuse_offsets_at_total_and_cross_mode_tokens() {
+    let (_dir, mut st, _) = st_with_work(60);
+    let text = "type = claim | select id";
+    let first = query(&mut st, json!({"query":text, "max_tokens":100})).unwrap();
+    let next = first["next"].as_str().expect("a cut page");
+    let token = next.split_once(':').unwrap().0;
+    let total = first["total"].as_u64().unwrap();
+    let golden = refusals();
+    for bad in ["bad".to_string(), format!("{token}:{total}")] {
+        let e = query(&mut st, json!({"query":text, "page":bad})).unwrap_err();
+        assert_eq!(
+            json!({"code":e.code,"message":e.message,"fix":e.fix}),
+            golden["cursor"]
+        );
+    }
+    let e = query(&mut st, json!({"filter":"type = claim", "page":next})).unwrap_err();
+    assert_eq!(
+        json!({"code":e.code,"message":e.message,"fix":e.fix}),
+        golden["stale"]
+    );
+    let filter = query(&mut st, json!({"filter":"type = claim", "max_tokens":100})).unwrap();
+    let filter_next = filter["next"].as_str().expect("filter cut");
+    let e = query(&mut st, json!({"query":text, "page":filter_next})).unwrap_err();
+    assert_eq!(
+        json!({"code":e.code,"message":e.message,"fix":e.fix}),
+        golden["stale"]
+    );
+    let e = query(
+        &mut st,
+        json!({"query":"type = claim | select type", "page":next}),
+    )
+    .unwrap_err();
+    assert_eq!(
+        json!({"code":e.code,"message":e.message,"fix":e.fix}),
+        golden["stale"]
+    );
+}
+
+fn fanout_id(prefix: char, n: usize) -> String {
+    let digits: String = (0..5)
+        .rev()
+        .map(|shift| rdy_model::CROCKFORD[(n >> (shift * 5)) & 31] as char)
+        .collect();
+    format!("{prefix}-{digits}")
+}
+
+fn fanout(targets: usize) -> (tempfile::TempDir, McpState) {
+    let (dir, mut r) = project();
+    let mut ops = vec![
+        json!({"op":"create","type":"doc","id":"$d","fields":{"name":"fanout","title":"Fanout","doc_type":"page"}}),
+        json!({"op":"create","type":"section","id":"$s","parent":"$d","fields":{"title":"Fanout"}}),
+    ];
+    let hub = fanout_id('p', 500);
+    for n in 0..targets {
+        ops.push(json!({"op":"create","type":"prose","id":fanout_id('p', 501+n),"parent":"$s","body":"Target."}));
+    }
+    ops.push(
+        json!({"op":"create","type":"prose","id":hub,"parent":"$s","body":"Hub.",
+        "links":{"describes":(0..targets).map(|n|fanout_id('p',501+n)).collect::<Vec<_>>()}}),
+    );
+    for n in 0..500 {
+        ops.push(json!({"op":"create","type":"claim","id":fanout_id('c',n),"parent":"$s","body":"Start.","links":{"describes":[hub]}}));
+    }
+    rdy_qa::fixtures::write(&mut r, "work", Value::Array(ops)).unwrap();
+    let mut st = McpState::new(Arc::new(Local::new(r)));
+    rdy_mcp::tools::rdy_session(
+        &mut st,
+        serde_json::from_value(json!({
+            "actor":"agent:qly7cap","run":"bounds","role":"reader","view":"work"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    (dir, st)
+}
+
+#[test]
+fn qly7_public_row_and_step_caps_hold_at_boundary_then_refuse_first_excess() {
+    let (_dir, mut st) = fanout(500);
+    let text = "type = claim | follow out describes | follow out describes";
+    let result = query(&mut st, json!({"query":text,"max_tokens":1000})).unwrap();
+    assert_eq!(result["total"], 250_000);
+    assert!(result["next"].is_string());
+    let exact = format!("{text}{} | limit 247997 | sort id", " | sort id".repeat(12));
+    let result = query(&mut st, json!({"query":exact,"max_tokens":1000})).unwrap();
+    assert_eq!(result["steps"], 4_000_000);
+    assert_eq!(result["total"], 247_997);
+    let past = exact.replace("limit 247997", "limit 247998");
+    let e = query(&mut st, json!({"query":past})).unwrap_err();
+    assert_eq!(
+        (e.code, e.message.as_str(), e.fix.as_str()),
+        (
+            "E_LIMIT",
+            "query used all of its 4000000 steps at stage 17",
+            "narrow the first filter, follow fewer hops, or limit rows before a follow"
+        )
+    );
+    let (_dir, mut st) = fanout(501);
+    let e = query(&mut st, json!({"query":text})).unwrap_err();
+    assert_eq!(
+        (e.code, e.message.as_str(), e.fix.as_str()),
+        (
+            "E_LIMIT",
+            "query holds more than 250000 rows after stage 3",
+            "narrow the first filter, follow fewer hops, or limit rows before a follow"
+        )
+    );
+}

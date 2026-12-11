@@ -3769,6 +3769,44 @@ fn mcp_probes(rich: &Rich, seen: &mut Seen) {
             Some("E_BAD_INPUT")
         );
     }
+    // qly7: exact refusal words accompany the captured envelope shapes.
+    let mut refused = |label: &str, args: Value| {
+        let reply = mcp_probe(seen, &mut w, "rdy_query", label, args);
+        let rdy_qa::mcp::Reply::ToolError(error) = reply else {
+            panic!("{label}: {reply:?}")
+        };
+        seen.note(
+            label,
+            "exact",
+            json!({
+                "code": error["code"], "message": error["message"], "fix": error["fix"]
+            }),
+        );
+    };
+    refused(
+        "rdy_query syntax refused",
+        json!({"query":"type = claim | select count"}),
+    );
+    refused(
+        "rdy_query token cap refused",
+        json!({"query":"type = claim", "max_tokens":100001}),
+    );
+    refused(
+        "rdy_query cursor refused",
+        json!({"query":"type = claim", "page":"bad"}),
+    );
+    refused(
+        "rdy_query cursor stale",
+        json!({
+            "query":"type = claim | select id", "max_tokens":100, "page":first["next"]
+        }),
+    );
+    refused(
+        "rdy_query source and syntax refused",
+        json!({
+            "query":"type = claim | select", "filter":"type = claim"
+        }),
+    );
     // wck7 (D-WV7ZS): the exact rules object of `rdy_schema`'s checks, its tests and the fixed
     // module limits included
     let schema = ok_of(&w.call("rdy_schema", json!({})));
@@ -8546,9 +8584,14 @@ const EMPTY_IN_FIXTURE: &[&str] = &[
     "mcp/rdy_publication_check first/ok/references/links_outside/rows",
     "mcp/rdy_publication_check first/ok/references/rows",
     "mcp/rdy_publication_check first/ok/warnings",
-    // qly4 deliberately captures a zero-row result and a mode refusal with no issues.
+    // Query refusals deliberately carry no validation issues.
+    "mcp/rdy_query cursor refused/refused/issues",
+    "mcp/rdy_query cursor stale/refused/issues",
     "mcp/rdy_query empty/ok/rows",
+    "mcp/rdy_query source and syntax refused/refused/issues",
     "mcp/rdy_query source refused/refused/issues",
+    "mcp/rdy_query syntax refused/refused/issues",
+    "mcp/rdy_query token cap refused/refused/issues",
     "mcp/rdy_review request/ok/case/code",
     "mcp/rdy_review request/ok/requests[]/case/code",
     "mcp/rdy_review run/ok/case/code",

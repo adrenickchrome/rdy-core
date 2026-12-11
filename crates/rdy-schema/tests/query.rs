@@ -319,3 +319,121 @@ fn qly1_value_stage_validation_matches_the_ruling() {
         Field::Custom(_)
     ));
 }
+
+#[test]
+fn qly7_every_syntax_refusal_has_exact_text_fix_and_column() {
+    let cases = [
+        ("key = x |", "expected a stage", 10),
+        ("key = x | bogus", "unknown stage bogus", 11),
+        (
+            "key = x | selec",
+            "unknown stage selec; did you mean select?",
+            11,
+        ),
+        ("key = x | select", "expected a column", 17),
+        ("key = x | sort", "expected a column", 15),
+        ("key = x | count by", "expected a column", 19),
+        (
+            "key = x | select count",
+            "count is a column only after a count stage",
+            18,
+        ),
+        (
+            "key = x | select typo",
+            "unknown column typo; did you mean type?",
+            18,
+        ),
+        ("key = x | select zzzzz", "unknown column zzzzz", 18),
+        ("key = x | select other.id", "unknown name other", 18),
+        (
+            "key = x | follow sideways contains",
+            "expected in or out",
+            18,
+        ),
+        ("key = x | follow out", "expected a link kind", 21),
+        ("key = x | follow out contains as", "expected a name", 33),
+        (
+            "key = x | follow out contains as 1bad",
+            "a name starts with a letter and has 1 to 32 letters, digits or _",
+            34,
+        ),
+        (
+            "key = x | follow out contains as start",
+            "name start is taken",
+            34,
+        ),
+        (
+            "key = x | follow out contains 0..1",
+            "a range is <min>..<max> with 1 <= min <= max <= 3",
+            31,
+        ),
+        (
+            "key = x | limit 0",
+            "limit takes a whole number from 1 to 250000",
+            17,
+        ),
+        (
+            "key = x | limit 250001",
+            "limit takes a whole number from 1 to 250000",
+            17,
+        ),
+        (
+            "key = x | limit -1",
+            "limit takes a whole number from 1 to 250000",
+            17,
+        ),
+        (
+            "key = x | count | count",
+            "count cannot follow select or count",
+            19,
+        ),
+        (
+            "key = x | select id | where has key",
+            "where needs a block; put it before select and count",
+            23,
+        ),
+        (
+            "key = x | select id | follow out contains",
+            "follow needs a block; put it before select and count",
+            23,
+        ),
+        ("key = x | select id id", "column id is repeated", 21),
+        ("key = x | select id | sort type", "unknown column type", 28),
+        ("key = x | count no", "unexpected no", 17),
+        (
+            "key = x | where typ = claim",
+            "unknown field typ; did you mean type?",
+            17,
+        ),
+        ("kéy = x | count", "unknown field kéy; did you mean key?", 1),
+        (
+            "key = x | where kéy = x",
+            "unknown field kéy; did you mean key?",
+            17,
+        ),
+    ];
+    for (text, what, column) in cases {
+        let e = query::parse(text, &pack()).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            format!("query: {what} at column {column}"),
+            "{text}"
+        );
+        assert_eq!(
+            e.fix(),
+            "read the query guide in rdy_schema, or run rdy q --help",
+            "{text}"
+        );
+    }
+    let at = format!("key = x{}", " | limit 1".repeat(16));
+    let too_many = format!("{at} | limit 1");
+    let e = query::parse(&too_many, &pack()).unwrap_err();
+    assert_eq!(e.to_string(), "query: more than 16 stages at column 171");
+    let too_long = format!("{}é", " ".repeat(4000));
+    assert_eq!(
+        error(&too_long),
+        "query: the query is longer than 4000 characters at column 1"
+    );
+    assert!(query::parse(&at, &pack()).is_ok());
+    assert!(query::parse("key = x | limit 250000", &pack()).is_ok());
+}

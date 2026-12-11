@@ -68,6 +68,11 @@ fn qly4_contract_adds_only_query_mode() {
         "rdy_query empty",
         "rdy_query page",
         "rdy_query source refused",
+        "rdy_query syntax refused",
+        "rdy_query token cap refused",
+        "rdy_query cursor refused",
+        "rdy_query cursor stale",
+        "rdy_query source and syntax refused",
     ] {
         assert!(
             legacy["result_fields"]
@@ -173,4 +178,37 @@ fn qly6_contract_adds_only_the_query_guide() {
         successor["mcp"]["result_fields"]["rdy_schema checks.rules"]["exact"]["grammar"],
         "filter"
     );
+}
+
+#[test]
+fn qly7_contract_probes_cover_each_query_refusal_condition() {
+    let contract: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(contracts().join(SUCCESSOR)).unwrap()).unwrap();
+    let cases: serde_json::Value =
+        serde_json::from_str(include_str!("../golden/query-m5c/refusals.json")).unwrap();
+    let probes = &contract["mcp"]["result_fields"];
+    for (label, expected) in [
+        ("rdy_query syntax refused", &cases["syntax"][3]),
+        ("rdy_query token cap refused", &cases["tokens"]),
+        ("rdy_query cursor refused", &cases["cursor"]),
+        ("rdy_query cursor stale", &cases["stale"]),
+        ("rdy_query source and syntax refused", &cases["source"][1]),
+    ] {
+        assert_eq!(probes[label]["exact"]["code"], expected["code"], "{label}");
+        assert_eq!(
+            probes[label]["exact"]["message"], expected["message"],
+            "{label}"
+        );
+        assert_eq!(probes[label]["exact"]["fix"], expected["fix"], "{label}");
+        assert_eq!(
+            probes[label]["refused"]["issues"],
+            serde_json::json!([]),
+            "{label}"
+        );
+        assert_eq!(
+            probes[label]["refusal_codes"],
+            serde_json::json!([expected["code"]]),
+            "{label}"
+        );
+    }
 }
