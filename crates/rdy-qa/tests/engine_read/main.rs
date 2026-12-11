@@ -48,6 +48,7 @@ mod engine_pending;
 mod engine_pmap;
 mod engine_proposal_scope;
 mod engine_proposal_show;
+mod engine_query_determinism;
 mod engine_query_language;
 mod engine_query_paging;
 mod engine_query_rows_paging;

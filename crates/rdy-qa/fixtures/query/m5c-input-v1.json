@@ -12,6 +12,17 @@
     "type = claim | follow out describes | select start.id id depth via",
     "type = claim | count"
   ],
+  "native_targets": ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"],
+  "determinism_queries": [
+    "type = claim | where type = claim | select id summary fields.missing",
+    "type = claim | follow out describes | select start.id id depth via",
+    "type = claim | count by summary | sort summary",
+    "type = claim | select fields.list fields.obj fields.missing | distinct | limit 1"
+  ],
+  "cap_cases": {
+    "steps": {"hub_targets": 500, "limit": 247997, "past_limit": 247998, "sort_stages": 12, "steps": 4000000, "refusal_stage": 17},
+    "rows": {"hub_targets": 501, "row_cap": 250000, "refusal_stage": 3}
+  },
   "fanout_cost_recipe": {
     "starts": 500,
     "hub_targets": 500,

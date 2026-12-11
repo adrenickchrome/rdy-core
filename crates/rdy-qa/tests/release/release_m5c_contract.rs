@@ -7,6 +7,31 @@ const PREDECESSOR_SHA: &str = "f2c019deb1d7b489c424db7b6d3372bed5072e454a92a4a30
 // Initial byte-copy receipt. Later captures may append to the successor, without moving this.
 const INITIAL_COPY_SHA: &str = PREDECESSOR_SHA;
 const SUCCESSOR: &str = "m5c-v1.json";
+const M5C_FINAL_SHA: &str = "754a7590ab0b23265460e96b7f6c10b844f2c8393aeded636484e05bdaf846be";
+const M5C_ALLOWED_DELTA: &[&str] = &[
+    "added /cli/runtime/probes/q staged empty",
+    "added /cli/runtime/probes/q staged refused",
+    "added /cli/runtime/probes/q staged rows",
+    "added /errors_warnings/templates/BUDGET_FIX",
+    "added /mcp/result_fields/rdy_query cursor refused",
+    "added /mcp/result_fields/rdy_query cursor stale",
+    "added /mcp/result_fields/rdy_query empty",
+    "added /mcp/result_fields/rdy_query grouped",
+    "added /mcp/result_fields/rdy_query page",
+    "added /mcp/result_fields/rdy_query rows",
+    "added /mcp/result_fields/rdy_query source and syntax refused",
+    "added /mcp/result_fields/rdy_query source refused",
+    "added /mcp/result_fields/rdy_query syntax refused",
+    "added /mcp/result_fields/rdy_query token cap refused",
+    "added /mcp/result_fields/rdy_query value kinds",
+    "added /mcp/result_fields/rdy_schema query",
+    "added /mcp/result_fields/rdy_schema/ok/query?",
+    "added /mcp/tools/rdy_query/input_schema/properties/query",
+    "changed /mcp/tools/rdy_query/input_schema/properties/filter/description",
+    "changed /mcp/tools/rdy_query/input_schema/properties/filter/type",
+    "changed /mcp/tools/rdy_query/input_schema/properties/page/description",
+    "removed /mcp/tools/rdy_query/input_schema/required",
+];
 fn contracts() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/contracts")
 }
@@ -211,4 +236,65 @@ fn qly7_contract_probes_cover_each_query_refusal_condition() {
             "{label}"
         );
     }
+}
+
+#[test]
+fn qly8_m5c_contract_delta_is_exactly_the_listed_additions() {
+    fn diff(path: &str, old: &serde_json::Value, new: &serde_json::Value, out: &mut Vec<String>) {
+        match (old, new) {
+            (serde_json::Value::Object(a), serde_json::Value::Object(b)) => {
+                for key in a
+                    .keys()
+                    .chain(b.keys())
+                    .collect::<std::collections::BTreeSet<_>>()
+                {
+                    let here = format!("{path}/{key}");
+                    match (a.get(key), b.get(key)) {
+                        (Some(x), Some(y)) => diff(&here, x, y, out),
+                        (None, Some(_)) => out.push(format!("added {here}")),
+                        (Some(_), None) => out.push(format!("removed {here}")),
+                        _ => unreachable!(),
+                    }
+                }
+            }
+            _ if old != new => out.push(format!("changed {path}")),
+            _ => {}
+        }
+    }
+    let old: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(contracts().join(PREDECESSOR)).unwrap()).unwrap();
+    let new: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(contracts().join(SUCCESSOR)).unwrap()).unwrap();
+    let mut changes = Vec::new();
+    diff("", &old, &new, &mut changes);
+    changes.sort();
+    assert_eq!(changes, M5C_ALLOWED_DELTA);
+}
+
+#[test]
+fn qly8_predecessor_contracts_packs_and_formats_keep_their_hashes() {
+    let predecessor = std::fs::read(contracts().join(PREDECESSOR)).unwrap();
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&predecessor)),
+        PREDECESSOR_SHA
+    );
+    let previous: serde_json::Value = serde_json::from_slice(&predecessor).unwrap();
+    let successor = std::fs::read(contracts().join(SUCCESSOR)).unwrap();
+    let now: serde_json::Value = serde_json::from_slice(&successor).unwrap();
+    for section in [
+        "store",
+        "dump_load",
+        "sync",
+        "schema_packs",
+        "working_copy",
+        "markdown_exports",
+        "site_urls",
+        "signatures",
+        "config",
+        "derived_identities",
+        "inventory_version",
+    ] {
+        assert_eq!(previous[section], now[section], "{section}");
+    }
+    assert_eq!(format!("{:x}", Sha256::digest(successor)), M5C_FINAL_SHA);
 }

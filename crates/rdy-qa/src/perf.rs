@@ -151,6 +151,9 @@ impl TargetClass {
 /// ceiling. None for a name the workloads do not measure: it gets no class from a prefix, and
 /// [`compare`] treats it as a targeted row.
 pub fn target_class(op: &str) -> Option<TargetClass> {
+    if op.starts_with("query_") && op.ends_with(LARGE_SUFFIX) {
+        return None;
+    }
     let (base, large) = match op.strip_suffix(LARGE_SUFFIX) {
         Some(b) => (b, true),
         None => (op, false),
@@ -232,6 +235,10 @@ pub fn target_class(op: &str) -> Option<TargetClass> {
         "site_event_after_land" | "site_event_after_view_write" | "site_get_page" => {
             TargetClass::Proposed
         }
+        "query_step_cap" | "query_row_cap" => TargetClass::Proposed,
+        "query_top_implementers_100k"
+        | "query_planned_decision_keys_100k"
+        | "query_reference_paths_100k" => TargetClass::NoTarget,
         "snapshot_delta_read_cold"
         | "snapshot_delta_read_warm"
         | "snapshot_delta_land"
@@ -396,6 +403,21 @@ fn spec_target(op: &str) -> Option<String> {
         }
         "search_relevance" => {
             "fixed ceiling < 100 ms p95 (D-76Y9H): sort relevance over the 1,000 claims that hold a query word, among 10,000, on a new snapshot"
+        }
+        "query_step_cap" => {
+            "proposed < 10,000 ms p95: exactly 4,000,000 successful query steps, 250,000 intermediate rows, final serialization; five fresh contexts"
+        }
+        "query_row_cap" => {
+            "proposed < 5,000 ms p95: exactly 250,000 query rows with final serialization, no transport token cut; five fresh contexts"
+        }
+        "query_top_implementers_100k" => {
+            "no spec target: top implementers query over 100,000 blocks (reported)"
+        }
+        "query_planned_decision_keys_100k" => {
+            "no spec target: planned decision keys query over 100,000 blocks (reported)"
+        }
+        "query_reference_paths_100k" => {
+            "no spec target: reference paths query over 100,000 blocks (reported)"
         }
         o if (o.starts_with("write") && !o.starts_with("write_batch_"))
             || (o.starts_with("propose") && !o.starts_with("propose_land_")) =>
@@ -7446,6 +7468,57 @@ const TYPICAL_KEEP: [&str; 2] = ["p", "index.snapshot"];
 /// What [`run_large_tier`] keeps under its temp root between tiers: the 50k project.
 const LARGE_KEEP: [&str; 1] = ["p50"];
 
+/// Query cap measurements live in the perf tier, never a correctness test. Build and open the
+/// deterministic fan-out outside the timer; each iteration evaluates in a fresh read context.
+pub const QUERY_OPS: [&str; 5] = [
+    "query_step_cap",
+    "query_row_cap",
+    "query_top_implementers_100k",
+    "query_planned_decision_keys_100k",
+    "query_reference_paths_100k",
+];
+
+fn query_workload(out: &mut Vec<Measure>, parent: &std::path::Path) {
+    let proj = parent.join("query-perf");
+    std::fs::create_dir_all(&proj).expect("query project");
+    let mut r = Rdy::init(&proj, "rdy-standard").expect("query init");
+    let id = |prefix: &str, n: usize| {
+        format!(
+            "{prefix}-{}",
+            (0..5)
+                .rev()
+                .map(|shift| rdy_model::CROCKFORD[(n >> (shift * 5)) & 31] as char)
+                .collect::<String>()
+        )
+    };
+    let hub = id("p", 500);
+    let targets: Vec<String> = (0..500).map(|n| id("p", 501 + n)).collect();
+    let mut ops = vec![
+        json!({"op":"create","type":"doc","id":"$d","fields":{"name":"fanout","title":"Fanout","doc_type":"page"}}),
+        json!({"op":"create","type":"section","id":"$s","parent":"$d","fields":{"title":"Fanout"}}),
+    ];
+    ops.extend(targets.iter().map(
+        |target| json!({"op":"create","type":"prose","id":target,"parent":"$s","body":"Target."}),
+    ));
+    ops.push(json!({"op":"create","type":"prose","id":hub,"parent":"$s","body":"Hub.","links":{"describes":targets}}));
+    ops.extend((0..500).map(|n| json!({"op":"create","type":"claim","id":id("c", n),"parent":"$s","body":"Start.","links":{"describes":[hub]}})));
+    write(&mut r, "work", serde_json::Value::Array(ops)).expect("query fixture");
+    let scope = Scope::View("work".into());
+    let base = "type = claim | follow out describes | follow out describes";
+    let step_query = format!("{base}{} | limit 247997 | sort id", " | sort id".repeat(12));
+    for (op, text, steps, rows) in [
+        (QUERY_OPS[0], step_query.as_str(), 4_000_000, 247_997),
+        (QUERY_OPS[1], base, 502_003, 250_000),
+    ] {
+        out.push(measure(op, 5, |_| {
+            let reply = r.read().query_rows(&scope, text).expect("cap query");
+            assert_eq!((reply.steps, reply.rows.len()), (steps, rows), "{op}");
+            let bytes = serde_json::to_vec(&reply).expect("serialize all query rows");
+            std::hint::black_box(bytes);
+        }));
+    }
+}
+
 /// Removes every entry of the workload's temp root `root` but those named in `keep`. Each tier
 /// leaves its fixtures (project copies, clones, loads, dumps, built sites, projects of its own)
 /// under the root by names no other tier reads, so they are removed when the tier returns,
@@ -7592,6 +7665,8 @@ pub fn run_workload() -> Vec<Measure> {
         "va was rebased: the view reads would measure a different view"
     );
     tier_reads(&mut out, &mut r, &fx, "", &TYPICAL_RUNS);
+    query_workload(&mut out, dir.path());
+    sweep_scratch(dir.path(), &TYPICAL_KEEP);
     tier_edit_loop(&mut out, &mut r, &fx, "", &TYPICAL_RUNS);
     tier_code(&mut out, &r, &fx, dir.path());
     sweep_scratch(dir.path(), &TYPICAL_KEEP);
@@ -12584,6 +12659,55 @@ mod tests {
         assert!(!body.contains("PerfMode"));
     }
 
+    #[test]
+    fn qly8_query_perf_rows_have_fixed_budgets_and_exact_classes() {
+        assert_eq!(
+            QUERY_OPS,
+            [
+                "query_step_cap",
+                "query_row_cap",
+                "query_top_implementers_100k",
+                "query_planned_decision_keys_100k",
+                "query_reference_paths_100k"
+            ]
+        );
+        for (op, budget) in [(QUERY_OPS[0], "10,000 ms"), (QUERY_OPS[1], "5,000 ms")] {
+            assert_eq!(target_class(op), Some(TargetClass::Proposed));
+            assert!(spec_target(op).unwrap().contains(budget));
+            assert_eq!(spec_ceiling_ms(op), None);
+        }
+        for op in &QUERY_OPS[2..] {
+            assert_eq!(target_class(op), Some(TargetClass::NoTarget));
+            assert!(spec_target(op).unwrap().contains("no spec target"));
+        }
+        assert!(include_str!("perf.rs").contains("query_workload(&mut out"));
+        assert_eq!(target_class("query_step_cap_50k"), None);
+    }
+
+    #[test]
+    fn qly8_query_perf_recipe_arithmetic_reaches_exact_caps_without_timing_assertions() {
+        let m: serde_json::Value =
+            serde_json::from_str(include_str!("../fixtures/query/m5c-input-v1.json")).unwrap();
+        let steps = &m["cap_cases"]["steps"];
+        let starts = m["fanout_cost_recipe"]["starts"].as_u64().unwrap();
+        let targets = steps["hub_targets"].as_u64().unwrap();
+        let limit = steps["limit"].as_u64().unwrap();
+        let sorts = steps["sort_stages"].as_u64().unwrap();
+        let rows = starts * targets;
+        assert_eq!(rows, m["cap_cases"]["rows"]["row_cap"]);
+        assert_eq!(
+            1003 + 1000 + starts * targets * 2 + sorts * rows + rows + limit,
+            steps["steps"].as_u64().unwrap()
+        );
+        assert_eq!(steps["past_limit"].as_u64().unwrap(), limit + 1);
+        assert_eq!(
+            m["cap_cases"]["rows"]["hub_targets"].as_u64().unwrap() * starts,
+            rows + starts
+        );
+        assert_eq!(steps["refusal_stage"], 17);
+        assert_eq!(m["cap_cases"]["rows"]["refusal_stage"], 3);
+    }
+
     // M3 gate Task 3 (FW-PF3 D-PACK3): the paused perf rule and the untargeted rows.
 
     fn mg3_base(ops: &[(&str, f64)]) -> Baseline {
@@ -12854,6 +12978,7 @@ mod tests {
         ops.extend(PLAN_OPS);
         ops.extend(SITE_PROFILE_OPS);
         ops.extend(M3_OPS);
+        ops.extend(QUERY_OPS);
         ops.extend(SD1_OPS);
         ops.extend([
             "load_chain",

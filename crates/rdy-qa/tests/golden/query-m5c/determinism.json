@@ -1,0 +1,17 @@
+{
+  "dump_sha256": "b6059342b098c1bd3f0cdd7e36251fb1fff184f7599f7aed0273bb0052d849be",
+  "logical_content_blake3": "f327b49245e1f62f87bd269bb617241532d1def814a3822e3d93f7caf6caa53d",
+  "native_targets": ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"],
+  "dump": {
+    "type = claim | count by summary | sort summary": [{"columns": ["summary", "count"], "rows": [["A.", 1], ["B.", 1]], "steps": 7, "total": 2}],
+    "type = claim | follow out describes | select start.id id depth via": [{"columns": ["start.id", "id", "depth", "via"], "rows": [["c-B4SZD", "c-J771M", 1, []]], "steps": 6, "total": 1}],
+    "type = claim | select fields.list fields.obj fields.missing | distinct | limit 1": [{"columns": ["fields.list", "fields.obj", "fields.missing"], "rows": [[null, null, null]], "steps": 8, "total": 1}],
+    "type = claim | where type = claim | select id summary fields.missing": [{"columns": ["id", "summary", "fields.missing"], "rows": [["c-J771M", "B.", null], ["c-B4SZD", "A.", null]], "steps": 7, "total": 2}]
+  },
+  "caps": {
+    "step_success": {"steps": 4000000, "rows": 247997, "stage": 17},
+    "row_success": {"steps": 502003, "rows": 250000},
+    "step_refusal": {"code": "E_LIMIT", "message": "query used all of its 4000000 steps at stage 17", "fix": "narrow the first filter, follow fewer hops, or limit rows before a follow"},
+    "row_refusal": {"code": "E_LIMIT", "message": "query holds more than 250000 rows after stage 3", "fix": "narrow the first filter, follow fewer hops, or limit rows before a follow"}
+  }
+}
