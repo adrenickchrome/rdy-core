@@ -1,7 +1,10 @@
 //! Query CLI routing and byte-preserving filter compatibility.
+use rdy_daemon::Proto;
 use rdy_engine::Rdy;
-use rdy_qa::daemon::Served;
+use rdy_qa::daemon::{Hosted, Served};
 use rdy_qa::fixtures::{land, write};
+use rdy_qa::mcp::McpClient;
+use rdy_qa::skip::{self, Why};
 use serde_json::{Value, json};
 use std::process::Output;
 
@@ -16,6 +19,37 @@ fn project() -> (Served, String) {
     land(&mut r, "seed").unwrap();
     r.close().unwrap();
     (s, created.created["$c"].clone())
+}
+
+fn assert_predecessor_golden(s: &Served, claim: &str, name: &str, args: &[&str]) {
+    // Captured from the 0.70.0 binary on this fixture; only generated IDs vary.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let goldens: Value = serde_json::from_slice(
+        &std::fs::read(root.join("tests/golden/query-m5c/cli-no-stage-predecessor.json")).unwrap(),
+    )
+    .unwrap();
+    let section = s.json(&["--json", "q", "type = section"]).1["matches"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let expected = &goldens[name];
+    assert!(expected.is_object(), "missing predecessor golden {name}");
+    let expand = |key: &str| {
+        expected[key]
+            .as_str()
+            .unwrap()
+            .replace("<CLAIM_ID>", claim)
+            .replace("<SECTION_ID>", &section)
+            .into_bytes()
+    };
+    let out = s.rdy(args);
+    assert_eq!(
+        out.status.code(),
+        expected["code"].as_i64().map(|n| n as i32),
+        "{name}"
+    );
+    assert_eq!(out.stdout, expand("stdout"), "{name} stdout");
+    assert_eq!(out.stderr, expand("stderr"), "{name} stderr");
 }
 
 fn legacy(s: &Served, args: &[&str]) -> Option<Output> {
@@ -52,23 +86,26 @@ fn compare_legacy(s: &Served, args: &[&str]) {
 
 #[test]
 fn qly5_no_stage_stdout_stderr_and_status_are_byte_identical() {
-    let (s, _) = project();
-    for args in [
-        vec!["q", "type = claim"],
-        vec!["--json", "q", "type = claim"],
-        vec!["q", "type = decision"],
-        vec!["--json", "q", "type = decision"],
-        vec!["q", "tpye = claim"],
-        vec!["--json", "q", "tpye = claim"],
+    let (s, claim) = project();
+    for (name, args) in [
+        ("one-text", vec!["q", "type = claim"]),
+        ("one-json", vec!["--json", "q", "type = claim"]),
+        ("many-text", vec!["q", "type = claim or type = section"]),
+        (
+            "many-json",
+            vec!["--json", "q", "type = claim or type = section"],
+        ),
+        ("invalid-text", vec!["q", "tpye = claim"]),
+        ("invalid-json", vec!["--json", "q", "tpye = claim"]),
     ] {
-        compare_legacy(&s, &args);
+        assert_predecessor_golden(&s, &claim, name, &args);
     }
     s.stop();
 }
 
 #[test]
 fn qly5_pipe_values_and_custom_pack_links_route_correctly() {
-    let (s, _) = project();
+    let (s, claim) = project();
     for query in [
         "key = |",
         "type = claim | select id",
@@ -76,9 +113,8 @@ fn qly5_pipe_values_and_custom_pack_links_route_correctly() {
     ] {
         let out = s.rdy(&["--json", "q", query]);
         if query == "key = |" {
-            if let Some(old) = legacy(&s, &["--json", "q", query]) {
-                same(&out, &old);
-            }
+            assert_predecessor_golden(&s, &claim, "pipe-json", &["--json", "q", query]);
+            assert_predecessor_golden(&s, &claim, "pipe-text", &["q", query]);
         } else {
             assert!(
                 out.status.success(),
@@ -115,6 +151,15 @@ fn qly5_pipe_values_and_custom_pack_links_route_correctly() {
         json!(["start.fields.label", "dest.fields.label"])
     );
     custom.stop();
+    let mut mcp = McpClient::start(custom.dir.path());
+    mcp.call(
+        "rdy_session",
+        json!({"actor":"agent:qly5", "run":"custom", "role":"reader", "view":"work"}),
+    )
+    .ok();
+    let via_mcp = mcp.call("rdy_query", json!({"query":query})).ok();
+    assert_eq!(rows["columns"], via_mcp["columns"]);
+    assert_eq!(rows["rows"], via_mcp["rows"]);
 }
 
 #[test]
@@ -139,7 +184,8 @@ fn qly5_staged_text_headers_columns_and_values_are_exact() {
 #[test]
 fn qly5_json_and_daemon_rows_match_without_paging() {
     let (s, _) = project();
-    let (ok, v) = s.json(&["--json", "q", "type = claim | select id type"]);
+    let query = "type = claim | select id type";
+    let (ok, v) = s.json(&["--json", "q", query]);
     assert!(ok, "{v}");
     assert_eq!(v["columns"], json!(["id", "type"]));
     assert_eq!(v["total"], 1);
@@ -147,6 +193,27 @@ fn qly5_json_and_daemon_rows_match_without_paging() {
     assert!(v["steps"].is_number());
     assert!(v.get("next").is_none());
     s.stop();
+    // Rehost the exact store in-process, so the ctl client and daemon share a build.
+    let mut s = s;
+    let dir = std::mem::replace(&mut s.dir, rdy_qa::daemon::short_tempdir());
+    let host = Hosted::start_in(dir);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let daemon = rt.block_on(async {
+        let mut c = host.connect(Proto::Ctl).await;
+        c.ctl("session", json!({"actor":"human:qa", "run":"qly5"}))
+            .await
+            .unwrap();
+        c.ctl("query", json!({"query":query, "scope":"canon"}))
+            .await
+            .unwrap()
+    });
+    assert_eq!(v["columns"], daemon["columns"]);
+    assert_eq!(v["rows"], daemon["rows"]);
+    assert_eq!(
+        v, daemon,
+        "CLI must expose the complete unpaged daemon result"
+    );
+    drop(host);
 }
 
 #[test]
@@ -164,8 +231,41 @@ fn qly5_cli_scope_defaults_and_explicit_scopes_match_the_contract() {
 
 #[test]
 fn qly5_existing_flags_and_positional_identity_stay_equal() {
+    let (s, claim) = project();
+    for (name, args) in [
+        ("one-text", vec!["q", "type = claim", "--scope", "canon"]),
+        (
+            "one-json",
+            vec!["--json", "q", "type = claim", "--scope", "canon"],
+        ),
+    ] {
+        assert_predecessor_golden(&s, &claim, name, &args);
+    }
+    s.stop();
+}
+
+#[test]
+fn qly5_live_predecessor_comparison_when_available() {
+    if std::env::var_os("RDY_PREDECESSOR_BIN").is_none() {
+        skip::skip(
+            "qly5_live_predecessor_comparison_when_available",
+            Why::Prerequisite,
+            "RDY_PREDECESSOR_BIN is not set",
+        );
+        return;
+    }
     let (s, _) = project();
     for args in [
+        vec!["q", "type = claim"],
+        vec!["--json", "q", "type = claim"],
+        vec!["q", "type = claim or type = section"],
+        vec!["--json", "q", "type = claim or type = section"],
+        vec!["q", "type = decision"],
+        vec!["--json", "q", "type = decision"],
+        vec!["q", "tpye = claim"],
+        vec!["--json", "q", "tpye = claim"],
+        vec!["q", "key = |"],
+        vec!["--json", "q", "key = |"],
         vec!["q", "type = claim", "--scope", "canon"],
         vec!["--json", "q", "type = claim", "--scope", "canon"],
     ] {
