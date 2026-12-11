@@ -245,27 +245,24 @@ class GateBuild(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.helper = load_helper()
 
-    @unittest.skipIf(WINDOWS, 'the Linux gate binary must be built and listed on Linux')
+    @unittest.skipIf(WINDOWS, 'the empty main is selected on Unix, not Windows')
     def test_r710g_linux_custom_harness_empty_listing_is_kept_and_compared(self):
-        # This is the actual gate binary: on Linux windows_lifecycle has its own empty main,
-        # not a libtest harness. It is selected by cargo test --workspace --no-run.
-        built = subprocess.run(['cargo', 'test', '-p', 'rdy-daemon', '--test', 'windows_lifecycle',
-                                '--profile', 'gate', '--no-run', '--locked', '--message-format=json'],
-                               cwd=ROOT, env=clean_env(), capture_output=True, text=True)
-        self.assertEqual(built.returncode, 0, built.stderr)
-        artifacts = [json.loads(line) for line in built.stdout.splitlines() if line.startswith('{')]
-        [binary] = [Path(item['executable']) for item in artifacts
-                    if item.get('reason') == 'compiler-artifact' and item.get('executable')
-                    and item['target']['name'] == 'windows_lifecycle']
-        raw = subprocess.run([str(binary), '--list'], capture_output=True, text=True, check=True)
-        self.assertEqual(raw.stdout, '')
-        target = ROOT / 'target'
-        row = {'key': 'rdy-daemon/test/windows_lifecycle', 'path': str(binary.relative_to(target)),
+        # The gate's rdy-daemon/test/windows_lifecycle has a non-libtest main with no
+        # Unix body: both --list and --list --ignored yield empty stdout on Linux/macOS.
+        # Pin that source fact without compiling the repository's workspace in tests/ci.
+        source = (ROOT / 'crates/rdy-daemon/tests/windows_lifecycle.rs').read_text()
+        self.assertRegex(source, r'(?s)fn main\(\) \{\s*#\[cfg\(windows\)\]\s*native::main\(\);\s*\}\s*$')
+        binary = self.tmp / ('windows_lifecycle' + EXE)
+        binary.write_bytes(b'fixture')
+        row = {'key': 'rdy-daemon/test/windows_lifecycle', 'path': binary.name,
                'listing': '', 'count': None, 'ignored_listing': '', 'ignored_count': None}
-        self.assertEqual(self.helper.list_inventory(str(target), [row], str(ROOT), clean_env()), [row])
-        altered = dict(row, listing='a changed unusable listing\n')
-        self.assertNotEqual(self.helper.list_inventory(str(target), [altered], str(ROOT), clean_env()),
-                            [altered])
+        with patch.object(self.helper, 'output', return_value='') as output:
+            self.assertEqual(self.helper.list_inventory(str(self.tmp), [row], str(self.tmp), {}), [row])
+            self.assertCountEqual([call.args[0][1:] for call in output.call_args_list],
+                                  [['--list'], ['--list', '--ignored']])
+            altered = dict(row, listing='a changed unusable listing\n')
+            self.assertNotEqual(self.helper.list_inventory(str(self.tmp), [altered], str(self.tmp), {}),
+                                [altered])
 
     def test_r710g_windows_custom_harness_output_is_not_a_libtest_count(self):
         # Windows windows_lifecycle.rs has its own main: --list runs its named tests and
