@@ -16,7 +16,7 @@ impl RdyServer {
     }
 
     #[tool(
-        description = "Filter blocks with an expression, such as type = decision and status = live. Returns matches {id, block_type, path, summary} in reading order, and total. scope defaults to your session's view. max_tokens defaults to 4000; a cut result carries next: pass it as page with the same filter and scope. rdy_schema's filter gives the grammar. A parse error names the column. rdy_search finds text; rdy_query selects by fields and links."
+        description = "Filter blocks with an expression, such as type = decision and status = live, or run a query: a filter, then stages after a lone |. filter returns matches {id, block_type, path, summary} in reading order, and total. query returns {columns, rows, total, steps}. Pass exactly one. scope defaults to your session's view. max_tokens defaults to 4000; a cut result carries next: pass it as page with the same request. rdy_schema's filter and query give the grammars. A parse error names the column. rdy_search finds text; rdy_query selects by fields and links."
     )]
     async fn rdy_query(&self, Parameters(p): Parameters<tools::QueryParams>) -> CallToolResult {
         self.run("rdy_query", p, tools::rdy_query).await

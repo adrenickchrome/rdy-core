@@ -1,6 +1,6 @@
 //! Pure, bounded row evaluation over one captured filter context.
 use crate::diff::reading_order;
-use crate::error::{E_LIMIT, RdyError};
+use crate::error::{E_BAD_INPUT, E_LIMIT, RdyError};
 use crate::filter::FilterContext;
 use rdy_model::BlockId;
 use rdy_schema::filter::{Dir, Expr, Field, LinkKind};
@@ -17,6 +17,32 @@ mod page;
 pub use page::QueryRowsReply;
 pub const MAX_ROWS: usize = 250_000;
 const FIX: &str = "narrow the first filter, follow fewer hops, or limit rows before a follow";
+
+/// The sole source of a query request. A filter keeps its released reply path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueryInput<'a> {
+    Filter(&'a str),
+    Query(&'a str),
+}
+
+impl<'a> QueryInput<'a> {
+    /// Select the mode before scope resolution; empty strings remain parser inputs.
+    pub fn from_options(filter: Option<&'a str>, query: Option<&'a str>) -> Result<Self, RdyError> {
+        match (filter, query) {
+            (Some(filter), None) => Ok(Self::Filter(filter)),
+            (None, Some(query)) => Ok(Self::Query(query)),
+            (filter, query) => Err(RdyError::new(
+                E_BAD_INPUT,
+                if filter.is_some() && query.is_some() {
+                    "give filter or query, not both"
+                } else {
+                    "rdy_query needs filter or query"
+                },
+                "pass filter to select blocks, or query to get rows",
+            )),
+        }
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct QueryBudget {

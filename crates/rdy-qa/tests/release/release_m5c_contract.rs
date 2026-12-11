@@ -42,3 +42,73 @@ fn qly1_successor_starts_from_the_integrated_fixture() {
         );
     }
 }
+
+#[test]
+fn qly4_contract_adds_only_query_mode() {
+    let predecessor: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(contracts().join(PREDECESSOR)).unwrap()).unwrap();
+    let successor: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(contracts().join(SUCCESSOR)).unwrap()).unwrap();
+    let old = &predecessor["mcp"];
+    let new = &successor["mcp"];
+    let mut legacy = new.clone();
+    legacy["tools"]["rdy_query"] = old["tools"]["rdy_query"].clone();
+    for label in [
+        "rdy_query rows",
+        "rdy_query value kinds",
+        "rdy_query grouped",
+        "rdy_query empty",
+        "rdy_query page",
+        "rdy_query source refused",
+    ] {
+        assert!(
+            legacy["result_fields"]
+                .as_object_mut()
+                .unwrap()
+                .remove(label)
+                .is_some(),
+            "missing populated probe {label}"
+        );
+    }
+    assert_eq!(legacy, *old, "the original MCP contract remains unchanged");
+    let schema = &new["tools"]["rdy_query"]["input_schema"];
+    assert!(schema["required"].as_array().is_none_or(Vec::is_empty));
+    assert_eq!(
+        schema["properties"]["filter"]["description"],
+        "The filter expression; rdy_schema's filter gives the grammar. Pass exactly one of filter and query."
+    );
+    assert_eq!(
+        schema["properties"]["query"]["description"],
+        "A filter, then stages after a lone |; rdy_schema's query gives the grammar. Pass exactly one of filter and query."
+    );
+    assert_eq!(
+        schema["properties"]["page"]["description"],
+        "next from the previous page, with the same filter or query and scope."
+    );
+    for label in ["rdy_query rows", "rdy_query grouped", "rdy_query page"] {
+        let result = &new["result_fields"][label]["ok"];
+        for field in ["columns", "rows", "total", "steps"] {
+            assert!(!result[field].is_null(), "{label} lacks {field}: {result}");
+        }
+    }
+    assert_eq!(
+        new["result_fields"]["rdy_query rows"]["ok"]["rows"][0][0],
+        "bool|null|number|string"
+    );
+
+    let kinds = &new["result_fields"]["rdy_query value kinds"]["ok"]["rows"][0][0];
+    assert_eq!(kinds["|null"]["|any"][0]["key"], "string");
+    assert_eq!(kinds["|null"]["|any"][1]["|any"][0], "bool|number|string");
+    assert_eq!(
+        kinds["|null"]["|any"][1]["|any"][1],
+        serde_json::json!(["string"])
+    );
+    assert_eq!(
+        new["result_fields"]["rdy_query page"]["ok"]["next?"],
+        "string"
+    );
+    assert_eq!(
+        new["result_fields"]["rdy_query source refused"]["refusal_codes"],
+        serde_json::json!(["E_BAD_INPUT"])
+    );
+}
