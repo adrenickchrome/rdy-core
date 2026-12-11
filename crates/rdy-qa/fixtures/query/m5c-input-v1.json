@@ -23,6 +23,14 @@
     "steps": {"hub_targets": 500, "limit": 247997, "past_limit": 247998, "sort_stages": 12, "steps": 4000000, "refusal_stage": 17},
     "rows": {"hub_targets": 501, "row_cap": 250000, "refusal_stage": 3}
   },
+  "perf_step_case": {
+    "blocks": 250000,
+    "extra_prose": 248997,
+    "sort_stages": 11,
+    "limit": 249000,
+    "steps": 4000000,
+    "rule": "250000 scan + 1000 first follow + 500000 second follow + 11*250000 sorts + 250000 limit input + 249000 final sort"
+  },
   "fanout_cost_recipe": {
     "starts": 500,
     "hub_targets": 500,

@@ -7478,6 +7478,59 @@ pub const QUERY_OPS: [&str; 5] = [
     "query_reference_paths_100k",
 ];
 
+// The three examples shipped by the query guide, unchanged: the fixture below must make each
+// nonempty, so a benchmark cannot report a fast empty-result shortcut.
+const QUERY_EXAMPLES: [&str; 3] = [
+    "type = decision and status = live | follow in implements | count by start.key | sort count desc | limit 10",
+    "path ^= reference and planned = true | follow out decided_by as d | select path id d.id d.key d.status",
+    "id = D-ZX5S6 | follow in references 1..3 | select id path depth via",
+];
+
+fn query_examples_fixture(parent: &std::path::Path, claims_per_doc: usize) -> Rdy {
+    let proj = parent.join("query-questions");
+    std::fs::create_dir_all(&proj).expect("questions project");
+    testkit::generate_tree(&proj, 10, 10, claims_per_doc);
+    let mut r = Rdy::open(&proj).expect("open questions");
+    let mut ops = vec![
+        json!({"op":"create","type":"doc","id":"$d","fields":{"name":"reference","title":"Reference","doc_type":"page"}}),
+        json!({"op":"create","type":"section","id":"$s","parent":"$d","fields":{"title":"Reference"}}),
+        json!({"op":"create","type":"decision","id":"D-ZX5S6","parent":"$s","fields":{"statement":"Implement the reference.","status":"proposed"}}),
+        json!({"op":"create","type":"note","parent":"$s","body":"Planned implementation.","fields":{"planned":true},"links":{"decided_by":["D-ZX5S6"]}}),
+        json!({"op":"create","type":"note","parent":"$s","body":"Per {{D-ZX5S6}}."}),
+    ];
+    ops.extend((0..85).map(|n| json!({"op":"create","type":"note","parent":"$s","body":format!("Implementer {n}."),"links":{"implements":["D-ZX5S6"]}})));
+    write(&mut r, "work", serde_json::Value::Array(ops)).expect("question examples");
+    land(&mut r, "work").expect("accept example decision");
+    assert_eq!(
+        r.read()
+            .materialized(&Scope::View("work".into()))
+            .unwrap()
+            .len(),
+        210 + claims_per_doc * 100 + 90
+    );
+    r
+}
+
+fn query_measure_receipt(
+    measured: &Measure,
+    r: &Rdy,
+    scope: &Scope,
+    text: &str,
+    blocks: usize,
+    input_rows: Option<usize>,
+) {
+    let reply = r.read().query_rows(scope, text).expect("query receipt");
+    eprintln!(
+        "{}: blocks={blocks} input_rows={input_rows:?} output_rows={} steps={} bytes={} median_ms={} p95_ms={}",
+        measured.op,
+        reply.rows.len(),
+        reply.steps,
+        serde_json::to_vec(&reply).expect("receipt bytes").len(),
+        measured.median_ms,
+        measured.p95_ms
+    );
+}
+
 fn query_workload(out: &mut Vec<Measure>, parent: &std::path::Path) {
     let proj = parent.join("query-perf");
     std::fs::create_dir_all(&proj).expect("query project");
@@ -7502,20 +7555,73 @@ fn query_workload(out: &mut Vec<Measure>, parent: &std::path::Path) {
     ));
     ops.push(json!({"op":"create","type":"prose","id":hub,"parent":"$s","body":"Hub.","links":{"describes":targets}}));
     ops.extend((0..500).map(|n| json!({"op":"create","type":"claim","id":id("c", n),"parent":"$s","body":"Start.","links":{"describes":[hub]}})));
-    write(&mut r, "work", serde_json::Value::Array(ops)).expect("query fixture");
+    let created = write(&mut r, "work", serde_json::Value::Array(ops)).expect("query fixture");
     let scope = Scope::View("work".into());
     let base = "type = claim | follow out describes | follow out describes";
-    let step_query = format!("{base}{} | limit 247997 | sort id", " | sort id".repeat(12));
-    for (op, text, steps, rows) in [
-        (QUERY_OPS[0], step_query.as_str(), 4_000_000, 247_997),
-        (QUERY_OPS[1], base, 502_003, 250_000),
-    ] {
+    let mut sample = |op: &str, text: &str, steps: usize, rows: usize| {
         out.push(measure(op, 5, |_| {
             let reply = r.read().query_rows(&scope, text).expect("cap query");
             assert_eq!((reply.steps, reply.rows.len()), (steps, rows), "{op}");
             let bytes = serde_json::to_vec(&reply).expect("serialize all query rows");
             std::hint::black_box(bytes);
         }));
+    };
+    sample(QUERY_OPS[1], base, 502_003, 250_000);
+    drop(sample);
+    query_measure_receipt(out.last().unwrap(), &r, &scope, base, 1003, Some(500));
+    // Only the bench tier constructs this 250,000-block fixture. Prose padding changes the
+    // first scan but not the 500 claim starts or either follow's fan-out.
+    let recipe: serde_json::Value =
+        serde_json::from_str(include_str!("../fixtures/query/m5c-input-v1.json"))
+            .expect("query recipe");
+    let extra = recipe["perf_step_case"]["extra_prose"].as_u64().unwrap() as usize;
+    let section = &created.created["$s"];
+    for start in (0..extra).step_by(4000) {
+        let batch = (start..(start + 4000).min(extra))
+            .map(|_| json!({"op":"create","type":"prose","parent":section,"body":"Padding."}))
+            .collect();
+        write(&mut r, "work", serde_json::Value::Array(batch)).expect("query padding");
+    }
+    assert_eq!(r.read().materialized(&scope).unwrap().len(), 250_000);
+    let step_query = format!("{base}{} | limit 249000 | sort id", " | sort id".repeat(11));
+    out.push(measure(QUERY_OPS[0], 5, |_| {
+        let reply = r
+            .read()
+            .query_rows(&scope, &step_query)
+            .expect("step cap query");
+        assert_eq!((reply.steps, reply.rows.len()), (4_000_000, 249_000));
+        let bytes = serde_json::to_vec(&reply).expect("serialize all query rows");
+        std::hint::black_box(bytes);
+    }));
+    query_measure_receipt(
+        out.last().unwrap(),
+        &r,
+        &scope,
+        &step_query,
+        250_000,
+        Some(500),
+    );
+    drop(r);
+    std::fs::remove_dir_all(&proj).expect("release temporary cap fixture before 100k examples");
+    let questions = query_examples_fixture(parent, 997);
+    let question_scope = Scope::View("work".into());
+    for (op, text) in QUERY_OPS[2..].iter().zip(QUERY_EXAMPLES) {
+        out.push(measure(op, 1, |_| {
+            let reply = questions
+                .read()
+                .query_rows(&question_scope, text)
+                .expect("question query");
+            assert!(!reply.rows.is_empty(), "empty question: {op}");
+            std::hint::black_box(serde_json::to_vec(&reply).expect("serialize question rows"));
+        }));
+        query_measure_receipt(
+            out.last().unwrap(),
+            &questions,
+            &question_scope,
+            text,
+            100_000,
+            None,
+        );
     }
 }
 
@@ -12688,6 +12794,20 @@ mod tests {
     fn qly8_query_perf_recipe_arithmetic_reaches_exact_caps_without_timing_assertions() {
         let m: serde_json::Value =
             serde_json::from_str(include_str!("../fixtures/query/m5c-input-v1.json")).unwrap();
+        let bench = &m["perf_step_case"];
+        assert_eq!(bench["blocks"], 250_000);
+        assert_eq!(bench["extra_prose"], 248_997);
+        assert_eq!(bench["sort_stages"], 11);
+        assert_eq!(bench["limit"], 249_000);
+        assert_eq!(
+            bench["blocks"].as_u64().unwrap()
+                + 1000
+                + 500_000
+                + bench["sort_stages"].as_u64().unwrap() * 250_000
+                + 250_000
+                + bench["limit"].as_u64().unwrap(),
+            4_000_000
+        );
         let steps = &m["cap_cases"]["steps"];
         let starts = m["fanout_cost_recipe"]["starts"].as_u64().unwrap();
         let targets = steps["hub_targets"].as_u64().unwrap();
@@ -12706,6 +12826,17 @@ mod tests {
         );
         assert_eq!(steps["refusal_stage"], 17);
         assert_eq!(m["cap_cases"]["rows"]["refusal_stage"], 3);
+    }
+
+    #[test]
+    fn qly8_question_examples_have_live_decisions_planned_notes_and_reference_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = query_examples_fixture(dir.path(), 0);
+        let scope = Scope::View("work".into());
+        for text in QUERY_EXAMPLES {
+            let result = r.read().query_rows(&scope, text).unwrap();
+            assert!(!result.rows.is_empty(), "empty question: {text}");
+        }
     }
 
     // M3 gate Task 3 (FW-PF3 D-PACK3): the paused perf rule and the untargeted rows.
