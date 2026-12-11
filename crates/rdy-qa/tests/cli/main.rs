@@ -18,6 +18,7 @@ mod cli_mcp_http;
 mod cli_plan_propose;
 mod cli_publication_implicit;
 mod cli_quarantine;
+mod cli_query_language;
 mod cli_refusal_recovery;
 mod cli_repo_id;
 mod cli_rule_config;

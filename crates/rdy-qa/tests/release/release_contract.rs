@@ -3097,6 +3097,13 @@ fn cli_runtime() -> Value {
     ] {
         p(label, &args);
     }
+    // Staged query probes are additive; the released no-stage `q` probe stays untouched.
+    p(
+        "q staged rows",
+        &["q", "type = claim | select id type path"],
+    );
+    p("q staged empty", &["q", "type = decision | select id"]);
+    p("q staged refused", &["q", "type = claim | select nope"]);
     // the person answers the four exceptions, then approves the batch
     for _ in 0..4 {
         let queue = p("pending", &["pending"]);

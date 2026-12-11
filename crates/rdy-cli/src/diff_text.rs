@@ -159,3 +159,71 @@ pub(crate) fn query_text(v: &Value) -> String {
     }
     out.join("\n")
 }
+
+/// The staged query's complete rows, without paging or token truncation.
+pub(crate) fn query_rows_text(v: &Value) -> String {
+    let total = num(&v["total"]);
+    let mut out = vec![if total == 1 {
+        "1 row".to_string()
+    } else {
+        format!("{total} rows")
+    }];
+    let columns = v["columns"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    out.push(columns.iter().map(text).collect::<Vec<_>>().join("  "));
+    for row in v["rows"].as_array().into_iter().flatten() {
+        out.push(
+            row.as_array()
+                .into_iter()
+                .flatten()
+                .map(query_value_text)
+                .collect::<Vec<_>>()
+                .join("  "),
+        );
+    }
+    out.join("\n")
+}
+
+/// A value in a staged query row: compact JSON for structural elements.
+pub(crate) fn query_value_text(v: &Value) -> String {
+    match v {
+        Value::Null => "-".to_string(),
+        Value::String(s) => s.clone(),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| match item {
+                Value::Array(_) | Value::Object(_) => item.to_string(),
+                _ => query_value_text(item),
+            })
+            .collect::<Vec<_>>()
+            .join(","),
+        _ => v.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod query_rows_tests {
+    use super::{query_rows_text, query_value_text};
+    use serde_json::json;
+
+    #[test]
+    fn qly5_staged_values_preserve_null_lists_objects_and_unicode() {
+        assert_eq!(
+            query_value_text(&json!({"z": [true, null], "a": "é"})),
+            r#"{"a":"é","z":[true,null]}"#
+        );
+        assert_eq!(
+            query_value_text(&json!(["é", 2, false, null, [1, "x"], {"a": 1}])),
+            "é,2,false,-,[1,\"x\"],{\"a\":1}"
+        );
+        assert_eq!(
+            query_rows_text(&json!({
+                "total": 2, "columns": ["v", "missing"],
+                "rows": [["é", null], [[1, [2, 3]], {"a": true}]]
+            })),
+            "2 rows\nv  missing\né  -\n1,[2,3]  {\"a\":true}"
+        );
+    }
+}

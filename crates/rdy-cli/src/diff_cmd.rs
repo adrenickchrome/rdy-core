@@ -1,6 +1,6 @@
 //! `rdy diff` and `rdy q`: the chat paths are rdy_diff and rdy_query (D-HZYK0).
 use crate::conn::{Env, call};
-use crate::diff_text::{diff_text, query_text};
+use crate::diff_text::{diff_text, query_rows_text, query_text};
 use rdy_daemon::ErrorReply;
 use serde_json::{Value, json};
 use std::sync::OnceLock;
@@ -57,7 +57,16 @@ pub(crate) fn diff(env: &Env, a: DiffArgs) -> Result<(Value, String), ErrorReply
 
 pub(crate) fn q(env: &Env, a: QArgs) -> Result<(Value, String), ErrorReply> {
     let QArgs { filter, scope } = a;
-    let v = call(env, "query", json!({"filter": filter, "scope": scope}))?;
-    let t = query_text(&v);
+    let staged = rdy_schema::query::classify_stages(&filter);
+    let v = if staged {
+        call(env, "query", json!({"query": filter, "scope": scope}))?
+    } else {
+        call(env, "query", json!({"filter": filter, "scope": scope}))?
+    };
+    let t = if staged {
+        query_rows_text(&v)
+    } else {
+        query_text(&v)
+    };
     Ok((v, t))
 }

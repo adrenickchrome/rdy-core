@@ -2424,6 +2424,50 @@
             "total": "number"
           }
         },
+        "q staged empty": {
+          "exits": [
+            0
+          ],
+          "stdout": {
+            "columns": [
+              "string"
+            ],
+            "rows": [
+              [
+                "string"
+              ]
+            ],
+            "steps": "number",
+            "total": "number"
+          }
+        },
+        "q staged refused": {
+          "exits": [
+            1
+          ],
+          "stderr": {
+            "code": "string",
+            "fix": "string",
+            "message": "string"
+          }
+        },
+        "q staged rows": {
+          "exits": [
+            0
+          ],
+          "stdout": {
+            "columns": [
+              "string"
+            ],
+            "rows": [
+              [
+                "string"
+              ]
+            ],
+            "steps": "number",
+            "total": "number"
+          }
+        },
         "remote list": {
           "exits": [
             0

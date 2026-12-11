@@ -112,3 +112,29 @@ fn qly4_contract_adds_only_query_mode() {
         serde_json::json!(["E_BAD_INPUT"])
     );
 }
+
+#[test]
+fn qly5_contract_adds_only_staged_q_runtime() {
+    let predecessor: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(contracts().join(PREDECESSOR)).unwrap()).unwrap();
+    let successor: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(contracts().join(SUCCESSOR)).unwrap()).unwrap();
+    assert_eq!(successor["cli"]["tree"], predecessor["cli"]["tree"]);
+    let mut runtime = successor["cli"]["runtime"].clone();
+    let original = &predecessor["cli"]["runtime"];
+    for label in ["q staged rows", "q staged empty", "q staged refused"] {
+        assert!(
+            runtime["probes"]
+                .as_object_mut()
+                .unwrap()
+                .remove(label)
+                .is_some(),
+            "{label}"
+        );
+    }
+    assert_eq!(runtime, *original);
+    assert_eq!(
+        successor["cli"]["runtime"]["probes"]["q staged rows"]["stdout"]["rows"][0],
+        serde_json::json!(["string"])
+    );
+}
