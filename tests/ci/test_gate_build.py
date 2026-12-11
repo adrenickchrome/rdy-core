@@ -19,6 +19,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 import yaml  # test-only, hash-pinned in tests/ci/requirements-release-producers.txt
 
@@ -243,6 +244,85 @@ class GateBuild(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix='gate-build-'))
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.helper = load_helper()
+
+    @unittest.skipIf(WINDOWS, 'the Linux gate binary must be built and listed on Linux')
+    def test_r710g_linux_custom_harness_empty_listing_is_kept_and_compared(self):
+        # This is the actual gate binary: on Linux windows_lifecycle has its own empty main,
+        # not a libtest harness. It is selected by cargo test --workspace --no-run.
+        built = subprocess.run(['cargo', 'test', '-p', 'rdy-daemon', '--test', 'windows_lifecycle',
+                                '--profile', 'gate', '--no-run', '--locked', '--message-format=json'],
+                               cwd=ROOT, env=clean_env(), capture_output=True, text=True)
+        self.assertEqual(built.returncode, 0, built.stderr)
+        artifacts = [json.loads(line) for line in built.stdout.splitlines() if line.startswith('{')]
+        [binary] = [Path(item['executable']) for item in artifacts
+                    if item.get('reason') == 'compiler-artifact' and item.get('executable')
+                    and item['target']['name'] == 'windows_lifecycle']
+        raw = subprocess.run([str(binary), '--list'], capture_output=True, text=True, check=True)
+        self.assertEqual(raw.stdout, '')
+        target = ROOT / 'target'
+        row = {'key': 'rdy-daemon/test/windows_lifecycle', 'path': str(binary.relative_to(target)),
+               'listing': '', 'count': None, 'ignored_listing': '', 'ignored_count': None}
+        self.assertEqual(self.helper.list_inventory(str(target), [row], str(ROOT), clean_env()), [row])
+        altered = dict(row, listing='a changed unusable listing\n')
+        self.assertNotEqual(self.helper.list_inventory(str(target), [altered], str(ROOT), clean_env()),
+                            [altered])
+
+    def test_r710g_windows_custom_harness_output_is_not_a_libtest_count(self):
+        # Windows windows_lifecycle.rs has its own main: --list runs its named tests and
+        # ends with `test result: N passed; 0 failed`, not `N tests, 0 benchmarks`.
+        # The Windows runner must verify the actual output; this pins its source shape.
+        binary = self.tmp / 'windows_lifecycle.exe'
+        binary.write_bytes(b'fixture')
+        source = (ROOT / 'crates/rdy-daemon/tests/windows_lifecycle.rs').read_text()
+        self.assertIn('let filter = args.iter().find(|a| !a.starts_with(\'-\'));', source)
+        self.assertIn('println!("test result: {} passed; {failures} failed", ran - failures);', source)
+        names = re.findall(r'"(wx17_native_[a-z_]+)"', source.split('const TESTS:')[1].split('];')[0])
+        self.assertTrue(names)
+        raw = ''.join('test %s ... ok\n' % name for name in names)
+        raw += 'test result: %d passed; 0 failed\n' % len(names)
+        row = {'key': 'rdy-daemon/test/windows_lifecycle', 'path': binary.name,
+               'listing': raw, 'count': None, 'ignored_listing': raw, 'ignored_count': None}
+        with patch.object(self.helper, 'output', return_value=raw):
+            self.assertEqual(self.helper.list_inventory(str(self.tmp), [row], str(self.tmp), {}), [row])
+            changed = dict(row, listing='different\n')
+            self.assertNotEqual(self.helper.list_inventory(str(self.tmp), [changed], str(self.tmp), {}),
+                                [changed])
+        with self.assertRaisesRegex(self.helper.Refusal, 'mismatched --list count'):
+            self.helper.listed_test_count('tests::passes: test\n2 tests, 0 benchmarks\n')
+
+    @unittest.skipIf(WINDOWS, 'real Cargo fixture uses a POSIX shell wrapper')
+    def test_r710g_unlisted_binary_stays_in_warm_inventory_and_refuses_change(self):
+        work = make_fixture(self.tmp)
+        (work / 'tests').mkdir()
+        (work / 'tests/unlisted.rs').write_text('fn main() {}\n')
+        with (work / 'Cargo.toml').open('a') as manifest:
+            manifest.write('\n[[test]]\nname = "unlisted"\npath = "tests/unlisted.rs"\nharness = false\n')
+        git(work, 'add', '-A')
+        git(work, 'commit', '-q', '-m', 'custom test executable')
+        launch, target, receipt = self.real_warm_launch(work)
+        cold = launch('1')
+        self.assertEqual(cold.returncode, 0, cold.stdout + cold.stderr)
+        self.assertIn('unusable --list:', cold.stdout)
+        self.assertIn('/test/unlisted', cold.stdout)
+        owner_path = Path(str(target) + '.owner.json')
+        owner = json.loads(owner_path.read_text())
+        self.assertTrue(owner['warm_ready'], cold.stdout + cold.stderr)
+        [unlisted] = [row for row in owner['test_inventory'] if row['key'].endswith('/test/unlisted')]
+        self.assertEqual((unlisted['listing'], unlisted['count'], unlisted['ignored_listing'],
+                          unlisted['ignored_count']), ('', None, '', None))
+        warm = launch('2')
+        self.assertEqual(warm.returncode, 0, warm.stdout + warm.stderr)
+        self.assertIn('unusable --list:', warm.stdout)
+        self.assertEqual([row['mode'] for row in launches(receipt)], ['warm-cold', 'warm-reuse'])
+        unlisted['listing'] = 'changed custom executable output\n'
+        owner['test_inventory_sha256'] = self.helper.inventory_digest(owner['test_inventory'])
+        owner_path.write_text(json.dumps(owner))
+        owner_path.chmod(0o600)
+        marker = self.tmp / 'not-launched'
+        denied = launch('3', marker)
+        self.assertEqual(denied.returncode, self.helper.REFUSED, denied.stdout + denied.stderr)
+        self.assertIn('warm test inventory differs', denied.stderr)
+        self.assertFalse(marker.exists(), 'the gate ran after an unusable listing changed')
 
     def test_r710g_failed_warm_source_starts_clean_and_retries(self):
         for prior in ('failed', 'claimed', 'retried', 'no-inventory'):

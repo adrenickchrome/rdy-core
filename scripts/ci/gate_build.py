@@ -307,9 +307,16 @@ def inventory_build_command(command, cwd):
 def listed_test_count(text):
     lines = text.splitlines()
     if not lines:
-        raise Refusal('the warm test inventory has no --list summary')
+        # A selected custom-harness executable can exit successfully without printing
+        # anything (windows_lifecycle on Unix). Keep its exact output under its name.
+        return None
     summary = re.fullmatch(r'(\d+) tests?, (\d+) benchmarks?', lines[-1])
     entries = [line for line in lines[:-1] if line.endswith((': test', ': benchmark'))]
+    if summary is None and not entries:
+        # A non-libtest executable may ignore --list and print its own test results
+        # (windows_lifecycle on Windows). Its raw output, not a claimed zero count,
+        # becomes the inventory value; a changed output or artifact refuses reuse.
+        return None
     if summary is None or len(entries) != int(summary[1]) + int(summary[2]):
         raise Refusal('the warm test inventory has a mismatched --list count')
     return int(summary[1])
@@ -324,8 +331,12 @@ def list_inventory(target, rows, cwd, env):
                                                      'ignored_listing', 'ignored_count'}
                 or not isinstance(row.get('key'), str) or not isinstance(row.get('path'), str)
                 or not isinstance(row.get('listing'), str) or not isinstance(row.get('ignored_listing'), str)
-                or type(row.get('count')) is not int or type(row.get('ignored_count')) is not int):
+                or (row.get('count') is not None and type(row['count']) is not int)
+                or (row.get('ignored_count') is not None and type(row['ignored_count']) is not int)):
             raise Refusal('the warm test inventory has an invalid binary')
+        if (listed_test_count(row['listing']) != row['count']
+                or listed_test_count(row['ignored_listing']) != row['ignored_count']):
+            raise Refusal('the warm test inventory has an invalid count for %s' % row['key'])
         path = os.path.join(target, row['path'])
         if (os.path.isabs(row['path']) or '..' in row['path'].split(os.sep)
                 or not inside(path, target) or not os.path.isfile(path) or is_link(path)):
@@ -361,7 +372,7 @@ def collect_inventory(cargo, target, command, cwd, env):
             raise Refusal('the warm test inventory has a binary outside the target')
         rows.append({'key': '%s/%s/%s' % (item['package_id'], item['target']['kind'][0],
                                           item['target']['name']), 'path': os.path.relpath(path, target),
-                     'listing': '', 'count': 0, 'ignored_listing': '', 'ignored_count': 0})
+                     'listing': '', 'count': None, 'ignored_listing': '', 'ignored_count': None})
     rows.sort(key=lambda row: (row['key'], row['path']))
     if len({row['key'] for row in rows}) != len(rows):
         raise Refusal('the warm test inventory has duplicate binaries')
@@ -771,6 +782,9 @@ def launch(args, env=None, cwd=None):
                     cwd, env, [target, os.path.join(cwd, 'target')]):
                 raise Refusal('the warm build inputs changed while listing the test inventory')
             record['mode'] = 'warm-reuse'
+            print('gate_build: warm inventory: %d binaries; unusable --list: %s'
+                  % (len(inventory), ', '.join(row['key'] for row in inventory if row['count'] is None
+                                                or row['ignored_count'] is None) or 'none'), flush=True)
         elif not retry and os.listdir(target):
             raise Refusal('the target directory %s is not empty before the launch' % target)
         elif warm and not retry and not clean_after_unready:
@@ -837,6 +851,9 @@ def launch(args, env=None, cwd=None):
                     owner['test_inventory_count'] = len(owner['test_inventory'])
                     owner['test_inventory_sha256'] = inventory_digest(owner['test_inventory'])
                     owner['artifact_digest'] = target_digest(target)
+                    print('gate_build: warm inventory: %d binaries; unusable --list: %s'
+                          % (len(inventory), ', '.join(row['key'] for row in inventory if row['count'] is None
+                                                        or row['ignored_count'] is None) or 'none'), flush=True)
                     inventory_ready = True
                 except (OSError, Refusal) as e:
                     print('gate_build: warm inventory or artifacts cannot be recorded: %s' % e,
