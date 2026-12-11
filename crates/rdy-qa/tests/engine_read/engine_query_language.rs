@@ -413,6 +413,16 @@ fn qly3_each_stage_matches_its_rows_and_steps_golden() {
     ] {
         let actual = if name == "select" {
             rich_values_golden_row(query)
+        } else if name == "limit" {
+            let empty = rdy.read().query_rows(&scope, query).unwrap();
+            let truncated = rdy
+                .read()
+                .query_rows(&scope, "type = claim | limit 1")
+                .unwrap();
+            json!({
+                "empty": {"columns": empty.columns, "rows": empty.rows, "total": empty.total, "steps": empty.steps},
+                "truncated": {"columns": truncated.columns, "rows": truncated.rows, "total": truncated.total, "steps": truncated.steps}
+            })
         } else {
             let reply = rdy.read().query_rows(&scope, query).unwrap();
             json!({"columns":reply.columns,"rows":reply.rows,"total":reply.total,"steps":reply.steps})
