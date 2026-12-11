@@ -28,13 +28,14 @@ pub(crate) struct QArgs {
     scope: Option<String>,
 }
 
-/// `rdy q --help`: the one-line help, then the filter guide (O17).
+/// `rdy q --help`: the one-line help, filter guide, then query guide.
 pub(crate) fn q_long_about() -> &'static str {
     static TEXT: OnceLock<String> = OnceLock::new();
     TEXT.get_or_init(|| {
         format!(
-            "Filter blocks with an expression, such as type = decision and status = live. The chat path is rdy_query.\n\n{}",
-            rdy_schema::filter::FILTER_GUIDE
+            "Filter blocks with an expression, such as type = decision and status = live. The chat path is rdy_query.\n\n{}\n\n{}",
+            rdy_schema::filter::FILTER_GUIDE,
+            rdy_schema::query::QUERY_GUIDE
         )
     })
 }

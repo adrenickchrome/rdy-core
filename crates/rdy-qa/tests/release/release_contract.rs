@@ -3777,6 +3777,7 @@ fn mcp_probes(rich: &Rich, seen: &mut Seen) {
         "exact",
         schema["checks"]["rules"].clone(),
     );
+    seen.note("rdy_schema query", "exact", schema["query"].clone());
     // a landing's row and its change list (O15): a label of its own, since the object would
     // merge with the log's array
     mcp_probe(

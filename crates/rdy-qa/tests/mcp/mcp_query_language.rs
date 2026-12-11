@@ -16,6 +16,17 @@ fn query(st: &mut McpState, args: Value) -> Result<Value, rdy_engine::RdyError> 
 }
 
 #[test]
+fn qly6_schema_adds_query_and_preserves_filter_and_module_guides() {
+    let (_dir, mut st, _) = st_with_work(1);
+    let schema =
+        rdy_mcp::tools::rdy_schema(&mut st, serde_json::from_value(json!({})).unwrap()).unwrap();
+    assert_eq!(schema["query"], rdy_schema::query::QUERY_GUIDE);
+    assert_eq!(schema["filter"], rdy_schema::filter::FILTER_GUIDE);
+    assert_eq!(schema["checks"]["rules"]["grammar"], "filter");
+    assert!(schema["checks"]["rules"]["module"].is_object());
+}
+
+#[test]
 fn qly4_mcp_filter_bytes_and_query_rows_use_separate_modes() {
     let (_dir, mut st, _) = st_with_work(5);
     let old = query(&mut st, json!({"filter":"type = claim"})).unwrap();

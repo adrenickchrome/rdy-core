@@ -21,6 +21,18 @@ fn project() -> (Served, String) {
     (s, created.created["$c"].clone())
 }
 
+#[test]
+fn qly6_help_prints_filter_then_query_guide() {
+    let (s, _) = project();
+    let out = s.rdy(&["q", "--help"]);
+    assert!(out.status.success());
+    let help = String::from_utf8(out.stdout).unwrap();
+    let filter = help.find(rdy_schema::filter::FILTER_GUIDE).unwrap();
+    let query = help.find(rdy_schema::query::QUERY_GUIDE).unwrap();
+    assert!(filter < query);
+    s.stop();
+}
+
 fn assert_predecessor_golden(s: &Served, claim: &str, name: &str, args: &[&str]) {
     // Captured from the 0.70.0 binary on this fixture; only generated IDs vary.
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));

@@ -53,6 +53,14 @@ fn qly4_contract_adds_only_query_mode() {
     let new = &successor["mcp"];
     let mut legacy = new.clone();
     legacy["tools"]["rdy_query"] = old["tools"]["rdy_query"].clone();
+    legacy["result_fields"]["rdy_schema"]["ok"]
+        .as_object_mut()
+        .unwrap()
+        .remove("query?");
+    legacy["result_fields"]
+        .as_object_mut()
+        .unwrap()
+        .remove("rdy_schema query");
     for label in [
         "rdy_query rows",
         "rdy_query value kinds",
@@ -136,5 +144,33 @@ fn qly5_contract_adds_only_staged_q_runtime() {
     assert_eq!(
         successor["cli"]["runtime"]["probes"]["q staged rows"]["stdout"]["rows"][0],
         serde_json::json!(["string"])
+    );
+}
+
+#[test]
+fn qly6_contract_adds_only_the_query_guide() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let successor: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(contracts().join(SUCCESSOR)).unwrap()).unwrap();
+    let golden: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(root.join("tests/golden/query-m5c/schema-query.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(golden["query"], rdy_schema::query::QUERY_GUIDE);
+    assert_eq!(
+        successor["mcp"]["result_fields"]["rdy_schema query"]["exact"],
+        golden["query"]
+    );
+    let predecessor: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(contracts().join(PREDECESSOR)).unwrap()).unwrap();
+    let old = &predecessor["mcp"]["result_fields"]["rdy_schema"]["ok"];
+    let new = &successor["mcp"]["result_fields"]["rdy_schema"]["ok"];
+    assert_eq!(new["query?"], "string");
+    for key in ["filter?", "brief?", "consequences?"] {
+        assert_eq!(new[key], old[key], "{key} changed");
+    }
+    assert_eq!(
+        successor["mcp"]["result_fields"]["rdy_schema checks.rules"]["exact"]["grammar"],
+        "filter"
     );
 }

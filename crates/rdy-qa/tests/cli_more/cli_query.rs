@@ -103,5 +103,6 @@ fn dq7_rdy_q_help_holds_the_filter_guide() {
         "{help}"
     );
     assert!(help.contains(rdy_schema::filter::FILTER_GUIDE), "{help}");
+    assert!(help.contains(rdy_schema::query::QUERY_GUIDE), "{help}");
     w.s.stop();
 }

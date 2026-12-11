@@ -13,6 +13,64 @@ fn error(s: &str) -> String {
 }
 
 #[test]
+fn qly6_guide_names_all_stages_columns_bounds_and_exceptions() {
+    let guide = query::QUERY_GUIDE;
+    for word in [
+        "where",
+        "follow",
+        "select",
+        "count",
+        "distinct",
+        "sort",
+        "limit",
+        "start",
+        "follow1",
+        "fields.<name>",
+        "summary",
+        "depth",
+        "via",
+        "null",
+        "reading order",
+        "UTF-8",
+        "stable",
+        "4,000,000",
+        "250,000",
+        "4,000",
+        "16 stages",
+        "2,000",
+        "3 nested link tests",
+        "100,000",
+        "proposal:",
+        "landing:",
+        "tag:",
+        "tension",
+        "rdy_search",
+        "Pack rules",
+        "no version number",
+        "only grow",
+        "no stage",
+    ] {
+        assert!(guide.contains(word), "query guide lacks {word}");
+    }
+}
+
+#[test]
+fn qly6_each_guide_example_parses() {
+    for example in [
+        "type = decision and status = live | follow in implements | count by start.key | sort count desc | limit 10",
+        "path ^= reference and planned = true | follow out decided_by as d | select path id d.id d.key d.status",
+        "id = D-ZX5S6 | follow in references 1..3 | select id path depth via",
+        "type = decision | count by status",
+    ] {
+        assert!(
+            query::QUERY_GUIDE.contains(example),
+            "missing example {example}"
+        );
+        ok(example);
+    }
+}
+
+#[test]
 fn qly1_all_stages_have_typed_asts_and_absolute_spans() {
     let q = ok(
         "type = claim | where has key | follow out contains 1..3 as Next | select start.id Next.id Next.fields.Owner | distinct Next.id | sort Next.id desc | limit 3",
