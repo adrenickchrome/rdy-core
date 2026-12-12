@@ -1780,9 +1780,9 @@ class GateWorkflowPolicy(unittest.TestCase):
             self.assertTrue(removal['if'].startswith('always()'), name)
 
     def test_r690g_release_test_inventory_is_unchanged(self):
-        # The gate repair cuts build work only: the gate selects the same tests in the same profile, with the
-        # same tiers, prerequisites and retry, and the candidate runs none of them. No target is kept: each
-        # launch builds in a new empty one (scripts/ci/gate_build.py).
+        # The gate selects the same tests in the same profile, with the same tiers, prerequisites
+        # and retry; the candidate runs none of them. A later launch at the same commit may reuse
+        # a passing verified target; the first launch at a new commit still builds cold.
         self.assertIsNotNone(tomllib, TOML_MISSING)
         config = tomllib.loads((ROOT / '.cargo/config.toml').read_text())
         self.assertEqual(config['alias'], {'qa': 'run -p rdy-qa --features gate-graph --profile gate --bin qa-gate --'})
@@ -1828,7 +1828,7 @@ class GateWorkflowPolicy(unittest.TestCase):
             [i] = [i for i, line in enumerate(lines) if line.startswith(text)]
             return i
 
-        sampler, launch = at('$sampler = Start-Job '), at('python -B scripts/ci/gate_build.py --target-dir $target cargo qa ')
+        sampler, launch = at('$sampler = Start-Job '), at('python -B scripts/ci/gate_build.py --target-dir $target --warm-job-target cargo qa ')
         # a launch that never reports a status is a failure
         self.assertLess(at('$status = 1'), launch)
         self.assertEqual(lines[launch + 1], '$status = $LASTEXITCODE')
@@ -1943,7 +1943,7 @@ class GateWorkflowPolicy(unittest.TestCase):
                             self.assertRegex(step['run'], r'--target-dir "?\$(env:)?GATE_TARGET"? --retry-job-target ')
                             self.assertNotIn('RUNNER_TEMP', step['run'])
                         else:
-                            self.assertRegex(step['run'], r'RUNNER_TEMP.*gate-build-')
+                            self.assertRegex(step['run'], r'CARGO_HOME.*gate-build-')
                             self.assertNotIn('--retry-job-target', step['run'])
                             self.assertRegex(step['run'], r'GATE_TARGET=\$target')
                 self.assertIn('HOME=', home['run'])

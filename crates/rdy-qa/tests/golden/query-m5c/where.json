@@ -1,0 +1,24 @@
+{
+  "columns": [
+    "id",
+    "type",
+    "path",
+    "summary"
+  ],
+  "rows": [
+    [
+      "c-J771M",
+      "claim",
+      "doc",
+      "B."
+    ],
+    [
+      "c-B4SZD",
+      "claim",
+      "doc",
+      "A."
+    ]
+  ],
+  "steps": 5,
+  "total": 2
+}

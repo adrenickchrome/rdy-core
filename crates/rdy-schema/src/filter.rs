@@ -201,7 +201,7 @@ pub fn parse(text: &str, pack: &Pack) -> Result<Filter, FilterError> {
     let mut parser = Parser {
         tokens: tokenize(text),
         at: 0,
-        pack,
+        pack: Some(pack),
     };
     let expr = parser.expr(0, 0)?;
     let end = parser.peek()?;
@@ -212,6 +212,35 @@ pub fn parse(text: &str, pack: &Pack) -> Result<Filter, FilterError> {
         text: text.to_string(),
         expr,
     })
+}
+
+/// Parse an expression prefix for query stages. Pack-free parsing checks syntax only.
+/// The byte position identifies the first unconsumed token (possibly a stage separator).
+pub(crate) fn parse_prefix(
+    text: &str,
+    pack: Option<&Pack>,
+) -> Result<(Filter, usize), FilterError> {
+    let mut parser = Parser {
+        tokens: tokenize(text),
+        at: 0,
+        pack,
+    };
+    let expr = parser.expr(0, 0)?;
+    let end = parser.peek()?.start;
+    let part = text[..end].trim_end();
+    if part.chars().count() > MAX_FILTER_CHARS {
+        return Err(refuse(
+            MAX_FILTER_CHARS + 1,
+            format!("the filter is longer than {MAX_FILTER_CHARS} characters"),
+        ));
+    }
+    Ok((
+        Filter {
+            text: part.to_string(),
+            expr,
+        },
+        end,
+    ))
 }
 
 fn refuse(column: usize, what: String) -> FilterError {
@@ -239,7 +268,7 @@ fn is_word(word: &str, known: &str) -> bool {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Kind {
+pub(crate) enum Kind {
     Open,
     Close,
     Op(Op),
@@ -252,15 +281,16 @@ enum Kind {
 }
 
 #[derive(Clone, Debug)]
-struct Token<'a> {
-    kind: Kind,
-    column: usize,
+pub(crate) struct Token<'a> {
+    pub(crate) kind: Kind,
+    pub(crate) column: usize,
+    pub(crate) start: usize,
     /// The token as written, quotes included.
-    text: &'a str,
+    pub(crate) text: &'a str,
 }
 
 /// The tokens, always closed by `End` or `Bad`.
-fn tokenize(text: &str) -> Vec<Token<'_>> {
+pub(crate) fn tokenize(text: &str) -> Vec<Token<'_>> {
     let mut tokens = Vec::new();
     let mut chars = text.char_indices().enumerate().peekable();
     while let Some((index, (start, c))) = chars.next() {
@@ -331,6 +361,7 @@ fn tokenize(text: &str) -> Vec<Token<'_>> {
         tokens.push(Token {
             kind,
             column,
+            start,
             text: &text[start..end],
         });
         if stop {
@@ -340,6 +371,7 @@ fn tokenize(text: &str) -> Vec<Token<'_>> {
     tokens.push(Token {
         kind: Kind::End,
         column: text.trim_end().chars().count() + 1,
+        start: text.len(),
         text: "",
     });
     tokens
@@ -352,7 +384,7 @@ fn ends_word(c: char) -> bool {
 struct Parser<'a> {
     tokens: Vec<Token<'a>>,
     at: usize,
-    pack: &'a Pack,
+    pack: Option<&'a Pack>,
 }
 
 impl<'a> Parser<'a> {
@@ -553,16 +585,19 @@ impl<'a> Parser<'a> {
         if is_word(word, "references") {
             return Ok(LinkKind::References);
         }
-        if let Some(link) = self.pack.link_types.iter().find(|l| is_word(word, l)) {
-            return Ok(LinkKind::Link(link.clone()));
+        if let Some(pack) = self.pack {
+            if let Some(link) = pack.link_types.iter().find(|l| is_word(word, l)) {
+                return Ok(LinkKind::Link(link.clone()));
+            }
+            let mut known = vec!["contains", "references"];
+            known.extend(pack.link_types.iter().map(String::as_str));
+            let what = format!("unknown link {}", cut(word));
+            return Err(refuse(
+                token.column,
+                did_you_mean(what, &word.to_ascii_lowercase(), &known),
+            ));
         }
-        let mut known = vec!["contains", "references"];
-        known.extend(self.pack.link_types.iter().map(String::as_str));
-        let what = format!("unknown link {}", cut(word));
-        Err(refuse(
-            token.column,
-            did_you_mean(what, &word.to_ascii_lowercase(), &known),
-        ))
+        Ok(LinkKind::Link(word.to_string()))
     }
 
     fn compare(&mut self, name: &Token<'a>) -> Result<Expr, FilterError> {
@@ -592,17 +627,20 @@ impl<'a> Parser<'a> {
 
     /// The checks of a closed field's value. `fields.<name>`, id, key, path and doc take any.
     fn check_value(&self, field: &Field, value: &Value, column: usize) -> Result<(), FilterError> {
+        let Some(pack) = self.pack else {
+            return Ok(());
+        };
         let text = match value {
             Value::Str(text) | Value::Int { text, .. } | Value::Bool { text, .. } => text.as_str(),
         };
         let shown = cut(text);
         let what = match field {
-            Field::Type if !self.pack.block_types.contains_key(text) => {
-                let known: Vec<&str> = self.pack.block_types.keys().map(String::as_str).collect();
+            Field::Type if !pack.block_types.contains_key(text) => {
+                let known: Vec<&str> = pack.block_types.keys().map(String::as_str).collect();
                 did_you_mean(format!("no block type {shown}"), text, &known)
             }
-            Field::Area if !self.pack.areas.contains_key(text) => {
-                let known: Vec<&str> = self.pack.areas.keys().map(String::as_str).collect();
+            Field::Area if !pack.areas.contains_key(text) => {
+                let known: Vec<&str> = pack.areas.keys().map(String::as_str).collect();
                 did_you_mean(format!("no area {shown}"), text, &known)
             }
             Field::Trait if !TRAITS.contains(&text) => format!("{shown} is not a trait"),
@@ -645,7 +683,7 @@ fn one_or(mut list: Vec<Expr>, wrap: fn(Vec<Expr>) -> Expr) -> Expr {
 }
 
 /// The field a word names, in any ASCII case. A custom field keeps its name as written.
-fn field_of(token: &Token<'_>) -> Result<Field, FilterError> {
+pub(crate) fn field_of(token: &Token<'_>) -> Result<Field, FilterError> {
     let word = token.text;
     if let Some(prefix) = word.get(..CUSTOM_PREFIX.len())
         && is_word(prefix, CUSTOM_PREFIX)

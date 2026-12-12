@@ -187,10 +187,45 @@ fn world() -> (tempfile::TempDir, Rdy, World) {
     (d, r, World { ids })
 }
 
-fn query_ids(r: &Rdy, scope: &Scope, filter: &str) -> BTreeSet<BlockId> {
-    r.read()
+fn checked_query(state: &ReadState, scope: &Scope, filter: &str) -> rdy_engine::filter::QueryReply {
+    let legacy = state
         .query(scope, filter)
-        .unwrap_or_else(|e| panic!("{filter}: {e:?}"))
+        .unwrap_or_else(|e| panic!("{filter}: {e:?}"));
+    let parsed = rdy_schema::query::parse(filter, state.pack()).unwrap();
+    let rows = state.evaluate_query_rows(scope, &parsed).unwrap();
+    assert_eq!(rows.columns, ["id", "type", "path", "summary"]);
+    assert_eq!(
+        rows.rows
+            .iter()
+            .map(|row| row.values[0].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        legacy
+            .matches
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>(),
+        "{filter}"
+    );
+    for (row, matched) in rows.rows.iter().zip(&legacy.matches) {
+        assert_eq!(
+            row.values,
+            serde_json::json!([
+                matched.id,
+                matched.block_type,
+                matched.path,
+                matched.summary
+            ])
+            .as_array()
+            .unwrap()
+            .clone(),
+            "{filter}"
+        );
+    }
+    legacy
+}
+
+fn query_ids(r: &Rdy, scope: &Scope, filter: &str) -> BTreeSet<BlockId> {
+    checked_query(&r.read(), scope, filter)
         .matches
         .iter()
         .map(|m| BlockId::parse(&m.id).unwrap())
@@ -662,10 +697,10 @@ fn dq5_coverage_at_a_past_landing_is_refused() {
         );
     }
     // a filter that reads no coverage reads the past landing
-    assert_eq!(st.query(&past, "type = doc").unwrap().total, 1);
+    assert_eq!(checked_query(&st, &past, "type = doc").total, 1);
     // canon's head is canon
     let head = Scope::At(st.canon_head().unwrap());
-    st.query(&head, "coverage < 50").unwrap();
+    checked_query(&st, &head, "coverage < 50");
 }
 
 #[test]
@@ -719,7 +754,7 @@ fn dq5_coverage_compares_the_block_score() {
 #[test]
 fn dq5_matches_come_in_reading_order() {
     let (_d, r, w) = world();
-    let reply = r.read().query(&work(), "type = claim").unwrap();
+    let reply = checked_query(&r.read(), &work(), "type = claim");
     let got: Vec<BlockId> = reply
         .matches
         .iter()
@@ -736,7 +771,7 @@ fn dq5_matches_come_in_reading_order() {
     assert_eq!(first.block_type, "claim");
     assert_eq!(first.path.as_deref(), Some("one/first"));
     assert_eq!(first.summary, "Alpha holds.");
-    let one = r.read().query(&work(), "type = folder").unwrap();
+    let one = checked_query(&r.read(), &work(), "type = folder");
     assert_eq!(one.matches[0].path.as_deref(), Some("one"));
 }
 
@@ -774,9 +809,7 @@ fn dq5_matches_agrees_with_query_for_every_block() {
         "area = a and has key",
     ] {
         let filter = parse(text, st.pack()).unwrap();
-        let by_query: BTreeSet<BlockId> = st
-            .query(&scope, text)
-            .unwrap()
+        let by_query: BTreeSet<BlockId> = checked_query(&st, &scope, text)
             .matches
             .iter()
             .map(|h| BlockId::parse(&h.id).unwrap())

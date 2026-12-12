@@ -73,7 +73,7 @@ const NEXT: [(&str, &str); 11] = [
 ];
 
 /// The successor of the last of [`NEXT`], which every selector names now.
-const SELECTED: &str = "rdy-0700-v1.json";
+const SELECTED: &str = "m5c-v1.json";
 
 /// The source file of each current-fixture selector, from the workspace root.
 const SELECTORS: [&str; 3] = [
@@ -805,6 +805,7 @@ fn scc10_predecessor_fixtures_keep_their_bytes() {
         .map(|(n, _)| *n)
         .chain([CURRENT, SELECTED])
         .chain(["rdy-0680-v1.json"])
+        .chain(["rdy-0700-v1.json"])
         .collect();
     want.sort();
     assert_eq!(

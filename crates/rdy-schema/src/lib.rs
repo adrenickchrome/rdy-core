@@ -6,6 +6,7 @@ pub mod instruction;
 mod pack;
 pub mod policy;
 pub mod publication;
+pub mod query;
 pub mod repo_link;
 mod resolve;
 mod rules;

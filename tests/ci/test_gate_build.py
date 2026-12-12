@@ -1,12 +1,9 @@
-"""The gate's clean-target launch (scripts/ci/gate_build.py).
+"""The gate's clean, verified warm and same-job retry launches (scripts/ci/gate_build.py).
 
-Every gate job's first launch builds in a new, empty target directory that the launch creates itself: no
-compiled output survives from an earlier job, run or attempt, so no mtime, size or Cargo freshness bit can
-make an old binary pass for the current source. The job's one retry of its failed binaries reuses only
-that job's target, after the helper checks the job, the source content, the toolchain, the flags, the
-selection and the first report. The tests build a small real Cargo fixture; they never mock Cargo to show
-that the new source runs or that a changed source refuses the retry. The control-flow cases use a stand-in
-`cargo` and `rustc` on PATH.
+The clean first launch claims an empty target. A passing warm-enabled launch records content identities
+and the complete test inventory, including ignored tests; a later launch verifies both before the gate.
+The job's failed-binary retry still checks the run identity and first report. Real Cargo fixtures exercise
+source freshness and inventory, while the other control-flow cases use stand-in tools on PATH.
 
 The helper has no bootstrap build: the optional shared-graph cut is not selected, so its on-path case is
 inapplicable and only the off path is pinned here.
@@ -22,6 +19,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 import yaml  # test-only, hash-pinned in tests/ci/requirements-release-producers.txt
 
@@ -166,6 +164,9 @@ with open(log, 'a') as f:
                         'wrapper': os.environ.get('RUSTC_WRAPPER'),
                         'workspace_wrapper': os.environ.get('RUSTC_WORKSPACE_WRAPPER')}) + '\n')
 if os.environ['FAKE_TOOL'] == 'rustc':
+    if args == ['--print', 'sysroot']:
+        print(os.environ.get('FAKE_SYSROOT') or os.path.dirname(os.path.dirname(os.path.abspath(sys.argv[0]))))
+        sys.exit(0)
     version = os.environ.get('FAKE_RUSTC_VERSION', '0.0.0-fake')
     print('rustc %s\nbinary: rustc\nhost: fake-host-triple\nrelease: %s' % (version, version))
     sys.exit(0)
@@ -180,6 +181,12 @@ if 'FAKE_FAILED' in os.environ and '--retry-failed' not in args:
     os.makedirs(os.path.join('target', 'qa'), exist_ok=True)
     with open(os.path.join('target', 'qa', 'report.json'), 'w') as f:
         json.dump({'failed_binaries': [b for b in os.environ['FAKE_FAILED'].split(',') if b]}, f)
+if args[:1] == ['qa'] and 'FAKE_GATE_PROBE' in os.environ:
+    with open(os.environ['FAKE_GATE_PROBE'], 'a') as f:
+        f.write(json.dumps({'target': os.environ['CARGO_TARGET_DIR'],
+                            'contents': os.listdir(os.environ['CARGO_TARGET_DIR'])}) + '\n')
+    with open(os.path.join(os.environ['CARGO_TARGET_DIR'], 'gate-ran'), 'w') as f:
+        f.write('new run')
 sys.exit(int(os.environ.get('FAKE_STATUS', '0')))
 '''
 
@@ -204,6 +211,9 @@ class StandIn:
                 path.write_text('#!/bin/sh\nFAKE_TOOL=%s exec "%s" "%s" "$@"\n' % (tool, sys.executable, script))
                 path.chmod(0o755)
         self.work = self.root / 'work'
+        if WINDOWS:
+            (self.root / 'fake-sysroot' / 'bin').mkdir(parents=True)
+            (self.root / 'fake-sysroot' / 'bin' / 'rustc.exe').write_bytes(b'fixture compiler identity')
         (self.work / '.cargo').mkdir(parents=True)
         (self.work / '.cargo/config.toml').write_text(
             '[alias]\nqa = "run -p rdy-qa --features gate-graph --profile gate --bin qa-gate --"\n')
@@ -213,7 +223,8 @@ class StandIn:
         git(self.work, 'commit', '-q', '-m', 'stand-in')
 
     def env(self, **extra):
-        env = clean_env(FAKE_LOG=str(self.log), **extra)
+        env = clean_env(FAKE_LOG=str(self.log),
+                        FAKE_SYSROOT=str(self.root / 'fake-sysroot') if WINDOWS else str(self.root), **extra)
         env['PATH'] = str(self.bin) + os.pathsep + env.get('PATH', '')
         return env
 
@@ -233,6 +244,652 @@ class GateBuild(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix='gate-build-'))
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.helper = load_helper()
+
+    @unittest.skipIf(WINDOWS, 'the empty main is selected on Unix, not Windows')
+    def test_r710g_linux_custom_harness_empty_listing_is_kept_and_compared(self):
+        # The gate's rdy-daemon/test/windows_lifecycle has a non-libtest main with no
+        # Unix body: both --list and --list --ignored yield empty stdout on Linux/macOS.
+        # Pin that source fact without compiling the repository's workspace in tests/ci.
+        source = (ROOT / 'crates/rdy-daemon/tests/windows_lifecycle.rs').read_text()
+        self.assertRegex(source, r'(?s)fn main\(\) \{\s*#\[cfg\(windows\)\]\s*native::main\(\);\s*\}\s*$')
+        binary = self.tmp / ('windows_lifecycle' + EXE)
+        binary.write_bytes(b'fixture')
+        row = {'key': 'rdy-daemon/test/windows_lifecycle', 'path': binary.name,
+               'listing': '', 'count': None, 'ignored_listing': '', 'ignored_count': None}
+        with patch.object(self.helper, 'output', return_value='') as output:
+            self.assertEqual(self.helper.list_inventory(str(self.tmp), [row], str(self.tmp), {}), [row])
+            self.assertCountEqual([call.args[0][1:] for call in output.call_args_list],
+                                  [['--list'], ['--list', '--ignored']])
+            altered = dict(row, listing='a changed unusable listing\n')
+            self.assertNotEqual(self.helper.list_inventory(str(self.tmp), [altered], str(self.tmp), {}),
+                                [altered])
+
+    def test_r710g_windows_custom_harness_output_is_not_a_libtest_count(self):
+        # Windows windows_lifecycle.rs has its own main: --list runs its named tests and
+        # ends with `test result: N passed; 0 failed`, not `N tests, 0 benchmarks`.
+        # The Windows runner must verify the actual output; this pins its source shape.
+        binary = self.tmp / 'windows_lifecycle.exe'
+        binary.write_bytes(b'fixture')
+        source = (ROOT / 'crates/rdy-daemon/tests/windows_lifecycle.rs').read_text()
+        self.assertIn('let filter = args.iter().find(|a| !a.starts_with(\'-\'));', source)
+        self.assertIn('println!("test result: {} passed; {failures} failed", ran - failures);', source)
+        names = re.findall(r'"(wx17_native_[a-z_]+)"', source.split('const TESTS:')[1].split('];')[0])
+        self.assertTrue(names)
+        raw = ''.join('test %s ... ok\n' % name for name in names)
+        raw += 'test result: %d passed; 0 failed\n' % len(names)
+        row = {'key': 'rdy-daemon/test/windows_lifecycle', 'path': binary.name,
+               'listing': raw, 'count': None, 'ignored_listing': raw, 'ignored_count': None}
+        with patch.object(self.helper, 'output', return_value=raw):
+            self.assertEqual(self.helper.list_inventory(str(self.tmp), [row], str(self.tmp), {}), [row])
+            changed = dict(row, listing='different\n')
+            self.assertNotEqual(self.helper.list_inventory(str(self.tmp), [changed], str(self.tmp), {}),
+                                [changed])
+        with self.assertRaisesRegex(self.helper.Refusal, 'mismatched --list count'):
+            self.helper.listed_test_count('tests::passes: test\n2 tests, 0 benchmarks\n')
+
+    @unittest.skipIf(WINDOWS, 'real Cargo fixture uses a POSIX shell wrapper')
+    def test_r710g_unlisted_binary_stays_in_warm_inventory_and_refuses_change(self):
+        work = make_fixture(self.tmp)
+        (work / 'tests').mkdir()
+        (work / 'tests/unlisted.rs').write_text('fn main() {}\n')
+        with (work / 'Cargo.toml').open('a') as manifest:
+            manifest.write('\n[[test]]\nname = "unlisted"\npath = "tests/unlisted.rs"\nharness = false\n')
+        git(work, 'add', '-A')
+        git(work, 'commit', '-q', '-m', 'custom test executable')
+        launch, target, receipt = self.real_warm_launch(work)
+        cold = launch('1')
+        self.assertEqual(cold.returncode, 0, cold.stdout + cold.stderr)
+        self.assertIn('unusable --list:', cold.stdout)
+        self.assertIn('/test/unlisted', cold.stdout)
+        owner_path = Path(str(target) + '.owner.json')
+        owner = json.loads(owner_path.read_text())
+        self.assertTrue(owner['warm_ready'], cold.stdout + cold.stderr)
+        [unlisted] = [row for row in owner['test_inventory'] if row['key'].endswith('/test/unlisted')]
+        self.assertEqual((unlisted['listing'], unlisted['count'], unlisted['ignored_listing'],
+                          unlisted['ignored_count']), ('', None, '', None))
+        warm = launch('2')
+        self.assertEqual(warm.returncode, 0, warm.stdout + warm.stderr)
+        self.assertIn('unusable --list:', warm.stdout)
+        self.assertEqual([row['mode'] for row in launches(receipt)], ['warm-cold', 'warm-reuse'])
+        unlisted['listing'] = 'changed custom executable output\n'
+        owner['test_inventory_sha256'] = self.helper.inventory_digest(owner['test_inventory'])
+        owner_path.write_text(json.dumps(owner))
+        owner_path.chmod(0o600)
+        marker = self.tmp / 'not-launched'
+        denied = launch('3', marker)
+        self.assertEqual(denied.returncode, self.helper.REFUSED, denied.stdout + denied.stderr)
+        self.assertIn('warm test inventory differs', denied.stderr)
+        self.assertFalse(marker.exists(), 'the gate ran after an unusable listing changed')
+
+    def test_r710g_failed_warm_source_starts_clean_and_retries(self):
+        for prior in ('failed', 'claimed', 'retried', 'no-inventory'):
+            with self.subTest(prior=prior):
+                stand = StandIn(self.tmp / prior)
+                target = self.tmp / prior / 'warm'
+                receipt = self.tmp / prior / 'receipt.json'
+                probe = self.tmp / prior / 'probe.jsonl'
+                job = dict(GITHUB_REPOSITORY='owner/repo', GITHUB_WORKSPACE=str(stand.work),
+                           GITHUB_JOB='linux', GITHUB_RUN_ID='1', GITHUB_RUN_ATTEMPT='1')
+
+                def launch(run='1', attempt='1', **extra):
+                    return run_helper(stand.work, ['--target-dir', str(target), '--warm-job-target',
+                                                    '--receipt', str(receipt), 'cargo', 'qa', '--tier', 'release'],
+                                      stand.env(FAKE_GATE_PROBE=str(probe),
+                                                **dict(job, GITHUB_RUN_ID=run,
+                                                       GITHUB_RUN_ATTEMPT=attempt, **extra)))
+
+                first = launch(FAKE_STATUS='1', FAKE_FAILED='rdy-qa/test/io') if prior != 'no-inventory' else launch()
+                self.assertEqual(first.returncode, 0 if prior == 'no-inventory' else 1, first.stderr)
+                owner_path = Path(str(target) + '.owner.json')
+                owner = json.loads(owner_path.read_text())
+                self.assertFalse(owner['warm_ready'])
+                if prior == 'claimed':
+                    owner['state'] = 'claimed'
+                    owner_path.write_text(json.dumps(owner))
+                    owner_path.chmod(0o600)
+                if prior == 'retried':
+                    retried = run_helper(stand.work, ['--target-dir', str(target), '--retry-job-target',
+                                                      '--receipt', str(receipt), 'cargo', 'qa', '--tier', 'release',
+                                                      '--retry-failed', 'target/qa/report.json'], stand.env(**job))
+                    self.assertEqual(retried.returncode, 0, retried.stderr)
+                before = listing(target)
+                self.assertIn('gate-ran', before)
+                (target / 'old-output').write_text('must not survive')
+                for run, attempt in (('1', '2'), ('2', '1')):
+                    result = launch(run=run, attempt=attempt, FAKE_STATUS='1', FAKE_FAILED='rdy-qa/test/io')
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    row = launches(receipt)[-1]
+                    self.assertEqual(row['mode'], 'warm-clean-after-unready')
+                    self.assertTrue(row['clean_after_unready'])
+                    self.assertEqual(row['target_dir'], str(target))
+                    self.assertFalse((target / 'old-output').exists())
+                    (target / 'old-output').write_text('must not survive')
+                probes = [json.loads(line) for line in probe.read_text().splitlines()]
+                self.assertEqual([p['contents'] for p in probes], [[], [], []])
+                # The new launch's failed-binary retry is still bound to this path and report.
+                retried = run_helper(stand.work, ['--target-dir', str(target), '--retry-job-target',
+                                                  '--receipt', str(receipt), 'cargo', 'qa', '--tier', 'release',
+                                                  '--retry-failed', 'target/qa/report.json'],
+                                     stand.env(**dict(job, GITHUB_RUN_ID='2')))
+                self.assertEqual(retried.returncode, 0, retried.stdout + retried.stderr)
+                self.assertEqual(stand.launched()[-1]['target'], str(target))
+
+    def test_r710g_unready_refuses_changed_inputs_and_failed_cleanup(self):
+        stand = StandIn(self.tmp / 'stand')
+        target = self.tmp / 'warm'
+        receipt = self.tmp / 'receipt.json'
+        args = self.helper.parse(['--target-dir', str(target), '--warm-job-target', '--receipt',
+                                  str(receipt), 'cargo', 'qa', '--tier', 'release'])
+        self.assertEqual(self.helper.launch(args, env=stand.env(FAKE_STATUS='1'), cwd=str(stand.work)), 1)
+        original = listing(target)
+        owner = Path(str(target) + '.owner.json')
+        saved = owner.read_bytes()
+        calls = len(stand.launched())
+        for env, reason in ((stand.env(FAKE_RUSTC_VERSION='changed'), 'toolchain'),
+                            (stand.env(GITHUB_JOB='other'), 'job')):
+            with self.subTest(reason=reason):
+                out = run_helper(stand.work, ['--target-dir', str(target), '--warm-job-target',
+                                              '--receipt', str(receipt), 'cargo', 'qa', '--tier', 'release'], env)
+                self.assertEqual(out.returncode, self.helper.REFUSED, out.stderr)
+                self.assertIn(reason, out.stderr)
+                self.assertEqual(listing(target), original)
+                self.assertEqual(owner.read_bytes(), saved)
+                self.assertEqual(len(stand.launched()), calls)
+        real = self.helper.shutil.rmtree
+        def cannot_remove(path):
+            raise OSError('cannot remove')
+        self.helper.shutil.rmtree = cannot_remove
+        try:
+            status = self.helper.launch(args, env=stand.env(), cwd=str(stand.work))
+        finally:
+            self.helper.shutil.rmtree = real
+        self.assertEqual(status, self.helper.REFUSED)
+        self.assertEqual(listing(target), original)
+        self.assertEqual(owner.read_bytes(), saved)
+        self.assertEqual(len(stand.launched()), calls)
+
+    def real_warm_launch(self, work, cargo_home=None):
+        """Real Cargo compiles the gate and its test inventory, even through the qa alias."""
+        bin_dir = self.tmp / 'cargo-bin'
+        bin_dir.mkdir()
+        wrapper = bin_dir / 'cargo'
+        actual = shutil.which('cargo')
+        wrapper.write_text('#!/bin/sh\nprintf "%%s\\n" "$*" >> "$GATE_FIXTURE_CARGO_LOG"\nif [ "$1" = qa ]; then shift; "%s" test --profile gate --no-run --locked >/dev/null || exit $?; exec "%s" qa "$@"; fi\nexec "%s" "$@"\n'
+                           % ((actual,) * 3))
+        wrapper.chmod(0o755)
+        target = self.tmp / 'warm-target'
+        receipt = self.tmp / 'receipt.json'
+        job = dict(GITHUB_REPOSITORY='owner/repo', GITHUB_WORKSPACE=str(work), GITHUB_JOB='linux',
+                   GITHUB_RUN_ATTEMPT='1')
+
+        def launch(run, marker=None):
+            extra = dict(job, GITHUB_RUN_ID=run, GATE_FIXTURE_CARGO_LOG=str(self.tmp / 'cargo-calls'))
+            if cargo_home is not None:
+                extra['CARGO_HOME'] = str(cargo_home)
+            if marker is not None:
+                extra['GATE_FIXTURE_MARKER'] = str(marker)
+            return run_helper(work, ['--target-dir', str(target), '--warm-job-target', '--receipt',
+                                     str(receipt), 'cargo', 'qa', '--tier', 'release'],
+                              clean_env(PATH=str(bin_dir) + os.pathsep + os.environ['PATH'], **extra))
+        return launch, target, receipt
+
+    @unittest.skipIf(WINDOWS, 'real Cargo fixture uses a POSIX shell wrapper')
+    def test_r710g3_gate_boundary_mutation_refuses_current_launch(self):
+        # The wrapper changes an input only when the gate command starts, after the helper's
+        # last preflight digest. Both replacements retain the old size and mtime, so Cargo
+        # can run the old binary successfully despite reading changed source/config bytes.
+        for kind in ('source', 'config'):
+            with self.subTest(kind=kind):
+                root = self.tmp / kind
+                root.mkdir()
+                work = make_fixture(root)
+                home = root / 'cargo-home'
+                home.mkdir()
+                if kind == 'source':
+                    source = work / 'src/main.rs'
+                    victim = work / 'src/linked.rs'
+                    victim.write_text(source.read_text())
+                    source.unlink()
+                    source.symlink_to('linked.rs')
+                    git(work, 'add', '-A')
+                    git(work, 'commit', '-q', '-m', 'internal link')
+                    git(work, 'config', 'core.trustctime', 'false')
+                else:
+                    victim = home / 'config.toml'
+                    victim.write_text('[build]\nrustflags = ["--cfg", "before"]\n')
+                bin_dir = root / 'bin'
+                bin_dir.mkdir()
+                wrapper = bin_dir / 'cargo'
+                actual = shutil.which('cargo')
+                wrapper.write_text(
+                    '#!/bin/sh\nif [ "$1" = qa ]; then\n'
+                    '  if [ -n "$GATE_SWAP_SOURCE" ]; then cp -p "$GATE_SWAP_SOURCE" "$GATE_SWAP_DEST"; fi\n'
+                    '  shift\n  "%s" test --profile gate --no-run --locked >/dev/null || exit $?\n'
+                    '  exec "%s" qa "$@"\nfi\nexec "%s" "$@"\n' % ((actual,) * 3))
+                wrapper.chmod(0o755)
+                target = root / 'warm-target'
+                receipt = root / 'receipt.json'
+                marker = root / 'marker'
+                job = dict(GITHUB_REPOSITORY='owner/repo', GITHUB_WORKSPACE=str(work),
+                           GITHUB_JOB='linux', GITHUB_RUN_ATTEMPT='1')
+
+                def launch(run, **extra):
+                    env = clean_env(PATH=str(bin_dir) + os.pathsep + os.environ['PATH'],
+                                    CARGO_HOME=str(home), GATE_FIXTURE_MARKER=str(marker),
+                                    **dict(job, GITHUB_RUN_ID=run), **extra)
+                    return run_helper(work, ['--target-dir', str(target), '--warm-job-target',
+                                             '--receipt', str(receipt), 'cargo', 'qa', '--tier', 'release'], env)
+
+                if kind == 'source':
+                    stamp = victim.stat().st_mtime_ns - 3600 * 10**9
+                    os.utime(victim, ns=(stamp, stamp))
+                    git(work, 'update-index', '--refresh')
+                cold = launch('1')
+                self.assertEqual(cold.returncode, 0, cold.stdout + cold.stderr)
+                self.assertEqual(marker.read_text(), 'old')
+                self.assertTrue(json.loads(Path(str(target) + '.owner.json').read_text())['warm_ready'])
+                marker.unlink()
+                altered = root / 'altered'
+                altered.write_text(FIXTURE_MAIN % 'new' if kind == 'source'
+                                   else '[build]\nrustflags = ["--cfg", "after_"]\n')
+                old = victim.stat()
+                self.assertEqual(altered.stat().st_size, old.st_size)
+                os.utime(altered, ns=(old.st_atime_ns, old.st_mtime_ns))
+                swapped = launch('2', GATE_SWAP_SOURCE=str(altered), GATE_SWAP_DEST=str(victim))
+                self.assertEqual(marker.read_text(), 'old', swapped.stdout + swapped.stderr)
+                self.assertEqual(swapped.returncode, self.helper.REFUSED, swapped.stdout + swapped.stderr)
+                self.assertIn('warm build inputs changed during the gate', swapped.stderr)
+                row = launches(receipt)[-1]
+                self.assertEqual(row['mode'], 'warm-reuse')
+                self.assertEqual(row['status'], self.helper.REFUSED)
+                self.assertIn('warm build inputs changed during the gate', row['refusal'])
+                owner = json.loads(Path(str(target) + '.owner.json').read_text())
+                self.assertFalse(owner['warm_ready'])
+                self.assertEqual(owner['status'], self.helper.REFUSED)
+
+    @unittest.skipIf(WINDOWS, 'real Cargo fixture uses a POSIX shell wrapper')
+    def test_r710g3_gate_boundary_mutation_keeps_child_failure(self):
+        work = make_fixture(self.tmp)
+        source = work / 'src/main.rs'
+        bin_dir = self.tmp / 'bin'
+        bin_dir.mkdir()
+        wrapper = bin_dir / 'cargo'
+        actual = shutil.which('cargo')
+        wrapper.write_text('#!/bin/sh\nif [ "$1" = qa ]; then\n'
+                           '  if [ -n "$GATE_SWAP_SOURCE" ]; then cp -p "$GATE_SWAP_SOURCE" src/main.rs; exit 17; fi\n'
+                           '  shift\n  "%s" test --profile gate --no-run --locked >/dev/null || exit $?\n'
+                           '  exec "%s" qa "$@"\nfi\nexec "%s" "$@"\n' % ((actual,) * 3))
+        wrapper.chmod(0o755)
+        target = self.tmp / 'warm-target'
+        receipt = self.tmp / 'receipt.json'
+        job = dict(GITHUB_REPOSITORY='owner/repo', GITHUB_WORKSPACE=str(work),
+                   GITHUB_JOB='linux', GITHUB_RUN_ATTEMPT='1')
+
+        def launch(run, **extra):
+            env = clean_env(PATH=str(bin_dir) + os.pathsep + os.environ['PATH'],
+                            **dict(job, GITHUB_RUN_ID=run), **extra)
+            return run_helper(work, ['--target-dir', str(target), '--warm-job-target',
+                                     '--receipt', str(receipt), 'cargo', 'qa', '--tier', 'release'], env)
+
+        cold = launch('1')
+        self.assertEqual(cold.returncode, 0, cold.stdout + cold.stderr)
+        altered = self.tmp / 'altered'
+        altered.write_text(FIXTURE_MAIN % 'new')
+        old = source.stat()
+        self.assertEqual(altered.stat().st_size, old.st_size)
+        os.utime(altered, ns=(old.st_atime_ns, old.st_mtime_ns))
+        failed = launch('2', GATE_SWAP_SOURCE=str(altered))
+        self.assertEqual(failed.returncode, 17, failed.stdout + failed.stderr)
+        row = launches(receipt)[-1]
+        self.assertEqual(row['status'], 17)
+        self.assertIn('warm build inputs changed during the gate', row['refusal'])
+        owner = json.loads(Path(str(target) + '.owner.json').read_text())
+        self.assertFalse(owner['warm_ready'])
+        self.assertEqual(owner['status'], 17)
+
+    @unittest.skipIf(WINDOWS, 'real Cargo fixture uses a POSIX shell wrapper')
+    def test_r710g2_external_source_symlink_refuses_before_cargo(self):
+        work = make_fixture(self.tmp)
+        source = work / 'src/main.rs'
+        outside = self.tmp / 'external.rs'
+        outside.write_text(source.read_text())
+        source.unlink()
+        source.symlink_to(outside)
+        git(work, 'add', '-A')
+        git(work, 'commit', '-q', '-m', 'external source link')
+        launch, target, receipt = self.real_warm_launch(work)
+        marker = self.tmp / 'gate-marker'
+        old = outside.stat()
+        outside.write_text(FIXTURE_MAIN % 'new')
+        os.utime(outside, ns=(old.st_atime_ns, old.st_mtime_ns))
+        self.assertEqual(git(work, 'status', '--porcelain'), '')
+        cold = launch('1', marker)
+        self.assertEqual(cold.returncode, self.helper.REFUSED, cold.stdout + cold.stderr)
+        self.assertIn('external source link', cold.stderr)
+        self.assertFalse(marker.exists())
+        self.assertFalse(target.exists() and list(target.iterdir()))
+        self.assertFalse((self.tmp / 'cargo-calls').exists(), 'Cargo ran before the link refusal')
+
+        # An internal source link is allowed, but its target's bytes must enter the digest.
+        source.unlink()
+        internal = work / 'src/linked.rs'
+        internal.write_text(FIXTURE_MAIN % 'old')
+        source.symlink_to('linked.rs')
+        git(work, 'add', '-A')
+        git(work, 'commit', '-q', '-m', 'internal source link')
+        git(work, 'config', 'core.trustctime', 'false')
+        stamp_ns = internal.stat().st_mtime_ns - 3600 * 10**9
+        os.utime(internal, ns=(stamp_ns, stamp_ns))
+        git(work, 'update-index', '--refresh')
+        # A refused cold claim left an empty target behind, so use a fresh runner target.
+        if target.exists():
+            shutil.rmtree(target)
+        cold = launch('2', marker)
+        self.assertEqual(cold.returncode, 0, cold.stdout + cold.stderr)
+        self.assertEqual(marker.read_text(), 'old')
+        marker.unlink()
+        old = internal.stat()
+        internal.write_text(FIXTURE_MAIN % 'new')
+        os.utime(internal, ns=(old.st_atime_ns, old.st_mtime_ns))
+        self.assertEqual(git(work, 'status', '--porcelain'), '')
+        denied = launch('3', marker)
+        self.assertEqual(denied.returncode, self.helper.REFUSED, denied.stdout + denied.stderr)
+        self.assertIn('source_digest', denied.stderr)
+        self.assertFalse(marker.exists())
+        self.assertEqual([r['mode'] for r in launches(receipt)][-1], 'first')
+
+    @unittest.skipIf(WINDOWS, 'real Cargo fixture uses a POSIX shell wrapper')
+    def test_r710g2_cargo_home_configuration_refuses_before_gate(self):
+        work = make_fixture(self.tmp)
+        home = self.tmp / 'cargo-home'
+        home.mkdir()
+        launch, target, receipt = self.real_warm_launch(work, home)
+        marker = self.tmp / 'gate-marker'
+        cold = launch('1', marker)
+        self.assertEqual(cold.returncode, 0, cold.stdout + cold.stderr)
+        self.assertEqual(marker.read_text(), 'old')
+        cargo_calls = (self.tmp / 'cargo-calls').read_text()
+        config = home / 'config.toml'
+        for run, text in [('2', '[build]\nrustflags = ["--cfg", "changed_one"]\n'),
+                          ('3', '[build]\nrustflags = ["--cfg", "changed_two"]\n')]:
+            with self.subTest(run=run):
+                before = config.stat() if config.exists() else None
+                config.write_text(text)
+                if before:
+                    os.utime(config, ns=(before.st_atime_ns, before.st_mtime_ns))
+                marker.unlink(missing_ok=True)
+                denied = launch(run, marker)
+                self.assertEqual(denied.returncode, self.helper.REFUSED, denied.stdout + denied.stderr)
+                self.assertIn('cargo configuration', denied.stderr)
+                self.assertFalse(marker.exists(), 'gate invoked after configuration changed')
+                self.assertEqual((self.tmp / 'cargo-calls').read_text(), cargo_calls,
+                                 'Cargo ran before the config refusal')
+                self.assertEqual([r['mode'] for r in launches(receipt)][-1], 'first')
+        config.unlink()
+        # Cargo also accepts the older extensionless name, including under CARGO_HOME.
+        legacy = home / 'config'
+        legacy.write_text('[build]\nrustflags = ["--cfg", "legacy"]\n')
+        denied = launch('4', marker)
+        self.assertEqual(denied.returncode, self.helper.REFUSED, denied.stdout + denied.stderr)
+        self.assertIn('cargo configuration', denied.stderr)
+        self.assertEqual((self.tmp / 'cargo-calls').read_text(), cargo_calls)
+        legacy.unlink()
+        # Parent .cargo files are also in Cargo's search path, outside the Git checkout.
+        parent_config = self.tmp / '.cargo/config.toml'
+        parent_config.parent.mkdir()
+        parent_config.write_text('[build]\nrustflags = ["--cfg", "parent"]\n')
+        denied = launch('5', marker)
+        self.assertEqual(denied.returncode, self.helper.REFUSED, denied.stdout + denied.stderr)
+        self.assertIn('cargo configuration', denied.stderr)
+        self.assertFalse(marker.exists())
+        self.assertEqual((self.tmp / 'cargo-calls').read_text(), cargo_calls)
+        self.assertTrue(json.loads(Path(str(target) + '.owner.json').read_text())['warm_ready'])
+
+    def test_r710g_release_runners_opt_in_to_verified_warm_path(self):
+        doc = yaml.safe_load((WORKFLOWS / 'gate.yml').read_text())
+        for name, job in doc['jobs'].items():
+            first = step_named(job, 'Release gate (Windows tier)' if name == 'windows' else 'Release gate')
+            line = next(line for line in first['run'].splitlines() if 'gate_build.py --target-dir' in line)
+            self.assertIn('--warm-job-target cargo qa --tier release', line, name)
+            self.assertIn('gate-build-', first['run'])
+            self.assertIn('GITHUB_SHA', first['run'])
+            self.assertNotIn('GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB', first['run'])
+        # The hosted standard-account runner has no cross-run target and retains its clean launch.
+        inner = (ROOT / 'scripts/ci/windows_gate_inner.ps1').read_text()
+        self.assertNotIn('--warm-job-target', inner)
+
+    def test_r710g_warm_preserves_real_test_binary_listing_and_ignored_count(self):
+        if WINDOWS:
+            self.skipTest('the real-Cargo inventory fixture uses a POSIX shell wrapper; Windows runner pending')
+        main = '''fn main() {}
+#[cfg(test)] mod tests {
+    #[test] fn passes() { assert!(true); }
+    #[test] #[ignore] fn skipped() { panic!("ignored"); }
+}
+'''
+        work = make_fixture(self.tmp, 'old', main + '// %s\n')
+        # The wrapper only translates the fixture's qa entry to an unfiltered real Cargo test;
+        # metadata, version and all compilation are still the installed Cargo and rustc.
+        bin_dir = self.tmp / 'cargo-bin'
+        bin_dir.mkdir()
+        wrapper = bin_dir / 'cargo'
+        wrapper.write_text('#!/bin/sh\nif [ "$1" = qa ]; then [ -z "$GATE_FIXTURE_MARKER" ] || touch "$GATE_FIXTURE_MARKER"; shift; exec "%s" test --profile gate -- --nocapture; fi\n'
+                           'exec "%s" "$@"\n' % ((shutil.which('cargo'),) * 2))
+        wrapper.chmod(0o755)
+        target = self.tmp / 'test-target'
+        receipt = self.tmp / 'test-receipt.json'
+        job = dict(GITHUB_REPOSITORY='owner/repo', GITHUB_WORKSPACE=str(work), GITHUB_JOB='linux',
+                   GITHUB_RUN_ID='10', GITHUB_RUN_ATTEMPT='1')
+
+        def launch(run):
+            return run_helper(work, ['--target-dir', str(target), '--warm-job-target', '--receipt', str(receipt),
+                                     'cargo', 'qa', '--tier', 'release'],
+                              clean_env(PATH=str(bin_dir) + os.pathsep + os.environ['PATH'],
+                                        **dict(job, GITHUB_RUN_ID=run)))
+
+        cold_start = time.monotonic()
+        cold = launch('10')
+        cold_secs = time.monotonic() - cold_start
+        self.assertEqual(cold.returncode, 0, cold.stdout + cold.stderr)
+        self.assertTrue(json.loads(Path(str(target) + '.owner.json').read_text())['warm_ready'], cold.stderr)
+        binaries = list((target / 'gate' / 'deps').glob('qa_gate-*' + EXE))
+        binaries = [p for p in binaries if p.is_file() and os.access(p, os.X_OK)]
+        self.assertEqual(len(binaries), 1, binaries)
+        binary = binaries[0]
+        before = (binary.stat().st_ino, binary.stat().st_mtime_ns)
+        cold_list = subprocess.run([str(binary), '--list'], cwd=work, capture_output=True, text=True, check=True)
+        self.assertIn('tests::passes: test', cold_list.stdout)
+        self.assertIn('tests::skipped: test', cold_list.stdout)
+        self.assertIn('1 passed; 0 failed; 1 ignored', cold.stdout)
+        warm_start = time.monotonic()
+        warm = launch('11')
+        warm_secs = time.monotonic() - warm_start
+        self.assertEqual(warm.returncode, 0, warm.stdout + warm.stderr)
+        warm_list = subprocess.run([str(binary), '--list'], cwd=work, capture_output=True, text=True, check=True)
+        self.assertEqual(warm_list.stdout, cold_list.stdout)
+        self.assertEqual((binary.stat().st_ino, binary.stat().st_mtime_ns), before)
+        self.assertIn('1 passed; 0 failed; 1 ignored', warm.stdout)
+
+        owner = Path(str(target) + '.owner.json')
+        saved = json.loads(owner.read_text())
+        inventory = saved['test_inventory']
+        self.assertEqual(len(inventory), 1)
+        self.assertIn('tests::passes: test', inventory[0]['listing'])
+        self.assertIn('tests::skipped: test', inventory[0]['listing'])
+        self.assertIn('tests::skipped: test', inventory[0]['ignored_listing'])
+        self.assertEqual(inventory[0]['count'], 2)
+        self.assertEqual(inventory[0]['ignored_count'], 1)
+        self.assertEqual(saved['test_inventory_count'], len(inventory))
+        print('fixture inventory: %d binary, %d tests, %d ignored; cold %.3f s, warm %.3f s'
+              % (len(inventory), inventory[0]['count'], inventory[0]['ignored_count'], cold_secs, warm_secs),
+              file=sys.stderr)
+        for changed in ('listing', 'count', 'ignored_listing', 'ignored_count'):
+            with self.subTest(changed=changed):
+                altered = json.loads(json.dumps(saved))
+                altered['test_inventory'][0][changed] = (altered['test_inventory'][0][changed] + 1
+                                                         if 'count' in changed else 'mismatch\n')
+                altered['test_inventory_sha256'] = self.helper.inventory_digest(altered['test_inventory'])
+                owner.write_text(json.dumps(altered))
+                owner.chmod(0o600)
+                marker = work / 'gate-marker'
+                marker.unlink(missing_ok=True)
+                denied = run_helper(work, ['--target-dir', str(target), '--warm-job-target',
+                                           '--receipt', str(receipt), 'cargo', 'qa', '--tier', 'release'],
+                                    clean_env(PATH=str(bin_dir) + os.pathsep + os.environ['PATH'],
+                                              GATE_FIXTURE_MARKER=str(marker),
+                                              **dict(job, GITHUB_RUN_ID='12')))
+                self.assertEqual(denied.returncode, self.helper.REFUSED, denied.stdout + denied.stderr)
+                self.assertIn('inventory', denied.stderr)
+                self.assertFalse(marker.exists(), 'the gate command launched')
+        owner.write_text(json.dumps(dict(saved, test_inventory=[])))
+        owner.chmod(0o600)
+        denied = launch('12')
+        self.assertEqual(denied.returncode, self.helper.REFUSED, denied.stdout + denied.stderr)
+        self.assertIn('inventory', denied.stderr)
+        owner.write_text(json.dumps(saved))
+        owner.chmod(0o600)
+        owner.unlink()
+        denied = launch('13')
+        self.assertEqual(denied.returncode, self.helper.REFUSED, denied.stdout + denied.stderr)
+
+    def test_r710g_warm_refuses_changed_toolchain_and_nonprivate_record(self):
+        stand = StandIn(self.tmp / 'stand')
+        target = self.tmp / 'warm'
+        receipt = self.tmp / 'receipt.json'
+
+        def launch(**extra):
+            return run_helper(stand.work, ['--target-dir', str(target), '--warm-job-target', '--receipt',
+                                           str(receipt), 'cargo', 'qa', '--tier', 'release'], stand.env(**extra))
+
+        self.assertEqual(launch().returncode, 0)
+        calls = len(stand.launched())
+        changed = launch(FAKE_RUSTC_VERSION='9.9.9')
+        self.assertEqual(changed.returncode, self.helper.REFUSED, changed.stderr)
+        self.assertIn('toolchain', changed.stderr)
+        self.assertEqual(len(stand.launched()), calls)
+        if not WINDOWS:
+            owner = Path(str(target) + '.owner.json')
+            owner.chmod(0o644)
+            changed = launch()
+            self.assertEqual(changed.returncode, self.helper.REFUSED, changed.stderr)
+            self.assertIn('not owned privately', changed.stderr)
+            self.assertEqual(len(stand.launched()), calls)
+
+    def test_r710g_verified_warm_real_cargo_inventory_and_refusals(self):
+        work = make_fixture(self.tmp, 'old')
+        git(work, 'config', 'core.trustctime', 'false')
+        source = work / 'src/main.rs'
+        stamp_ns = source.stat().st_mtime_ns - 3600 * 10**9
+        os.utime(source, ns=(stamp_ns, stamp_ns))
+        git(work, 'update-index', '--refresh')
+        target = self.tmp / 'warm-target'
+        receipt = self.tmp / 'receipt.json'
+        job = dict(GITHUB_REPOSITORY='owner/repo', GITHUB_WORKSPACE=str(work), GITHUB_RUN_ID='7',
+                   GITHUB_RUN_ATTEMPT='1', GITHUB_JOB='linux')
+        if WINDOWS:
+            self.skipTest('real Cargo inventory fixture uses a POSIX shell wrapper; Windows runner pending')
+        # Model qa-gate's test discovery as part of the gate command, not before the gate clock.
+        bin_dir = self.tmp / 'cargo-bin'
+        bin_dir.mkdir()
+        wrapper = bin_dir / 'cargo'
+        actual_cargo = shutil.which('cargo')
+        wrapper.write_text('#!/bin/sh\nif [ "$1" = qa ]; then shift; "%s" test --profile gate --no-run --locked >/dev/null || exit $?; exec "%s" qa "$@"; fi\nexec "%s" "$@"\n'
+                           % ((actual_cargo,) * 3))
+        wrapper.chmod(0o755)
+        path = str(bin_dir) + os.pathsep + os.environ['PATH']
+        env = clean_env(PATH=path, **job)
+
+        def launch(environment=env, command=None, signed=False):
+            return run_helper(work, ['--target-dir', str(target), '--warm-job-target']
+                              + (['--signed-build'] if signed else []) + ['--receipt', str(receipt)]
+                              + (command or ['cargo', 'qa', '--tier', 'release']), environment)
+
+        cold = launch()
+        self.assertEqual(cold.returncode, 0, cold.stdout + cold.stderr)
+        exe = target / 'gate' / ('qa-gate' + EXE)
+        first = (exe.stat().st_ino, exe.stat().st_mtime_ns)
+        cold_list = subprocess.run([str(exe), '--list'], cwd=work, capture_output=True, text=True, check=True)
+        warm_env = clean_env(PATH=path, **dict(job, GITHUB_RUN_ID='8'))
+        warm = launch(warm_env)
+        self.assertEqual(warm.returncode, 0, warm.stdout + warm.stderr)
+        self.assertEqual((exe.stat().st_ino, exe.stat().st_mtime_ns), first)
+        changed_scratch = launch(warm_env, ['cargo', 'qa', '--tier', 'release', '--tmp-root', str(self.tmp / 'scratch'),
+                                            '--budget-secs', '90', '--ceiling-secs', '120'])
+        self.assertEqual(changed_scratch.returncode, 0, changed_scratch.stdout + changed_scratch.stderr)
+        self.assertEqual((exe.stat().st_ino, exe.stat().st_mtime_ns), first)
+        warm_list = subprocess.run([str(exe), '--list'], cwd=work, capture_output=True, text=True, check=True)
+        self.assertEqual(cold_list.stdout, warm_list.stdout)
+        self.assertEqual([r['mode'] for r in launches(receipt)], ['warm-cold', 'warm-reuse', 'warm-reuse'])
+
+        def refused(why, environment=warm_env, command=None, signed=False):
+            before = (exe.stat().st_ino, exe.stat().st_mtime_ns) if exe.exists() else None
+            out = launch(environment, command, signed)
+            self.assertEqual(out.returncode, self.helper.REFUSED, out.stdout + out.stderr)
+            self.assertIn(why, out.stderr)
+            self.assertNotIn('behavior=', out.stdout)
+            self.assertEqual((exe.stat().st_ino, exe.stat().st_mtime_ns) if exe.exists() else None, before)
+
+        old = source.read_text()
+        stamp = source.stat()
+        source.write_text(FIXTURE_MAIN % 'new')
+        os.utime(source, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        refused('source_digest')
+        source.write_text(old)
+        os.utime(source, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        lock = work / 'Cargo.lock'
+        original_lock = lock.read_text()
+        lock.write_text(original_lock + '# changed\n')
+        refused('checkout')
+        lock.write_text(original_lock)
+        if not WINDOWS:
+            alternate = self.tmp / 'alternate-bin'
+            alternate.mkdir()
+            alternate_rustc = alternate / 'rustc'
+            alternate_rustc.write_text('#!/bin/sh\nexec "%s" "$@"\n' % shutil.which('rustc'))
+            alternate_rustc.chmod(0o755)
+            refused('toolchain', clean_env(PATH=str(alternate) + os.pathsep + path,
+                                           **dict(job, GITHUB_RUN_ID='8')))
+        refused('build_env', clean_env(PATH=path, RUSTFLAGS='-C debuginfo=0', **dict(job, GITHUB_RUN_ID='8')))
+        refused('selection', command=['cargo', 'qa', '--tier', 'release', '--only', 'cli'])
+        refused('job', clean_env(PATH=path, **dict(job, GITHUB_RUN_ID='8', GITHUB_JOB='macos')))
+        refused('clean-only', signed=True)
+        signed_target = self.tmp / 'signed-clean'
+        signed_run = run_helper(work, ['--target-dir', str(signed_target), '--signed-build', '--receipt',
+                                       str(receipt), 'cargo', 'qa', '--tier', 'release'], warm_env)
+        self.assertEqual(signed_run.returncode, 0, signed_run.stdout + signed_run.stderr)
+        self.assertNotEqual((signed_target / 'gate' / ('qa-gate' + EXE)).stat().st_ino, exe.stat().st_ino)
+        owner = Path(str(target) + '.owner.json')
+        original_owner = owner.read_text()
+        owner.write_text('broken')
+        refused('ownership record')
+        owner.write_text(original_owner)
+        owner.chmod(0o600)
+        owner.unlink()
+        refused('ownership record')
+        owner.write_text(original_owner)
+        owner.chmod(0o600)
+        artifact = exe.read_bytes()
+        exe.write_bytes(artifact + b'x')
+        refused('artifacts')
+        exe.write_bytes(artifact)
+        # A replaced inode is refused even when its contents and name match.
+        replacement = exe.with_name('replacement')
+        replacement.write_bytes(artifact)
+        os.replace(replacement, exe)
+        refused('artifacts')
+        aside = self.tmp / 'aside'
+        target.rename(aside)
+        target.mkdir()
+        refused('replaced')
+        target.rmdir()
+        aside.rename(target)
+        target.rename(aside)
+        if WINDOWS:
+            import _winapi
+            _winapi.CreateJunction(str(aside), str(target))
+        else:
+            os.symlink(aside, target)
+        refused('plain directory')
 
     def test_r700g_old_timestamp_source_rebuilds_before_launch(self):
         self.assertIsNotNone(shutil.which('cargo'), 'the fixture needs cargo on PATH')
@@ -326,16 +983,15 @@ class GateBuild(unittest.TestCase):
                     # the interpreter is checked before the launch, so a missing one fails first
                     check = next(i for i, l in enumerate(lines) if 'gate_build.py needs' in l)
                     self.assertLess(check, next(i for i, l in enumerate(lines) if 'cargo qa' in l))
-                    targets.append(re.search(r'--target-dir (\S+)( --retry-job-target)? cargo qa', line).groups())
+                    targets.append(re.search(r'--target-dir (\S+)( --(?:retry-job-target|warm-job-target))? cargo qa', line).groups())
                 gate, retry = (step_named(job, 'Release gate (Windows tier)' if name == 'windows' else 'Release gate'),
                                step_named(job, 'Retry failed binaries once'))
-                # the first launch claims a new target named for this run, attempt and job, and keeps its path
-                # for the retry; the retry reuses that one target, through the checked mode, and makes none
-                self.assertEqual(targets, [('$target' if name == 'windows' else '"$target"', None),
+                # A commit has one stable target per logical runner job; the retry checks the same target.
+                self.assertEqual(targets, [('$target' if name == 'windows' else '"$target"', ' --warm-job-target'),
                                            (job_target[name], ' --retry-job-target')])
                 lines = [l.strip() for l in gate['run'].splitlines()]
                 setting = next(i for i, l in enumerate(lines) if l.startswith(('target=', '$target =')))
-                for word in ('RUNNER_TEMP', 'GITHUB_RUN_ID', 'GITHUB_RUN_ATTEMPT', 'GITHUB_JOB', 'gate-build-'):
+                for word in ('CARGO_HOME', 'GITHUB_JOB', 'GITHUB_SHA', 'gate-build-'):
                     self.assertIn(word, lines[setting])
                 keep = next(i for i, l in enumerate(lines) if 'GATE_TARGET=$target' in l and 'GITHUB_ENV' in l)
                 self.assertLess(setting, keep)

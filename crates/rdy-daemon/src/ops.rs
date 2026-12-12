@@ -477,7 +477,7 @@ pub fn dispatch_with(
             )?,
         ),
         "diff" => diff(cx, parse(op, args, "{from, to?, doc?, detail?}")?),
-        "query" => query(cx, parse(op, args, "{filter, scope?}")?),
+        "query" => query(cx, parse(op, args, "{filter?, query?, scope?}")?),
         "render" => render(cx, parse(op, args, "{out, scope?, profile?}")?),
         "publication_check" => publication_check(
             cx,

@@ -76,6 +76,7 @@ mod mcp_publication_identity;
 mod mcp_publication_output;
 mod mcp_publish;
 mod mcp_query;
+mod mcp_query_language;
 mod mcp_reach;
 mod mcp_read;
 mod mcp_read_paging;

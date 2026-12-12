@@ -9,12 +9,12 @@
 # hangs; the release ceiling (2,700 s over every run) is the budget job's. A failed run may retry its failed test binaries once, in the
 # time left before the ceiling.
 #
-# The first launch of each job builds in a new empty target directory of its own
-# (scripts/ci/gate_build.py): no compiled output survives from an earlier job, run or attempt, so the
-# gate never has to decide whether an old binary is current. The one retry of the failed binaries
-# reuses that job's own target (GATE_TARGET), only after the helper checks that the job, its source,
-# toolchain, flags and selection, and the first launch's report are unchanged. The reports and the
-# launch receipts stay in target/qa.
+# Each release commit has one target per runner job under its persistent Cargo home. The first
+# launch claims it clean; another run of the same commit reuses it only after gate_build.py checks
+# ownership, source bytes, toolchain, selection and artifact contents. Changed or untrusted state
+# refuses; a trusted record of a launch that did not become warm-ready is cleaned for an empty
+# first launch, never reused. The failed-binary retry stays bound to its run and report digest. Reports
+# and launch receipts stay in the workspace's target/qa.
 #
 # Before the founder registers the runners, a manual run with `hosted: true` proves the workflow on
 # GitHub-hosted runners. That run has a longer limit, because hosted runners are slower. It is never
@@ -50,8 +50,8 @@ jobs:
       - name: Not root
         run: test "$(id -u)" -ne 0
       - name: Scratch home
-        # The tests get an empty home. Cargo and rustup keep the runner account's own homes. No target
-        # directory is kept: each launch makes a new one under RUNNER_TEMP.
+        # The tests get an empty home. Cargo and rustup keep the runner account's own homes. No test
+        # scratch directory is kept; the verified build target is under the runner's Cargo home.
         run: |
           set -eu
           cargo_home="${CARGO_HOME:-$HOME/.cargo}"
@@ -92,10 +92,10 @@ jobs:
         run: |
           echo "GATE_START=$(date +%s)" >> "$GITHUB_ENV"
           command -v python3 > /dev/null || { echo "python3 is missing: gate_build.py needs it"; exit 1; }
-          target="$RUNNER_TEMP/gate-build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB"
+          target="$CARGO_HOME/gate-build-$GITHUB_JOB-$GITHUB_SHA"
           echo "GATE_TARGET=$target" >> "$GITHUB_ENV"
           status=0
-          python3 -B scripts/ci/gate_build.py --target-dir "$target" cargo qa --tier release --budget-secs "$GATE_BUDGET_SECS" --ceiling-secs "$GATE_CEILING_SECS" --require-all --tmp-root "$GATE_TMP" || status=$?
+          python3 -B scripts/ci/gate_build.py --target-dir "$target" --warm-job-target cargo qa --tier release --budget-secs "$GATE_BUDGET_SECS" --ceiling-secs "$GATE_CEILING_SECS" --require-all --tmp-root "$GATE_TMP" || status=$?
           echo "status=$status" >> "$GITHUB_OUTPUT"
       - name: Retry failed binaries once
         # Only the failed binaries, one at a time, in the time left on the clock, in the first launch's
@@ -156,8 +156,8 @@ jobs:
       - name: Not root
         run: test "$(id -u)" -ne 0
       - name: Scratch home
-        # The tests get an empty home. Cargo and rustup keep the runner account's own homes. No target
-        # directory is kept: each launch makes a new one under RUNNER_TEMP.
+        # The tests get an empty home. Cargo and rustup keep the runner account's own homes. No test
+        # scratch directory is kept; the verified build target is under the runner's Cargo home.
         run: |
           set -eu
           cargo_home="${CARGO_HOME:-$HOME/.cargo}"
@@ -194,10 +194,10 @@ jobs:
         run: |
           echo "GATE_START=$(date +%s)" >> "$GITHUB_ENV"
           command -v python3 > /dev/null || { echo "python3 is missing: gate_build.py needs it"; exit 1; }
-          target="$RUNNER_TEMP/gate-build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB"
+          target="$CARGO_HOME/gate-build-$GITHUB_JOB-$GITHUB_SHA"
           echo "GATE_TARGET=$target" >> "$GITHUB_ENV"
           status=0
-          python3 -B scripts/ci/gate_build.py --target-dir "$target" cargo qa --tier release --budget-secs "$GATE_BUDGET_SECS" --ceiling-secs "$GATE_CEILING_SECS" --require-all --tmp-root "$GATE_TMP" || status=$?
+          python3 -B scripts/ci/gate_build.py --target-dir "$target" --warm-job-target cargo qa --tier release --budget-secs "$GATE_BUDGET_SECS" --ceiling-secs "$GATE_CEILING_SECS" --require-all --tmp-root "$GATE_TMP" || status=$?
           echo "status=$status" >> "$GITHUB_OUTPUT"
       - name: Retry failed binaries once
         # Only the failed binaries, one at a time, in the time left on the clock, in the first launch's
@@ -270,8 +270,8 @@ jobs:
               exit 1
           }
       - name: Scratch home
-        # The tests get an empty HOME. Cargo and rustup use the machine's toolchain copy. No target
-        # directory is kept: each launch makes a new one under RUNNER_TEMP.
+        # The tests get an empty HOME. Cargo and rustup use the machine's toolchain copy. No test
+        # scratch directory is kept; the verified build target is under the runner's Cargo home.
         if: ${{ !inputs.hosted }}
         shell: powershell -NoProfile -ExecutionPolicy Bypass -Command ". '{0}'"
         run: |
@@ -335,7 +335,7 @@ jobs:
           $gateStart = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
           Add-Content -Path $env:GITHUB_ENV -Value "GATE_START=$gateStart"
           if (-not (Get-Command python -ErrorAction SilentlyContinue)) { Write-Output 'python is missing: gate_build.py needs it'; exit 1 }
-          $target = Join-Path $env:RUNNER_TEMP "gate-build-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT-$env:GITHUB_JOB"
+          $target = Join-Path $env:CARGO_HOME "gate-build-$env:GITHUB_JOB-$env:GITHUB_SHA"
           Add-Content -Path $env:GITHUB_ENV -Value "GATE_TARGET=$target"
           $samples = Join-Path $env:RUNNER_TEMP 'capacity-samples.csv'
           $sampler = $null
@@ -384,7 +384,7 @@ jobs:
           }
           $status = 1
           try {
-            python -B scripts/ci/gate_build.py --target-dir $target cargo qa --tier release --platform-tier windows --budget-secs $env:GATE_BUDGET_SECS --ceiling-secs $env:GATE_CEILING_SECS --require-all --tmp-root $env:GATE_TMP
+            python -B scripts/ci/gate_build.py --target-dir $target --warm-job-target cargo qa --tier release --platform-tier windows --budget-secs $env:GATE_BUDGET_SECS --ceiling-secs $env:GATE_CEILING_SECS --require-all --tmp-root $env:GATE_TMP
             $status = $LASTEXITCODE
           } finally {
             if ($sampler) {
