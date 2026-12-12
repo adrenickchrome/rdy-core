@@ -309,25 +309,59 @@ fn say(line: &str) {
 }
 
 /// The barrier: says so, then waits until the parent terminates this process. An ended parent
-/// closes this stream, so a parent that failed leaves no process behind. Only the end of the
-/// stream ends the wait: a read that fails waits again (a macOS gate run once saw the child exit
-/// with 4 before the parent's kill).
+/// closes this stream; a 120-second orphan guard eventually ends the wait. Closing the stream
+/// alone cannot end the barrier immediately: the parent can still be alive and about to kill us.
 fn stop_at_barrier() -> ! {
     say("BARRIER");
     let mut line = String::new();
     loop {
         line.clear();
         match std::io::stdin().read_line(&mut line) {
-            Ok(0) => std::process::exit(4),
+            Ok(0) | Err(_) => {
+                say("CONTROL CLOSED");
+                std::thread::park_timeout(std::time::Duration::from_secs(120));
+                std::process::exit(4)
+            }
             Ok(_) => {}
-            Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
         }
     }
+}
+
+/// A closed control stream can arrive while the parent is still alive. It must not turn an
+/// in-progress crash point into an ordinary exit before the parent terminates the child.
+#[test]
+fn wx28a_closed_stdin_does_not_end_the_crash_barrier() {
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            &rdy_qa::test_name!("wx28a_crash_child"),
+            "--exact",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("RDY_WX28A_MODE", "closed input")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut child = Retained(child);
+    let mut lines = BufReader::new(child.0.stdout.take().unwrap()).lines();
+    assert!(lines.by_ref().any(|line| line.unwrap() == "BARRIER"));
+    drop(child.0.stdin.take());
+    assert!(lines.any(|line| line.unwrap() == "CONTROL CLOSED"));
+    assert!(
+        child.0.try_wait().unwrap().is_none(),
+        "child exited before kill"
+    );
+    child.0.kill().unwrap();
+    assert_eq!(pio::ended(&child.0.wait().unwrap()), Ended::Killed);
 }
 
 #[test]
 #[ignore = "wx28a_windows_crash_recovery_matches_the_dump runs this in a child process"]
 fn wx28a_crash_child() {
+    if std::env::var("RDY_WX28A_MODE").as_deref() == Ok("closed input") {
+        stop_at_barrier();
+    }
     let Ok(project) = std::env::var("RDY_WX28A_PROJECT") else {
         return;
     };
