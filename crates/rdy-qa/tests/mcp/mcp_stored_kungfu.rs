@@ -1114,7 +1114,7 @@ async fn r6205_limits_do_not_evict_functional_claims() {
     assert!(!marks.was_held(&x(0), "rdy:bootstrap"));
     assert!(marks.was_held(&x(1), "rdy:bootstrap"));
     assert_eq!(hub.claims().len(), MAX_SETTINGS);
-    for n in [0, 1, MAX_SETTINGS - 1] {
+    for n in 0..MAX_SETTINGS {
         let s = hub.claims().get(&key(n)).unwrap();
         assert_eq!(
             (s.view.as_deref(), s.role),
@@ -1125,9 +1125,17 @@ async fn r6205_limits_do_not_evict_functional_claims() {
     // a session full of handles: the delivery goes out whole, and its new rulesets are not
     // marked, so a reload with no value counts no miss
     let f1 = caller("agent:f0001", Some("f"));
+    // These synthetic handles cannot alias generated project:d-* rulesets. A collision here
+    // would be a real earlier delivery and must warn, not be hidden by the capacity check.
     for n in 0..MAX_SESSION_HANDLES {
-        marks.mark_delivered(&f1, &format!("project:d-{n:05}"), STALE);
+        marks.mark_delivered(&f1, &format!("project:pressure-{n:05}"), STALE);
     }
+    assert_eq!(marks.sessions(), MAX_SESSIONS);
+    // x1 was inspected above (and touched); x2 is now the oldest advisory session.
+    assert!(!marks.was_held(&x(2), "rdy:bootstrap"));
+    assert!(marks.was_held(&x(1), "rdy:bootstrap"));
+    assert_eq!(marks.handles(), MAX_SESSIONS + 2 + MAX_SESSION_HANDLES);
+    assert!(!marks.was_held(&f1, &t.handle));
     let mut c = wire(&engine, &hub, 2).await;
     for _ in 0..2 {
         let (err, v) = c
@@ -1145,6 +1153,36 @@ async fn r6205_limits_do_not_evict_functional_claims() {
     }
     assert!(tally(&fx.served, "agent:f0001", Some("f")).is_empty());
     assert_eq!(hub.claims().len(), MAX_SETTINGS);
+    for n in 0..MAX_SETTINGS {
+        let s = hub.claims().get(&key(n)).unwrap();
+        assert_eq!(
+            (s.view.as_deref(), s.role),
+            (Some(format!("v{n}").as_str()), Some(Role::Reader))
+        );
+    }
+
+    // A genuine mark for exactly the generated handle still causes a lost warning; do not
+    // silence collisions globally just to make the full-session case pass.
+    let collision = caller("agent:f0003", Some("f"));
+    marks.mark_delivered(&collision, &t.handle, STALE);
+    assert!(marks.was_held(&collision, &t.handle));
+    let mut c = wire(&engine, &hub, 3).await;
+    let (err, v) = c
+        .call(
+            "rdy_instructions",
+            json!({"load": [t.handle]}),
+            claim("agent:f0003", "f"),
+        )
+        .await;
+    assert!(!err, "{v}");
+    assert_eq!(
+        rows_of(&v, &t.handle),
+        with_line(&t, &sv.value(&collision, &t))
+    );
+    assert_eq!(warned(&v), expect(&[(Miss::Lost, &t.handle)]));
+    assert_eq!(hub.claims().len(), MAX_SETTINGS);
+    assert_eq!(marks.sessions(), MAX_SESSIONS);
+    assert!(marks.was_held(&f1, "project:pressure-00000"));
 
     // a handle keeps its mark up to the longest load id, and past it makes none
     let room = caller("agent:f0002", Some("f"));
