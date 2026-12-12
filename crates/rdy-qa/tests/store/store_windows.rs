@@ -360,8 +360,9 @@ fn say(line: &str) {
     out.flush().unwrap();
 }
 
-/// The barrier waits for the parent's kill. EOF alone is not a crash; if the parent disappears,
-/// the monotonic 120-second guard eventually exits instead of leaving an orphan indefinitely.
+/// The barrier waits for the parent's kill. EOF alone is not a crash. If the stdout reader is
+/// gone, `say` panics on a broken pipe; with stdout still open after stdin closes, the monotonic
+/// 120-second guard eventually exits instead of leaving an orphan indefinitely.
 fn stop_at_barrier() -> ! {
     say("BARRIER");
     let mut line = String::new();

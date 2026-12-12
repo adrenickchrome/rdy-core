@@ -1303,6 +1303,29 @@ fn served_project() -> (Served, Authored) {
 
 #[test]
 fn r6205_cli_stdio_http_and_projectless_agree() {
+    // The in-process HTTP host reads the ambient person layer. Run this fixture in its own
+    // process so neither another test nor the invoking account can supply that layer.
+    if std::env::var_os("RDY_R6205_ISOLATED").is_none() {
+        let home = short_tempdir();
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            &rdy_qa::test_name!("r6205_cli_stdio_http_and_projectless_agree"),
+            "--exact",
+            "--nocapture",
+        ])
+        .env("RDY_R6205_ISOLATED", "1");
+        rdy_qa::fixtures::isolate_person(&mut cmd, home.path(), &home.path().join(".config"));
+        let out = rdy_qa::fixtures::output_within(&mut cmd, Duration::from_secs(120))
+            .expect("isolated fixture ran");
+        assert!(
+            out.status.success()
+                && String::from_utf8_lossy(&out.stdout).contains("1 passed; 0 failed"),
+            "isolated fixture: {}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
     let (s, pa) = served_project();
     let two = short_tempdir();
     copy(s.dir.path(), two.path());
