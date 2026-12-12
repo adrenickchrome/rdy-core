@@ -153,6 +153,7 @@ fn rfr3_mcp_single_matches_cli_on_both_transports() {
     });
     std::fs::write(http_served.dir.path().join(".rdy/local.yaml"), ON).unwrap();
     let mut c = McpClient::start_proxy(&served);
+    let http_client = McpClient::start_proxy(&http_served);
     c.call(
         "rdy_session",
         json!({"actor": "agent:s", "run": "s1", "role": "writer"}),
@@ -300,4 +301,5 @@ fn rfr3_mcp_single_matches_cli_on_both_transports() {
     let help = c.tool_help("rdy_export");
     let props = &help["inputSchema"]["properties"];
     assert!(props["layout"].to_string().contains("single"), "{props}");
+    drop(http_client);
 }
