@@ -18,6 +18,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
 
 const VIEW: &str = "work";
 
@@ -302,15 +304,64 @@ impl Drop for Retained {
     }
 }
 
+/// Read child output off-thread so a missing marker cannot block the parent forever.
+fn child_lines(
+    child: &mut Retained,
+) -> (
+    Receiver<std::io::Result<String>>,
+    std::thread::JoinHandle<()>,
+) {
+    let stdout = child.0.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    (rx, reader)
+}
+
+fn line_before(lines: &Receiver<std::io::Result<String>>, deadline: Instant, case: &str) -> String {
+    lines
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .unwrap_or_else(|e| panic!("{case}: child output stopped before its marker: {e}"))
+        .unwrap()
+}
+
+fn no_barrier(line: &str) -> bool {
+    line == "NO BARRIER" || (line.starts_with("test ") && line.ends_with("NO BARRIER"))
+}
+
+fn is_marker(line: &str, marker: &str) -> bool {
+    // Single-threaded libtest prints the test name and first child line together.
+    line == marker || (line.starts_with("test ") && line.ends_with(marker) && !no_barrier(line))
+}
+
+#[test]
+fn wx28a_prefixed_no_barrier_is_not_a_barrier() {
+    assert!(is_marker(
+        "test store_windows::wx28a_crash_child ... BARRIER",
+        "BARRIER"
+    ));
+    assert!(no_barrier(
+        "test store_windows::wx28a_crash_child ... NO BARRIER"
+    ));
+    assert!(!is_marker(
+        "test store_windows::wx28a_crash_child ... NO BARRIER",
+        "BARRIER"
+    ));
+}
+
 fn say(line: &str) {
     let mut out = std::io::stdout().lock();
     writeln!(out, "{line}").unwrap();
     out.flush().unwrap();
 }
 
-/// The barrier: says so, then waits until the parent terminates this process. An ended parent
-/// closes this stream; a 120-second orphan guard eventually ends the wait. Closing the stream
-/// alone cannot end the barrier immediately: the parent can still be alive and about to kill us.
+/// The barrier waits for the parent's kill. EOF alone is not a crash; if the parent disappears,
+/// the monotonic 120-second guard eventually exits instead of leaving an orphan indefinitely.
 fn stop_at_barrier() -> ! {
     say("BARRIER");
     let mut line = String::new();
@@ -319,7 +370,10 @@ fn stop_at_barrier() -> ! {
         match std::io::stdin().read_line(&mut line) {
             Ok(0) | Err(_) => {
                 say("CONTROL CLOSED");
-                std::thread::park_timeout(std::time::Duration::from_secs(120));
+                let deadline = Instant::now() + Duration::from_secs(120);
+                while Instant::now() < deadline {
+                    std::thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
+                }
                 std::process::exit(4)
             }
             Ok(_) => {}
@@ -327,8 +381,7 @@ fn stop_at_barrier() -> ! {
     }
 }
 
-/// A closed control stream can arrive while the parent is still alive. It must not turn an
-/// in-progress crash point into an ordinary exit before the parent terminates the child.
+/// Closing stdin while the parent still owns the child must not turn a crash point into exit 4.
 #[test]
 fn wx28a_closed_stdin_does_not_end_the_crash_barrier() {
     let child = Command::new(std::env::current_exe().unwrap())
@@ -337,23 +390,40 @@ fn wx28a_closed_stdin_does_not_end_the_crash_barrier() {
             "--exact",
             "--ignored",
             "--nocapture",
+            "--test-threads",
+            "1",
         ])
         .env("RDY_WX28A_MODE", "closed input")
+        .env_remove("RUST_TEST_THREADS")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
     let mut child = Retained(child);
-    let mut lines = BufReader::new(child.0.stdout.take().unwrap()).lines();
-    assert!(lines.by_ref().any(|line| line.unwrap() == "BARRIER"));
+    let (lines, reader) = child_lines(&mut child);
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let line = line_before(&lines, deadline, "closed input");
+        assert!(!no_barrier(&line), "child missed the crash barrier: {line}");
+        if is_marker(&line, "BARRIER") {
+            break;
+        }
+    }
     drop(child.0.stdin.take());
-    assert!(lines.any(|line| line.unwrap() == "CONTROL CLOSED"));
+    loop {
+        let line = line_before(&lines, deadline, "closed input");
+        assert!(!no_barrier(&line), "child missed the crash barrier: {line}");
+        if is_marker(&line, "CONTROL CLOSED") {
+            break;
+        }
+    }
     assert!(
         child.0.try_wait().unwrap().is_none(),
         "child exited before kill"
     );
     child.0.kill().unwrap();
     assert_eq!(pio::ended(&child.0.wait().unwrap()), Ended::Killed);
+    reader.join().unwrap();
 }
 
 #[test]
@@ -427,28 +497,27 @@ fn wx28a_windows_crash_recovery_matches_the_dump() {
             .env("RDY_WX28A_SECTION", &section)
             .env("RDY_WX28A_MODE", mode)
             .env("RDY_WX28A_DUMP", &reference)
+            .env_remove("RUST_TEST_THREADS")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
         let mut child = Retained(child);
-        let mut lines = BufReader::new(child.0.stdout.take().unwrap()).lines();
+        let (lines, reader) = child_lines(&mut child);
+        let deadline = Instant::now() + Duration::from_secs(120);
         let mut ids = vec![];
         let mut end: Option<(usize, u64)> = None;
         loop {
-            let line = lines
-                .next()
-                .unwrap_or_else(|| panic!("{mode}: the child stopped before its barrier"))
-                .unwrap();
+            let line = line_before(&lines, deadline, mode);
             if let Some(i) = line.find("ACK ") {
                 ids.push(line[i + 4..].to_string());
             } else if let Some(rest) = line.strip_prefix("END ") {
                 let (segment, offset) = rest.split_once(' ').unwrap();
                 end = Some((segment.parse().unwrap(), offset.parse().unwrap()));
-            } else if line == "BARRIER" {
+            } else if is_marker(&line, "BARRIER") {
                 break;
             }
-            assert_ne!(line, "NO BARRIER", "{mode}");
+            assert!(!no_barrier(&line), "{mode}: {line}");
         }
         assert_eq!(ids.len(), 5, "{mode}");
         let (segment, offset) = end.expect("the child named the log's end");
@@ -479,8 +548,10 @@ fn wx28a_windows_crash_recovery_matches_the_dump() {
         child.0.kill().unwrap();
         let status = child.0.wait().unwrap();
         assert_eq!(pio::ended(&status), Ended::Killed, "{mode}: {status:?}");
+        reader.join().unwrap();
         assert!(
             !lines
+                .try_iter()
                 .map_while(Result::ok)
                 .any(|l| l.contains("ACK ") || l.contains("NO BARRIER")),
             "{mode}: the child went on past its barrier"
