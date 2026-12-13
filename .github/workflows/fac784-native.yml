@@ -1,0 +1,185 @@
+# Isolated native evidence at the pinned source revision; never release evidence.
+name: fac784-native
+on:
+  push:
+    branches: [probe/fac784-native-434d741e]
+permissions: {}
+concurrency:
+  group: fac784-native-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  macos:
+    runs-on: [self-hosted, rdy-gate, macos]
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_NET_OFFLINE: "true"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: 434d741e6943ee1c95e15e0dcc00d69885611de9
+      - name: Native source and isolated prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 434d741e6943ee1c95e15e0dcc00d69885611de9
+          test "$(uname -s)" = Darwin
+          test "$(id -u)" -ne 0
+          for tool in cargo rustup python3 mktemp; do command -v "$tool" >/dev/null; done
+          cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+          rustup_home="${RUSTUP_HOME:-$HOME/.rustup}"
+          test -d "$cargo_home" && test -d "$rustup_home"
+          rustup toolchain list | grep -q '^1\.99\.0-'
+          root=$(mktemp -d /tmp/rdyprobe.XXXXXXXX)
+          test -d "$root" && test ! -e "$root/.rdy"
+          printf '%s\n' "$root" > "$RUNNER_TEMP/fac784-macos-root"
+          {
+            echo "CARGO_HOME=$cargo_home"
+            echo "RUSTUP_HOME=$rustup_home"
+            echo "HOME=$root/home"
+            echo "TMPDIR=$root/tmp"
+            echo "RDY_QA_SHORT_TMP=$root/tmp"
+            echo "CARGO_TARGET_DIR=$root/target"
+            echo "RDY_BIN=$root/target/release/rdy"
+          } >> "$GITHUB_ENV"
+          echo "$cargo_home/bin" >> "$GITHUB_PATH"
+          echo "$root/target/release" >> "$GITHUB_PATH"
+          mkdir -m 700 "$root/home" "$root/tmp"
+      - name: Build matched release CLI and store test
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p rdy-cli
+          test -x "$RDY_BIN"
+          cargo test --locked --release -p rdy-qa --test store --no-run
+          test -x "$RDY_BIN"
+      - name: Three exact store receipts
+        shell: bash
+        run: |
+          set -euo pipefail
+          root=$(cat "$RUNNER_TEMP/fac784-macos-root")
+          for name in \
+            store_windows::wx28a_windows_crash_recovery_matches_the_dump \
+            store_windows::wx28a_closed_stdin_does_not_end_the_crash_barrier \
+            store_windows::wx28a_prefixed_no_barrier_is_not_a_barrier; do
+            log="$root/receipt.log"
+            start=$SECONDS
+            status=0
+            cargo test --locked --release -p rdy-qa --test store -- --exact "$name" > "$log" 2>&1 || status=$?
+            python3 - "$log" "$name" "$status" "$SECONDS" "$start" <<'PY'
+          import pathlib, re, sys
+          log, name, status, now, start = sys.argv[1:]
+          text = pathlib.Path(log).read_text(errors='replace')
+          passed = len(re.findall(r'^test ' + re.escape(name) + r' \.\.\. ok\s*$', text, re.M))
+          summaries = re.findall(r'^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; \d+ filtered out; finished in [^\r\n]+', text, re.M)
+          counts = 'failed=0 ignored=0' if len(summaries) == 1 else 'failed=unknown ignored=unknown'
+          print(f'source=434d741e6943ee1c95e15e0dcc00d69885611de9 toolchain=1.99.0 test={name} passed={passed} {counts} elapsed_s={int(now)-int(start)} exit={status}', flush=True)
+          if status != '0' or passed != 1 or len(summaries) != 1:
+              sys.exit('incomplete or failed native receipt (including child/teardown failure)')
+          PY
+          done
+      - name: Remove only this probe scratch
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          marker="$RUNNER_TEMP/fac784-macos-root"
+          if [ -f "$marker" ]; then
+            root=$(cat "$marker")
+            case "$root" in /tmp/rdyprobe.*) test -d "$root" && rm -rf -- "$root" ;; *) exit 1 ;; esac
+            rm -- "$marker"
+          fi
+  windows:
+    runs-on: [self-hosted, rdy-gate, windows]
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_NET_OFFLINE: "true"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: 434d741e6943ee1c95e15e0dcc00d69885611de9
+      - name: Native source and isolated prerequisites
+        shell: powershell -NoProfile -ExecutionPolicy Bypass -Command ". '{0}'"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git rev-parse HEAD) -ne '434d741e6943ee1c95e15e0dcc00d69885611de9' -or $LASTEXITCODE -ne 0) { throw 'source mismatch' }
+          if (-not [Environment]::OSVersion.Platform.ToString().StartsWith('Win')) { throw 'not native Windows' }
+          $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+          if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'administrator runner refused' }
+          $base = 'C:\wx-defender'
+          $cargoHome = Join-Path $base 'tc\cargo'
+          $rustupHome = Join-Path $base 'tc\rustup'
+          $py = Join-Path $base 'pyvenv\Scripts'
+          foreach ($path in @($cargoHome, $rustupHome, $py, (Join-Path $base 'run-tmp'))) {
+            if (-not (Test-Path -LiteralPath $path -PathType Container)) { throw 'native prerequisite missing' }
+          }
+          $root = Join-Path (Join-Path $base 'run-tmp') "probe-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          if (Test-Path -LiteralPath $root) { throw 'probe scratch already exists' }
+          New-Item -ItemType Directory -Path $root -ErrorAction Stop | Out-Null
+          Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'fac784-windows-root') -Value $root
+          foreach ($folder in @('home', 'tmp', 'appdata', 'localappdata')) {
+            New-Item -ItemType Directory -Path (Join-Path $root $folder) -ErrorAction Stop | Out-Null
+          }
+          foreach ($entry in @{
+            CARGO_HOME=$cargoHome; RUSTUP_HOME=$rustupHome; HOME=(Join-Path $root 'home');
+            APPDATA=(Join-Path $root 'appdata'); LOCALAPPDATA=(Join-Path $root 'localappdata');
+            TMP=(Join-Path $root 'tmp'); TEMP=(Join-Path $root 'tmp');
+            CARGO_TARGET_DIR=(Join-Path $root 'target'); RDY_BIN=(Join-Path $root 'target\release\rdy.exe')
+          }.GetEnumerator()) { Add-Content -LiteralPath $env:GITHUB_ENV -Value "$($entry.Key)=$($entry.Value)" }
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value (Join-Path $cargoHome 'bin')
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value $py
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value (Join-Path $root 'target\release')
+      - name: Build matched release CLI and mcp test
+        shell: powershell -NoProfile -ExecutionPolicy Bypass -Command ". '{0}'"
+        run: |
+          # Windows PowerShell 5.1 turns a native tool's stderr into an error record.
+          $ErrorActionPreference = 'Continue'
+          foreach ($tool in @('cargo', 'rustup', 'python')) { if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) { throw 'native tool missing' } }
+          $tools = rustup toolchain list
+          if ($LASTEXITCODE -ne 0 -or -not ($tools -match '^1\.99\.0-')) { throw 'pinned toolchain missing' }
+          & cargo build --locked --release -p rdy-cli
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $env:RDY_BIN -PathType Leaf)) { throw 'release CLI build failed' }
+          & cargo test --locked --release -p rdy-qa --test mcp --no-run
+          if ($LASTEXITCODE -ne 0) { throw 'release mcp build failed' }
+      - name: Three exact mcp receipts
+        shell: powershell -NoProfile -ExecutionPolicy Bypass -Command ". '{0}'"
+        run: |
+          # Cargo writes normal build progress to stderr on Windows PowerShell 5.1.
+          $ErrorActionPreference = 'Continue'
+          $root = Get-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'fac784-windows-root') -Raw
+          $root = $root.Trim()
+          foreach ($name in @(
+            'mcp_stored_kungfu::r6205_limits_do_not_evict_functional_claims',
+            'mcp_stored_kungfu::r6205_cli_stdio_http_and_projectless_agree',
+            'mcp_export_single::rfr3_mcp_single_matches_cli_on_both_transports'
+          )) {
+            $started = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+            $lines = @(& cargo test --locked --release -p rdy-qa --test mcp -- --exact $name 2>&1 | ForEach-Object { $_.ToString() })
+            $status = $LASTEXITCODE
+            $pass = @($lines | Where-Object { $_ -eq "test $name ... ok" }).Count
+            $summary = @($lines | Where-Object { $_ -match '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; \d+ filtered out; finished in ' }).Count
+            $elapsed = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - $started
+            $counts = if ($summary -eq 1) { 'failed=0 ignored=0' } else { 'failed=unknown ignored=unknown' }
+            Write-Output "source=434d741e6943ee1c95e15e0dcc00d69885611de9 toolchain=1.99.0 test=$name passed=$pass $counts elapsed_s=$elapsed exit=$status"
+            if ($status -ne 0 -or $pass -ne 1 -or $summary -ne 1) { throw 'incomplete or failed native receipt (including child/teardown failure)' }
+          }
+      - name: Remove only this probe scratch
+        if: always()
+        shell: powershell -NoProfile -ExecutionPolicy Bypass -Command ". '{0}'"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $marker = Join-Path $env:RUNNER_TEMP 'fac784-windows-root'
+          if (Test-Path -LiteralPath $marker -PathType Leaf) {
+            $root = (Get-Content -LiteralPath $marker -Raw).Trim()
+            $expected = Join-Path 'C:\wx-defender\run-tmp' "probe-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+            if ($root -ne $expected -or -not (Test-Path -LiteralPath $root -PathType Container)) { throw 'scratch ownership mismatch' }
+            Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction Stop
+            Remove-Item -LiteralPath $marker -Force -ErrorAction Stop
+          }
