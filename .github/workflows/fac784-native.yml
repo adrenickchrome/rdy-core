@@ -28,11 +28,20 @@ jobs:
           test "$(git rev-parse HEAD)" = 434d741e6943ee1c95e15e0dcc00d69885611de9
           test "$(uname -s)" = Darwin
           test "$(id -u)" -ne 0
-          for tool in cargo rustup python3 mktemp; do command -v "$tool" >/dev/null; done
+          for tool in python3 mktemp; do
+            command -v "$tool" >/dev/null || { echo "native tool missing: $tool" >&2; exit 1; }
+          done
           cargo_home="${CARGO_HOME:-$HOME/.cargo}"
           rustup_home="${RUSTUP_HOME:-$HOME/.rustup}"
-          test -d "$cargo_home" && test -d "$rustup_home"
-          rustup toolchain list | grep -q '^1\.99\.0-'
+          for home in "$cargo_home" "$rustup_home"; do
+            test -d "$home" || { echo "native prerequisite missing: $home" >&2; exit 1; }
+          done
+          for tool in cargo rustup; do
+            test -x "$cargo_home/bin/$tool" || { echo "native tool missing: $cargo_home/bin/$tool" >&2; exit 1; }
+          done
+          "$cargo_home/bin/rustup" toolchain list | grep -q '^1\.99\.0-' || {
+            echo 'pinned rustup toolchain missing: 1.99.0' >&2; exit 1;
+          }
           root=$(mktemp -d /tmp/rdyprobe.XXXXXXXX)
           test -d "$root" && test ! -e "$root/.rdy"
           printf '%s\n' "$root" > "$RUNNER_TEMP/fac784-macos-root"
@@ -74,10 +83,17 @@ jobs:
           log, name, status, now, start = sys.argv[1:]
           text = pathlib.Path(log).read_text(errors='replace')
           passed = len(re.findall(r'^test ' + re.escape(name) + r' \.\.\. ok\s*$', text, re.M))
-          summaries = re.findall(r'^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; \d+ filtered out; finished in [^\r\n]+', text, re.M)
-          counts = 'failed=0 ignored=0' if len(summaries) == 1 else 'failed=unknown ignored=unknown'
-          print(f'source=434d741e6943ee1c95e15e0dcc00d69885611de9 toolchain=1.99.0 test={name} passed={passed} {counts} elapsed_s={int(now)-int(start)} exit={status}', flush=True)
-          if status != '0' or passed != 1 or len(summaries) != 1:
+          summaries = re.findall(r'^test result:.*$', text, re.M)
+          pattern = r'test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured; \d+ filtered out; finished in [^\r\n]+'
+          receipts = [re.fullmatch(pattern, line) for line in summaries]
+          observed = next((receipt for receipt in reversed(receipts) if receipt is not None), None)
+          failed, ignored = (observed.group(3), observed.group(4)) if observed else ('unavailable', 'unavailable')
+          print(f'source=434d741e6943ee1c95e15e0dcc00d69885611de9 toolchain=1.99.0 test={name} passed={passed} failed={failed} ignored={ignored} elapsed_s={int(now)-int(start)} exit={status}', flush=True)
+          if (status != '0' or passed != 1 or len(summaries) != 1 or
+                  observed is None or observed.group(1, 2, 3, 4, 5) != ('ok', '1', '0', '0', '0')):
+              for line in summaries:
+                  print(line, flush=True)
+              print('\n'.join(text.splitlines()[-80:]), flush=True)
               sys.exit('incomplete or failed native receipt (including child/teardown failure)')
           PY
           done
@@ -164,11 +180,21 @@ jobs:
             $lines = @(& cargo test --locked --release -p rdy-qa --test mcp -- --exact $name 2>&1 | ForEach-Object { $_.ToString() })
             $status = $LASTEXITCODE
             $pass = @($lines | Where-Object { $_ -eq "test $name ... ok" }).Count
-            $summary = @($lines | Where-Object { $_ -match '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; \d+ filtered out; finished in ' }).Count
+            $summaries = @($lines | Where-Object { $_ -match '^test result:' })
+            $pattern = '^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured; \d+ filtered out; finished in .+'
+            $receipts = @($summaries | Where-Object { $_ -match $pattern })
+            $observed = if ($receipts.Count -gt 0) { [regex]::Match($receipts[-1], $pattern) } else { $null }
             $elapsed = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - $started
-            $counts = if ($summary -eq 1) { 'failed=0 ignored=0' } else { 'failed=unknown ignored=unknown' }
+            $counts = if ($observed) { "failed=$($observed.Groups[3].Value) ignored=$($observed.Groups[4].Value)" } else { 'failed=unavailable ignored=unavailable' }
             Write-Output "source=434d741e6943ee1c95e15e0dcc00d69885611de9 toolchain=1.99.0 test=$name passed=$pass $counts elapsed_s=$elapsed exit=$status"
-            if ($status -ne 0 -or $pass -ne 1 -or $summary -ne 1) { throw 'incomplete or failed native receipt (including child/teardown failure)' }
+            if ($status -ne 0 -or $pass -ne 1 -or $summaries.Count -ne 1 -or $receipts.Count -ne 1 -or
+                -not $observed -or $observed.Groups[1].Value -ne 'ok' -or $observed.Groups[2].Value -ne '1' -or
+                $observed.Groups[3].Value -ne '0' -or $observed.Groups[4].Value -ne '0' -or
+                $observed.Groups[5].Value -ne '0') {
+              $summaries | ForEach-Object { Write-Output $_ }
+              $lines | Select-Object -Last 80 | ForEach-Object { Write-Output $_ }
+              throw 'incomplete or failed native receipt (including child/teardown failure)'
+            }
           }
       - name: Remove only this probe scratch
         if: always()
