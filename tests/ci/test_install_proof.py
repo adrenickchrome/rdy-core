@@ -14,17 +14,22 @@ WINDOWS = 'x86_64-pc-windows-msvc'
 
 
 class r6506_InstallProof(unittest.TestCase):
+    CONDITION = ("github.event_name != 'release' || (startsWith(github.event.release.tag_name, 'v') "
+                 '&& !github.event.release.prerelease && !github.event.release.draft)')
+
     def setUp(self):
         self.text = PATH.read_text()
         self.doc = yaml.safe_load(self.text)
 
     def test_r6506_the_install_proof_runs_the_whole_windows_path(self):
-        # Triggers: a push to an install-proof branch, or a manual run for a published version.
+        # Triggers: a push to an install-proof branch, a manual run for a published version, or a published release.
         on = self.doc.get('on', self.doc.get(True))
-        self.assertEqual(sorted(on), ['push', 'workflow_dispatch'])
+        self.assertEqual(sorted(on), ['push', 'release', 'workflow_dispatch'])
         self.assertEqual(on['push'], {'branches': ['install-proof/**']})
+        self.assertEqual(on['release'], {'types': ['published']})
         version = on['workflow_dispatch']['inputs']['version']
-        self.assertEqual(version['default'], '0.64.0')
+        self.assertNotIn('default', version)
+        self.assertIs(version['required'], False)
         self.assertEqual(self.doc['permissions'], {'contents': 'read'})
         # One job on a hosted Windows runner, read only, with a hang guard.
         self.assertEqual(list(self.doc['jobs']), ['install-proof'])
@@ -34,6 +39,8 @@ class r6506_InstallProof(unittest.TestCase):
         self.assertEqual(job['timeout-minutes'], 60)
         self.assertIn('    # a hang guard, not a budget verdict\n    timeout-minutes: 60\n', self.text)
         self.assertEqual(job['permissions'], {'contents': 'read'})
+        # A release event runs it for a v* tag that is neither a prerelease nor a draft; docs-v<V> never does.
+        self.assertEqual(job['if'], self.CONDITION)
         steps = job['steps']
         # the pinned checkout, without a stored credential
         self.assertTrue(steps[0]['uses'].startswith('actions/checkout@'), steps[0])
@@ -59,7 +66,8 @@ class r6506_InstallProof(unittest.TestCase):
         self.assertIn('Join-Path $env:USERPROFILE', fetch)
         self.assertIn('New-Item -ItemType Directory -Path $download', fetch)
         self.assertEqual(steps[download]['env']['GH_TOKEN'], '${{ github.token }}')
-        self.assertEqual(job['env']['VERSION'], "${{ inputs.version || '0.64.0' }}")
+        # the version comes from the resolve step, never from a job-level default
+        self.assertNotIn('VERSION', job['env'])
         self.assertIn("if ($env:VERSION -cnotmatch '^0\\.[0-9]+\\.0$')", fetch)
         # the commit is the release tag's commit
         self.assertIn('git fetch --no-tags --depth=1 origin "+refs/tags/v$($env:VERSION):refs/tags/v$($env:VERSION)"',
@@ -71,6 +79,29 @@ class r6506_InstallProof(unittest.TestCase):
                       '-Version $env:VERSION -Commit $commit -Work $work', fetch)
         self.assertIn('if ($LASTEXITCODE -ne 0) { exit 1 }', fetch)
         self.assertEqual(download, len(steps) - 1)
+        # the one resolve step: before the download, read-only token, event tag and input through env only
+        resolve = next(i for i, s in enumerate(steps) if s.get('name') == 'Resolve the version')
+        self.assertLess(resolve, download)
+        step = steps[resolve]
+        self.assertEqual(step['shell'], 'pwsh')
+        self.assertEqual(step['env'], {'GH_TOKEN': '${{ github.token }}',
+                                       'INPUT_VERSION': '${{ inputs.version }}',
+                                       'EVENT_TAG': '${{ github.event.release.tag_name }}'})
+        code = step['run']
+        self.assertNotIn('${{', code)
+        self.assertNotIn('github.event', code)
+        order = [code.index(word) for word in
+                 ('$env:INPUT_VERSION', '$env:EVENT_TAG', 'gh release view --repo $env:GITHUB_REPOSITORY --json tagName')]
+        self.assertEqual(order, sorted(order))
+        self.assertIn("-creplace '^v', ''", code)
+        self.assertIn("if ($version -cnotmatch '^0\\.[0-9]+\\.0$')", code)
+        self.assertIn('Add-Content -Path $env:GITHUB_ENV -Value "VERSION=$version"', code)
+        # the event tag is never an expression inside any script
+        for run in runs:
+            self.assertNotIn('${{', run)
+        self.assertEqual(self.text.count('github.event.release.tag_name'), 2)
+        # no stale release version anywhere in the file
+        self.assertNotIn('0.64.0', self.text)
         # no secret, no OIDC token, no upload
         for word in ('secrets.', 'id-token', 'upload-artifact', 'environment:', 'contents: write'):
             self.assertNotIn(word, self.text, word)

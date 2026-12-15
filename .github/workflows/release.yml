@@ -2,9 +2,10 @@
 # rdy-core-release-authority lane for the whole path: signing, private-draft verification and promotion.
 #
 # Every script runs from the trusted checkout at the literal signer revision, never from candidate data. Each
-# occurrence of the literal below is the same full SHA. The all-zero value means "not activated": GitHub resolves
-# no reusable workflow at it, so a run starts no job, and scripts/release/publish.py refuses it too. The pin commit
-# replaces it after the reviewed signer revision is on main. No expression or movable ref can stand in.
+# occurrence of the literal below is the same full SHA: the reviewed signer revision
+# 3dac36753d9512773f91a2650c79e2805941ecbd, pinned on main since 2026-11-08. A re-pin is a reviewed change to all
+# three caller workflows. scripts/release/publish.py still refuses the all-zero literal. No expression or movable
+# ref can stand in.
 #
 # Token scopes stay at job level. The reserve, draft and final-tag jobs use the built-in repository token. Only the
 # promote job mints the publisher App's token, and only its one script uses it. Contents:write also permits pushes
