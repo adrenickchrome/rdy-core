@@ -1,0 +1,31 @@
+# Excerpt of scripts/release/eligibility.py at the trusted signer revision 3dac36753d9512773f91a2650c79e2805941ecbd (lines 70-98),
+# kept as test data: the reader parses it with ast and never imports it.
+REPOSITORY = cand.REPOSITORY
+REPOSITORY_ID = ev.REPOSITORY_ID
+TARGETS = cand.TARGETS
+
+# Refusal codes (a closed set); the text is `<code>: <reason>`.
+INCOMPLETE = 'eligibility incomplete'
+MISMATCH = 'evidence mismatch'
+UNAUTHORIZED = 'not authorized'
+CONFLICT = 'reservation conflict'
+LIMIT = 'input limit exceeded'
+CODES = (INCOMPLETE, MISMATCH, UNAUTHORIZED, CONFLICT, LIMIT)
+
+CANDIDATE_WORKFLOW = '.github/workflows/release-candidate.yml'
+CANDIDATE_EVENTS = ('push', 'workflow_dispatch')
+CANDIDATE_JOBS = (('Candidate source and version',) + tuple('Native candidate (' + t + ')' for t in TARGETS)
+                  + ('Candidate manifest',))
+SECURITY_WORKFLOWS = {
+    'CodeQL (actions)': '.github/workflows/security.yml',
+    'CodeQL (rust)': '.github/workflows/security.yml',
+    'Core CI': '.github/workflows/ci.yml',
+    'Core security': '.github/workflows/security.yml',
+    'Dependency, secret and workflow policy': '.github/workflows/security.yml',
+    'Fast gate (Linux x86-64)': '.github/workflows/ci.yml',
+}
+# A pull_request run tests a merge commit, not S.
+SECURITY_EVENTS = ('push', 'schedule', 'workflow_dispatch')
+ALERT_REF = 'refs/heads/main'
+BLOCKING_SEVERITIES = ('high', 'critical')
+
