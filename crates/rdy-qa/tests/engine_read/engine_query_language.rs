@@ -313,6 +313,311 @@ fn qly2_portable_dump_loads_and_keeps_logical_rows() {
     );
 }
 
+const SUMMARY_PACK: &str = "\
+name: summary-qa
+version: \"1\"
+extends: rdy-standard
+block_types:
+  claim:
+    prefix: c
+    traits: [normative, describes]
+    body: required
+    fields:
+      summary: { kind: str }
+      Summary: { kind: str }
+";
+
+/// Three claims in reading order c1, c2, c3. Their authored `summary` is `dup`, `dup`, absent;
+/// their compact summaries (first sentence of the body) sort the other way round: Alpha, Bravo,
+/// Charlie are c3, c2, c1. c1 describes c2 and c3.
+fn summary_sample() -> (tempfile::TempDir, Rdy, [String; 3]) {
+    let (dir, r) = project();
+    drop(r);
+    rdy_qa::packs::use_pack(dir.path(), "summary-qa", SUMMARY_PACK, "");
+    let mut rdy = Rdy::open(dir.path()).unwrap();
+    let made = write(&mut rdy, "work", json!([
+        {"op":"create","type":"doc","id":"$doc","fields":{"name":"doc","title":"Doc","doc_type":"page"}},
+        {"op":"create","type":"claim","id":"$c1","parent":"$doc","body":"Charlie body.",
+         "fields":{"summary":"dup","Summary":"Upper"}},
+        {"op":"create","type":"claim","id":"$c2","parent":"$doc","body":"Bravo body.",
+         "fields":{"summary":"dup"}},
+        {"op":"create","type":"claim","id":"$c3","parent":"$doc","body":"Alpha body."}
+    ]))
+    .unwrap();
+    let ids = ["$c1", "$c2", "$c3"].map(|k| made.created[k].clone());
+    write(
+        &mut rdy,
+        "work",
+        json!([
+            {"op":"update","id":ids[0],"links":{"describes":[ids[1], ids[2]]}}
+        ]),
+    )
+    .unwrap();
+    (dir, rdy, ids)
+}
+fn rows_of(rdy: &Rdy, text: &str) -> Vec<Vec<serde_json::Value>> {
+    run(rdy, text)
+        .rows
+        .iter()
+        .map(|r| r.values.iter().map(|v| (**v).clone()).collect())
+        .collect()
+}
+
+#[test]
+fn qly4_authored_summary_and_computed_summary_are_distinct_columns() {
+    let (_dir, rdy, [c1, c2, c3]) = summary_sample();
+    let compact = [
+        json!("Charlie body."),
+        json!("Bravo body."),
+        json!("Alpha body."),
+    ];
+    // select, in both column orders
+    for (text, authored_at, computed_at) in [
+        ("type = claim | select fields.summary summary", 0, 1),
+        ("type = claim | select summary fields.summary", 1, 0),
+    ] {
+        let got = rows_of(&rdy, text);
+        assert_eq!(got.len(), 3, "{text}");
+        let authored: Vec<_> = got.iter().map(|r| r[authored_at].clone()).collect();
+        let computed: Vec<_> = got.iter().map(|r| r[computed_at].clone()).collect();
+        assert_eq!(
+            authored,
+            [json!("dup"), json!("dup"), json!(null)],
+            "{text}"
+        );
+        assert_eq!(computed, compact, "{text}");
+    }
+    assert_eq!(
+        run(&rdy, "type = claim | select fields.summary summary").columns,
+        ["fields.summary", "summary"]
+    );
+    // authored names keep their case; a missing authored value is null
+    assert_eq!(
+        rows_of(
+            &rdy,
+            "type = claim | select fields.Summary fields.SUMMARY summary"
+        ),
+        [
+            [json!("Upper"), json!(null), compact[0].clone()],
+            [json!(null), json!(null), compact[1].clone()],
+            [json!(null), json!(null), compact[2].clone()],
+        ]
+    );
+    // a sort before the projection orders by the column it names; the sort is stable
+    assert_eq!(
+        rows_of(&rdy, "type = claim | sort fields.summary | select id"),
+        [[json!(c1)], [json!(c2)], [json!(c3)]]
+    );
+    assert_eq!(
+        rows_of(&rdy, "type = claim | sort summary | select id"),
+        [[json!(c3)], [json!(c2)], [json!(c1)]]
+    );
+    // the authored tie falls to the computed column; null stays last when descending
+    assert_eq!(
+        rows_of(
+            &rdy,
+            "type = claim | sort fields.summary desc summary | select id"
+        ),
+        [[json!(c2)], [json!(c1)], [json!(c3)]]
+    );
+    // count by groups by the column it names, in ascending value order
+    assert_eq!(
+        rows_of(&rdy, "type = claim | count by fields.summary"),
+        [[json!("dup"), json!(2)], [json!(null), json!(1)]]
+    );
+    assert_eq!(
+        rows_of(&rdy, "type = claim | count by summary"),
+        [
+            [json!("Alpha body."), json!(1)],
+            [json!("Bravo body."), json!(1)],
+            [json!("Charlie body."), json!(1)],
+        ]
+    );
+    assert_eq!(
+        rows_of(&rdy, "type = claim | count by fields.summary summary"),
+        [
+            [json!("dup"), json!("Bravo body."), json!(1)],
+            [json!("dup"), json!("Charlie body."), json!(1)],
+            [json!(null), json!("Alpha body."), json!(1)],
+        ]
+    );
+    // a where filter tests the authored field, and its rows project both
+    assert_eq!(
+        rows_of(
+            &rdy,
+            "type = claim | where fields.summary = dup | select id summary"
+        ),
+        [
+            [json!(c1), compact[0].clone()],
+            [json!(c2), compact[1].clone()]
+        ]
+    );
+    assert_eq!(
+        rows_of(
+            &rdy,
+            "fields.summary = dup | select id fields.summary summary"
+        ),
+        [
+            [json!(c1), json!("dup"), compact[0].clone()],
+            [json!(c2), json!("dup"), compact[1].clone()],
+        ]
+    );
+    assert_eq!(
+        rows_of(&rdy, "type = claim | where fields.summary = Alpha | count"),
+        [[json!(0)]]
+    );
+    // a named binding reads its own block's authored and computed values
+    assert_eq!(
+        rows_of(
+            &rdy,
+            &format!(
+                "id = {c1} | follow out describes as t | select t.id t.fields.summary t.summary start.fields.summary start.summary"
+            ),
+        ),
+        [
+            [
+                json!(c2),
+                json!("dup"),
+                compact[1].clone(),
+                json!("dup"),
+                compact[0].clone()
+            ],
+            [
+                json!(c3),
+                json!(null),
+                compact[2].clone(),
+                json!("dup"),
+                compact[0].clone()
+            ],
+        ]
+    );
+    assert_eq!(
+        rows_of(
+            &rdy,
+            &format!("id = {c1} | follow out describes as t | sort t.summary | select t.id"),
+        ),
+        [[json!(c3)], [json!(c2)]]
+    );
+    assert_eq!(
+        rows_of(
+            &rdy,
+            &format!(
+                "id = {c1} | follow out describes as t | sort t.fields.summary desc | select t.id"
+            ),
+        ),
+        [[json!(c2)], [json!(c3)]]
+    );
+    // the default and bare compact output carries the computed summary
+    let default = run(&rdy, "type = claim");
+    assert_eq!(default.columns, ["id", "type", "path", "summary"]);
+    assert_eq!(
+        default
+            .rows
+            .iter()
+            .map(|r| (*r.values[3]).clone())
+            .collect::<Vec<_>>(),
+        compact
+    );
+    let reply = rdy
+        .read()
+        .query_rows(
+            &Scope::View("work".into()),
+            "type = claim | where fields.summary = dup",
+        )
+        .unwrap();
+    assert_eq!(reply.columns, ["id", "type", "path", "summary"]);
+    assert_eq!(
+        reply.rows.iter().map(|r| r[3].clone()).collect::<Vec<_>>(),
+        [compact[0].clone(), compact[1].clone()]
+    );
+    let followed = run(&rdy, &format!("id = {c1} | follow out describes as t"));
+    assert_eq!(
+        followed.columns,
+        ["start.id", "id", "type", "path", "summary"]
+    );
+    assert_eq!(
+        followed
+            .rows
+            .iter()
+            .map(|r| (*r.values[4]).clone())
+            .collect::<Vec<_>>(),
+        [compact[1].clone(), compact[2].clone()]
+    );
+}
+
+#[test]
+fn qly4_distinct_and_one_cache_keep_authored_and_computed_summary_apart() {
+    let (_dir, rdy, [c1, c2, c3]) = summary_sample();
+    let compact = [
+        json!("Charlie body."),
+        json!("Bravo body."),
+        json!("Alpha body."),
+    ];
+    // distinct on the authored column keeps the first row of each authored value
+    assert_eq!(
+        rows_of(&rdy, "type = claim | distinct fields.summary | select id"),
+        [[json!(c1)], [json!(c3)]]
+    );
+    // distinct on the computed column sees three different compact summaries
+    assert_eq!(
+        rows_of(&rdy, "type = claim | distinct summary | select id"),
+        [[json!(c1)], [json!(c2)], [json!(c3)]]
+    );
+    // after a select, distinct names emitted columns and keeps them apart
+    assert_eq!(
+        rows_of(&rdy, "type = claim | select fields.summary | distinct"),
+        [[json!("dup")], [json!(null)]]
+    );
+    assert_eq!(
+        rows_of(
+            &rdy,
+            "type = claim | select fields.summary summary | distinct fields.summary"
+        ),
+        [
+            [json!("dup"), compact[0].clone()],
+            [json!(null), compact[2].clone()]
+        ]
+    );
+    assert_eq!(
+        rows_of(
+            &rdy,
+            "type = claim | select fields.summary summary | distinct summary"
+        )
+        .len(),
+        3
+    );
+    // one query reads both columns for a sort and then for a select, from one cache
+    assert_eq!(
+        rows_of(
+            &rdy,
+            "type = claim | sort summary fields.summary | select fields.summary summary id"
+        ),
+        [
+            [json!(null), compact[2].clone(), json!(c3)],
+            [json!("dup"), compact[1].clone(), json!(c2)],
+            [json!("dup"), compact[0].clone(), json!(c1)],
+        ]
+    );
+    assert_eq!(
+        rows_of(
+            &rdy,
+            "type = claim | sort fields.summary summary | select summary fields.summary id"
+        ),
+        [
+            [compact[1].clone(), json!("dup"), json!(c2)],
+            [compact[0].clone(), json!("dup"), json!(c1)],
+            [compact[2].clone(), json!(null), json!(c3)],
+        ]
+    );
+    // the same session, run again over the same state, gives the same rows
+    for _ in 0..2 {
+        assert_eq!(
+            rows_of(&rdy, "type = claim | select summary fields.summary")[0],
+            [compact[0].clone(), json!("dup")]
+        );
+    }
+}
+
 fn fanout_id(n: usize) -> String {
     let digits: String = (0..5)
         .rev()

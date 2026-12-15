@@ -321,6 +321,28 @@ fn qly1_value_stage_validation_matches_the_ruling() {
 }
 
 #[test]
+fn qly4_computed_summary_is_not_an_authored_summary_field() {
+    let computed = Column::parse("Summary").unwrap();
+    let authored = Column::parse("fields.summary").unwrap();
+    assert_eq!(computed.field, authored.field);
+    assert!(computed.computed && !authored.computed);
+    assert_ne!(computed, authored);
+    assert_eq!(computed.label(), "summary");
+    assert_eq!(authored.label(), "fields.summary");
+    // an authored name keeps its case, so it is no computed column
+    let upper = Column::parse("fields.Summary").unwrap();
+    assert!(!upper.computed);
+    assert_eq!(upper.label(), "fields.Summary");
+    let q = ok("type = claim | follow out contains as t | select t.summary t.fields.summary");
+    let Stage::Select(columns) = &q.stages[1].value else {
+        panic!("a select stage")
+    };
+    assert!(columns[0].value.computed && !columns[1].value.computed);
+    assert_eq!(columns[0].value.label(), "t.summary");
+    assert_eq!(columns[1].value.label(), "t.fields.summary");
+}
+
+#[test]
 fn qly7_every_syntax_refusal_has_exact_text_fix_and_column() {
     let cases = [
         ("key = x |", "expected a stage", 10),

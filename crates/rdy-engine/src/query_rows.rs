@@ -2,6 +2,7 @@
 use crate::diff::reading_order;
 use crate::error::{E_BAD_INPUT, E_LIMIT, RdyError};
 use crate::filter::FilterContext;
+use crate::query::compact_summary;
 use rdy_model::BlockId;
 use rdy_schema::filter::{Dir, Expr, Field, LinkKind};
 use rdy_schema::query::{Column, Query, SortColumn, Spanned, Stage};
@@ -112,6 +113,21 @@ impl Serialize for QueryValue {
 #[derive(Default)]
 struct ValueCache(HashMap<(BlockId, String), QueryValue>);
 impl ValueCache {
+    /// The computed `summary` column. Its key is no `Field` debug text, so it never shares a
+    /// cache entry with an authored `fields.summary`.
+    fn summary(&mut self, ctx: &FilterContext<'_>, binding: &Binding) -> QueryValue {
+        let key = (binding.id.clone(), "computed summary".to_string());
+        self.0
+            .entry(key)
+            .or_insert_with(|| {
+                QueryValue::owned(
+                    ctx.materialized()
+                        .get(&binding.id)
+                        .map_or(Value::Null, |block| json!(compact_summary(block))),
+                )
+            })
+            .clone()
+    }
     fn get(&mut self, ctx: &FilterContext<'_>, binding: &Binding, field: &Field) -> QueryValue {
         let key = (binding.id.clone(), format!("{field:?}"));
         self.0
@@ -247,6 +263,7 @@ fn value(
         Field::Custom(name) if column.computed && name == "via" => QueryValue::owned(json!(
             binding.via.iter().map(BlockId::as_str).collect::<Vec<_>>()
         )),
+        Field::Custom(name) if column.computed && name == "summary" => cache.summary(ctx, binding),
         _ => cache.get(ctx, binding, &column.field),
     }
 }
@@ -595,7 +612,7 @@ pub fn evaluate_rows(query: &Query, ctx: &FilterContext<'_>) -> Result<RowResult
                 cache.get(ctx, b, &Field::Id),
                 cache.get(ctx, b, &Field::Type),
                 cache.get(ctx, b, &Field::Path),
-                cache.get(ctx, b, &Field::Custom("summary".into())),
+                cache.summary(ctx, b),
             ]);
         }
     }

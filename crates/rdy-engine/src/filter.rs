@@ -128,7 +128,8 @@ impl<'a> FilterContext<'a> {
                 .as_built(b)
                 .and_then(|v| v.since)
                 .map_or(J::Null, |v| json!(v)),
-            Field::Custom(name) if name == "summary" => json!(compact_summary(b)),
+            // An authored field, even one named `summary`; the computed `summary` column is
+            // read by the query rows, never through a field.
             Field::Custom(name) => b.fields.get(name).map_or(J::Null, field_json),
         }
     }
