@@ -1,25 +1,29 @@
 # The hosted Windows install proof. It installs a published release on a hosted Windows runner through the
 # whole install path (input, signature, checksums, install, version) with the install checker built from this
-# commit, and the same install script as the candidate's Windows install job. A push to an install-proof
-# branch runs it against the default version; a manual run names the version. It reads the published files
-# with the job's own read-only token: no secret, no OIDC token, no upload.
+# commit, and the same install script as the candidate's Windows install job. Three things start it: a release
+# published for a v* tag that is neither a prerelease nor a draft (docs-v<V> releases never run it), a manual run
+# that may name the version, and a push to an install-proof branch. The version is the manual input when it is
+# not empty, else the published release's tag without its v, else the latest release. It reads the published
+# files with the job's own read-only token: no secret, no OIDC token, no upload.
 name: install-proof
 on:
   push:
     branches:
       - 'install-proof/**'
+  release:
+    types: [published]
   workflow_dispatch:
     inputs:
       version:
         description: The published release to install, as 0.<minor>.0
         required: false
-        default: '0.64.0'
         type: string
 permissions:
   contents: read
 jobs:
   install-proof:
     name: Native install proof (x86_64-pc-windows-msvc)
+    if: github.event_name != 'release' || (startsWith(github.event.release.tag_name, 'v') && !github.event.release.prerelease && !github.event.release.draft)
     runs-on: windows-2025
     # a hang guard, not a budget verdict
     timeout-minutes: 60
@@ -29,7 +33,6 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
-      VERSION: ${{ inputs.version || '0.64.0' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -37,6 +40,28 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.13"
+      - name: Resolve the version
+        # The manual input when it is not empty, else the published event tag without its v, else the latest
+        # release. The input and the tag reach the script through env only, never as an expression in it.
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_VERSION: ${{ inputs.version }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = $env:INPUT_VERSION
+          if (-not $version) {
+            $tag = $env:EVENT_TAG
+            if (-not $tag) {
+              $latest = gh release view --repo $env:GITHUB_REPOSITORY --json tagName
+              if ($LASTEXITCODE -ne 0) { exit 1 }
+              $tag = ($latest | ConvertFrom-Json).tagName
+            }
+            $version = $tag -creplace '^v', ''
+          }
+          if ($version -cnotmatch '^0\.[0-9]+\.0$') { throw "not a release version: $version" }
+          Add-Content -Path $env:GITHUB_ENV -Value "VERSION=$version"
       - name: Toolchain
         shell: pwsh
         run: rustup toolchain install 1.99.0 --profile minimal

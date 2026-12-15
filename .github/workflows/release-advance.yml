@@ -1,0 +1,41 @@
+# The read-only release advancer (Phase 0). Every 30 minutes, and on demand, it reads GitHub for the release
+# chain of one version V and prints the next step and each hold: the stage, the would-be push or dispatch, the
+# trusted-parser qualification, the App binding and the attestation producers. It is a dry run. It writes
+# nothing: no push, no dispatch, no release, no comment. The job token is read only and reaches the one script.
+#
+# No job has an environment, an App token, an identity token, a write permission or a stored credential. The
+# optional version input reaches the script through env only, never as an expression in a shell word.
+name: release-advance
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: The version V to show, as 0.<minor>.0; empty for the workspace version at main
+        type: string
+        required: false
+permissions: {}
+concurrency:
+  group: rdy-core-release-advance
+  cancel-in-progress: true
+jobs:
+  advance:
+    name: Release advance plan (dry run)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Plan the next release step
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          INPUT_VERSION: ${{ inputs.version }}
+          RDY_RELEASE_CONTROLLER_APP_ID: ${{ vars.RDY_RELEASE_CONTROLLER_APP_ID }}
+        run: /usr/bin/python3 -I -B scripts/ci/release_advance.py plan --summary "$GITHUB_STEP_SUMMARY"
