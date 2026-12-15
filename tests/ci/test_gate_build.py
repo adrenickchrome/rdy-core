@@ -1668,6 +1668,154 @@ class PruneWarmTargets(unittest.TestCase):
         self.assertEqual(outside.read_text(), '{"schema": 1, "state": "completed"}')
         self.assertEqual(len(summary['skipped']), 1)
 
+    def tmps(self):
+        return sorted(p.name for p in self.root.iterdir() if p.name.endswith('.owner.json.tmp'))
+
+    def test_a_failed_marking_write_strands_no_tmp_and_a_later_prune_retires(self):
+        import errno
+        current = self.make('linux', 100, age=0)
+        for n in range(1, 4):
+            self.make('linux', n, age=n)
+        old = [self.make('linux', 40 + n, age=2000 + n) for n in range(4)]
+        calls = []
+
+        def full_disk(*args, **kwargs):
+            calls.append(args)
+            raise OSError(errno.ENOSPC, 'no space left on device')
+
+        with patch.object(self.helper.os, 'replace', side_effect=full_disk):
+            summary = self.prune(current)
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(len(summary['errors']), 4)
+        self.assertEqual(summary['retired'], [])
+        self.assertEqual(self.tmps(), [])
+        for path in old:
+            self.assertEqual(json.loads(Path(str(path) + '.owner.json').read_text())['state'], 'completed')
+        # the fault is cleared: nothing is wedged, the oldest go
+        summary = self.prune(current)
+        self.assertEqual(summary['errors'], [])
+        self.assertEqual(len(summary['retired']), 4)
+        self.assertEqual(self.tmps(), [])
+        self.assertEqual(len(self.names()), 4)
+
+    def test_a_failed_write_to_the_tmp_removes_it_too(self):
+        import errno
+        path = self.tmp / 'record.json'
+        real = self.helper.os.fdopen
+
+        def failing(fd, *args, **kwargs):
+            f = real(fd, *args, **kwargs)
+            f.write = lambda text: (_ for _ in ()).throw(OSError(errno.EIO, 'input/output error'))
+            return f
+
+        with patch.object(self.helper.os, 'fdopen', side_effect=failing):
+            with self.assertRaises(OSError):
+                self.helper.write_owner(str(path), {'schema': 1}, create=False)
+        self.assertEqual(sorted(p.name for p in self.tmp.iterdir() if p.name.startswith('record')), [])
+        with patch.object(self.helper.os, 'fdopen', side_effect=OSError(errno.EMFILE, 'too many open files')):
+            with self.assertRaises(OSError):
+                self.helper.write_owner(str(path), {'schema': 1}, create=False)
+        self.assertEqual(sorted(p.name for p in self.tmp.iterdir() if p.name.startswith('record')), [])
+
+    def test_write_owner_never_removes_a_tmp_it_did_not_create(self):
+        path = self.tmp / 'record.json'
+        stale = Path(str(path) + '.tmp')
+        stale.write_text('someone else')
+        with self.assertRaises(FileExistsError):
+            self.helper.write_owner(str(path), {'schema': 1}, create=False)
+        self.assertEqual(stale.read_text(), 'someone else')
+
+    def test_a_stale_plain_tmp_is_cleared_and_the_target_retired(self):
+        current = self.make('linux', 100, age=0)
+        for n in range(1, 4):
+            self.make('linux', n, age=n)
+        old = self.make('linux', 40, age=2000)
+        stale = Path(str(old) + '.owner.json.tmp')
+        stale.write_text('{"schema": 1, "sta')  # a kill in the middle of the write
+        summary = self.prune(current)
+        self.assertEqual(summary['errors'], [])
+        self.assertEqual(summary['retired'], [old.name])
+        self.assertFalse(old.exists() or stale.exists() or Path(str(old) + '.owner.json').exists())
+
+    @unittest.skipIf(WINDOWS, 'symbolic links need a privilege on Windows')
+    def test_a_linked_tmp_skips_the_target_and_touches_nothing(self):
+        current = self.make('linux', 100, age=0)
+        for n in range(1, 4):
+            self.make('linux', n, age=n)
+        old = self.make('linux', 40, age=2000)
+        outside = self.tmp / 'outside.json'
+        outside.write_text('referent')
+        link = Path(str(old) + '.owner.json.tmp')
+        link.symlink_to(outside)
+        summary = self.prune(current)
+        self.assertEqual(summary['errors'], [])
+        self.assertEqual(summary['retired'], [])
+        self.assertEqual([e['name'] for e in summary['skipped']], [old.name])
+        self.assertIn('temporary ownership record', summary['skipped'][0]['reason'])
+        self.assertTrue(os.path.islink(link))
+        self.assertEqual(outside.read_text(), 'referent')
+        self.assertEqual((old / 'artifact').read_text(), 'built')
+        self.assertEqual(json.loads(Path(str(old) + '.owner.json').read_text())['state'], 'completed')
+
+    def test_an_orphan_tmp_is_swept(self):
+        current = self.make('linux', 100, age=0)
+        for n in range(1, 4):
+            self.make('linux', n, age=n)
+        base = str(self.root / ('gate-build-linux-%s' % sha(60)))
+        orphan = Path(base + '.owner.json.tmp')
+        orphan.write_text('{"schema": 1')
+        other_job = self.root / ('gate-build-macos-%s.owner.json.tmp' % sha(61))
+        other_job.write_text('x')
+        mine = Path(str(current) + '.owner.json.tmp')
+        mine.write_text('x')
+        summary = self.prune(current)
+        self.assertEqual(summary['errors'], [])
+        self.assertFalse(orphan.exists())
+        self.assertFalse(Path(base + '.lock').exists())
+        self.assertTrue(other_job.exists() and mine.exists())
+
+    @unittest.skipIf(WINDOWS, 'symbolic links need a privilege on Windows')
+    def test_an_orphan_tmp_that_is_a_link_is_left_alone(self):
+        current = self.make('linux', 100, age=0)
+        outside = self.tmp / 'valid.json'
+        outside.write_text('referent')
+        base = str(self.root / ('gate-build-linux-%s' % sha(70)))
+        link = Path(base + '.owner.json.tmp')
+        link.symlink_to(outside)
+        record = Path(base + '.owner.json')
+        record.write_text('{"schema": 1, "state": "completed"}')
+        summary = self.prune(current)
+        self.assertTrue(os.path.islink(link))
+        self.assertEqual(outside.read_text(), 'referent')
+        self.assertTrue(record.exists())  # nothing is unlinked when any of the pair is refused
+        self.assertEqual(len(summary['skipped']), 1)
+
+    def test_clear_leftovers_removes_a_plain_tmp_and_refuses_a_linked_one(self):
+        target = self.make('linux', 5, age=1, state='retiring')
+        record = Path(str(target) + '.owner.json')
+        tmp = Path(str(record) + '.tmp')
+        tmp.write_text('half')
+        self.helper.clear_leftovers(str(target), str(record))
+        self.assertFalse(target.exists() or record.exists() or tmp.exists())
+        gone = self.root / ('gate-build-linux-%s' % sha(6))
+        record = Path(str(gone) + '.owner.json')
+        record.write_text('{"schema": 1, "state": "completed"}')
+        tmp = Path(str(record) + '.tmp')
+        tmp.write_text('half')
+        self.helper.clear_leftovers(str(gone), str(record))
+        self.assertFalse(record.exists() or tmp.exists())
+        if not WINDOWS:
+            target = self.make('linux', 7, age=1, state='retiring')
+            record = Path(str(target) + '.owner.json')
+            outside = self.tmp / 'outside.json'
+            outside.write_text('referent')
+            tmp = Path(str(record) + '.tmp')
+            tmp.symlink_to(outside)
+            with self.assertRaises(self.helper.Refusal):
+                self.helper.clear_leftovers(str(target), str(record))
+            self.assertTrue(target.exists() and record.exists() and os.path.islink(tmp))
+            self.assertEqual(outside.read_text(), 'referent')
+
     @unittest.skipIf(WINDOWS, 'POSIX errno of flock')
     def test_only_contention_means_the_lock_is_held(self):
         import errno

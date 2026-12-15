@@ -102,6 +102,7 @@ FLAG_VARS = ('RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS', 'CARGO_BUILD_RUSTFLAGS', 'R
 
 # The job-ownership record beside a first launch's target, and its format.
 OWNER_SUFFIX = '.owner.json'
+OWNER_TMP_SUFFIX = '.tmp'  # appended to the record's name while it is replaced
 OWNER_SCHEMA = 1
 # The variables of the build's environment that a retry must find unchanged: Cargo's and rustc's, and
 # the C compilers and flags that build scripts read. CARGO_TARGET_DIR is the helper's own.
@@ -513,6 +514,15 @@ def release_lock(fd, path, remove):
         pass
 
 
+def tmp_problem(owner_file):
+    """Why the temporary file beside an ownership record may not be removed, or None when it is absent or a
+    plain file."""
+    tmp = owner_file + OWNER_TMP_SUFFIX
+    if os.path.lexists(tmp) and (is_link(tmp) or not stat.S_ISREG(os.lstat(tmp).st_mode)):
+        return 'the temporary ownership record is a link or not a file'
+    return None
+
+
 def clear_leftovers(target, owner_file):
     """Under the target's lock, before a warm launch claims: what a partly failed retirement leaves. A record
     that says `retiring` condemns its target, whatever is left of it: remove both. An empty plain target
@@ -524,15 +534,25 @@ def clear_leftovers(target, owner_file):
                 retiring = read_owner(owner_file).get('state') == 'retiring'
             except Refusal:
                 pass
+        tmp = owner_file + OWNER_TMP_SUFFIX
         if retiring:
             if os.path.lexists(target):
                 if is_link(target) or not os.path.isdir(target):
                     raise Refusal('the leftover of an earlier retirement, %s, is not a plain directory' % target)
+            if tmp_problem(owner_file):
+                raise Refusal('the leftover of an earlier retirement, %s, is a link or not a file' % tmp)
+            if os.path.lexists(target):
                 shutil.rmtree(target)
             os.unlink(owner_file)
+            if os.path.lexists(tmp):
+                os.unlink(tmp)
         elif not os.path.lexists(target):
+            if tmp_problem(owner_file):
+                raise Refusal('the leftover of an earlier retirement, %s, is a link or not a file' % tmp)
             if os.path.lexists(owner_file) and not is_link(owner_file) and os.path.isfile(owner_file):
                 os.unlink(owner_file)
+            if os.path.lexists(tmp):
+                os.unlink(tmp)
         elif (not os.path.lexists(owner_file) and not is_link(target) and os.path.isdir(target)
                 and not os.listdir(target)):
             os.rmdir(target)
@@ -566,6 +586,11 @@ def retire_target(path):
         if owner.get('state') not in TERMINAL_STATES:
             return 'the ownership record is %s, not terminal' % (owner.get('state'),)
         if owner.get('state') != 'retiring':
+            # A plain file left by an earlier crash mid-write would make the exclusive create fail for good.
+            if tmp_problem(owner_file):
+                return tmp_problem(owner_file)
+            if os.path.lexists(owner_file + OWNER_TMP_SUFFIX):
+                os.unlink(owner_file + OWNER_TMP_SUFFIX)
             write_owner(owner_file, dict(owner, state='retiring'), create=False)
         shutil.rmtree(path)
         if os.path.lexists(path):
@@ -603,10 +628,11 @@ def clean_orphan(root, name):
         if os.path.lexists(path):
             return 'the target is there'
         owner_file = owner_path(path)
-        if os.path.lexists(owner_file):
-            if is_link(owner_file) or not stat.S_ISREG(os.lstat(owner_file).st_mode):
-                return 'the orphan ownership record is a link or not a file'
-            os.unlink(owner_file)
+        found = [f for f in (owner_file, owner_file + OWNER_TMP_SUFFIX) if os.path.lexists(f)]
+        if any(is_link(f) or not stat.S_ISREG(os.lstat(f).st_mode) for f in found):
+            return 'the orphan ownership record is a link or not a file'
+        for f in found:
+            os.unlink(f)
         cleaned = True
         return None
     finally:
@@ -636,8 +662,8 @@ def prune_warm_targets(target, raw_root=None):
         return summary
     job = re.escape(match.group(1))
     exact = re.compile(r'gate-build-%s-[0-9a-f]{40,64}' % job)
-    sidecar = re.compile(r'(gate-build-%s-[0-9a-f]{40,64})(?:%s|%s)' % (job, re.escape(OWNER_SUFFIX),
-                                                                       re.escape(LOCK_SUFFIX)))
+    suffixes = '|'.join(re.escape(x) for x in (OWNER_SUFFIX + OWNER_TMP_SUFFIX, OWNER_SUFFIX, LOCK_SUFFIX))
+    sidecar = re.compile(r'(gate-build-%s-[0-9a-f]{40,64})(?:%s)' % (job, suffixes))
     orphans = set()
     for name in names:
         side = sidecar.fullmatch(name)
@@ -790,10 +816,25 @@ def write_owner(path, record, create):
         with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w', encoding='utf-8') as f:
             f.write(text)
         return
-    tmp = path + '.tmp'
-    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w', encoding='utf-8') as f:
-        f.write(text)
-    os.replace(tmp, path)
+    tmp = path + OWNER_TMP_SUFFIX
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    # Only a temporary file this call created is removed on failure, never one someone else made.
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:  # closed before the unlink below
+            fd = None
+            f.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def read_owner(path):
