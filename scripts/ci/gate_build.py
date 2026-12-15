@@ -3,6 +3,7 @@
 
 usage: gate_build.py --target-dir <new dir> [--receipt <file>] cargo qa <gate arguments...>
        gate_build.py --target-dir <owned dir> --warm-job-target cargo qa --tier release ...
+       gate_build.py --target-dir <owned dir> --prune-warm-targets --warm-job-target cargo qa --tier release ...
        gate_build.py --target-dir <the first launch's dir> --retry-job-target cargo qa ... --retry-failed <report>
        gate_build.py capacity-summary --samples <csv> [--pool <json>] [--report <json>] [--out <json>]
 
@@ -37,6 +38,16 @@ the gate's same profile and platform tier. The helper refuses warm readiness if 
 rebuild after the gate, then records each binary's full `--list` and `--list --ignored` output and
 counts. On reuse it re-lists every recorded binary and refuses a missing or different inventory
 before launching `cargo qa`; it also checks the artifact digest again after listing.
+
+A warm or retry launch holds a lock on `<target>.lock` (a non-blocking exclusive flock; msvcrt.locking on
+Windows) from its claim to its end, and refuses a target another process holds. With `--prune-warm-targets`,
+a warm launch then retires old warm targets: the directories `gate-build-<job>-<hex sha>` of the current
+target's exact job, beside it. The newest 3 and the current target stay. A target is retired only when its
+lock is free and its ownership record is terminal (completed or retried); a locked, claimed, retrying,
+malformed or missing record, a link or a junction is skipped and the next one is tried. Each retirement
+removes the target and then its record, and at most 4 are retired per launch. The summary and any errors
+go to the receipt and never change the gate's status. A warm launch that finds only a leftover empty
+directory without a record, or a record without its directory (a partial retirement), clears it and builds clean.
 
 `--retry-job-target` is the one same-job retry of the failed binaries (`--retry-failed`): it reuses the
 first launch's target, and only that. Before Cargo runs it refuses a missing or changed record, another
@@ -111,6 +122,8 @@ def parse(argv):
                         help="the one retry of this job's failed binaries, in its first launch's target")
     parser.add_argument('--warm-job-target', action='store_true',
                         help='reuse a completed, content-verified gate build for this logical runner job')
+    parser.add_argument('--prune-warm-targets', action='store_true',
+                        help="with --warm-job-target, retire this job's old inactive warm targets (keeps 3 and the current)")
     parser.add_argument('--signed-build', action='store_true',
                         help='require a new clean target; never reuse warm output')
     parser.add_argument('command', nargs=argparse.REMAINDER, help='cargo qa <gate arguments...>')
@@ -434,6 +447,151 @@ def clean_unready(target, owner_file, owner):
         raise Refusal('the non-warm target cannot be cleaned: %s' % e)
 
 
+# The warm targets a pruning launch keeps besides the current one, and the most it retires at once.
+PRUNE_KEEP = 3
+PRUNE_LIMIT = 4
+LOCK_SUFFIX = '.lock'
+TERMINAL_STATES = ('completed', 'retried')
+
+
+def lock_path(target):
+    return target + LOCK_SUFFIX
+
+
+def try_lock(path):
+    """Opens `path` and takes an exclusive lock without waiting; its descriptor, or None when another
+    process holds it. The lock lasts until the descriptor closes or the process ends."""
+    if os.path.lexists(path) and is_link(path):
+        raise Refusal('the lock file %s is a link' % path)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_BINARY', 0), 0o600)
+    try:
+        if os.name == 'nt':
+            import msvcrt
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        return None
+    return fd
+
+
+def clear_leftovers(target, owner_file):
+    """Before a warm launch claims: an empty plain target directory with no ownership record, or a record
+    whose target is gone, is what a partly failed retirement leaves. Neither guards anything; remove it."""
+    try:
+        if not os.path.lexists(target):
+            if os.path.lexists(owner_file) and not is_link(owner_file) and os.path.isfile(owner_file):
+                os.unlink(owner_file)
+        elif (not os.path.lexists(owner_file) and not is_link(target) and os.path.isdir(target)
+                and not os.listdir(target)):
+            os.rmdir(target)
+    except OSError as e:
+        raise Refusal('the leftover of an earlier retirement cannot be cleared: %s' % e)
+
+
+def retire_target(path):
+    """Retires one warm target under its own lock: the directory first, then its ownership record. Returns
+    why it was skipped, or None when it is gone. Raises OSError when a removal fails."""
+    owner_file = owner_path(path)
+    try:
+        fd = try_lock(lock_path(path))
+    except (Refusal, OSError) as e:
+        return 'the lock cannot be taken: %s' % e
+    if fd is None:
+        return 'locked by another process'
+    retired = False
+    try:
+        if is_link(path) or not os.path.isdir(path):
+            return 'a link or not a directory'
+        try:
+            if is_link(owner_file) or not stat.S_ISREG(os.lstat(owner_file).st_mode):
+                return 'the ownership record is a link or not a file'
+            owner = read_owner(owner_file)
+        except FileNotFoundError:
+            return 'no ownership record'
+        except Refusal as e:
+            return 'the ownership record is unusable: %s' % e
+        if owner.get('state') not in TERMINAL_STATES:
+            return 'the ownership record is %s, not terminal' % (owner.get('state'),)
+        shutil.rmtree(path)
+        if os.path.lexists(path):
+            raise OSError('the target remains after removal')
+        os.unlink(owner_file)
+        retired = True
+        return None
+    finally:
+        try:
+            if retired and os.name != 'nt':
+                os.unlink(lock_path(path))  # while held, so nobody locks a file that is about to go
+        except OSError:
+            pass
+        os.close(fd)
+        try:
+            if retired and os.name == 'nt':
+                os.unlink(lock_path(path))
+        except OSError:
+            pass
+
+
+def prune_warm_targets(target):
+    """Retires old inactive warm targets of the current target's exact job, in its parent directory.
+    Keeps the newest PRUNE_KEEP and the current one; retires at most PRUNE_LIMIT, oldest first. Returns a
+    summary for the receipt: kept, retired, skipped (name and reason), errors and the number not yet looked at."""
+    root, current = os.path.split(target)
+    match = re.fullmatch(r'gate-build-(.+)-[0-9a-f]{40,64}', current)
+    summary = {'root': root, 'job': match and match.group(1), 'kept': [current], 'retired': [], 'skipped': [],
+               'errors': [], 'remaining': 0}
+    if match is None:
+        summary['errors'].append('the current target %s is not a gate-build-<job>-<sha> directory' % current)
+        return summary
+    try:
+        if is_link(root):
+            raise OSError('the root %s is a link' % root)
+        names = os.listdir(root)
+    except OSError as e:
+        summary['errors'].append('the root cannot be read: %s' % e)
+        return summary
+    exact = re.compile(r'gate-build-%s-[0-9a-f]{40,64}' % re.escape(match.group(1)))
+    found = []
+    for name in sorted(names):
+        if name == current or not exact.fullmatch(name):
+            continue
+        path = os.path.join(root, name)
+        try:
+            st = os.lstat(path)
+            if is_link(path) or not stat.S_ISDIR(st.st_mode):
+                summary['skipped'].append({'name': name, 'reason': 'a link, a junction or not a directory'})
+                continue
+            recent = st.st_mtime_ns
+            try:
+                recent = max(recent, os.lstat(owner_path(path)).st_mtime_ns)
+            except OSError:
+                pass
+        except OSError as e:
+            summary['errors'].append('%s: %s' % (name, e))
+            continue
+        found.append((recent, name))
+    found.sort(reverse=True)  # newest first; equal times, the greater name is the newer
+    summary['kept'] += [name for _, name in found[:PRUNE_KEEP]]
+    candidates = [name for _, name in found[PRUNE_KEEP:]][::-1]  # the oldest first
+    for i, name in enumerate(candidates):
+        if len(summary['retired']) >= PRUNE_LIMIT:
+            summary['remaining'] = len(candidates) - i
+            break
+        try:
+            reason = retire_target(os.path.join(root, name))
+        except OSError as e:
+            summary['errors'].append('%s: %s' % (name, e))
+            continue
+        if reason is None:
+            summary['retired'].append(name)
+        else:
+            summary['skipped'].append({'name': name, 'reason': reason})
+    return summary
+
+
 def source_digest(cwd, env, exclude):
     """The sha256 of the content of every tracked and untracked (not ignored) file of the checkout, by
     path: Git's cached stat information, mtimes and sizes play no part. Files under `exclude` (the owned
@@ -648,6 +806,15 @@ def check_retry(owner, current, report):
 
 
 def launch(args, env=None, cwd=None):
+    held = []
+    try:
+        return launch_locked(args, env, cwd, held)
+    finally:
+        for fd in held:
+            os.close(fd)
+
+
+def launch_locked(args, env, cwd, held):
     env = dict(os.environ if env is None else env)
     cwd = os.getcwd() if cwd is None else cwd
     retry = bool(getattr(args, 'retry_job_target', False))
@@ -670,6 +837,16 @@ def launch(args, env=None, cwd=None):
             raise Refusal('a signed build is clean-only: no warm target may be used')
         if warm and ('--tier' not in command or option_values(command, '--tier') != ['release']):
             raise Refusal('warm reuse is only for the release gate')
+        if getattr(args, 'prune_warm_targets', False) and not warm:
+            raise Refusal('--prune-warm-targets needs --warm-job-target')
+        if warm or retry:
+            # Held to the end of this launch: claim, warm use, retry and prune of this target.
+            fd = try_lock(lock_path(target))
+            if fd is None:
+                raise Refusal('the target %s is held by another process (lock %s)' % (target, lock_path(target)))
+            held.append(fd)
+        if warm:
+            clear_leftovers(target, owner_file)
         reused = warm and os.path.lexists(target)
         if not retry and not reused:
             refuse_existing(target)
@@ -813,6 +990,11 @@ def launch(args, env=None, cwd=None):
                   % (owner_file, e), file=sys.stderr)
             owner = None
             record['owner_record'] = None
+    if warm and getattr(args, 'prune_warm_targets', False):
+        try:
+            record['prune'] = prune_warm_targets(target)
+        except Exception as e:  # the cleanup never changes the gate's status
+            record['prune'] = {'error': '%s: %s' % (type(e).__name__, e)}
     index = write_receipt(receipt, record)
     where = 'its first launch\'s target' if retry else 'the verified warm target' if reused else 'the new empty target'
     print('gate_build: %s in %s %s, at %s' % (' '.join(command), where, target, sha), flush=True)

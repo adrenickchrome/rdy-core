@@ -1816,6 +1816,31 @@ class GateWorkflowPolicy(unittest.TestCase):
         for word in ('cargo test', 'cargo qa', 'nextest', '--no-run'):
             self.assertNotIn(word, candidate, word)
 
+    def test_only_the_three_warm_gate_calls_prune_warm_targets(self):
+        """Linux, macOS and the self-hosted Windows gate opt in to the bounded warm-target cleanup; the retries
+        and the hosted Windows proof do not."""
+        for name, job in self.jobs.items():
+            with self.subTest(job=name):
+                for step in job['steps']:
+                    run = step.get('run', '')
+                    calls = [line for line in run.splitlines() if 'gate_build.py' in line and 'cargo qa' in line]
+                    if step.get('name') in ('Release gate', 'Release gate (Windows tier)'):
+                        [call] = calls
+                        self.assertIn('--target-dir ', call)
+                        self.assertRegex(call, r'--target-dir \S+ --prune-warm-targets --warm-job-target cargo qa ')
+                    else:
+                        for call in calls:
+                            self.assertNotIn('--prune-warm-targets', call)
+                    if step.get('name') == 'Retry failed binaries once':
+                        self.assertNotIn('--prune-warm-targets', run)
+        windows = self.jobs['windows']
+        self.assertEqual(windows['steps'][[s.get('name') for s in windows['steps']].index(
+            'Release gate (Windows tier)')]['if'], '${{ !inputs.hosted }}')
+        text = (WORKFLOWS / 'gate.yml').read_text()
+        self.assertEqual(text.count('--prune-warm-targets'), 3)
+        inner = (ROOT / 'scripts/ci/windows_gate_inner.ps1').read_text()
+        self.assertNotIn('--prune-warm-targets', inner)
+
     def test_r700g_capacity_log_keeps_status(self):
         """The Windows gate step samples CPU, memory, the paging file and the disk queue once a second in a
         background job beside the gate, stops and removes the job in `finally`, prints the summary of the
@@ -1828,7 +1853,7 @@ class GateWorkflowPolicy(unittest.TestCase):
             [i] = [i for i, line in enumerate(lines) if line.startswith(text)]
             return i
 
-        sampler, launch = at('$sampler = Start-Job '), at('python -B scripts/ci/gate_build.py --target-dir $target --warm-job-target cargo qa ')
+        sampler, launch = at('$sampler = Start-Job '), at('python -B scripts/ci/gate_build.py --target-dir $target --prune-warm-targets --warm-job-target cargo qa ')
         # a launch that never reports a status is a failure
         self.assertLess(at('$status = 1'), launch)
         self.assertEqual(lines[launch + 1], '$status = $LASTEXITCODE')
