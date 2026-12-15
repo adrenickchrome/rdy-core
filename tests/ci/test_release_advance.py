@@ -459,6 +459,63 @@ class AttestationTests(unittest.TestCase):
         plan = ra.decide(at_release(**bound()))
         self.assertTrue(any(h['kind'] == 'attestation' for h in plan['holds']))
 
+    EXTERNAL = ['tutorials', 'audit', 'export_receipt_body']
+    PRODUCED = {'advisory': {'run_id': 71, 'attempt': 1, 'artifact_id': 711}}
+
+    def test_hold_with_the_advisory_produced_names_exactly_the_three_external_groups(self):
+        plan = ra.decide(at_release(producers=dict(self.PRODUCED), **bound()))
+        holds = [h for h in plan['holds'] if h['kind'] == 'attestation']
+        self.assertEqual(len(holds), 1)
+        self.assertEqual(holds[0]['missing'], self.EXTERNAL)
+        self.assertEqual(sorted(holds[0]['external']), sorted(self.EXTERNAL))
+        for word in ('advisory_fetch', 'advisory_log'):
+            self.assertNotIn(word, holds[0]['reason'])
+        for group in self.EXTERNAL:
+            self.assertIn(group, holds[0]['reason'])
+            self.assertIn(holds[0]['external'][group], holds[0]['reason'])
+
+    def test_each_external_group_states_its_contract_from_the_plan(self):
+        plan = ra.decide(at_release(producers=dict(self.PRODUCED), **bound()))
+        contracts = [h for h in plan['holds'] if h['kind'] == 'attestation'][0]['external']
+        self.assertIn('fresh LLM agent session per target', contracts['tutorials'])
+        self.assertIn('model credential', contracts['tutorials'])
+        self.assertIn('tutorial transcripts', contracts['audit'])
+        self.assertIn('provenance review', contracts['audit'])
+        self.assertIn('rdy-design', contracts['export_receipt_body'])
+        self.assertIn('Actions cannot read', contracts['export_receipt_body'])
+
+    def test_the_hold_names_the_three_external_groups_whatever_the_facts(self):
+        for build in (facts, at_gate, at_security, at_candidate, at_evidence, at_release):
+            for producers in ({}, dict(self.PRODUCED)):
+                with self.subTest(build=build.__name__, produced=bool(producers)):
+                    plan = ra.decide(build(producers=producers, **bound()))
+                    hold = [h for h in plan['holds'] if h['kind'] == 'attestation'][0]
+                    self.assertEqual([g for g in hold['missing'] if g in self.EXTERNAL], self.EXTERNAL)
+                    self.assertEqual('advisory' in hold['missing'], not producers)
+
+    def test_a_producer_fact_never_clears_an_external_group(self):
+        everything = {name: {'run_id': 1} for name, _ in ra.PRODUCER_INPUTS}
+        plan = ra.decide(at_release(producers=everything, **bound()))
+        hold = [h for h in plan['holds'] if h['kind'] == 'attestation'][0]
+        self.assertEqual(hold['missing'], self.EXTERNAL)
+
+    def test_the_evidence_action_stays_held_while_an_external_group_is_missing(self):
+        plan = ra.decide(at_evidence(producers=dict(self.PRODUCED), **bound()))
+        self.assertEqual(plan['next_action']['kind'], 'hold')
+        self.assertEqual(plan['next_action']['held_action'], 'dispatch release-evidence')
+        for group in self.EXTERNAL:
+            self.assertIn(group, plan['next_action']['text'])
+        self.assertNotIn('advisory', plan['next_action']['text'])
+        # the attestation is never built: the dispatch still names both inputs empty
+        inputs = plan['would_dispatch']['inputs']
+        self.assertEqual((inputs['attestation_gzip_b64'], inputs['attestation_sha256']), (None, None))
+
+    def test_the_summary_lists_the_external_contracts(self):
+        text = ra.render_summary(ra.decide(at_release(producers=dict(self.PRODUCED), **bound())))
+        for group in self.EXTERNAL:
+            self.assertIn(group, text)
+        self.assertIn('fresh LLM agent session per target', text)
+
     def test_the_script_never_builds_an_attestation(self):
         source = code_of(SCRIPT.read_text())
         for word in ('import gzip', 'b64encode', 'base64', 'prepare_dispatch', 'release_producers', 'zlib'):
@@ -663,6 +720,90 @@ class ReadFactsTests(unittest.TestCase):
         self.assertEqual(entry['jobs']['CodeQL (actions)'], [])
         self.assertNotIn('Unrelated', entry['jobs'])
 
+    ATTESTATION = '/actions/workflows/release-attestation-inputs.yml/runs'
+
+    def producer_table(self, runs, artifacts=None, tag=True):
+        table = {'/git/ref/heads/rel/0.70.0': (200, {'object': {'sha': S}}),
+                 self.ATTESTATION: (200, {'workflow_runs': runs})}
+        if tag:
+            table['/git/ref/tags/candidate/v0.70.0'] = (200, {'object': {'sha': S}})
+        for run in runs:
+            table['/actions/runs/%d/artifacts' % run['id']] = (200, {'artifacts': artifacts if artifacts is not None else [
+                {'id': run['id'] * 10, 'name': 'rdy-attestation-advisory-a%d' % run['run_attempt'],
+                 'expired': False}]})
+        return table
+
+    def advisory_of(self, runs, artifacts=None, tag=True):
+        f, transport = self.read(self.producer_table(runs, artifacts, tag))
+        return f['producers'].get('advisory'), f, transport
+
+    def attestation_run(self, run_id, **over):
+        return run_row(run_id, head_branch='candidate/v0.70.0', **over)
+
+    def test_the_advisory_is_produced_only_by_a_successful_run_at_s_with_its_artifact(self):
+        produced, f, transport = self.advisory_of([self.attestation_run(71, run_attempt=2)],
+                                                  [{'id': 712, 'name': 'rdy-attestation-advisory-a2',
+                                                    'expired': False},
+                                                   {'id': 711, 'name': 'rdy-attestation-advisory-a1',
+                                                    'expired': False}])
+        self.assertEqual(produced, {'run_id': 71, 'attempt': 2, 'artifact_id': 712})
+        self.assertEqual(set(f['producers']), {'advisory'})
+        self.assertTrue(all(url.startswith(ra.API + '/repos/o/r/') for url, _ in transport.calls))
+        plan = ra.decide(dict(f, gate=GATE_OK, trust=trust(), security=passing_security(trust()),
+                              candidate=CAND_OK))
+        hold = [h for h in plan['holds'] if h['kind'] == 'attestation'][0]
+        self.assertEqual(hold['missing'], ['tutorials', 'audit', 'export_receipt_body'])
+
+    def test_a_run_that_did_not_succeed_leaves_the_advisory_missing_and_never_fails_the_read(self):
+        for over in (dict(conclusion='failure'), dict(conclusion='cancelled'), dict(conclusion='skipped'),
+                     dict(status='in_progress', conclusion=None), dict(status='queued', conclusion=None)):
+            with self.subTest(over=over):
+                produced, f, _ = self.advisory_of([self.attestation_run(72, **over)])
+                self.assertFalse(produced)
+                self.assertEqual(f['producers'], {})
+
+    def test_a_run_at_another_sha_branch_or_event_does_not_count(self):
+        for over in (dict(head_sha='c' * 40), dict(head_branch='candidate/v0.71.0'), dict(head_branch='main'),
+                     dict(head_branch='rel/0.70.0'), dict(event='workflow_dispatch'), dict(event='pull_request')):
+            with self.subTest(over=over):
+                run = run_row(73, head_branch='candidate/v0.70.0')
+                run.update(over)
+                produced, _, _ = self.advisory_of([run])
+                self.assertFalse(produced)
+
+    def test_a_missing_or_expired_artifact_leaves_the_advisory_missing_and_never_fails_the_read(self):
+        for artifacts in ([], [{'id': 1, 'name': 'rdy-attestation-advisory-a2', 'expired': False}],
+                          [{'id': 2, 'name': 'rdy-attestation-advisory-a1', 'expired': True}],
+                          [{'id': 3, 'name': 'something-else', 'expired': False}]):
+            with self.subTest(artifacts=artifacts):
+                produced, _, _ = self.advisory_of([self.attestation_run(74)], artifacts)
+                self.assertFalse(produced)
+
+    def test_the_newest_run_decides_not_an_older_success(self):
+        runs = [self.attestation_run(76), self.attestation_run(77, conclusion='failure'), self.attestation_run(75)]
+        produced, _, _ = self.advisory_of(runs)
+        self.assertFalse(produced)
+        runs = [self.attestation_run(78, status='in_progress', conclusion=None), self.attestation_run(75)]
+        produced, _, _ = self.advisory_of(runs)
+        self.assertFalse(produced)
+        produced, _, _ = self.advisory_of([self.attestation_run(79, conclusion='failure'), self.attestation_run(80)])
+        self.assertEqual(produced['run_id'], 80)
+
+    def test_without_a_candidate_tag_nothing_is_read_and_the_advisory_is_missing(self):
+        produced, _, transport = self.advisory_of([self.attestation_run(81)], tag=False)
+        self.assertFalse(produced)
+        self.assertFalse([url for url, _ in transport.calls if 'release-attestation-inputs' in url])
+
+    def test_an_unreadable_producer_run_list_is_a_failed_read_but_a_missing_artifact_is_not(self):
+        table = self.producer_table([self.attestation_run(82)])
+        table[self.ATTESTATION] = (500, {})
+        with self.assertRaises(ra.Failure):
+            self.read(table)
+        table = self.producer_table([self.attestation_run(82)])
+        table['/actions/runs/82/artifacts'] = (500, {})
+        with self.assertRaises(ra.Failure):
+            self.read(table)
+
     def test_candidate_artifact_missing_or_expired_is_a_fact_not_a_failure(self):
         for artifacts in ([], [{'id': 801, 'name': 'rdy-candidate-a1', 'expired': False}],
                           [{'id': 802, 'name': 'rdy-candidate-a2', 'expired': True}]):
@@ -772,6 +913,21 @@ class MainTests(unittest.TestCase):
         self.assertIsNone(plan['would_dispatch'])
         self.assertNotIn(plan['next_action']['kind'], ('push', 'dispatch'))
         self.assertTrue(all(url.startswith(ra.API + '/repos/o/r/') for url, _ in transport.calls))
+
+    def test_a_produced_advisory_exits_0_and_the_hold_names_only_the_external_groups(self):
+        table = {'/git/ref/heads/rel/0.70.0': (200, {'object': {'sha': S}}),
+                 '/git/ref/tags/candidate/v0.70.0': (200, {'object': {'sha': S}}),
+                 '/actions/workflows/release-attestation-inputs.yml/runs': (200, {'workflow_runs': [
+                     run_row(71, head_branch='candidate/v0.70.0')]}),
+                 '/actions/runs/71/artifacts': (200, {'artifacts': [
+                     {'id': 711, 'name': 'rdy-attestation-advisory-a1', 'expired': False}]})}
+        with mock.patch.object(ra, 'git_head', return_value=MAIN), mock.patch.object(ra, 'git_show', checkout_show()), \
+                mock.patch.object(ra, 'Transport', lambda token: FakeTransport(table)), \
+                mock.patch.object(ra, 'REPOSITORY', 'o/r'):
+            code, out, err = self.run_main({'GITHUB_TOKEN': 't', 'INPUT_VERSION': '0.70.0'})
+        self.assertEqual((code, err), (0, ''))
+        hold = [h for h in json.loads(out)['holds'] if h['kind'] == 'attestation'][0]
+        self.assertEqual(hold['missing'], ['tutorials', 'audit', 'export_receipt_body'])
 
     def test_a_hold_exits_0_with_one_json_object_and_a_summary(self):
         import tempfile

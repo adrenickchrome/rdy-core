@@ -18,7 +18,10 @@ Holds that stand beside the stages (each is listed whatever the stage):
   App binding      a coordinator of release-keys/evidence-policy.json with a non-null app_id and
                    installation_id, whose app_id equals the repository variable
                    RDY_RELEASE_CONTROLLER_APP_ID; otherwise every write action is held
-  attestation      no producer exists for the attestation inputs; this script never builds one
+  attestation      the attestation input groups that no producer has made at S. CI produces only the advisory
+                   group (release-attestation-inputs.yml, a successful run at S on candidate/v<V> with its
+                   artifact); tutorials, audit and export_receipt_body are external groups and always held,
+                   each with its contract. This script never builds, encodes or downloads attestation bytes
 
 Standard library only. Run it as `/usr/bin/python3 -I -B scripts/ci/release_advance.py plan`.
 """
@@ -55,16 +58,23 @@ GATE_WORKFLOW = 'gate.yml'
 CANDIDATE_WORKFLOW = 'release-candidate.yml'
 EVIDENCE_WORKFLOW = 'release-evidence.yml'
 EVIDENCE_MEMBER = 'release-record.json'
+ATTESTATION_WORKFLOW = 'release-attestation-inputs.yml'
 
 STAGES = ('published', 'rel', 'gate', 'security', 'candidate', 'evidence', 'release')
-# Attestation input groups: the coordinator builds them with scripts/release_producers/evidence.py. No workflow
-# produces any of them in Phase 0.
+# Attestation input groups: the coordinator builds them with scripts/release_producers/evidence.py. CI produces
+# the advisory group only; the other three are external and each states its contract (the plan's Disposition).
 PRODUCER_INPUTS = (
     ('tutorials', ('tutorials',)),
     ('advisory', ('advisory_fetch', 'advisory_log')),
     ('audit', ('audit_reference', 'audit_body')),
     ('export_receipt_body', ('export_receipt_body',)),
 )
+EXTERNAL_GROUPS = {
+    'tutorials': 'external: it needs a fresh LLM agent session per target, so an agent and a model credential; '
+                 'Phase 1A adds no secret and no agent',
+    'audit': 'external: the body holds the tutorial transcripts and a provenance review',
+    'export_receipt_body': 'external: the writer makes it from rdy-design, which Actions cannot read',
+}
 APP_HOLD = 'no enrolled release-controller App'
 
 
@@ -282,12 +292,18 @@ def _qualification_holds(facts):
 
 
 def _attestation_hold(facts):
-    missing = [(group, inputs) for group, inputs in PRODUCER_INPUTS if not facts['producers'].get(group)]
+    """The groups still missing: an external group always, the advisory group until CI produced it at S."""
+    missing = [(group, inputs) for group, inputs in PRODUCER_INPUTS
+               if group in EXTERNAL_GROUPS or not facts['producers'].get(group)]
     if not missing:
         return None
-    return {'kind': 'attestation', 'missing': [group for group, _ in missing],
-            'reason': 'no attestation producer for ' + ', '.join(
-                group + ' (' + ', '.join(inputs) + ')' if len(inputs) > 1 else group for group, inputs in missing)}
+    external = {group: EXTERNAL_GROUPS[group] for group, _ in missing if group in EXTERNAL_GROUPS}
+    reason = 'no attestation producer for ' + ', '.join(
+        group + ' (' + ', '.join(inputs) + ')' if len(inputs) > 1 else group for group, inputs in missing)
+    if external:
+        reason += '; ' + '; '.join(group + ' is ' + contract for group, contract in external.items())
+    return {'kind': 'attestation', 'missing': [group for group, _ in missing], 'external': external,
+            'reason': reason}
 
 
 def _row(name, state, detail, **record):
@@ -653,6 +669,19 @@ def read_facts(api, show, main_head, version_input, app_id_var):
                 candidate['artifact_id'] = api.artifact_id(run['id'], 'rdy-candidate-a' + str(run['attempt']),
                                                            absent_ok=True)
 
+    # The advisory group counts as produced only by the newest push run at S on candidate/v<V> of the producer
+    # workflow, when it succeeded and its artifact is unexpired. Anything else leaves it missing; it never fails.
+    producers = {}
+    if candidate_tag:
+        runs = [r for r in api.runs(ATTESTATION_WORKFLOW, event='push', head_sha=sha)
+                if r['event'] == 'push' and r['head_sha'] == sha and r['head_branch'] == 'candidate/v' + version]
+        run = max(runs, key=lambda r: r['id']) if runs else None
+        if run and run['status'] == 'completed' and run['conclusion'] == 'success':
+            artifact_id = api.artifact_id(run['id'], 'rdy-attestation-advisory-a' + str(run['attempt']),
+                                          absent_ok=True)
+            if artifact_id is not None:
+                producers['advisory'] = {'run_id': run['id'], 'attempt': run['attempt'], 'artifact_id': artifact_id}
+
     evidence = None
     run = _newest([r for r in api.runs(EVIDENCE_WORKFLOW, event='workflow_dispatch', status='success', head_sha=sha)
                    if r['event'] == 'workflow_dispatch' and r['status'] == 'completed'
@@ -668,7 +697,7 @@ def read_facts(api, show, main_head, version_input, app_id_var):
             'trust': {'pin': pin, 'required': required, 'events': events, 'jobs': jobs},
             'security': security, 'candidate_tag': candidate_tag, 'candidate': candidate, 'evidence': evidence,
             'coordinators': coordinators_of(show(sha, POLICY_PATH)), 'app_id_var': app_id_var,
-            'producers': {}}
+            'producers': producers}
 
 
 def main(argv=None, env=None):
