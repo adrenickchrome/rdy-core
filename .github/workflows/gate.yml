@@ -95,7 +95,7 @@ jobs:
           target="$CARGO_HOME/gate-build-$GITHUB_JOB-$GITHUB_SHA"
           echo "GATE_TARGET=$target" >> "$GITHUB_ENV"
           status=0
-          python3 -B scripts/ci/gate_build.py --target-dir "$target" --warm-job-target cargo qa --tier release --budget-secs "$GATE_BUDGET_SECS" --ceiling-secs "$GATE_CEILING_SECS" --require-all --tmp-root "$GATE_TMP" || status=$?
+          python3 -B scripts/ci/gate_build.py --target-dir "$target" --prune-warm-targets --warm-job-target cargo qa --tier release --budget-secs "$GATE_BUDGET_SECS" --ceiling-secs "$GATE_CEILING_SECS" --require-all --tmp-root "$GATE_TMP" || status=$?
           echo "status=$status" >> "$GITHUB_OUTPUT"
       - name: Retry failed binaries once
         # Only the failed binaries, one at a time, in the time left on the clock, in the first launch's
@@ -197,7 +197,7 @@ jobs:
           target="$CARGO_HOME/gate-build-$GITHUB_JOB-$GITHUB_SHA"
           echo "GATE_TARGET=$target" >> "$GITHUB_ENV"
           status=0
-          python3 -B scripts/ci/gate_build.py --target-dir "$target" --warm-job-target cargo qa --tier release --budget-secs "$GATE_BUDGET_SECS" --ceiling-secs "$GATE_CEILING_SECS" --require-all --tmp-root "$GATE_TMP" || status=$?
+          python3 -B scripts/ci/gate_build.py --target-dir "$target" --prune-warm-targets --warm-job-target cargo qa --tier release --budget-secs "$GATE_BUDGET_SECS" --ceiling-secs "$GATE_CEILING_SECS" --require-all --tmp-root "$GATE_TMP" || status=$?
           echo "status=$status" >> "$GITHUB_OUTPUT"
       - name: Retry failed binaries once
         # Only the failed binaries, one at a time, in the time left on the clock, in the first launch's
@@ -384,7 +384,7 @@ jobs:
           }
           $status = 1
           try {
-            python -B scripts/ci/gate_build.py --target-dir $target --warm-job-target cargo qa --tier release --platform-tier windows --budget-secs $env:GATE_BUDGET_SECS --ceiling-secs $env:GATE_CEILING_SECS --require-all --tmp-root $env:GATE_TMP
+            python -B scripts/ci/gate_build.py --target-dir $target --prune-warm-targets --warm-job-target cargo qa --tier release --platform-tier windows --budget-secs $env:GATE_BUDGET_SECS --ceiling-secs $env:GATE_CEILING_SECS --require-all --tmp-root $env:GATE_TMP
             $status = $LASTEXITCODE
           } finally {
             if ($sampler) {

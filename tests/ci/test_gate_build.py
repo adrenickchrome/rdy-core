@@ -983,7 +983,7 @@ class GateBuild(unittest.TestCase):
                     # the interpreter is checked before the launch, so a missing one fails first
                     check = next(i for i, l in enumerate(lines) if 'gate_build.py needs' in l)
                     self.assertLess(check, next(i for i, l in enumerate(lines) if 'cargo qa' in l))
-                    targets.append(re.search(r'--target-dir (\S+)( --(?:retry-job-target|warm-job-target))? cargo qa', line).groups())
+                    targets.append(re.search(r'--target-dir (\S+)(?: --prune-warm-targets)?( --(?:retry-job-target|warm-job-target))? cargo qa', line).groups())
                 gate, retry = (step_named(job, 'Release gate (Windows tier)' if name == 'windows' else 'Release gate'),
                                step_named(job, 'Retry failed binaries once'))
                 # A commit has one stable target per logical runner job; the retry checks the same target.
@@ -1215,6 +1215,8 @@ class GateBuild(unittest.TestCase):
         self.assertTrue(built)
         claimed = sorted(os.listdir(temp))
         self.assertEqual(claimed, [target.name, owner_file.name])
+        # the retry takes its target's lock file beside it
+        claimed = sorted(claimed + [target.name + '.lock'])
 
         def refused(out, why):
             self.assertEqual(out.returncode, self.helper.REFUSED, out.stdout + out.stderr)
@@ -1351,6 +1353,737 @@ class GateBuild(unittest.TestCase):
         self.assertEqual(out.returncode, self.helper.REFUSED, out.stderr)
         self.assertIn('no job-ownership record', out.stderr)
         self.assertEqual(len(stand.launched()), launched)
+
+
+def sha(n):
+    return '%040x' % n
+
+
+class PruneWarmTargets(unittest.TestCase):
+    """--prune-warm-targets retires old inactive warm targets of the current job, beside the current one."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix='gate-prune-'))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.helper = load_helper()
+        self.root = self.tmp / 'cargo-home'
+        self.root.mkdir()
+        self.now = time.time_ns()
+        self.locks = []
+        self.addCleanup(lambda: [os.close(fd) for fd in self.locks])
+
+    def make(self, job, n, age, state='completed', owner='record', mtime=True):
+        """A synthetic warm target; `age` is in seconds before now (a larger age is older)."""
+        path = self.root / ('gate-build-%s-%s' % (job, sha(n)))
+        path.mkdir()
+        (path / 'artifact').write_text('built')
+        record = Path(str(path) + '.owner.json')
+        if owner == 'record':
+            record.write_text(json.dumps({'schema': 1, 'state': state, 'status': 0}))
+        elif owner == 'malformed':
+            record.write_text('{not json')
+        if mtime:
+            when = self.now - age * 10 ** 9
+            for item in (path, record):
+                if item.exists():
+                    os.utime(item, ns=(when, when))
+        return path
+
+    def prune(self, current, **kw):
+        return self.helper.prune_warm_targets(str(current), **kw)
+
+    def names(self, job='linux'):
+        return sorted(p.name for p in self.root.iterdir() if p.is_dir() and p.name.startswith('gate-build-%s-' % job))
+
+    def lock(self, path):
+        fd = self.helper.try_lock(str(path) + '.lock')
+        self.assertIsNotNone(fd)
+        self.locks.append(fd)
+
+    def test_keeps_newest_three_and_current_and_retires_the_rest(self):
+        current = self.make('linux', 100, age=9000)  # the oldest of all, and still kept
+        others = [self.make('linux', n, age=age) for n, age in ((1, 10), (2, 20), (3, 30), (4, 40), (5, 50))]
+        summary = self.prune(current)
+        self.assertEqual(sorted(summary['retired']), sorted(p.name for p in others[3:]))
+        self.assertEqual(self.names(), sorted(p.name for p in [current] + others[:3]))
+        for gone in others[3:]:
+            self.assertFalse(Path(str(gone) + '.owner.json').exists())
+            self.assertFalse(Path(str(gone) + '.lock').exists())
+        for kept in [current] + others[:3]:
+            self.assertTrue(Path(str(kept) + '.owner.json').exists())
+        self.assertEqual(summary['errors'], [])
+        self.assertEqual(self.prune(current)['retired'], [])
+
+    def test_ties_in_age_retire_the_same_lowest_names(self):
+        current = self.make('linux', 100, age=0)
+        for n in range(1, 6):
+            self.make('linux', n, age=500)
+        summary = self.prune(current)
+        self.assertEqual(sorted(summary['retired']), ['gate-build-linux-%s' % sha(n) for n in (1, 2)])
+        self.assertEqual(len(self.names()), 4)
+
+    def test_exact_job_isolation_and_unrelated_entries(self):
+        current = self.make('linux', 100, age=0)
+        for n in range(1, 6):
+            self.make('linux', n, age=100 + n)
+        # another job, and a job whose name begins with this one's, keep everything
+        for job in ('macos', 'linux-2', 'linux-dead'):
+            for n in range(1, 6):
+                self.make(job, n, age=1000 + n)
+        unrelated = [self.root / 'gate-build-linux-notes', self.root / ('gate-build-linux-%s-x' % sha(1)),
+                     self.root / ('gate-build-linux-%s' % sha(1)).replace('gate-build', 'other-build'),
+                     self.root / ('gate-build-linux-%s.owner.json.bak' % sha(9)),
+                     self.root / ('gate-build-LINUX-%s' % sha(9).upper())]
+        for item in unrelated:
+            item.mkdir()
+            (item / 'keep').write_text('x')
+        summary = self.prune(current)
+        self.assertEqual(len(summary['retired']), 2)
+        for job in ('macos', 'linux-2', 'linux-dead'):
+            self.assertEqual(len(self.names(job)), 5, job)
+        for item in unrelated:
+            self.assertTrue((item / 'keep').exists(), item)
+
+    def test_skips_locked_active_retrying_malformed_and_ownerless_and_goes_on(self):
+        current = self.make('linux', 100, age=0)
+        for n, age in ((1, 10), (2, 20), (3, 30)):
+            self.make('linux', n, age=age)
+        locked = self.make('linux', 11, age=1000)
+        self.lock(locked)
+        skipped = {
+            locked.name: 'lock',
+            self.make('linux', 12, age=1100, state='claimed').name: 'claimed',
+            self.make('linux', 13, age=1200, state='retrying').name: 'retrying',
+            self.make('linux', 14, age=1300, owner='malformed').name: 'malformed',
+            self.make('linux', 15, age=1400, owner=None).name: 'ownerless',
+            self.make('linux', 16, age=1500, state='unknown').name: 'unknown',
+        }
+        eligible = [self.make('linux', 21, age=2000).name, self.make('linux', 22, age=2100, state='retried').name]
+        summary = self.prune(current)
+        self.assertEqual(sorted(summary['retired']), sorted(eligible))
+        self.assertEqual(sorted(e['name'] for e in summary['skipped']), sorted(skipped))
+        for name in skipped:
+            self.assertTrue((self.root / name / 'artifact').exists(), name)
+        for name in eligible:
+            self.assertFalse((self.root / name).exists())
+
+    @unittest.skipIf(WINDOWS, 'symbolic links need a privilege on Windows')
+    def test_refuses_links_without_touching_what_they_name(self):
+        current = self.make('linux', 100, age=0)
+        for n in range(1, 4):
+            self.make('linux', n, age=10 * n)
+        outside = self.tmp / 'outside'
+        outside.mkdir()
+        (outside / 'precious').write_text('x')
+        (self.root / ('gate-build-linux-%s' % sha(50))).symlink_to(outside, target_is_directory=True)
+        os.symlink(outside, str(self.root / ('gate-build-linux-%s' % sha(50))) + '.owner.json')
+        # a real target whose owner record is a link
+        linked_owner = self.make('linux', 51, age=3000, owner=None)
+        valid = outside / 'valid-record.json'  # a terminal record that would retire the target if followed
+        valid.write_text('{"schema": 1, "state": "completed"}')
+        Path(str(linked_owner) + '.owner.json').symlink_to(valid)
+        when = self.now - 3000 * 10 ** 9
+        os.utime(str(linked_owner) + '.owner.json', ns=(when, when), follow_symlinks=False)
+        # a real old target that is eligible
+        old = self.make('linux', 52, age=4000)
+        summary = self.prune(current)
+        self.assertEqual(summary['retired'], [old.name])
+        self.assertTrue((outside / 'precious').read_text() == 'x')
+        self.assertTrue((linked_owner / 'artifact').exists())
+        self.assertTrue(os.path.islink(str(linked_owner) + '.owner.json'))
+        self.assertEqual(valid.read_text(), '{"schema": 1, "state": "completed"}')
+        self.assertTrue(os.path.islink(self.root / ('gate-build-linux-%s' % sha(50))))
+        self.assertEqual(sorted(e['name'] for e in summary['skipped']),
+                         sorted(['gate-build-linux-%s' % sha(50), linked_owner.name]))
+        # a linked root refuses everything
+        link = self.tmp / 'linked-home'
+        link.symlink_to(self.root, target_is_directory=True)
+        summary = self.helper.prune_warm_targets(str(link / current.name))
+        self.assertEqual(summary['retired'], [])
+        self.assertTrue(summary['errors'])
+
+    def test_retires_at_most_four_and_never_starves_behind_locked_entries(self):
+        current = self.make('linux', 100, age=0)
+        for n in range(1, 4):
+            self.make('linux', n, age=n)
+        oldest = [self.make('linux', 30 + n, age=5000 - n) for n in range(3)]  # the three oldest
+        for path in oldest:
+            self.lock(path)
+        rest = [self.make('linux', 40 + n, age=1000 + n) for n in range(10)]
+        retired = []
+        for _ in range(4):
+            summary = self.prune(current)
+            self.assertLessEqual(len(summary['retired']), 4)
+            retired += summary['retired']
+        self.assertEqual(sorted(retired), sorted(p.name for p in rest))
+        self.assertEqual(self.prune(current)['retired'], [])
+        self.assertEqual(len(self.names()), 1 + 3 + 3)
+        self.assertEqual(self.prune(current)['remaining'], 0)
+
+    def test_first_run_stops_at_four_and_reports_the_rest(self):
+        current = self.make('linux', 100, age=0)
+        for n in range(1, 4):
+            self.make('linux', n, age=n)
+        for n in range(10):
+            self.make('linux', 40 + n, age=1000 + n)
+        summary = self.prune(current)
+        self.assertEqual(len(summary['retired']), 4)
+        self.assertEqual(summary['remaining'], 6)
+        # the oldest four went first
+        self.assertEqual(sorted(summary['retired']), ['gate-build-linux-%s' % sha(40 + n) for n in range(6, 10)])
+
+    def test_partial_failure_leaves_the_record_and_a_rerun_finishes(self):
+        current = self.make('linux', 100, age=0)
+        for n in range(1, 4):
+            self.make('linux', n, age=n)
+        bad = self.make('linux', 41, age=2000)
+        good = self.make('linux', 42, age=3000)
+        real = self.helper.shutil.rmtree
+
+        def fail_bad(path, *args, **kwargs):
+            if str(path) == str(bad):
+                raise OSError('device busy')
+            return real(path, *args, **kwargs)
+
+        with patch.object(self.helper.shutil, 'rmtree', side_effect=fail_bad):
+            summary = self.prune(current)
+        self.assertEqual(summary['retired'], [good.name])
+        self.assertEqual(len(summary['errors']), 1)
+        self.assertIn(bad.name, summary['errors'][0])
+        self.assertTrue(bad.exists() and Path(str(bad) + '.owner.json').exists())
+        # the record says what was started, so a later attempt or a warm launch finishes it
+        self.assertEqual(json.loads(Path(str(bad) + '.owner.json').read_text())['state'], 'retiring')
+        # the target goes before its record: a failure between them leaves only the terminal record
+        again = self.make('linux', 43, age=4000)
+        real_unlink = os.unlink
+
+        def keep_records(path, *args, **kwargs):
+            if str(path).endswith('.owner.json'):
+                raise OSError('read-only')
+            return real_unlink(path, *args, **kwargs)
+
+        with patch.object(self.helper.os, 'unlink', side_effect=keep_records):
+            summary = self.prune(current)
+        self.assertEqual(summary['retired'], [])
+        self.assertEqual(len(summary['errors']), 2)
+        for path in (bad, again):
+            self.assertFalse(path.exists())
+            self.assertTrue(Path(str(path) + '.owner.json').exists())
+            self.assertTrue(Path(str(path) + '.lock').exists())
+        # a later prune removes the orphan records and lock files
+        summary = self.prune(current)
+        self.assertEqual(summary['errors'], [])
+        for path in (bad, again):
+            self.assertFalse(Path(str(path) + '.owner.json').exists())
+            self.assertFalse(Path(str(path) + '.lock').exists())
+        self.assertEqual(self.names(), sorted(p.name for p in [current] + [self.root / ('gate-build-linux-%s' % sha(n)) for n in (1, 2, 3)]))
+
+    def test_a_later_prune_retries_a_retiring_target_and_it_keeps_no_slot(self):
+        current = self.make('linux', 100, age=0)
+        for n in range(1, 4):
+            self.make('linux', n, age=n)
+        half = self.make('linux', 41, age=2000)
+        real = self.helper.shutil.rmtree
+
+        def half_removed(path, *args, **kwargs):
+            if str(path) == str(half):
+                os.unlink(str(half / 'artifact'))  # the directory's own mtime is now the newest
+                raise OSError('device busy')
+            return real(path, *args, **kwargs)
+
+        with patch.object(self.helper.shutil, 'rmtree', side_effect=half_removed):
+            summary = self.prune(current)
+        self.assertEqual(summary['retired'], [])
+        self.assertEqual(len(summary['errors']), 1)
+        record = Path(str(half) + '.owner.json')
+        self.assertEqual(json.loads(record.read_text())['state'], 'retiring')
+        self.assertEqual(self.helper.owner_state(str(half)), 'retiring')
+        summary = self.prune(current)
+        self.assertEqual(summary['retired'], [half.name])
+        self.assertEqual(summary['errors'], [])
+        self.assertNotIn(half.name, summary['kept'])
+        self.assertFalse(half.exists() or record.exists() or Path(str(half) + '.lock').exists())
+        self.assertEqual(len(self.names()), 4)
+
+    def test_failed_removals_count_toward_the_limit_but_skips_do_not(self):
+        current = self.make('linux', 100, age=0)
+        for n in range(1, 4):
+            self.make('linux', n, age=n)
+        locked = self.make('linux', 30, age=9000)
+        self.lock(locked)
+        eligible = [self.make('linux', 40 + n, age=1000 + n) for n in range(12)]
+        calls = []
+
+        def busy(path, *args, **kwargs):
+            calls.append(path)
+            raise OSError('device busy')
+
+        with patch.object(self.helper.shutil, 'rmtree', side_effect=busy):
+            summary = self.prune(current)
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(len(summary['errors']), 4)
+        self.assertEqual(summary['retired'], [])
+        self.assertEqual(summary['remaining'], 8)
+        self.assertEqual([e['name'] for e in summary['skipped']], [locked.name])
+        self.assertTrue(all(p.exists() for p in eligible))
+
+    def test_orphan_records_and_locks_of_the_exact_job_are_collected(self):
+        current = self.make('linux', 100, age=0)
+        for n in range(1, 4):
+            self.make('linux', n, age=n)
+
+        def sidecars(job, n, *suffixes):
+            base = str(self.root / ('gate-build-%s-%s' % (job, sha(n))))
+            for suffix in suffixes:
+                Path(base + suffix).write_text('{"schema": 1, "state": "completed"}')
+            return [Path(base + suffix) for suffix in suffixes]
+
+        both = sidecars('linux', 60, '.owner.json', '.lock')
+        only_record = sidecars('linux', 61, '.owner.json')
+        only_lock = sidecars('linux', 62, '.lock')
+        held = sidecars('linux', 63, '.owner.json', '.lock')
+        self.lock(self.root / ('gate-build-linux-%s' % sha(63)))
+        mine = sidecars('linux', 100, '.owner.json')  # the current target's own sidecars are not orphans here
+        other_job = sidecars('macos', 64, '.owner.json', '.lock') + sidecars('linux-2', 65, '.lock')
+        stray = [self.root / 'gate-build-linux-notes.owner.json']
+        stray[0].write_text('x')
+        summary = self.prune(current)
+        self.assertEqual(summary['errors'], [])
+        for path in both + only_record + only_lock:
+            self.assertFalse(path.exists(), path)
+        for path in held + mine + other_job + stray:
+            self.assertTrue(path.exists(), path)
+        self.assertEqual([e['name'] for e in summary['skipped']], ['gate-build-linux-%s' % sha(63)])
+        self.assertEqual(len(self.names()), 4)
+
+    @unittest.skipIf(WINDOWS, 'symbolic links need a privilege on Windows')
+    def test_an_orphan_record_that_is_a_link_is_left_alone(self):
+        current = self.make('linux', 100, age=0)
+        outside = self.tmp / 'valid.json'
+        outside.write_text('{"schema": 1, "state": "completed"}')
+        record = self.root / ('gate-build-linux-%s.owner.json' % sha(70))
+        record.symlink_to(outside)
+        summary = self.prune(current)
+        self.assertTrue(os.path.islink(record))
+        self.assertEqual(outside.read_text(), '{"schema": 1, "state": "completed"}')
+        self.assertEqual(len(summary['skipped']), 1)
+
+    def tmps(self):
+        return sorted(p.name for p in self.root.iterdir() if p.name.endswith('.owner.json.tmp'))
+
+    def test_a_failed_marking_write_strands_no_tmp_and_a_later_prune_retires(self):
+        import errno
+        current = self.make('linux', 100, age=0)
+        for n in range(1, 4):
+            self.make('linux', n, age=n)
+        old = [self.make('linux', 40 + n, age=2000 + n) for n in range(4)]
+        calls = []
+
+        def full_disk(*args, **kwargs):
+            calls.append(args)
+            raise OSError(errno.ENOSPC, 'no space left on device')
+
+        with patch.object(self.helper.os, 'replace', side_effect=full_disk):
+            summary = self.prune(current)
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(len(summary['errors']), 4)
+        self.assertEqual(summary['retired'], [])
+        self.assertEqual(self.tmps(), [])
+        for path in old:
+            self.assertEqual(json.loads(Path(str(path) + '.owner.json').read_text())['state'], 'completed')
+        # the fault is cleared: nothing is wedged, the oldest go
+        summary = self.prune(current)
+        self.assertEqual(summary['errors'], [])
+        self.assertEqual(len(summary['retired']), 4)
+        self.assertEqual(self.tmps(), [])
+        self.assertEqual(len(self.names()), 4)
+
+    def test_a_failed_write_to_the_tmp_removes_it_too(self):
+        import errno
+        path = self.tmp / 'record.json'
+        real = self.helper.os.fdopen
+
+        def failing(fd, *args, **kwargs):
+            f = real(fd, *args, **kwargs)
+            f.write = lambda text: (_ for _ in ()).throw(OSError(errno.EIO, 'input/output error'))
+            return f
+
+        with patch.object(self.helper.os, 'fdopen', side_effect=failing):
+            with self.assertRaises(OSError):
+                self.helper.write_owner(str(path), {'schema': 1}, create=False)
+        self.assertEqual(sorted(p.name for p in self.tmp.iterdir() if p.name.startswith('record')), [])
+        with patch.object(self.helper.os, 'fdopen', side_effect=OSError(errno.EMFILE, 'too many open files')):
+            with self.assertRaises(OSError):
+                self.helper.write_owner(str(path), {'schema': 1}, create=False)
+        self.assertEqual(sorted(p.name for p in self.tmp.iterdir() if p.name.startswith('record')), [])
+
+    def test_write_owner_never_removes_a_tmp_it_did_not_create(self):
+        path = self.tmp / 'record.json'
+        stale = Path(str(path) + '.tmp')
+        stale.write_text('someone else')
+        with self.assertRaises(FileExistsError):
+            self.helper.write_owner(str(path), {'schema': 1}, create=False)
+        self.assertEqual(stale.read_text(), 'someone else')
+
+    def test_a_stale_plain_tmp_is_cleared_and_the_target_retired(self):
+        current = self.make('linux', 100, age=0)
+        for n in range(1, 4):
+            self.make('linux', n, age=n)
+        old = self.make('linux', 40, age=2000)
+        stale = Path(str(old) + '.owner.json.tmp')
+        stale.write_text('{"schema": 1, "sta')  # a kill in the middle of the write
+        summary = self.prune(current)
+        self.assertEqual(summary['errors'], [])
+        self.assertEqual(summary['retired'], [old.name])
+        self.assertFalse(old.exists() or stale.exists() or Path(str(old) + '.owner.json').exists())
+
+    @unittest.skipIf(WINDOWS, 'symbolic links need a privilege on Windows')
+    def test_a_linked_tmp_skips_the_target_and_touches_nothing(self):
+        current = self.make('linux', 100, age=0)
+        for n in range(1, 4):
+            self.make('linux', n, age=n)
+        old = self.make('linux', 40, age=2000)
+        outside = self.tmp / 'outside.json'
+        outside.write_text('referent')
+        link = Path(str(old) + '.owner.json.tmp')
+        link.symlink_to(outside)
+        summary = self.prune(current)
+        self.assertEqual(summary['errors'], [])
+        self.assertEqual(summary['retired'], [])
+        self.assertEqual([e['name'] for e in summary['skipped']], [old.name])
+        self.assertIn('temporary ownership record', summary['skipped'][0]['reason'])
+        self.assertTrue(os.path.islink(link))
+        self.assertEqual(outside.read_text(), 'referent')
+        self.assertEqual((old / 'artifact').read_text(), 'built')
+        self.assertEqual(json.loads(Path(str(old) + '.owner.json').read_text())['state'], 'completed')
+
+    def test_an_orphan_tmp_is_swept(self):
+        current = self.make('linux', 100, age=0)
+        for n in range(1, 4):
+            self.make('linux', n, age=n)
+        base = str(self.root / ('gate-build-linux-%s' % sha(60)))
+        orphan = Path(base + '.owner.json.tmp')
+        orphan.write_text('{"schema": 1')
+        other_job = self.root / ('gate-build-macos-%s.owner.json.tmp' % sha(61))
+        other_job.write_text('x')
+        mine = Path(str(current) + '.owner.json.tmp')
+        mine.write_text('x')
+        summary = self.prune(current)
+        self.assertEqual(summary['errors'], [])
+        self.assertFalse(orphan.exists())
+        self.assertFalse(Path(base + '.lock').exists())
+        self.assertTrue(other_job.exists() and mine.exists())
+
+    @unittest.skipIf(WINDOWS, 'symbolic links need a privilege on Windows')
+    def test_an_orphan_tmp_that_is_a_link_is_left_alone(self):
+        current = self.make('linux', 100, age=0)
+        outside = self.tmp / 'valid.json'
+        outside.write_text('referent')
+        base = str(self.root / ('gate-build-linux-%s' % sha(70)))
+        link = Path(base + '.owner.json.tmp')
+        link.symlink_to(outside)
+        record = Path(base + '.owner.json')
+        record.write_text('{"schema": 1, "state": "completed"}')
+        summary = self.prune(current)
+        self.assertTrue(os.path.islink(link))
+        self.assertEqual(outside.read_text(), 'referent')
+        self.assertTrue(record.exists())  # nothing is unlinked when any of the pair is refused
+        self.assertEqual(len(summary['skipped']), 1)
+
+    def test_clear_leftovers_removes_a_plain_tmp_and_refuses_a_linked_one(self):
+        target = self.make('linux', 5, age=1, state='retiring')
+        record = Path(str(target) + '.owner.json')
+        tmp = Path(str(record) + '.tmp')
+        tmp.write_text('half')
+        self.helper.clear_leftovers(str(target), str(record))
+        self.assertFalse(target.exists() or record.exists() or tmp.exists())
+        gone = self.root / ('gate-build-linux-%s' % sha(6))
+        record = Path(str(gone) + '.owner.json')
+        record.write_text('{"schema": 1, "state": "completed"}')
+        tmp = Path(str(record) + '.tmp')
+        tmp.write_text('half')
+        self.helper.clear_leftovers(str(gone), str(record))
+        self.assertFalse(record.exists() or tmp.exists())
+        if not WINDOWS:
+            target = self.make('linux', 7, age=1, state='retiring')
+            record = Path(str(target) + '.owner.json')
+            outside = self.tmp / 'outside.json'
+            outside.write_text('referent')
+            tmp = Path(str(record) + '.tmp')
+            tmp.symlink_to(outside)
+            with self.assertRaises(self.helper.Refusal):
+                self.helper.clear_leftovers(str(target), str(record))
+            self.assertTrue(target.exists() and record.exists() and os.path.islink(tmp))
+            self.assertEqual(outside.read_text(), 'referent')
+
+    @unittest.skipIf(WINDOWS, 'POSIX errno of flock')
+    def test_only_contention_means_the_lock_is_held(self):
+        import errno
+        path = str(self.tmp / 'x.lock')
+        for number in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES, errno.EDEADLK):
+            with patch('fcntl.flock', side_effect=OSError(number, 'busy')):
+                self.assertIsNone(self.helper.try_lock(path))
+        with patch('fcntl.flock', side_effect=OSError(errno.ENOLCK, 'no locks')):
+            with self.assertRaises(self.helper.Refusal) as caught:
+                self.helper.try_lock(path)
+        self.assertIn('failed', str(caught.exception))
+        self.assertIn(path, str(caught.exception))
+        fd = self.helper.try_lock(path)
+        self.assertIsNotNone(fd)
+        self.assertIsNone(self.helper.try_lock(path))
+        self.helper.unlock_and_close(fd)
+        again = self.helper.try_lock(path)
+        self.assertIsNotNone(again)
+        self.helper.unlock_and_close(again)
+
+    @unittest.skipIf(WINDOWS, 'POSIX modes')
+    def test_group_writable_roots_still_prune(self):
+        current = self.make('linux', 100, age=0)
+        for n in range(1, 4):
+            self.make('linux', n, age=n)
+        old = self.make('linux', 40, age=2000)
+        for path in (self.root, old, current):
+            path.chmod(0o775)
+        summary = self.prune(current)
+        self.assertEqual(summary['retired'], [old.name])
+        self.assertEqual(summary['errors'], [])
+
+    def test_a_current_target_that_is_not_a_job_target_prunes_nothing(self):
+        other = self.make('linux', 1, age=5000)
+        for n in range(2, 8):
+            self.make('linux', n, age=n)
+        summary = self.prune(self.root / 'warm-target')
+        self.assertEqual(summary['retired'], [])
+        self.assertTrue(summary['errors'])
+        self.assertTrue(other.exists())
+
+
+class PruneLaunch(unittest.TestCase):
+    """The launch holds the target lock and reports the prune without changing the gate's verdict."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix='gate-prune-launch-'))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.helper = load_helper()
+        self.stand = StandIn(self.tmp / 'stand')
+        self.root = self.tmp / 'cargo-home'
+        self.root.mkdir()
+        self.target = self.root / ('gate-build-linux-%s' % sha(100))
+        self.receipt = self.tmp / 'receipt.json'
+        self.job = dict(GITHUB_REPOSITORY='owner/repo', GITHUB_WORKSPACE=str(self.stand.work),
+                        GITHUB_JOB='linux', GITHUB_RUN_ID='1', GITHUB_RUN_ATTEMPT='1')
+
+    def old_targets(self, count=6):
+        made = []
+        for n in range(1, count + 1):
+            path = self.root / ('gate-build-linux-%s' % sha(n))
+            path.mkdir()
+            (path / 'artifact').write_text('x')
+            record = Path(str(path) + '.owner.json')
+            record.write_text(json.dumps({'schema': 1, 'state': 'completed', 'status': 0}))
+            when = time.time_ns() - (n * 100) * 10 ** 9
+            for item in (path, record):
+                os.utime(item, ns=(when, when))
+            made.append(path)
+        return made
+
+    def args(self, *extra, warm=True, prune=True):
+        flags = (['--prune-warm-targets'] if prune else []) + (['--warm-job-target'] if warm else [])
+        return ['--target-dir', str(self.target), '--receipt', str(self.receipt)] + flags + list(extra) + [
+            'cargo', 'qa', '--tier', 'release']
+
+    def launch(self, args, **env):
+        return run_helper(self.stand.work, args, self.stand.env(**dict(self.job, **env)))
+
+    def test_prunes_before_the_gate_and_reports_it_in_the_receipt(self):
+        old = self.old_targets()
+        out = self.launch(self.args())
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        row = launches(self.receipt)[-1]
+        self.assertEqual(sorted(row['prune']['retired']), sorted(p.name for p in old[3:]))
+        self.assertEqual(row['prune']['errors'], [])
+        self.assertEqual([p.exists() for p in old], [True] * 3 + [False] * 3)
+        self.assertTrue(self.target.exists())
+
+    def test_the_gate_verdict_is_the_gates_own_whatever_the_prune_does(self):
+        self.old_targets()
+        failed = self.launch(self.args(), FAKE_STATUS='3')
+        self.assertEqual(failed.returncode, 3, failed.stdout + failed.stderr)
+        self.assertIn('prune', launches(self.receipt)[-1])
+        # a prune that cannot run still lets the gate run and keeps its status
+        for status in ('0', '3'):
+            args = self.helper.parse(self.args())
+            args.target_dir = str(self.root / ('gate-build-linux-%s' % sha(200 + int(status))))
+            with patch.object(self.helper, 'prune_warm_targets', side_effect=RuntimeError('boom')):
+                got = self.helper.launch(args, env=self.stand.env(FAKE_STATUS=status, **self.job),
+                                         cwd=str(self.stand.work))
+            self.assertEqual(got, int(status))
+            self.assertIn('boom', launches(self.receipt)[-1]['prune']['error'])
+
+    def test_the_prune_flag_is_opt_in_and_needs_the_warm_flag(self):
+        old = self.old_targets()
+        out = self.launch(self.args(prune=False))
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertTrue(all(p.exists() for p in old))
+        self.assertNotIn('prune', launches(self.receipt)[-1])
+        cold = self.launch(self.args(warm=False))
+        self.assertEqual(cold.returncode, self.helper.REFUSED, cold.stderr)
+        self.assertIn('--prune-warm-targets', cold.stderr)
+        self.assertTrue(all(p.exists() for p in old))
+
+    def test_a_held_target_lock_refuses_and_the_lock_is_held_while_the_gate_runs(self):
+        fd = self.helper.try_lock(str(self.target) + '.lock')
+        out = self.launch(self.args())
+        os.close(fd)
+        self.assertEqual(out.returncode, self.helper.REFUSED, out.stdout + out.stderr)
+        self.assertIn('held by another process', out.stderr)
+        self.assertEqual(self.stand.launched(), [])
+        seen = []
+
+        def gate(command, **kwargs):
+            probe = self.helper.try_lock(str(self.target) + '.lock')
+            seen.append(probe)
+            if probe is not None:
+                os.close(probe)
+            return 0
+
+        args = self.helper.parse(self.args())
+        with patch.object(self.helper.subprocess, 'call', side_effect=gate):
+            self.helper.launch(args, env=self.stand.env(**self.job), cwd=str(self.stand.work))
+        self.assertEqual(seen, [None])
+        again = self.helper.try_lock(str(self.target) + '.lock')
+        self.assertIsNotNone(again)
+        os.close(again)
+
+    def partly_retired(self, keep_a_subdirectory):
+        """A warm-ready target whose retirement failed partway: its record says `retiring`, and either nothing
+        or a subdirectory is left beside it."""
+        first = self.launch(self.args())
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        record = Path(str(self.target) + '.owner.json')
+        doc = json.loads(record.read_text())
+        doc.update(state='completed', status=0, warm_ready=True)
+        record.write_text(json.dumps(doc))
+        (self.target / 'deps').mkdir()
+        (self.target / 'deps' / 'libx.rlib').write_text('built')
+        (self.target / 'top-artifact').write_text('built')
+        real = shutil.rmtree
+
+        def fails_partway(path, *args, **kwargs):
+            if str(path) != str(self.target):
+                return real(path, *args, **kwargs)
+            for name in os.listdir(path):
+                if not (keep_a_subdirectory and name == 'deps'):
+                    full = os.path.join(path, name)
+                    real(full) if os.path.isdir(full) else os.unlink(full)
+            if keep_a_subdirectory:
+                os.unlink(os.path.join(path, 'deps', 'libx.rlib'))
+                os.mkdir(os.path.join(path, 'deps', 'left-over'))
+            raise OSError('device busy')
+
+        with patch.object(self.helper.shutil, 'rmtree', side_effect=fails_partway):
+            with self.assertRaises(OSError):
+                self.helper.retire_target(str(self.target))
+        self.assertEqual(json.loads(record.read_text())['state'], 'retiring')
+        self.assertTrue(self.target.is_dir())
+        self.assertEqual(os.listdir(self.target), ['deps'] if keep_a_subdirectory else [])
+        return record
+
+    def test_rerun_after_a_retirement_that_left_an_empty_directory_builds_clean(self):
+        record = self.partly_retired(keep_a_subdirectory=False)
+        again = self.launch(self.args(), GITHUB_RUN_ID='2')
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        self.assertEqual(launches(self.receipt)[-1]['mode'], 'warm-cold')
+        self.assertEqual(json.loads(record.read_text())['state'], 'completed')
+        self.assertEqual(len(self.stand.launched()), 2)
+
+    def test_rerun_after_a_retirement_that_left_a_partial_directory_builds_clean(self):
+        record = self.partly_retired(keep_a_subdirectory=True)
+        again = self.launch(self.args(), GITHUB_RUN_ID='2')
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        self.assertEqual(launches(self.receipt)[-1]['mode'], 'warm-cold')
+        self.assertFalse((self.target / 'deps').exists())
+        self.assertEqual(json.loads(record.read_text())['state'], 'completed')
+
+    @unittest.skipIf(WINDOWS, 'symbolic links need a privilege on Windows')
+    def test_a_retiring_record_beside_a_linked_target_refuses_and_touches_nothing(self):
+        record = self.partly_retired(keep_a_subdirectory=False)
+        outside = self.tmp / 'outside'
+        outside.mkdir()
+        (outside / 'precious').write_text('x')
+        self.target.rmdir()
+        self.target.symlink_to(outside, target_is_directory=True)
+        again = self.launch(self.args(), GITHUB_RUN_ID='2')
+        self.assertEqual(again.returncode, self.helper.REFUSED, again.stdout + again.stderr)
+        self.assertEqual((outside / 'precious').read_text(), 'x')
+        self.assertTrue(os.path.islink(self.target))
+        self.assertEqual(json.loads(record.read_text())['state'], 'retiring')
+
+    @unittest.skipIf(WINDOWS, 'symbolic links need a privilege on Windows')
+    def test_a_linked_root_in_a_real_launch_retires_nothing(self):
+        old = self.old_targets()
+        link = self.tmp / 'linked-home'
+        link.symlink_to(self.root, target_is_directory=True)
+        args = ['--target-dir', str(link / self.target.name), '--receipt', str(self.receipt),
+                '--prune-warm-targets', '--warm-job-target', 'cargo', 'qa', '--tier', 'release']
+        out = self.launch(args)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        row = launches(self.receipt)[-1]
+        self.assertEqual(row['prune']['retired'], [])
+        self.assertTrue(any('is a link' in e for e in row['prune']['errors']), row['prune'])
+        self.assertTrue(all((p / 'artifact').exists() and Path(str(p) + '.owner.json').exists() for p in old))
+        self.assertTrue(self.target.exists())
+
+    def test_the_prune_runs_before_the_claim_so_a_full_disk_recovers(self):
+        old = self.old_targets()
+        seen = []
+
+        def disk_full(path):
+            seen.append([p.exists() for p in old])
+            raise OSError(28, 'No space left on device')
+
+        args = self.helper.parse(self.args())
+        with patch.object(self.helper, 'claim', side_effect=disk_full):
+            status = self.helper.launch(args, env=self.stand.env(**self.job), cwd=str(self.stand.work))
+        self.assertEqual(status, self.helper.REFUSED)
+        self.assertEqual(seen, [[True] * 3 + [False] * 3])
+        row = launches(self.receipt)[-1]
+        self.assertEqual(sorted(row['prune']['retired']), sorted(p.name for p in old[3:]))
+        self.assertIn('No space left', row['refusal'])
+        self.assertEqual(self.stand.launched(), [])
+
+    def test_a_refusal_before_the_claim_prunes_nothing(self):
+        old = self.old_targets()
+        out = self.launch(self.args(), RUSTC_WRAPPER='sccache')
+        self.assertEqual(out.returncode, self.helper.REFUSED, out.stderr)
+        self.assertTrue(all(p.exists() for p in old))
+        self.assertNotIn('prune', launches(self.receipt)[-1])
+
+    def test_rerun_after_a_partial_retirement_does_not_refuse(self):
+        first = self.launch(self.args())
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        record = Path(str(self.target) + '.owner.json')
+        self.assertTrue(record.exists())
+        shutil.rmtree(self.target)  # the target went, the terminal record stayed
+        second = self.launch(self.args(), GITHUB_RUN_ID='2')
+        self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+        shutil.rmtree(self.target)
+        record.unlink()
+        self.target.mkdir()  # an empty directory is all that is left
+        third = self.launch(self.args(), GITHUB_RUN_ID='3')
+        self.assertEqual(third.returncode, 0, third.stdout + third.stderr)
+        self.assertEqual([row['mode'] for row in launches(self.receipt)][-2:], ['warm-cold'] * 2)
+
+    def test_the_retry_does_not_prune(self):
+        old = self.old_targets()
+        first = self.launch(self.args(), FAKE_STATUS='1', FAKE_FAILED='rdy-qa/test/io')
+        self.assertEqual(first.returncode, 1, first.stderr)
+        self.assertEqual(sum(not p.exists() for p in old), 3)
+        retry = self.launch(['--target-dir', str(self.target), '--receipt', str(self.receipt),
+                             '--retry-job-target', 'cargo', 'qa', '--tier', 'release',
+                             '--retry-failed', 'target/qa/report.json'])
+        self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+        self.assertNotIn('prune', launches(self.receipt)[-1])
 
 
 def step_named(job, name):
