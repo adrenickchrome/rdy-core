@@ -1479,7 +1479,9 @@ class PruneWarmTargets(unittest.TestCase):
         os.symlink(outside, str(self.root / ('gate-build-linux-%s' % sha(50))) + '.owner.json')
         # a real target whose owner record is a link
         linked_owner = self.make('linux', 51, age=3000, owner=None)
-        Path(str(linked_owner) + '.owner.json').symlink_to(outside / 'precious')
+        valid = outside / 'valid-record.json'  # a terminal record that would retire the target if followed
+        valid.write_text('{"schema": 1, "state": "completed"}')
+        Path(str(linked_owner) + '.owner.json').symlink_to(valid)
         when = self.now - 3000 * 10 ** 9
         os.utime(str(linked_owner) + '.owner.json', ns=(when, when), follow_symlinks=False)
         # a real old target that is eligible
@@ -1488,6 +1490,8 @@ class PruneWarmTargets(unittest.TestCase):
         self.assertEqual(summary['retired'], [old.name])
         self.assertTrue((outside / 'precious').read_text() == 'x')
         self.assertTrue((linked_owner / 'artifact').exists())
+        self.assertTrue(os.path.islink(str(linked_owner) + '.owner.json'))
+        self.assertEqual(valid.read_text(), '{"schema": 1, "state": "completed"}')
         self.assertTrue(os.path.islink(self.root / ('gate-build-linux-%s' % sha(50))))
         self.assertEqual(sorted(e['name'] for e in summary['skipped']),
                          sorted(['gate-build-linux-%s' % sha(50), linked_owner.name]))
@@ -1547,6 +1551,8 @@ class PruneWarmTargets(unittest.TestCase):
         self.assertEqual(len(summary['errors']), 1)
         self.assertIn(bad.name, summary['errors'][0])
         self.assertTrue(bad.exists() and Path(str(bad) + '.owner.json').exists())
+        # the record says what was started, so a later attempt or a warm launch finishes it
+        self.assertEqual(json.loads(Path(str(bad) + '.owner.json').read_text())['state'], 'retiring')
         # the target goes before its record: a failure between them leaves only the terminal record
         again = self.make('linux', 43, age=4000)
         real_unlink = os.unlink
@@ -1563,7 +1569,124 @@ class PruneWarmTargets(unittest.TestCase):
         for path in (bad, again):
             self.assertFalse(path.exists())
             self.assertTrue(Path(str(path) + '.owner.json').exists())
-        self.assertEqual(self.prune(current)['errors'], [])
+            self.assertTrue(Path(str(path) + '.lock').exists())
+        # a later prune removes the orphan records and lock files
+        summary = self.prune(current)
+        self.assertEqual(summary['errors'], [])
+        for path in (bad, again):
+            self.assertFalse(Path(str(path) + '.owner.json').exists())
+            self.assertFalse(Path(str(path) + '.lock').exists())
+        self.assertEqual(self.names(), sorted(p.name for p in [current] + [self.root / ('gate-build-linux-%s' % sha(n)) for n in (1, 2, 3)]))
+
+    def test_a_later_prune_retries_a_retiring_target_and_it_keeps_no_slot(self):
+        current = self.make('linux', 100, age=0)
+        for n in range(1, 4):
+            self.make('linux', n, age=n)
+        half = self.make('linux', 41, age=2000)
+        real = self.helper.shutil.rmtree
+
+        def half_removed(path, *args, **kwargs):
+            if str(path) == str(half):
+                os.unlink(str(half / 'artifact'))  # the directory's own mtime is now the newest
+                raise OSError('device busy')
+            return real(path, *args, **kwargs)
+
+        with patch.object(self.helper.shutil, 'rmtree', side_effect=half_removed):
+            summary = self.prune(current)
+        self.assertEqual(summary['retired'], [])
+        self.assertEqual(len(summary['errors']), 1)
+        record = Path(str(half) + '.owner.json')
+        self.assertEqual(json.loads(record.read_text())['state'], 'retiring')
+        self.assertEqual(self.helper.owner_state(str(half)), 'retiring')
+        summary = self.prune(current)
+        self.assertEqual(summary['retired'], [half.name])
+        self.assertEqual(summary['errors'], [])
+        self.assertNotIn(half.name, summary['kept'])
+        self.assertFalse(half.exists() or record.exists() or Path(str(half) + '.lock').exists())
+        self.assertEqual(len(self.names()), 4)
+
+    def test_failed_removals_count_toward_the_limit_but_skips_do_not(self):
+        current = self.make('linux', 100, age=0)
+        for n in range(1, 4):
+            self.make('linux', n, age=n)
+        locked = self.make('linux', 30, age=9000)
+        self.lock(locked)
+        eligible = [self.make('linux', 40 + n, age=1000 + n) for n in range(12)]
+        calls = []
+
+        def busy(path, *args, **kwargs):
+            calls.append(path)
+            raise OSError('device busy')
+
+        with patch.object(self.helper.shutil, 'rmtree', side_effect=busy):
+            summary = self.prune(current)
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(len(summary['errors']), 4)
+        self.assertEqual(summary['retired'], [])
+        self.assertEqual(summary['remaining'], 8)
+        self.assertEqual([e['name'] for e in summary['skipped']], [locked.name])
+        self.assertTrue(all(p.exists() for p in eligible))
+
+    def test_orphan_records_and_locks_of_the_exact_job_are_collected(self):
+        current = self.make('linux', 100, age=0)
+        for n in range(1, 4):
+            self.make('linux', n, age=n)
+
+        def sidecars(job, n, *suffixes):
+            base = str(self.root / ('gate-build-%s-%s' % (job, sha(n))))
+            for suffix in suffixes:
+                Path(base + suffix).write_text('{"schema": 1, "state": "completed"}')
+            return [Path(base + suffix) for suffix in suffixes]
+
+        both = sidecars('linux', 60, '.owner.json', '.lock')
+        only_record = sidecars('linux', 61, '.owner.json')
+        only_lock = sidecars('linux', 62, '.lock')
+        held = sidecars('linux', 63, '.owner.json', '.lock')
+        self.lock(self.root / ('gate-build-linux-%s' % sha(63)))
+        mine = sidecars('linux', 100, '.owner.json')  # the current target's own sidecars are not orphans here
+        other_job = sidecars('macos', 64, '.owner.json', '.lock') + sidecars('linux-2', 65, '.lock')
+        stray = [self.root / 'gate-build-linux-notes.owner.json']
+        stray[0].write_text('x')
+        summary = self.prune(current)
+        self.assertEqual(summary['errors'], [])
+        for path in both + only_record + only_lock:
+            self.assertFalse(path.exists(), path)
+        for path in held + mine + other_job + stray:
+            self.assertTrue(path.exists(), path)
+        self.assertEqual([e['name'] for e in summary['skipped']], ['gate-build-linux-%s' % sha(63)])
+        self.assertEqual(len(self.names()), 4)
+
+    @unittest.skipIf(WINDOWS, 'symbolic links need a privilege on Windows')
+    def test_an_orphan_record_that_is_a_link_is_left_alone(self):
+        current = self.make('linux', 100, age=0)
+        outside = self.tmp / 'valid.json'
+        outside.write_text('{"schema": 1, "state": "completed"}')
+        record = self.root / ('gate-build-linux-%s.owner.json' % sha(70))
+        record.symlink_to(outside)
+        summary = self.prune(current)
+        self.assertTrue(os.path.islink(record))
+        self.assertEqual(outside.read_text(), '{"schema": 1, "state": "completed"}')
+        self.assertEqual(len(summary['skipped']), 1)
+
+    @unittest.skipIf(WINDOWS, 'POSIX errno of flock')
+    def test_only_contention_means_the_lock_is_held(self):
+        import errno
+        path = str(self.tmp / 'x.lock')
+        for number in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES, errno.EDEADLK):
+            with patch('fcntl.flock', side_effect=OSError(number, 'busy')):
+                self.assertIsNone(self.helper.try_lock(path))
+        with patch('fcntl.flock', side_effect=OSError(errno.ENOLCK, 'no locks')):
+            with self.assertRaises(self.helper.Refusal) as caught:
+                self.helper.try_lock(path)
+        self.assertIn('failed', str(caught.exception))
+        self.assertIn(path, str(caught.exception))
+        fd = self.helper.try_lock(path)
+        self.assertIsNotNone(fd)
+        self.assertIsNone(self.helper.try_lock(path))
+        self.helper.unlock_and_close(fd)
+        again = self.helper.try_lock(path)
+        self.assertIsNotNone(again)
+        self.helper.unlock_and_close(again)
 
     @unittest.skipIf(WINDOWS, 'POSIX modes')
     def test_group_writable_roots_still_prune(self):
@@ -1683,6 +1806,110 @@ class PruneLaunch(unittest.TestCase):
         again = self.helper.try_lock(str(self.target) + '.lock')
         self.assertIsNotNone(again)
         os.close(again)
+
+    def partly_retired(self, keep_a_subdirectory):
+        """A warm-ready target whose retirement failed partway: its record says `retiring`, and either nothing
+        or a subdirectory is left beside it."""
+        first = self.launch(self.args())
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        record = Path(str(self.target) + '.owner.json')
+        doc = json.loads(record.read_text())
+        doc.update(state='completed', status=0, warm_ready=True)
+        record.write_text(json.dumps(doc))
+        (self.target / 'deps').mkdir()
+        (self.target / 'deps' / 'libx.rlib').write_text('built')
+        (self.target / 'top-artifact').write_text('built')
+        real = shutil.rmtree
+
+        def fails_partway(path, *args, **kwargs):
+            if str(path) != str(self.target):
+                return real(path, *args, **kwargs)
+            for name in os.listdir(path):
+                if not (keep_a_subdirectory and name == 'deps'):
+                    full = os.path.join(path, name)
+                    real(full) if os.path.isdir(full) else os.unlink(full)
+            if keep_a_subdirectory:
+                os.unlink(os.path.join(path, 'deps', 'libx.rlib'))
+                os.mkdir(os.path.join(path, 'deps', 'left-over'))
+            raise OSError('device busy')
+
+        with patch.object(self.helper.shutil, 'rmtree', side_effect=fails_partway):
+            with self.assertRaises(OSError):
+                self.helper.retire_target(str(self.target))
+        self.assertEqual(json.loads(record.read_text())['state'], 'retiring')
+        self.assertTrue(self.target.is_dir())
+        self.assertEqual(os.listdir(self.target), ['deps'] if keep_a_subdirectory else [])
+        return record
+
+    def test_rerun_after_a_retirement_that_left_an_empty_directory_builds_clean(self):
+        record = self.partly_retired(keep_a_subdirectory=False)
+        again = self.launch(self.args(), GITHUB_RUN_ID='2')
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        self.assertEqual(launches(self.receipt)[-1]['mode'], 'warm-cold')
+        self.assertEqual(json.loads(record.read_text())['state'], 'completed')
+        self.assertEqual(len(self.stand.launched()), 2)
+
+    def test_rerun_after_a_retirement_that_left_a_partial_directory_builds_clean(self):
+        record = self.partly_retired(keep_a_subdirectory=True)
+        again = self.launch(self.args(), GITHUB_RUN_ID='2')
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        self.assertEqual(launches(self.receipt)[-1]['mode'], 'warm-cold')
+        self.assertFalse((self.target / 'deps').exists())
+        self.assertEqual(json.loads(record.read_text())['state'], 'completed')
+
+    @unittest.skipIf(WINDOWS, 'symbolic links need a privilege on Windows')
+    def test_a_retiring_record_beside_a_linked_target_refuses_and_touches_nothing(self):
+        record = self.partly_retired(keep_a_subdirectory=False)
+        outside = self.tmp / 'outside'
+        outside.mkdir()
+        (outside / 'precious').write_text('x')
+        self.target.rmdir()
+        self.target.symlink_to(outside, target_is_directory=True)
+        again = self.launch(self.args(), GITHUB_RUN_ID='2')
+        self.assertEqual(again.returncode, self.helper.REFUSED, again.stdout + again.stderr)
+        self.assertEqual((outside / 'precious').read_text(), 'x')
+        self.assertTrue(os.path.islink(self.target))
+        self.assertEqual(json.loads(record.read_text())['state'], 'retiring')
+
+    @unittest.skipIf(WINDOWS, 'symbolic links need a privilege on Windows')
+    def test_a_linked_root_in_a_real_launch_retires_nothing(self):
+        old = self.old_targets()
+        link = self.tmp / 'linked-home'
+        link.symlink_to(self.root, target_is_directory=True)
+        args = ['--target-dir', str(link / self.target.name), '--receipt', str(self.receipt),
+                '--prune-warm-targets', '--warm-job-target', 'cargo', 'qa', '--tier', 'release']
+        out = self.launch(args)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        row = launches(self.receipt)[-1]
+        self.assertEqual(row['prune']['retired'], [])
+        self.assertTrue(any('is a link' in e for e in row['prune']['errors']), row['prune'])
+        self.assertTrue(all((p / 'artifact').exists() and Path(str(p) + '.owner.json').exists() for p in old))
+        self.assertTrue(self.target.exists())
+
+    def test_the_prune_runs_before_the_claim_so_a_full_disk_recovers(self):
+        old = self.old_targets()
+        seen = []
+
+        def disk_full(path):
+            seen.append([p.exists() for p in old])
+            raise OSError(28, 'No space left on device')
+
+        args = self.helper.parse(self.args())
+        with patch.object(self.helper, 'claim', side_effect=disk_full):
+            status = self.helper.launch(args, env=self.stand.env(**self.job), cwd=str(self.stand.work))
+        self.assertEqual(status, self.helper.REFUSED)
+        self.assertEqual(seen, [[True] * 3 + [False] * 3])
+        row = launches(self.receipt)[-1]
+        self.assertEqual(sorted(row['prune']['retired']), sorted(p.name for p in old[3:]))
+        self.assertIn('No space left', row['refusal'])
+        self.assertEqual(self.stand.launched(), [])
+
+    def test_a_refusal_before_the_claim_prunes_nothing(self):
+        old = self.old_targets()
+        out = self.launch(self.args(), RUSTC_WRAPPER='sccache')
+        self.assertEqual(out.returncode, self.helper.REFUSED, out.stderr)
+        self.assertTrue(all(p.exists() for p in old))
+        self.assertNotIn('prune', launches(self.receipt)[-1])
 
     def test_rerun_after_a_partial_retirement_does_not_refuse(self):
         first = self.launch(self.args())

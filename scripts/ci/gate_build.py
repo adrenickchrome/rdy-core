@@ -42,12 +42,16 @@ before launching `cargo qa`; it also checks the artifact digest again after list
 A warm or retry launch holds a lock on `<target>.lock` (a non-blocking exclusive flock; msvcrt.locking on
 Windows) from its claim to its end, and refuses a target another process holds. With `--prune-warm-targets`,
 a warm launch then retires old warm targets: the directories `gate-build-<job>-<hex sha>` of the current
-target's exact job, beside it. The newest 3 and the current target stay. A target is retired only when its
-lock is free and its ownership record is terminal (completed or retried); a locked, claimed, retrying,
-malformed or missing record, a link or a junction is skipped and the next one is tried. Each retirement
-removes the target and then its record, and at most 4 are retired per launch. The summary and any errors
-go to the receipt and never change the gate's status. A warm launch that finds only a leftover empty
-directory without a record, or a record without its directory (a partial retirement), clears it and builds clean.
+target's exact job, beside it. The prune runs after the launch's own checks and its lock, and before the
+launch claims its target, so a full disk recovers on its own. The newest 3 and the current target stay. A
+target is retired only when its lock is free and its ownership record is terminal (completed, retried or
+retiring); a locked, claimed, retrying, malformed or missing record, a link or a junction is skipped and the
+next one is tried. A root that is a link (as named, or once resolved) retires nothing. Each retirement marks
+the record `retiring`, removes the target and then removes its record; at most 4 attempts, retired or failed,
+are made per launch. The orphan `<target>.owner.json` and `<target>.lock` of an exact-job target that is gone
+are removed too. The summary and any errors go to the receipt and never change the gate's status. A warm
+launch that finds a `retiring` record (with any part of its directory), only a leftover empty directory
+without a record, or a record without its directory (a partial retirement), clears it and builds clean.
 
 `--retry-job-target` is the one same-job retry of the failed binaries (`--retry-failed`): it reuses the
 first launch's target, and only that. Before Cargo runs it refuses a missing or changed record, another
@@ -72,6 +76,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import csv
 import datetime
+import errno
 import hashlib
 import json
 import os
@@ -451,7 +456,9 @@ def clean_unready(target, owner_file, owner):
 PRUNE_KEEP = 3
 PRUNE_LIMIT = 4
 LOCK_SUFFIX = '.lock'
-TERMINAL_STATES = ('completed', 'retried')
+TERMINAL_STATES = ('completed', 'retried', 'retiring')
+# What a failed non-blocking lock reports when another process holds the lock (POSIX and Windows).
+LOCK_BUSY = (errno.EACCES, errno.EDEADLK, errno.EWOULDBLOCK, errno.EAGAIN)
 
 
 def lock_path(target):
@@ -471,17 +478,59 @@ def try_lock(path):
         else:
             import fcntl
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
+    except OSError as e:
         os.close(fd)
-        return None
+        if e.errno in LOCK_BUSY:
+            return None
+        raise Refusal('the lock %s failed: %s' % (path, e))
     return fd
 
 
-def clear_leftovers(target, owner_file):
-    """Before a warm launch claims: an empty plain target directory with no ownership record, or a record
-    whose target is gone, is what a partly failed retirement leaves. Neither guards anything; remove it."""
+def unlock_and_close(fd):
+    """Releases a lock descriptor: Windows unlocks the byte explicitly before it closes."""
+    if os.name == 'nt':
+        try:
+            import msvcrt
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
+    os.close(fd)
+
+
+def release_lock(fd, path, remove):
+    """Releases the lock on `path`, and removes the lock file when its target is gone."""
     try:
-        if not os.path.lexists(target):
+        if remove and os.name != 'nt':
+            os.unlink(path)  # while held, so nobody locks a file that is about to go
+    except OSError:
+        pass
+    unlock_and_close(fd)
+    try:
+        if remove and os.name == 'nt':
+            os.unlink(path)
+    except OSError:
+        pass
+
+
+def clear_leftovers(target, owner_file):
+    """Under the target's lock, before a warm launch claims: what a partly failed retirement leaves. A record
+    that says `retiring` condemns its target, whatever is left of it: remove both. An empty plain target
+    directory with no record, or a record whose target is gone, guards nothing either. A link is refused."""
+    try:
+        retiring = False
+        if os.path.lexists(owner_file) and not is_link(owner_file) and stat.S_ISREG(os.lstat(owner_file).st_mode):
+            try:
+                retiring = read_owner(owner_file).get('state') == 'retiring'
+            except Refusal:
+                pass
+        if retiring:
+            if os.path.lexists(target):
+                if is_link(target) or not os.path.isdir(target):
+                    raise Refusal('the leftover of an earlier retirement, %s, is not a plain directory' % target)
+                shutil.rmtree(target)
+            os.unlink(owner_file)
+        elif not os.path.lexists(target):
             if os.path.lexists(owner_file) and not is_link(owner_file) and os.path.isfile(owner_file):
                 os.unlink(owner_file)
         elif (not os.path.lexists(owner_file) and not is_link(target) and os.path.isdir(target)
@@ -492,8 +541,9 @@ def clear_leftovers(target, owner_file):
 
 
 def retire_target(path):
-    """Retires one warm target under its own lock: the directory first, then its ownership record. Returns
-    why it was skipped, or None when it is gone. Raises OSError when a removal fails."""
+    """Retires one warm target under its own lock: the record is marked `retiring`, then the directory goes,
+    then the record. A failure between leaves a `retiring` record that a later prune or warm launch finishes.
+    Returns why it was skipped, or None when it is gone. Raises OSError when a removal fails."""
     owner_file = owner_path(path)
     try:
         fd = try_lock(lock_path(path))
@@ -515,6 +565,8 @@ def retire_target(path):
             return 'the ownership record is unusable: %s' % e
         if owner.get('state') not in TERMINAL_STATES:
             return 'the ownership record is %s, not terminal' % (owner.get('state'),)
+        if owner.get('state') != 'retiring':
+            write_owner(owner_file, dict(owner, state='retiring'), create=False)
         shutil.rmtree(path)
         if os.path.lexists(path):
             raise OSError('the target remains after removal')
@@ -522,23 +574,51 @@ def retire_target(path):
         retired = True
         return None
     finally:
-        try:
-            if retired and os.name != 'nt':
-                os.unlink(lock_path(path))  # while held, so nobody locks a file that is about to go
-        except OSError:
-            pass
-        os.close(fd)
-        try:
-            if retired and os.name == 'nt':
-                os.unlink(lock_path(path))
-        except OSError:
-            pass
+        release_lock(fd, lock_path(path), retired)
 
 
-def prune_warm_targets(target):
+def owner_state(path):
+    """The state in the target's ownership record, or None when it is missing, linked or unusable."""
+    owner_file = owner_path(path)
+    try:
+        if is_link(owner_file) or not stat.S_ISREG(os.lstat(owner_file).st_mode):
+            return None
+        return read_owner(owner_file).get('state')
+    except (OSError, Refusal):
+        return None
+
+
+def clean_orphan(root, name):
+    """Removes the `.owner.json` and `.lock` of the exact-job target `name` whose directory is gone, under its
+    lock. Returns why it was skipped, or None when cleaned. Raises OSError when a removal fails."""
+    path = os.path.join(root, name)
+    try:
+        fd = try_lock(lock_path(path))
+    except Refusal as e:
+        return 'the lock cannot be taken: %s' % e
+    if fd is None:
+        return 'locked by another process'
+    cleaned = False
+    try:
+        if os.path.lexists(path):
+            return 'the target is there'
+        owner_file = owner_path(path)
+        if os.path.lexists(owner_file):
+            if is_link(owner_file) or not stat.S_ISREG(os.lstat(owner_file).st_mode):
+                return 'the orphan ownership record is a link or not a file'
+            os.unlink(owner_file)
+        cleaned = True
+        return None
+    finally:
+        release_lock(fd, lock_path(path), cleaned)
+
+
+def prune_warm_targets(target, raw_root=None):
     """Retires old inactive warm targets of the current target's exact job, in its parent directory.
-    Keeps the newest PRUNE_KEEP and the current one; retires at most PRUNE_LIMIT, oldest first. Returns a
-    summary for the receipt: kept, retired, skipped (name and reason), errors and the number not yet looked at."""
+    Keeps the newest PRUNE_KEEP and the current one; makes at most PRUNE_LIMIT attempts (a failed removal
+    counts, a skip does not), oldest first. `raw_root` is the parent as named, before its links were resolved.
+    Returns a summary for the receipt: kept, retired, skipped (name and reason), errors and the number not yet
+    looked at."""
     root, current = os.path.split(target)
     match = re.fullmatch(r'gate-build-(.+)-[0-9a-f]{40,64}', current)
     summary = {'root': root, 'job': match and match.group(1), 'kept': [current], 'retired': [], 'skipped': [],
@@ -547,13 +627,30 @@ def prune_warm_targets(target):
         summary['errors'].append('the current target %s is not a gate-build-<job>-<sha> directory' % current)
         return summary
     try:
-        if is_link(root):
-            raise OSError('the root %s is a link' % root)
+        for named in (raw_root, root):
+            if named and os.path.lexists(named) and is_link(named):
+                raise OSError('the root %s is a link' % named)
         names = os.listdir(root)
     except OSError as e:
         summary['errors'].append('the root cannot be read: %s' % e)
         return summary
-    exact = re.compile(r'gate-build-%s-[0-9a-f]{40,64}' % re.escape(match.group(1)))
+    job = re.escape(match.group(1))
+    exact = re.compile(r'gate-build-%s-[0-9a-f]{40,64}' % job)
+    sidecar = re.compile(r'(gate-build-%s-[0-9a-f]{40,64})(?:%s|%s)' % (job, re.escape(OWNER_SUFFIX),
+                                                                       re.escape(LOCK_SUFFIX)))
+    orphans = set()
+    for name in names:
+        side = sidecar.fullmatch(name)
+        if side and side.group(1) != current and not os.path.lexists(os.path.join(root, side.group(1))):
+            orphans.add(side.group(1))
+    for name in sorted(orphans):
+        try:
+            reason = clean_orphan(root, name)
+        except OSError as e:
+            summary['errors'].append('%s: %s' % (name, e))
+            continue
+        if reason is not None:
+            summary['skipped'].append({'name': name, 'reason': 'orphan record or lock: %s' % reason})
     found = []
     for name in sorted(names):
         if name == current or not exact.fullmatch(name):
@@ -569,6 +666,8 @@ def prune_warm_targets(target):
                 recent = max(recent, os.lstat(owner_path(path)).st_mtime_ns)
             except OSError:
                 pass
+            if owner_state(path) == 'retiring':
+                recent = 0  # already condemned by an earlier attempt: it keeps no slot among the newest
         except OSError as e:
             summary['errors'].append('%s: %s' % (name, e))
             continue
@@ -576,16 +675,19 @@ def prune_warm_targets(target):
     found.sort(reverse=True)  # newest first; equal times, the greater name is the newer
     summary['kept'] += [name for _, name in found[:PRUNE_KEEP]]
     candidates = [name for _, name in found[PRUNE_KEEP:]][::-1]  # the oldest first
+    attempts = 0
     for i, name in enumerate(candidates):
-        if len(summary['retired']) >= PRUNE_LIMIT:
+        if attempts >= PRUNE_LIMIT:
             summary['remaining'] = len(candidates) - i
             break
         try:
             reason = retire_target(os.path.join(root, name))
         except OSError as e:
+            attempts += 1
             summary['errors'].append('%s: %s' % (name, e))
             continue
         if reason is None:
+            attempts += 1
             summary['retired'].append(name)
         else:
             summary['skipped'].append({'name': name, 'reason': reason})
@@ -811,7 +913,7 @@ def launch(args, env=None, cwd=None):
         return launch_locked(args, env, cwd, held)
     finally:
         for fd in held:
-            os.close(fd)
+            unlock_and_close(fd)
 
 
 def launch_locked(args, env, cwd, held):
@@ -828,6 +930,8 @@ def launch_locked(args, env, cwd, held):
               'inherited_target_dir': env.get('CARGO_TARGET_DIR'), 'refusal': None, 'status': None}
     owner = None
     try:
+        # The parent as named, before target_path resolves its links: a pruning launch refuses a linked root.
+        raw_root = os.path.dirname(os.path.abspath(os.path.join(cwd, args.target_dir)))
         target = target_path(os.path.join(cwd, args.target_dir))
         owner_file = owner_path(target)
         record.update(target_dir=target, owner_record=owner_file)
@@ -845,14 +949,14 @@ def launch_locked(args, env, cwd, held):
             if fd is None:
                 raise Refusal('the target %s is held by another process (lock %s)' % (target, lock_path(target)))
             held.append(fd)
-        if warm:
-            clear_leftovers(target, owner_file)
-        reused = warm and os.path.lexists(target)
-        if not retry and not reused:
+        def refuse_claimed():
             refuse_existing(target)
             if os.path.lexists(owner_file):
                 raise Refusal('the job-ownership record %s already exists: every first launch claims a new '
                               'target' % owner_file)
+
+        if not warm and not retry:
+            refuse_claimed()
         check_command(command, retry)
         leaks = env_refusals(env)
         if leaks:
@@ -864,6 +968,17 @@ def launch_locked(args, env, cwd, held):
         rustc = shutil.which('rustc', path=env.get('PATH'))
         if cargo is None or rustc is None:
             raise Refusal('cargo or rustc is missing from PATH')
+        if warm:
+            if getattr(args, 'prune_warm_targets', False):
+                # Before the claim, so a full disk can recover: a launch that cannot claim has still made room.
+                try:
+                    record['prune'] = prune_warm_targets(target, raw_root=raw_root)
+                except Exception as e:  # the cleanup never changes the gate's status
+                    record['prune'] = {'error': '%s: %s' % (type(e).__name__, e)}
+            clear_leftovers(target, owner_file)
+            reused = os.path.lexists(target)
+            if not reused:
+                refuse_claimed()
         if retry or reused:
             owner = trusted_owner(owner_file) if reused else read_owner(owner_file)
             if not os.path.lexists(target) or is_link(target) or not os.path.isdir(target):
@@ -990,11 +1105,6 @@ def launch_locked(args, env, cwd, held):
                   % (owner_file, e), file=sys.stderr)
             owner = None
             record['owner_record'] = None
-    if warm and getattr(args, 'prune_warm_targets', False):
-        try:
-            record['prune'] = prune_warm_targets(target)
-        except Exception as e:  # the cleanup never changes the gate's status
-            record['prune'] = {'error': '%s: %s' % (type(e).__name__, e)}
     index = write_receipt(receipt, record)
     where = 'its first launch\'s target' if retry else 'the verified warm target' if reused else 'the new empty target'
     print('gate_build: %s in %s %s, at %s' % (' '.join(command), where, target, sha), flush=True)
