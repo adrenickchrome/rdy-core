@@ -3689,6 +3689,17 @@ not json
     const ADDED_AFTER_SPLIT: &[&str] = &[
         "cli_hooks::r700h_completion_policy_is_child_local: test",
         "cli_hooks_native::r700h_completion_watchdog_kills_descendants: test",
+        "cli_query_language::qly5_cli_scope_defaults_and_explicit_scopes_match_the_contract: test",
+        "cli_query_language::qly5_existing_flags_and_positional_identity_stay_equal: test",
+        "cli_query_language::qly5_four_query_goldens_hold_exact_bytes: test",
+        "cli_query_language::qly5_full_250000_rows_are_printed_without_a_cursor: test",
+        "cli_query_language::qly5_json_and_daemon_rows_match_without_paging: test",
+        "cli_query_language::qly5_live_predecessor_comparison_when_available: test",
+        "cli_query_language::qly5_no_stage_stdout_stderr_and_status_are_byte_identical: test",
+        "cli_query_language::qly5_pipe_values_and_custom_pack_links_route_correctly: test",
+        "cli_query_language::qly5_staged_text_headers_columns_and_values_are_exact: test",
+        "cli_query_language::qly6_help_prints_filter_then_query_guide: test",
+        "cli_query_language::qly7_cli_query_refusals_keep_the_legacy_filter_branch: test",
     ];
 
     /// The `cli` area was one binary of 460 tests, and the Windows gate packed its pool around that
@@ -4081,6 +4092,13 @@ not json
             }
         }
         assert_eq!((whole.len(), windows.len()), (204, 58));
+        for binary in [
+            "rdy-daemon/test/query_language",
+            "rdy-engine/test/query_cost",
+            "rdy-schema/test/query",
+        ] {
+            assert!(whole.insert(binary.to_string()));
+        }
         let meta = our_metadata();
         for ((os, tier), want) in PLATFORM_TIERS.into_iter().zip([&whole, &whole, &windows]) {
             assert_eq!(&gate_binaries(&meta, &ours, tier), want, "{os}");

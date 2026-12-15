@@ -4,6 +4,7 @@ use rdy_schema::filter::{
     Dir, Expr, FILTER_GUIDE, Field, Filter, FilterError, LinkKind, MAX_FIELD_NAME,
     MAX_FILTER_CHARS, MAX_FILTER_DEPTH, MAX_LINK_NESTING, Needs, Op, Value, parse,
 };
+use rdy_schema::query;
 use rdy_schema::{Pack, PackSet};
 
 fn standard() -> Pack {
@@ -22,7 +23,15 @@ fn with_areas() -> Pack {
 }
 
 fn ok(text: &str) -> Filter {
-    parse(text, &standard()).unwrap_or_else(|e| panic!("{text:?} is refused: {e}"))
+    same_query(text, &standard())
+}
+
+fn same_query(text: &str, pack: &Pack) -> Filter {
+    let filter = parse(text, pack).unwrap_or_else(|e| panic!("{text:?} is refused: {e}"));
+    let query = query::parse(text, pack).unwrap_or_else(|e| panic!("{text:?} is refused: {e}"));
+    assert_eq!(query.filter, filter, "{text:?}");
+    assert!(query.stages.is_empty(), "{text:?}");
+    filter
 }
 
 fn expr(text: &str) -> Expr {
@@ -368,7 +377,7 @@ fn dq3_values_of_closed_fields_are_checked() {
             .to_string(),
         "filter: no area zzzzzzzzz at column 8"
     );
-    assert!(parse("area = billing", &with_areas()).is_ok());
+    same_query("area = billing", &with_areas());
     assert_eq!(
         refused("trait = loud"),
         "filter: loud is not a trait at column 9"

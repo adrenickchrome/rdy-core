@@ -3,7 +3,7 @@
 //! the CLI does. Each server reads a person home of its own; no test reads the real one.
 use rdy_engine::Rdy;
 use rdy_model::BlockId;
-use rdy_qa::daemon::{Hosted, Served, short_tempdir};
+use rdy_qa::daemon::{Served, short_tempdir};
 use rdy_qa::fixtures::{land, write};
 use rdy_qa::mcp::{KungfuValues, McpClient, Reply};
 use rdy_qa::mcp_http::{Endpoint, LEGACY, call, claim, legacy, pairs};
@@ -145,27 +145,27 @@ fn rfr3_mcp_single_matches_cli_on_both_transports() {
     let mut r = Rdy::open(served.dir.path()).unwrap();
     let ids = project(&mut r);
     r.close().unwrap();
-    let two = tempfile::tempdir().unwrap();
-    copy(served.dir.path(), two.path());
-    std::fs::write(two.path().join(".rdy/local.yaml"), ON).unwrap();
+    // HTTP runs in its own served child, not in this test process: Hosted::start_in would
+    // resolve the runner's HOME rather than the isolated environment of Served.
+    let http_served = Served::seeded(|dir| {
+        copy(served.dir.path(), dir);
+        std::fs::write(dir.join(".rdy.yaml"), "pack: rdy-standard\n").unwrap();
+    });
+    std::fs::write(http_served.dir.path().join(".rdy/local.yaml"), ON).unwrap();
     let mut c = McpClient::start_proxy(&served);
+    let http_client = McpClient::start_proxy(&http_served);
     c.call(
         "rdy_session",
         json!({"actor": "agent:s", "run": "s1", "role": "writer"}),
     )
     .ok();
-    let hosted = Hosted::start_in(two);
-    let url = hosted
-        .run
-        .as_ref()
-        .expect("running")
-        .shared()
-        .site_info
-        .get()
-        .and_then(|i| i.url.clone().ok())
-        .expect("the site listens");
-    let token = std::fs::read_to_string(hosted.dir.path().join(".rdy/run/mcp-token")).unwrap();
-    let ep = Endpoint::of(&url, token.trim_end());
+    let config = http_served.rdy(&["mcp", "--http-config"]);
+    assert!(config.status.success(), "{config:?}");
+    let text = String::from_utf8(config.stdout).unwrap();
+    let url = text.lines().next().unwrap().strip_prefix("url: ").unwrap();
+    let site = format!("{}/", url.strip_suffix("/~mcp").unwrap());
+    let token = std::fs::read_to_string(http_served.dir.path().join(".rdy/run/mcp-token")).unwrap();
+    let ep = Endpoint::of(&site, token.trim_end());
     let (a, b) = (short_tempdir(), short_tempdir());
     let both = |c: &mut McpClient, args: &dyn Fn(&Path) -> Value| {
         // each transport names its own folder in a message; the folder is matched as JSON
@@ -301,4 +301,5 @@ fn rfr3_mcp_single_matches_cli_on_both_transports() {
     let help = c.tool_help("rdy_export");
     let props = &help["inputSchema"]["properties"];
     assert!(props["layout"].to_string().contains("single"), "{props}");
+    drop(http_client);
 }

@@ -532,7 +532,7 @@ fn scc1_successor_starts_from_the_shipped_predecessor() {
         // selected file
         let selects = |name: &str| text.contains(&format!("fixtures/contracts/{name}\""));
         assert!(
-            selects(CURRENT) || LATER.iter().any(|n| selects(n)),
+            selects("m5c-v1.json"),
             "{file} selects {CURRENT} or a later successor"
         );
         assert!(
@@ -1065,6 +1065,7 @@ fn scc7_predecessor_fixtures_keep_their_bytes() {
         .map(|(n, _)| *n)
         .chain([CURRENT])
         .chain(LATER)
+        .chain(["m5c-v1.json"])
         .collect();
     want.sort();
     assert_eq!(

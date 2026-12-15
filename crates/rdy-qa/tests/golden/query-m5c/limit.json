@@ -1,0 +1,31 @@
+{
+  "empty": {
+    "columns": [
+      "id",
+      "type",
+      "path",
+      "summary"
+    ],
+    "rows": [],
+    "steps": 3,
+    "total": 0
+  },
+  "truncated": {
+    "columns": [
+      "id",
+      "type",
+      "path",
+      "summary"
+    ],
+    "rows": [
+      [
+        "c-J771M",
+        "claim",
+        "doc",
+        "B."
+      ]
+    ],
+    "steps": 5,
+    "total": 1
+  }
+}

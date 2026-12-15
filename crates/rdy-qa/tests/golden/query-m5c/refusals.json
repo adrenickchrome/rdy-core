@@ -1,0 +1,36 @@
+{
+  "syntax": [
+    {"query":"type = claim | selec id","code":"E_BAD_INPUT","message":"query: unknown stage selec; did you mean select? at column 16","fix":"read the query guide in rdy_schema, or run rdy q --help"},
+    {"query":"type = claim | nonsense","code":"E_BAD_INPUT","message":"query: unknown stage nonsense at column 16","fix":"read the query guide in rdy_schema, or run rdy q --help"},
+    {"query":"type = claim | select","code":"E_BAD_INPUT","message":"query: expected a column at column 22","fix":"read the query guide in rdy_schema, or run rdy q --help"},
+    {"query":"type = claim | select count","code":"E_BAD_INPUT","message":"query: count is a column only after a count stage at column 23","fix":"read the query guide in rdy_schema, or run rdy q --help"},
+    {"query":"type = claim | select nooooo","code":"E_BAD_INPUT","message":"query: unknown column nooooo at column 23","fix":"read the query guide in rdy_schema, or run rdy q --help"},
+    {"query":"type = claim | select tpye","code":"E_BAD_INPUT","message":"query: unknown column tpye; did you mean type? at column 23","fix":"read the query guide in rdy_schema, or run rdy q --help"},
+    {"query":"type = claim | select stranger.id","code":"E_BAD_INPUT","message":"query: unknown name stranger at column 23","fix":"read the query guide in rdy_schema, or run rdy q --help"},
+    {"query":"type = claim | follow out contains as start","code":"E_BAD_INPUT","message":"query: name start is taken at column 39","fix":"read the query guide in rdy_schema, or run rdy q --help"},
+    {"query":"type = claim | limit 250001","code":"E_BAD_INPUT","message":"query: limit takes a whole number from 1 to 250000 at column 22","fix":"read the query guide in rdy_schema, or run rdy q --help"},
+    {"query":"type = claim | select id | where has key","code":"E_BAD_INPUT","message":"query: where needs a block; put it before select and count at column 28","fix":"read the query guide in rdy_schema, or run rdy q --help"},
+    {"query":"type = claim | where tpye = claim","code":"E_BAD_INPUT","message":"query: unknown field tpye; did you mean type? at column 22","fix":"read the query guide in rdy_schema, or run rdy q --help"},
+    {"query":"type = claim | select id | sort type","code":"E_BAD_INPUT","message":"query: unknown column type at column 33","fix":"read the query guide in rdy_schema, or run rdy q --help"},
+    {"query":"type = claim |","code":"E_BAD_INPUT","message":"query: expected a stage at column 15","fix":"read the query guide in rdy_schema, or run rdy q --help"},
+    {"query":"type = claim | follow sideways contains","code":"E_BAD_INPUT","message":"query: expected in or out at column 23","fix":"read the query guide in rdy_schema, or run rdy q --help"},
+    {"query":"type = claim | follow out","code":"E_BAD_INPUT","message":"query: expected a link kind at column 26","fix":"read the query guide in rdy_schema, or run rdy q --help"},
+    {"query":"type = claim | follow out contains as","code":"E_BAD_INPUT","message":"query: expected a name at column 38","fix":"read the query guide in rdy_schema, or run rdy q --help"},
+    {"query":"type = claim | follow out contains as 1bad","code":"E_BAD_INPUT","message":"query: a name starts with a letter and has 1 to 32 letters, digits or _ at column 39","fix":"read the query guide in rdy_schema, or run rdy q --help"},
+    {"query":"type = claim | follow out contains 0..1","code":"E_BAD_INPUT","message":"query: a range is <min>..<max> with 1 <= min <= max <= 3 at column 36","fix":"read the query guide in rdy_schema, or run rdy q --help"},
+    {"query":"type = claim | limit 0","code":"E_BAD_INPUT","message":"query: limit takes a whole number from 1 to 250000 at column 22","fix":"read the query guide in rdy_schema, or run rdy q --help"},
+    {"query":"type = claim | limit -1","code":"E_BAD_INPUT","message":"query: limit takes a whole number from 1 to 250000 at column 22","fix":"read the query guide in rdy_schema, or run rdy q --help"},
+    {"query":"type = claim | count | count","code":"E_BAD_INPUT","message":"query: count cannot follow select or count at column 24","fix":"read the query guide in rdy_schema, or run rdy q --help"},
+    {"query":"type = claim | select id | follow out contains","code":"E_BAD_INPUT","message":"query: follow needs a block; put it before select and count at column 28","fix":"read the query guide in rdy_schema, or run rdy q --help"},
+    {"query":"type = claim | select id id","code":"E_BAD_INPUT","message":"query: column id is repeated at column 26","fix":"read the query guide in rdy_schema, or run rdy q --help"},
+    {"query":"type = claim | count no","code":"E_BAD_INPUT","message":"query: unexpected no at column 22","fix":"read the query guide in rdy_schema, or run rdy q --help"},
+    {"query":"type = claim | select star.id","code":"E_BAD_INPUT","message":"query: unknown name star at column 23","fix":"read the query guide in rdy_schema, or run rdy q --help"}
+  ],
+  "source": [
+    {"args":{},"code":"E_BAD_INPUT","message":"rdy_query needs filter or query","fix":"pass filter to select blocks, or query to get rows"},
+    {"args":{"filter":"type = claim","query":"type = claim"},"code":"E_BAD_INPUT","message":"give filter or query, not both","fix":"pass filter to select blocks, or query to get rows"}
+  ],
+  "cursor": {"code":"E_BAD_INPUT","message":"page is not a cursor from rdy_query's next","fix":"pass next from the previous page, unchanged"},
+  "stale": {"code":"E_PAGE_STALE","message":"the matches behind this page changed since the first page, or the query differs","fix":"the read, briefing, search, diff or query moved; start again without a cursor"},
+  "tokens": {"code":"E_LIMIT","message":"max_tokens 100001 is over the limit of 100000","fix":"ask for at most 100000 tokens and page through the rest"}
+}

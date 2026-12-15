@@ -175,6 +175,7 @@ fn vxs1_successor_starts_from_the_integrated_fixture() {
         .chain(FORMER)
         .chain([SUCCESSOR])
         .chain(["rdy-0680-v1.json"])
+        .chain(["m5c-v1.json"])
         .collect();
     want.sort();
     assert_eq!(
@@ -186,7 +187,7 @@ fn vxs1_successor_starts_from_the_integrated_fixture() {
         let text =
             std::fs::read_to_string(root.join(file)).unwrap_or_else(|e| panic!("{file}: {e}"));
         assert!(
-            text.contains(&format!("fixtures/contracts/{SUCCESSOR}\"")),
+            text.contains("fixtures/contracts/m5c-v1.json\""),
             "{file} selects {SUCCESSOR}"
         );
         for earlier in [PREDECESSOR, CURRENT].into_iter().chain(FORMER) {
@@ -729,9 +730,9 @@ fn tree_digest(dir: &Path) -> (usize, String) {
 /// vxs9: M5a changes no released format or stored identity. Every earlier contract fixture keeps
 /// its bytes and [`CURRENT`] has its frozen bytes; the inherited MCP, review, site and module
 /// goldens, the released dump fixtures, the native store fixtures and the sync vectors keep
-/// theirs; the goldens folder holds those and M5a's own and no other; the vector golden holds no
-/// review member; and the contract's store registry, formats and derived identities are the
-/// predecessor's.
+/// theirs; the goldens folder holds the kept trees, M5a's own goldens and M5c's query goldens;
+/// the vector golden holds no review member; and the contract's store registry, formats and
+/// derived identities are the predecessor's.
 #[test]
 fn vxs9_released_fixtures_and_stored_identities_keep_their_bytes() {
     for (name, want) in EARLIER {
@@ -766,6 +767,7 @@ fn vxs9_released_fixtures_and_stored_identities_keep_their_bytes() {
         .map(|(t, _, _)| *t)
         .filter(|t| t.starts_with("tests/golden/"))
         .chain(["tests/golden/mcp-m5a"])
+        .chain(["tests/golden/query-m5c"])
         .collect();
     want.sort();
     assert_eq!(goldens, want, "the goldens folder");

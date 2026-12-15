@@ -1,0 +1,68 @@
+{
+  "version": 1,
+  "dump": "m5c-store-v1.rdydump",
+  "dump_sha256": "b6059342b098c1bd3f0cdd7e36251fb1fff184f7599f7aed0273bb0052d849be",
+  "logical_content_blake3": "f327b49245e1f62f87bd269bb617241532d1def814a3822e3d93f7caf6caa53d",
+  "logical_content_rule": "BLAKE3 over compact JSON of ordered [id,type,summary] value rows from the work view, type = claim",
+  "scope": "view:work",
+  "ids_in_reading_order": ["c-J771M", "c-B4SZD"],
+  "queries": [
+    "type = claim",
+    "type = claim | select id type summary",
+    "type = claim | follow out describes | select start.id id depth via",
+    "type = claim | count"
+  ],
+  "native_targets": ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"],
+  "determinism_queries": [
+    "type = claim | where type = claim | select id summary fields.missing",
+    "type = claim | follow out describes | select start.id id depth via",
+    "type = claim | count by summary | sort summary",
+    "type = claim | select fields.list fields.obj fields.missing | distinct | limit 1"
+  ],
+  "recipe_pack": "name: query-determinism\nversion: \"1\"\nextends: rdy-standard\nblock_types:\n  claim:\n    prefix: c\n    traits: [normative, describes]\n    body: required\n    fields:\n      list: { kind: list }\n      obj: { kind: map }\n",
+  "recipe_ops": [
+    {"op":"create","type":"doc","id":"d-00001","fields":{"name":"recipe","title":"Recipe","doc_type":"page"}},
+    {"op":"create","type":"section","id":"s-00001","parent":"d-00001","fields":{"title":"Recipe","lifecycle":"draft"}},
+    {"op":"create","type":"claim","id":"c-00001","parent":"s-00001","body":"Tie.","fields":{"list":["nested",{"b":[2,1],"a":true}],"obj":{"z":[false,null],"a":{"nested":"yes"}}},"links":{"describes":["c-00002","c-00003"]}},
+    {"op":"create","type":"claim","id":"c-00002","parent":"s-00001","body":"Tie.","links":{"describes":["c-00004"]}},
+    {"op":"create","type":"claim","id":"c-00003","parent":"s-00001","body":"Tie.","links":{"describes":["c-00004"]}},
+    {"op":"create","type":"claim","id":"c-00004","parent":"s-00001","body":"Target."},
+    {"op":"create","type":"claim","id":"c-00005","parent":"s-00001","body":"Tie."}
+  ],
+  "recipe_extra_ties": {"first": 6, "count": 20, "id_format": "c-{n:05}", "parent": "s-00001", "body": "Tie."},
+  "recipe_map_permutation": "{\"z\":[false,null],\"a\":{\"nested\":\"yes\"}}",
+  "recipe_updates": [
+    {"op":"update","id":"c-00002","fields":{"list":[1]}},
+    {"op":"update","id":"c-00003","fields":{"list":[2]}}
+  ],
+  "recipe_queries": [
+    "type = claim | select id summary lifecycle fields.list fields.obj fields.missing | sort summary",
+    "id = c-00001 | follow out describes 1..2 | select id depth via lifecycle | sort depth",
+    "type = claim | count by summary | sort summary",
+    "type = claim | select summary | sort summary | distinct"
+  ],
+  "cap_cases": {
+    "steps": {"hub_targets": 500, "limit": 247997, "past_limit": 247998, "sort_stages": 12, "steps": 4000000, "refusal_stage": 17},
+    "rows": {"hub_targets": 501, "row_cap": 250000, "refusal_stage": 3}
+  },
+  "perf_step_case": {
+    "blocks": 250000,
+    "extra_prose": 248997,
+    "sort_stages": 11,
+    "limit": 249000,
+    "steps": 4000000,
+    "rule": "250000 scan + 1000 first follow + 500000 second follow + 11*250000 sorts + 250000 limit input + 249000 final sort"
+  },
+  "fanout_cost_recipe": {
+    "starts": 500,
+    "hub_targets": 500,
+    "blocks": 1001,
+    "edges": 1000,
+    "query": "type = <start-type> | follow out <link> | follow out <link> | twelve sort id stages | limit 247999 | sort id",
+    "step_arithmetic": "1001 + 1000 + 500000 + 12*250000 + 250000 + 247999 = 4000000",
+    "past_limit": "limit 248000 costs 4000001 steps",
+    "store_backed_parents": "standard pack requires one doc and one section, adding two scan steps",
+    "store_backed_step_arithmetic": "1003 + 1000 + 500000 + 12*250000 + 250000 + 247997 = 4000000",
+    "store_backed_past_limit": "limit 247998 costs 4000001 steps"
+  }
+}

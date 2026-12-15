@@ -122,6 +122,7 @@ pub fn rdy_schema(st: &mut McpState, p: SchemaParams) -> Result<Value, RdyError>
                 "signing": SIGNING_DOC,
                 "diff": rdy_engine::diff_request::DIFF_DOC,
                 "filter": rdy_schema::filter::FILTER_GUIDE,
+                "query": rdy_schema::query::QUERY_GUIDE,
             }))
         }
     }

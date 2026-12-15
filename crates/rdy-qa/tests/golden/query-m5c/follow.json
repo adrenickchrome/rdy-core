@@ -1,0 +1,18 @@
+{
+  "columns": [
+    "start.id",
+    "id",
+    "depth",
+    "via"
+  ],
+  "rows": [
+    [
+      "c-B4SZD",
+      "c-J771M",
+      1,
+      []
+    ]
+  ],
+  "steps": 6,
+  "total": 1
+}

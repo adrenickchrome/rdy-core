@@ -6,6 +6,8 @@
 use ed25519_dalek::Signer as _;
 use rdy_engine::answer::presented_item;
 use rdy_engine::engine::{Engine, Local, WriteFn, with_writer_result};
+use rdy_engine::instructions::{Caller, Contribution, LoadRequest, PersonHost};
+use rdy_engine::instructions_config::{PersonPath, PersonSource};
 use rdy_engine::pending::{ItemKind, PendingQuery};
 use rdy_engine::semantic::lease::LeaseRegistry;
 use rdy_engine::signing_crypto::{AgentIdentity, SigningAgent, UnavailableAgent};
@@ -411,6 +413,55 @@ fn approval() -> (World, rdy_engine::pending::Item) {
     (w, item)
 }
 
+/// In-process servers of the selected fixtures must not locate the runner's HOME.
+struct FixturePerson(PathBuf);
+
+impl PersonHost for FixturePerson {
+    fn locate(&self) -> Result<PersonSource, RdyError> {
+        Ok(PersonSource {
+            path: PersonPath::Default(self.0.clone()),
+            origin: None,
+            warnings: vec![],
+            config_file: None,
+        })
+    }
+
+    fn fetch(
+        &self,
+        _meta: &Path,
+        _load: &LoadRequest,
+        _caller: &Caller,
+    ) -> Result<Contribution, RdyError> {
+        panic!("the isolated person project is absent")
+    }
+}
+
+fn isolated_simple() -> (World, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let person = dir.path().join("person-home/.rdy/meta");
+    let mut r = Rdy::init(dir.path(), "rdy-standard").unwrap();
+    let (_, section, _) = seed_doc(&mut r, "seed");
+    let p = r
+        .propose(&writer(), "seed", "Seed", Some("Seeds."))
+        .unwrap();
+    r.land(&approver(), &p.id).unwrap();
+    person_is_qa(dir.path());
+    (
+        World::new(
+            dir,
+            Local::new(r).with_person_host(Arc::new(FixturePerson(person))),
+        ),
+        section,
+    )
+}
+
+fn isolated_approval() -> (World, rdy_engine::pending::Item) {
+    let (w, section) = isolated_simple();
+    let p = proposal(&*w.engine, &section, "one");
+    let item = w.card(&p.r#ref);
+    (w, item)
+}
+
 /// `batch_project`, with its approve card first and four confirm cards.
 fn batch() -> World {
     let (dir, r, _) = batch_project();
@@ -787,7 +838,7 @@ async fn ui10_new_revision_returns_one_bound_form_request() {
 #[tokio::test(flavor = "multi_thread")]
 async fn ui10_older_stdio_elicits_inside_the_call() {
     // 2025-11-25: oneOf entries; the choice lands inside the call
-    let (w, item) = approval();
+    let (w, item) = isolated_approval();
     let mut c = Client::legacy(&w, 1, V_NOV, form_caps()).await;
     let (id, req) = c.asked(ask(&item)).await;
     assert_eq!(req["params"]["mode"], "form", "{req}");
@@ -814,7 +865,7 @@ async fn ui10_older_stdio_elicits_inside_the_call() {
     );
 
     // 2025-06-18: enum and enumNames, in the same order; its elicitation has no modes
-    let (w, item) = approval();
+    let (w, item) = isolated_approval();
     let mut c = Client::legacy(&w, 1, V_JUN, json!({"elicitation": {}})).await;
     let (id, req) = c.asked(ask(&item)).await;
     let select = &req["params"]["requestedSchema"]["properties"]["choice"];
@@ -837,13 +888,13 @@ async fn ui10_older_stdio_elicits_inside_the_call() {
     assert_eq!(done(&r).unwrap(), json!({"state": "declined"}));
 
     // the same card over 2026-07-28 is input_required, not a request
-    let (w, item) = approval();
+    let (w, item) = isolated_approval();
     let mut c = Client::inline(&w, 1, form_caps());
     let r = c.answer(ask(&item), json!({})).await;
     assert_eq!(r["resultType"], "input_required", "{r}");
 
     // no capability, a URL-only client and an earlier revision never get a request
-    let (w, item) = approval();
+    let (w, item) = isolated_approval();
     for (version, caps) in [
         (V_NOV, json!({})),
         (V_NOV, json!({"elicitation": {"url": {}}})),
@@ -1041,7 +1092,7 @@ async fn ui10_continuations_are_owned_expiring_and_single_use() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn ui10_decline_cancel_and_disconnect_leave_the_item_open() {
-    let (w, item) = approval();
+    let (w, item) = isolated_approval();
     let before = w.seq();
     let open = |w: &World| {
         assert_eq!(w.seq(), before, "nothing is written");
@@ -1848,12 +1899,6 @@ fn person_signed(v: &Value) -> Value {
     checks[0].clone()
 }
 
-fn signed_world(agent: Arc<dyn SigningAgent>) -> (World, String) {
-    let (mut w, section) = simple();
-    w.agent = agent;
-    (w, section)
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn ui10_signing_cancellation_keeps_elicited_local() {
     let n = AtomicUsize::new(0);
@@ -1862,7 +1907,8 @@ async fn ui10_signing_cancellation_keeps_elicited_local() {
         // auto and always: the person's key, through the caller's agent, on both flows
         for mode in ["auto", "always"] {
             let agent = FakeAgent::new(&[person_ed(), agent_ed()]);
-            let (w, section) = signed_world(agent.clone());
+            let (mut w, section) = isolated_simple();
+            w.agent = agent.clone();
             local_config(w.dir.path(), mode, Some(person_ed()), Some(agent_ed()));
             let p = proposal(&*w.engine, &section, &next());
             let item = w.card(&p.r#ref);
@@ -1873,7 +1919,8 @@ async fn ui10_signing_cancellation_keeps_elicited_local() {
         }
         // no person key: auto is unsigned, always refuses and writes nothing
         let agent = FakeAgent::new(&[person_ed(), agent_ed()]);
-        let (w, section) = signed_world(agent.clone());
+        let (mut w, section) = isolated_simple();
+        w.agent = agent.clone();
         local_config(w.dir.path(), "auto", None, Some(agent_ed()));
         let p = proposal(&*w.engine, &section, &next());
         let v = over(new, &w, 1, ask(&w.card(&p.r#ref)), "approve")
@@ -1891,7 +1938,8 @@ async fn ui10_signing_cancellation_keeps_elicited_local() {
         assert_eq!(agent.signs(), 0);
         // a FIDO key reports the person's presence
         let agent = FakeAgent::new(&[person_sk()]);
-        let (w, section) = signed_world(agent);
+        let (mut w, section) = isolated_simple();
+        w.agent = agent;
         local_config(w.dir.path(), "always", Some(person_sk()), None);
         let p = proposal(&*w.engine, &section, &next());
         let v = over(new, &w, 1, ask(&w.card(&p.r#ref)), "approve")
@@ -1913,7 +1961,8 @@ async fn ui10_signing_cancellation_keeps_elicited_local() {
             })
             .unwrap();
         });
-        let (w, section) = signed_world(agent.clone());
+        let (mut w, section) = isolated_simple();
+        w.agent = agent.clone();
         *slot.lock().unwrap() = Some((Arc::clone(&w.engine), section.clone()));
         local_config(w.dir.path(), "always", Some(person_ed()), None);
         let p = proposal(&*w.engine, &section, &next());
@@ -1936,7 +1985,8 @@ async fn ui10_signing_cancellation_keeps_elicited_local() {
         }
         release.lock().unwrap().recv().unwrap();
     });
-    let (w, section) = signed_world(agent.clone());
+    let (mut w, section) = isolated_simple();
+    w.agent = agent.clone();
     // owned after the world, so a failed assert drops it first: that ends the signing worker,
     // which the drop of the world and of the runtime would otherwise wait for without end
     let release_tx = release_tx;

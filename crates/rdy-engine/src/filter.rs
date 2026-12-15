@@ -18,7 +18,7 @@ use crate::error::{E_BAD_INPUT, E_LIMIT, E_PAGE_STALE, PAGE_STALE_FIX, RdyError}
 use crate::gate::changes_of;
 use crate::keys::key_of;
 use crate::materialize::Materialized;
-use crate::query::compact_summary;
+use crate::query::{compact_summary, field_json};
 use crate::{ReadState, Scope, now_ms};
 use rdy_graph::{EdgeKind, Graph};
 use rdy_model::{Block, BlockId, FieldValue, Hash};
@@ -91,6 +91,165 @@ impl<'a> FilterContext<'a> {
         };
         let evaluated = self.evaluated(filter);
         self.eval(&evaluated, &evaluated.filter.expr, b)
+    }
+
+    pub fn materialized(&self) -> &Materialized {
+        self.inputs.m
+    }
+
+    /// Query values keep missing facts as null, without changing legacy filter semantics.
+    pub fn query_value(&self, field: &Field, b: &Block) -> serde_json::Value {
+        use serde_json::{Value as J, json};
+        let m = self.inputs.m;
+        match field {
+            Field::Id => json!(b.id.as_str()),
+            Field::Key => key_of(b).map_or(J::Null, |v| json!(v)),
+            Field::Type => json!(b.block_type),
+            Field::Trait => {
+                let mut traits = self.traits_of(b);
+                traits.sort_unstable();
+                traits.dedup();
+                json!(traits)
+            }
+            Field::Path => m.path_of(&b.id).map_or(J::Null, |v| json!(v)),
+            Field::Doc => m.doc_of(&b.id).map_or(J::Null, |v| json!(v.id.as_str())),
+            Field::Area => json!(self.areas_of(b)),
+            Field::Lifecycle => self.lifecycle(b).map_or(J::Null, |v| json!(v)),
+            Field::Status => status_of(self.inputs.graph, &b.id).map_or(J::Null, |v| json!(v)),
+            Field::Suspect => json!(self.inputs.suspects.contains(&b.id)),
+            Field::Tension => json!(self.inputs.tensions.contains(&b.id)),
+            Field::Coverage => self
+                .inputs
+                .coverage
+                .get(&b.id)
+                .map_or(J::Null, |v| json!(v)),
+            Field::Planned => planned_of(self.resolver(), &b.id).map_or(J::Null, |v| json!(v)),
+            Field::Since => self
+                .as_built(b)
+                .and_then(|v| v.since)
+                .map_or(J::Null, |v| json!(v)),
+            Field::Custom(name) if name == "summary" => json!(compact_summary(b)),
+            Field::Custom(name) => b.fields.get(name).map_or(J::Null, field_json),
+        }
+    }
+
+    /// Eligible edge targets in reading order; parallel edges retain multiplicity.
+    pub(crate) fn query_targets(
+        &self,
+        id: &BlockId,
+        dir: Dir,
+        kind: &LinkKind,
+        order: &BTreeMap<BlockId, usize>,
+    ) -> Vec<BlockId> {
+        let m = self.inputs.m;
+        let mut targets: Vec<BlockId> = match (dir, kind) {
+            (Dir::Out, LinkKind::Contains) => {
+                m.children(Some(id)).iter().map(|b| b.id.clone()).collect()
+            }
+            (Dir::In, LinkKind::Contains) => m
+                .get(id)
+                .and_then(|b| b.parent.clone())
+                .filter(|id| m.get(id).is_some())
+                .into_iter()
+                .collect(),
+            _ => {
+                let edges = if dir == Dir::Out {
+                    self.inputs.graph.outgoing(id)
+                } else {
+                    self.inputs.graph.incoming(id)
+                };
+                edges
+                    .iter()
+                    .filter(|edge| match (kind, &edge.kind) {
+                        (LinkKind::References, EdgeKind::References) => true,
+                        (LinkKind::Link(a), EdgeKind::Link(b)) => a == b,
+                        _ => false,
+                    })
+                    .map(|edge| {
+                        if dir == Dir::Out {
+                            &edge.to
+                        } else {
+                            &edge.from
+                        }
+                    })
+                    .filter(|target| m.get(target).is_some())
+                    .cloned()
+                    .collect()
+            }
+        };
+        targets.sort_by_key(|id| (order.get(id).copied().unwrap_or(usize::MAX), id.clone()));
+        targets
+    }
+
+    pub(crate) fn matches_counted(
+        &self,
+        filter: &Filter,
+        id: &BlockId,
+        budget: &mut crate::query_rows::QueryBudget,
+        adjacency: &crate::query_rows::OrderedAdjacency,
+        memo: &mut HashMap<(BlockId, String), bool>,
+    ) -> Result<bool, RdyError> {
+        self.eval_counted(&filter.expr, id, budget, adjacency, memo)
+    }
+
+    fn eval_counted(
+        &self,
+        expr: &Expr,
+        id: &BlockId,
+        budget: &mut crate::query_rows::QueryBudget,
+        adjacency: &crate::query_rows::OrderedAdjacency,
+        memo: &mut HashMap<(BlockId, String), bool>,
+    ) -> Result<bool, RdyError> {
+        let Some(b) = self.inputs.m.get(id) else {
+            return Ok(false);
+        };
+        match expr {
+            Expr::And(all) => {
+                for e in all {
+                    if !self.eval_counted(e, id, budget, adjacency, memo)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            Expr::Or(all) => {
+                for e in all {
+                    if self.eval_counted(e, id, budget, adjacency, memo)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            Expr::Not(e) => Ok(!self.eval_counted(e, id, budget, adjacency, memo)?),
+            Expr::Compare { field, op, value } => Ok(self.compare(field, *op, value, b)),
+            Expr::Has(field) => Ok(self.has(field, b)),
+            Expr::Linked {
+                dir,
+                kind,
+                inner,
+                none,
+            } => {
+                let key = (id.clone(), format!("{expr:?}"));
+                if let Some(answer) = memo.get(&key) {
+                    return Ok(*answer);
+                }
+                let targets = adjacency.targets(id, *dir, kind);
+                budget.charge(targets.len(), budget.stage())?;
+                let mut found = false;
+                for target in targets {
+                    if match inner {
+                        Some(e) => self.eval_counted(e, target, budget, adjacency, memo)?,
+                        None => true,
+                    } {
+                        found = true;
+                        break;
+                    }
+                }
+                let answer = found != *none;
+                memo.insert(key, answer);
+                Ok(answer)
+            }
+        }
     }
 
     /// Test hook: tests evaluated so far. A link test counts once, and once more for each edge
@@ -552,6 +711,19 @@ fn matching_ids(
 }
 
 impl ReadState {
+    /// Capture all inputs required by filters and columns before evaluating any row stage.
+    pub fn evaluate_query_rows(
+        &self,
+        scope: &Scope,
+        query: &rdy_schema::query::Query,
+    ) -> Result<crate::query_rows::RowResult, RdyError> {
+        let needs = query.needs();
+        let inputs =
+            self.scope_inputs_needed(scope, needs.suspect, needs.tension, needs.coverage)?;
+        let ctx = FilterContext::from_parts(inputs.inputs(self));
+        crate::query_rows::evaluate_rows(query, &ctx)
+    }
+
     /// The inputs of `filters` in `scope`. A filter that needs coverage at a past landing or in
     /// a proposal version is refused here, with `coverage_scope`'s refusal.
     pub(crate) fn scope_inputs(
@@ -566,6 +738,16 @@ impl ReadState {
             tension |= n.tension;
             coverage |= n.coverage;
         }
+        self.scope_inputs_needed(scope, suspect, tension, coverage)
+    }
+
+    fn scope_inputs_needed(
+        &self,
+        scope: &Scope,
+        suspect: bool,
+        tension: bool,
+        coverage: bool,
+    ) -> Result<ScopeInputs, RdyError> {
         if coverage {
             self.coverage_scope(scope)?;
         }

@@ -33,7 +33,7 @@ const SELECTED_SHA: &str = "c00115c51fe041b5d46b92f08ccd312cf93f6002f3ac572906d6
 const SUCCESSOR: &str = "rdy-0670-v1.json";
 
 /// The latest successor, which every selector names now.
-const LATEST: &str = "rdy-0700-v1.json";
+const LATEST: &str = "m5c-v1.json";
 
 /// The wire fixtures that a later release recaptured (0.68.0): their files are no longer the
 /// copies whose digest this release's fixture captured.
@@ -318,6 +318,7 @@ fn r66018_contract_0660_names_its_predecessor() {
         .map(|(n, _)| *n)
         .chain([SELECTED, SUCCESSOR, LATEST])
         .chain(["rdy-0680-v1.json"])
+        .chain(["rdy-0700-v1.json"])
         .collect();
     want.sort();
     assert_eq!(

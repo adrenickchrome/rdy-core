@@ -107,7 +107,7 @@ fn workspace_root() -> PathBuf {
 /// `release_0590_contract.rs`, `release_0610_contract.rs` and `release_0630_contract.rs` pin; `release_0640_contract.rs` pins `rdy-0640-v1.json`, `release_0650_contract.rs` pins `rdy-0650-v1.json`, `release_0660_contract.rs` pins `rdy-0660-v1.json`, `release_0670_contract.rs` pins `rdy-0670-v1.json` and `release_0680_contract.rs` the current one; `m5a-v1.json`, frozen beside it, is pinned by
 /// `release_m5a_contract.rs`. A later contract change is a successor fixture.
 fn fixture_path() -> PathBuf {
-    qa_root().join("fixtures/contracts/rdy-0700-v1.json")
+    qa_root().join("fixtures/contracts/m5c-v1.json")
 }
 
 fn capture_mode() -> bool {
@@ -3097,6 +3097,13 @@ fn cli_runtime() -> Value {
     ] {
         p(label, &args);
     }
+    // Staged query probes are additive; the released no-stage `q` probe stays untouched.
+    p(
+        "q staged rows",
+        &["q", "type = claim | select id type path"],
+    );
+    p("q staged empty", &["q", "type = decision | select id"]);
+    p("q staged refused", &["q", "type = claim | select nope"]);
     // the person answers the four exceptions, then approves the batch
     for _ in 0..4 {
         let queue = p("pending", &["pending"]);
@@ -3664,6 +3671,142 @@ fn mcp_probes(rich: &Rich, seen: &mut Seen) {
         };
         mcp_probe(seen, &mut w, tool, &label, args);
     }
+    // qly4: a separate source yields value rows; keep the old filter probe above intact.
+    let values = ok_of(&mcp_probe(
+        seen,
+        &mut w,
+        "rdy_query",
+        "rdy_query rows",
+        json!({"query": "type = claim | select id type path status suspect coverage fields.title"}),
+    ));
+    assert!(
+        values["rows"].as_array().is_some_and(|r| !r.is_empty()),
+        "{values}"
+    );
+    // A separate project keeps these authored JSON kinds out of every legacy probe.
+    let (kind_dir, old) = rdy_qa::fixtures::project();
+    drop(old);
+    rdy_qa::packs::use_pack(
+        kind_dir.path(),
+        "query-contract",
+        "name: query-contract\nversion: \"1\"\nextends: rdy-standard\nblock_types:\n  claim:\n    prefix: c\n    traits: [normative, describes]\n    body: required\n    fields:\n      label: { kind: str }\n      n: { kind: int }\n      flag: { kind: bool }\n      tags: { kind: list }\n      meta: { kind: map }\n",
+        "",
+    );
+    let mut kind_engine = rdy_engine::Rdy::open(kind_dir.path()).expect("kind project");
+    rdy_qa::fixtures::write(
+        &mut kind_engine, "work", json!([
+            {"op":"create", "type":"doc", "id":"$d", "fields":{"name":"kinds", "title":"Kinds", "doc_type":"page"}},
+            {"op":"create", "type":"section", "id":"$s", "parent":"$d", "fields":{"title":"Kinds"}},
+            {"op":"create", "type":"claim", "parent":"$s", "body":"Every kind.", "fields":{
+                "label":"str", "n":7, "flag":true, "tags":["one"], "meta":{"key":"value"}
+            }}
+        ])
+    ).expect("authored kinds");
+    kind_engine.close().expect("close kinds");
+    let mut kind_client = isolated_mcp(kind_dir.path());
+    kind_client
+        .call(
+            "rdy_session",
+            json!({
+                "actor":"agent:query-kinds", "run":"kinds", "role":"reader", "view":"work"
+            }),
+        )
+        .ok();
+    let kinds = ok_of(&mcp_probe(
+        seen,
+        &mut kind_client,
+        "rdy_query",
+        "rdy_query value kinds",
+        json!({
+            "query":"type = claim | select fields.label fields.n fields.flag fields.tags fields.meta fields.missing"
+        }),
+    ));
+    assert_eq!(
+        kinds["rows"][0],
+        json!(["str", 7, true, ["one"], {"key":"value"}, null])
+    );
+    let groups = ok_of(&mcp_probe(
+        seen,
+        &mut w,
+        "rdy_query",
+        "rdy_query grouped",
+        json!({"query": "type = claim | count by type"}),
+    ));
+    assert!(
+        groups["rows"].as_array().is_some_and(|r| !r.is_empty()),
+        "{groups}"
+    );
+    mcp_probe(
+        seen,
+        &mut w,
+        "rdy_query",
+        "rdy_query empty",
+        json!({"query": "type = claim and id = c-ZZZZZ | select id"}),
+    );
+    let first = ok_of(&mcp_probe(
+        seen,
+        &mut w,
+        "rdy_query",
+        "rdy_query page",
+        json!({"query": "type = claim | select id type path summary", "max_tokens": 100}),
+    ));
+    assert!(first["next"].is_string(), "{first}");
+    mcp_probe(
+        seen,
+        &mut w,
+        "rdy_query",
+        "rdy_query page",
+        json!({
+            "query": "type = claim | select id type path summary", "max_tokens": 100, "page": first["next"]
+        }),
+    );
+    for args in [
+        json!({}),
+        json!({"filter": "type = claim", "query": "type = claim"}),
+    ] {
+        assert_eq!(
+            mcp_probe(seen, &mut w, "rdy_query", "rdy_query source refused", args).code(),
+            Some("E_BAD_INPUT")
+        );
+    }
+    // qly7: exact refusal words accompany the captured envelope shapes.
+    let mut refused = |label: &str, args: Value| {
+        let reply = mcp_probe(seen, &mut w, "rdy_query", label, args);
+        let rdy_qa::mcp::Reply::ToolError(error) = reply else {
+            panic!("{label}: {reply:?}")
+        };
+        seen.note(
+            label,
+            "exact",
+            json!({
+                "code": error["code"], "message": error["message"], "fix": error["fix"]
+            }),
+        );
+    };
+    refused(
+        "rdy_query syntax refused",
+        json!({"query":"type = claim | select count"}),
+    );
+    refused(
+        "rdy_query token cap refused",
+        json!({"query":"type = claim", "max_tokens":100001}),
+    );
+    refused(
+        "rdy_query cursor refused",
+        json!({"query":"type = claim", "page":"bad"}),
+    );
+    refused(
+        "rdy_query cursor stale",
+        json!({
+            "query":"type = claim | select id", "max_tokens":100, "page":first["next"]
+        }),
+    );
+    refused(
+        "rdy_query source and syntax refused",
+        json!({
+            "query":"type = claim | select", "filter":"type = claim"
+        }),
+    );
     // wck7 (D-WV7ZS): the exact rules object of `rdy_schema`'s checks, its tests and the fixed
     // module limits included
     let schema = ok_of(&w.call("rdy_schema", json!({})));
@@ -3672,6 +3815,7 @@ fn mcp_probes(rich: &Rich, seen: &mut Seen) {
         "exact",
         schema["checks"]["rules"].clone(),
     );
+    seen.note("rdy_schema query", "exact", schema["query"].clone());
     // a landing's row and its change list (O15): a label of its own, since the object would
     // merge with the log's array
     mcp_probe(
@@ -8440,6 +8584,14 @@ const EMPTY_IN_FIXTURE: &[&str] = &[
     "mcp/rdy_publication_check first/ok/references/links_outside/rows",
     "mcp/rdy_publication_check first/ok/references/rows",
     "mcp/rdy_publication_check first/ok/warnings",
+    // Query refusals deliberately carry no validation issues.
+    "mcp/rdy_query cursor refused/refused/issues",
+    "mcp/rdy_query cursor stale/refused/issues",
+    "mcp/rdy_query empty/ok/rows",
+    "mcp/rdy_query source and syntax refused/refused/issues",
+    "mcp/rdy_query source refused/refused/issues",
+    "mcp/rdy_query syntax refused/refused/issues",
+    "mcp/rdy_query token cap refused/refused/issues",
     "mcp/rdy_review request/ok/case/code",
     "mcp/rdy_review request/ok/requests[]/case/code",
     "mcp/rdy_review run/ok/case/code",

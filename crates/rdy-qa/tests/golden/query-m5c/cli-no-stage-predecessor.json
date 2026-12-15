@@ -1,0 +1,10 @@
+{
+  "one-text": {"code": 0, "stdout": "1 matching block\nguide  <CLAIM_ID> (claim)  Hello.\n", "stderr": ""},
+  "one-json": {"code": 0, "stdout": "{\"matches\":[{\"block_type\":\"claim\",\"id\":\"<CLAIM_ID>\",\"path\":\"guide\",\"summary\":\"Hello.\"}],\"total\":1}\n", "stderr": ""},
+  "many-text": {"code": 0, "stdout": "2 matching blocks\nguide  <SECTION_ID> (section)  Résumé\nguide  <CLAIM_ID> (claim)  Hello.\n", "stderr": ""},
+  "many-json": {"code": 0, "stdout": "{\"matches\":[{\"block_type\":\"section\",\"id\":\"<SECTION_ID>\",\"path\":\"guide\",\"summary\":\"Résumé\"},{\"block_type\":\"claim\",\"id\":\"<CLAIM_ID>\",\"path\":\"guide\",\"summary\":\"Hello.\"}],\"total\":2}\n", "stderr": ""},
+  "invalid-text": {"code": 1, "stdout": "", "stderr": "error E_BAD_INPUT: filter: unknown field tpye; did you mean type? at column 1\nfix: read the filter guide in rdy_schema, or run rdy q --help\n"},
+  "invalid-json": {"code": 1, "stdout": "", "stderr": "{\"code\":\"E_BAD_INPUT\",\"message\":\"filter: unknown field tpye; did you mean type? at column 1\",\"fix\":\"read the filter guide in rdy_schema, or run rdy q --help\"}\n"},
+  "pipe-text": {"code": 0, "stdout": "0 matching blocks\n", "stderr": ""},
+  "pipe-json": {"code": 0, "stdout": "{\"matches\":[],\"total\":0}\n", "stderr": ""}
+}

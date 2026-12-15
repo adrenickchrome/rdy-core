@@ -37,6 +37,7 @@ mod cli_publication_identity;
 mod cli_publish;
 mod cli_push_exit;
 mod cli_query;
+mod cli_query_language;
 mod cli_relay;
 mod cli_render_stream;
 mod cli_render_stream_native;

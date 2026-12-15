@@ -121,6 +121,7 @@ pub mod publication_take;
 mod publish;
 pub mod quarantine;
 mod query;
+pub mod query_rows;
 mod read_state;
 pub mod reader;
 pub mod readiness;
@@ -220,6 +221,9 @@ pub use query::{
     summary_in,
 };
 pub use query::{RedactionRef, source_body};
+pub use query_rows::{
+    Binding, QueryBudget, QueryRow, QueryRowsReply, QueryValue, RowResult, evaluate_rows,
+};
 pub use rdy_store::Relay;
 pub use rdy_store::dump_chain::{BatchMarker, ChainEnd, DumpKind};
 pub use read_state::{
