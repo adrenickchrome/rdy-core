@@ -1,6 +1,6 @@
 //! mcp4: tools run against the door; a run-less session gets its own view; overview reports the open.
 use rdy_engine::engine::Local;
-use rdy_mcp::tools::{self, McpState, ScopeParams, SessionParams, WriteParams};
+use rdy_mcp::tools::{self, McpState, OverviewParams, SessionParams, WriteParams};
 use rdy_qa::fixtures::project;
 use serde_json::json;
 use std::sync::Arc;
@@ -72,7 +72,7 @@ fn mcp4_a_write_through_the_door_is_visible_to_the_next_read() {
     )
     .unwrap();
     assert!(w["change"].is_string(), "{w}");
-    let o = tools::rdy_overview(&mut st, ScopeParams::default()).unwrap();
+    let o = tools::rdy_overview(&mut st, OverviewParams::default()).unwrap();
     let views = o["views"].as_array().unwrap();
     assert!(
         views
@@ -86,7 +86,7 @@ fn mcp4_a_write_through_the_door_is_visible_to_the_next_read() {
 fn mcp4_overview_reports_the_open() {
     let (_d, mut st) = state();
     session(&mut st, "agent:a", None);
-    let o = tools::rdy_overview(&mut st, ScopeParams::default()).unwrap();
+    let o = tools::rdy_overview(&mut st, OverviewParams::default()).unwrap();
     let rep = &o["open_report"];
     assert_eq!(rep["index_rebuilt"], false, "{o}");
     assert_eq!(rep["quarantined"], json!([]));

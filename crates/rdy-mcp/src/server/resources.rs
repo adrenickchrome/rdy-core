@@ -3,7 +3,7 @@
 //!
 //! | URI | Returns |
 //! |---|---|
-//! | `rdy://project` | `rdy_overview {}` |
+//! | `rdy://project` | `rdy_overview {}`: two levels of the tree |
 //! | `rdy://pack` | `rdy_schema {}` |
 //! | `rdy://doc/{id}` | `rdy_read {id}` |
 //! | `rdy://view/{name}` | `rdy_view {op: "show", view: name}` |

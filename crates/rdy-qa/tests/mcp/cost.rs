@@ -665,3 +665,479 @@ mod read_default {
         assert!(bytes(&now, "rdy_overview") <= bytes(&frozen, "rdy_overview"));
     }
 }
+
+/// ovd1 and sesov1: `rdy_overview` returns two levels of the tree and takes `path` and `depth`;
+/// `rdy_session` returns the same overview (D-S033V). The parameters are written as JSON, so the
+/// tests state the contract and not the types behind it.
+mod overview_depth {
+    use super::*;
+    use rdy_engine::RdyError;
+    use rdy_engine::engine::Local;
+    use rdy_mcp::tools::{DaemonBuildWarning, McpState, rdy_overview, rdy_session, rdy_write};
+    use rdy_qa::fixtures::{project, write};
+    use std::sync::Arc;
+
+    const DEFAULT: usize = 1000;
+
+    fn p<T: serde::de::DeserializeOwned>(v: Value) -> T {
+        serde_json::from_value(v).unwrap()
+    }
+
+    fn tokens(v: &Value) -> usize {
+        v.to_string().len() / 4
+    }
+
+    struct Nested {
+        _dir: tempfile::TempDir,
+        st: McpState,
+        /// The ids of folder `a/b`, of doc `a/b/c/leaf` (key `leaf-key`) and of a term in `top`.
+        b: String,
+        leaf: String,
+        term: String,
+    }
+
+    /// Doc `top` with a term; folders a, a/b, a/b/c; doc a/b/c/leaf with the key `leaf-key`.
+    /// Landed; a writer session in view `ov-1`.
+    fn nested() -> Nested {
+        let (dir, mut r) = project();
+        let w = write(
+            &mut r,
+            "work",
+            json!([
+                {"op": "create", "type": "doc", "id": "$top", "fields": {"name": "top", "title": "Top", "doc_type": "page"}},
+                {"op": "create", "type": "section", "id": "$s", "parent": "$top", "fields": {"title": "Terms"}},
+                {"op": "create", "type": "term", "id": "$term", "parent": "$s", "fields": {"name": "Ledger"}, "body": "Where balances live."},
+                {"op": "create", "type": "folder", "id": "$a", "fields": {"name": "a"}},
+                {"op": "create", "type": "folder", "id": "$b", "parent": "$a", "fields": {"name": "b"}},
+                {"op": "create", "type": "folder", "id": "$c", "parent": "$b", "fields": {"name": "c"}},
+                {"op": "create", "type": "doc", "id": "$leaf", "parent": "$c", "fields": {"name": "leaf", "key": "leaf-key", "title": "Leaf", "doc_type": "page"}}
+            ]),
+        )
+        .unwrap();
+        let id = |k: &str| w.created[k].to_string();
+        let (b, leaf, term) = (id("$b"), id("$leaf"), id("$term"));
+        land(&mut r, "work").unwrap();
+        let mut st = McpState::new(Arc::new(Local::new(r)));
+        rdy_session(
+            &mut st,
+            p(json!({"actor": "agent:ov", "run": "ov-1", "role": "writer"})),
+        )
+        .unwrap();
+        Nested {
+            _dir: dir,
+            st,
+            b,
+            leaf,
+            term,
+        }
+    }
+
+    fn node<'a>(tree: &'a Value, path: &str) -> &'a Value {
+        fn find<'a>(ns: &'a Value, path: &str) -> Option<&'a Value> {
+            ns.as_array()?.iter().find_map(|n| {
+                if n["path"] == path {
+                    Some(n)
+                } else {
+                    find(&n["children"], path)
+                }
+            })
+        }
+        find(tree, path).unwrap_or_else(|| panic!("no node {path} in {tree}"))
+    }
+
+    fn overview(n: &mut Nested, args: Value) -> Result<Value, RdyError> {
+        rdy_overview(&mut n.st, p(args))
+    }
+
+    #[test]
+    fn ovd1_the_tree_holds_two_levels_by_default() {
+        let mut n = nested();
+        let ov = overview(&mut n, json!({})).unwrap();
+        assert_eq!(
+            node(&ov["tree"], "a")["children"].as_array().map(Vec::len),
+            Some(1)
+        );
+        let b = node(&ov["tree"], "a/b");
+        assert!(b.get("children").is_none(), "{b}");
+        assert_eq!(b["collapsed"], 2, "c and leaf are counted: {b}");
+        // an omitted depth is two, and the whole tree is still one call away
+        assert_eq!(ov, overview(&mut n, json!({"depth": 2})).unwrap());
+        let deep = overview(&mut n, json!({"depth": 32})).unwrap();
+        assert_eq!(node(&deep["tree"], "a/b/c/leaf")["type"], "doc");
+        assert!(node(&deep["tree"], "a/b/c").get("collapsed").is_none());
+    }
+
+    #[test]
+    fn ovd1_depth_one_is_the_top_level_alone() {
+        let mut n = nested();
+        let ov = overview(&mut n, json!({"depth": 1})).unwrap();
+        let a = node(&ov["tree"], "a");
+        assert!(a.get("children").is_none(), "{a}");
+        assert_eq!(a["collapsed"], 3, "b, c and leaf: {a}");
+    }
+
+    #[test]
+    fn ovd1_depth_and_path_open_more() {
+        let mut n = nested();
+        let ov = overview(&mut n, json!({"depth": 4})).unwrap();
+        assert_eq!(node(&ov["tree"], "a/b/c/leaf")["type"], "doc");
+        let ov = overview(&mut n, json!({"path": "a/b"})).unwrap();
+        let tree = ov["tree"].as_array().unwrap();
+        assert_eq!(
+            (tree.len(), tree[0]["path"].as_str()),
+            (1, Some("a/b")),
+            "{ov}"
+        );
+        let c = node(&ov["tree"], "a/b/c");
+        assert!(c.get("children").is_none() && c["collapsed"] == 1, "{c}");
+        let ov = overview(&mut n, json!({"path": "a/b", "depth": 1})).unwrap();
+        assert!(ov["tree"][0].get("children").is_none(), "{ov}");
+        assert_eq!(ov["tree"][0]["collapsed"], 2, "{ov}");
+        // the levels count from the root named, not from the top of the project
+        let ov = overview(&mut n, json!({"path": "a/b", "depth": 3})).unwrap();
+        assert_eq!(node(&ov["tree"], "a/b/c/leaf")["type"], "doc");
+    }
+
+    #[test]
+    fn ovd1_a_path_is_an_id_a_key_or_a_path() {
+        let mut n = nested();
+        let by_path = overview(&mut n, json!({"path": "a/b"})).unwrap();
+        let b = n.b.trim_matches('"').to_string();
+        let by_id = overview(&mut n, json!({"path": b})).unwrap();
+        assert_eq!(by_path, by_id);
+        let by_key = overview(&mut n, json!({"path": "leaf-key"})).unwrap();
+        let by_leaf_path = overview(&mut n, json!({"path": "a/b/c/leaf"})).unwrap();
+        assert_eq!(by_key, by_leaf_path);
+        let leaf = n.leaf.trim_matches('"').to_string();
+        let by_leaf_id = overview(&mut n, json!({"path": leaf})).unwrap();
+        assert_eq!(by_key, by_leaf_id);
+        assert_eq!(by_key["tree"][0]["path"], "a/b/c/leaf", "{by_key}");
+    }
+
+    #[test]
+    fn ovd1_a_doc_path_returns_the_doc_alone() {
+        let mut n = nested();
+        let ov = overview(&mut n, json!({"path": "a/b/c/leaf", "depth": 3})).unwrap();
+        assert_eq!(ov["tree"].as_array().map(Vec::len), Some(1), "{ov}");
+        assert_eq!(ov["tree"][0]["type"], "doc");
+        assert!(ov["tree"][0].get("children").is_none());
+        assert!(ov["tree"][0].get("collapsed").is_none());
+    }
+
+    #[test]
+    fn ovd1_a_bad_depth_or_path_is_refused() {
+        let mut n = nested();
+        let term = n.term.trim_matches('"').to_string();
+        for (args, code, word) in [
+            (
+                json!({"depth": 0}),
+                "E_BAD_INPUT",
+                "depth must be 1 to 32, not 0",
+            ),
+            (
+                json!({"depth": 33}),
+                "E_BAD_INPUT",
+                "depth must be 1 to 32, not 33",
+            ),
+            (json!({"path": "a/nope"}), "E_UNKNOWN_BLOCK", "a/nope"),
+            (json!({"path": "d-ZZZZZ"}), "E_UNKNOWN_BLOCK", "d-ZZZZZ"),
+            (json!({"path": ""}), "E_BAD_INPUT", "path is empty"),
+            (
+                json!({"path": term}),
+                "E_BAD_INPUT",
+                "path names a term, not a folder or doc",
+            ),
+            // the depth is checked before the path is looked up
+            (
+                json!({"path": "a/nope", "depth": 0}),
+                "E_BAD_INPUT",
+                "depth must be 1 to 32",
+            ),
+        ] {
+            let e = overview(&mut n, args.clone()).unwrap_err();
+            assert_eq!(e.code, code, "{args}: {e:?}");
+            assert!(e.message.contains(word), "{args}: {e:?}");
+            assert!(!e.fix.is_empty(), "{args}: a refusal names its fix");
+        }
+        // a refusal leaves the session and its next read as they were
+        assert!(overview(&mut n, json!({})).is_ok());
+        // an over-limit budget is still the limit's refusal, whatever the tree asks
+        let e = overview(&mut n, json!({"depth": 0, "max_tokens": 100_001})).unwrap_err();
+        assert_eq!(e.code, "E_LIMIT");
+    }
+
+    #[test]
+    fn ovd1_the_path_is_found_in_the_selected_scope() {
+        let mut n = nested();
+        // `fresh` is in the session's view and not in canon
+        rdy_write(
+            &mut n.st,
+            p(json!({"ops": [{"op": "create", "type": "doc",
+                "fields": {"name": "fresh", "title": "Fresh", "doc_type": "page"}}]})),
+        )
+        .unwrap();
+        let own = overview(&mut n, json!({"path": "fresh"})).unwrap();
+        assert_eq!(own["tree"][0]["path"], "fresh", "{own}");
+        let e = overview(&mut n, json!({"path": "fresh", "scope": "canon"})).unwrap_err();
+        assert_eq!(e.code, "E_UNKNOWN_BLOCK", "{e:?}");
+        // a folder canon holds opens in canon too
+        let canon = overview(&mut n, json!({"path": "a", "scope": "canon", "depth": 3})).unwrap();
+        assert_eq!(node(&canon["tree"], "a/b/c")["type"], "folder");
+    }
+
+    /// The warning `rdy_overview` carries after its own members is reserved before the tree is
+    /// walked: the whole reply, warning included, stays within the budget.
+    #[test]
+    fn ovd1_the_warning_reserve_is_taken_before_the_tree() {
+        let (_dir, mut r) = project();
+        let docs: Vec<Value> = (0..300)
+            .map(|i| json!({"op": "create", "type": "doc",
+                "fields": {"name": format!("doc-{i}"), "title": format!("A document title number {i}"), "doc_type": "page"}}))
+            .collect();
+        write(&mut r, "work", Value::Array(docs)).unwrap();
+        land(&mut r, "work").unwrap();
+        let mut st = McpState::new(Arc::new(Local::new(r)));
+        rdy_session(
+            &mut st,
+            p(json!({"actor": "agent:ov", "run": "ov-w", "role": "reader"})),
+        )
+        .unwrap();
+        let plain = rdy_overview(&mut st, p(json!({"depth": 1}))).unwrap();
+        assert!(plain["tree"].as_array().is_some_and(|t| !t.is_empty()));
+        assert_eq!(plain["truncated"], true, "300 docs do not fit: {plain}");
+        assert!(tokens(&plain) <= DEFAULT, "{} tokens", tokens(&plain));
+        let warning = DaemonBuildWarning {
+            version: "1.0.0".into(),
+            daemon_build: "aaaaaaaa".into(),
+            client_build: "bbbbbbbb".into(),
+        }
+        .to_json();
+        let owed = tokens(&warning) + 4;
+        st.build_warning_due = Some(warning);
+        let held = rdy_overview(&mut st, p(json!({"depth": 1}))).unwrap();
+        assert!(
+            tokens(&held) + owed <= DEFAULT,
+            "{} tokens and {owed} for the warning",
+            tokens(&held)
+        );
+        assert!(
+            tokens(&held) < tokens(&plain),
+            "the tree gave up room for it"
+        );
+    }
+
+    #[test]
+    fn sesov1_a_session_returns_the_overview_and_keeps_what_it_returned() {
+        let mut n = nested();
+        let s = rdy_session(
+            &mut n.st,
+            p(json!({"actor": "agent:ov", "run": "ov-2", "role": "writer", "areas": []})),
+        )
+        .unwrap();
+        let keys: Vec<&str> = s.as_object().unwrap().keys().map(String::as_str).collect();
+        for k in ["areas", "overview", "pending", "propose", "role", "view"] {
+            assert!(keys.contains(&k), "{k} is missing: {s}");
+        }
+        assert_eq!(
+            (s["view"].as_str(), s["role"].as_str()),
+            (Some("ov-2"), Some("writer"))
+        );
+        assert_eq!(s["areas"], json!([]));
+        assert!(s["propose"]["cadence"].is_string(), "{s}");
+        assert!(s["pending"]["items"].is_u64(), "{s}");
+        assert!(s.get("overview_error").is_none(), "{s}");
+        let ov = overview(&mut n, json!({})).unwrap();
+        assert_eq!(
+            s["overview"], ov,
+            "the session carries rdy_overview at its defaults"
+        );
+        assert_eq!(
+            s["overview"]["session"],
+            json!({"actor": "agent:ov", "view": "ov-2"})
+        );
+        // a node of the second level is there, one of the third is counted
+        assert_eq!(node(&s["overview"]["tree"], "a/b")["collapsed"], 2);
+    }
+
+    #[test]
+    fn sesov1_the_session_overview_fits_the_read_budget() {
+        let (_dir, mut r) = project();
+        let docs: Vec<Value> = (0..300)
+            .map(|i| json!({"op": "create", "type": "doc",
+                "fields": {"name": format!("doc-{i}"), "title": format!("A document title number {i}"), "doc_type": "page"}}))
+            .collect();
+        write(&mut r, "work", Value::Array(docs)).unwrap();
+        land(&mut r, "work").unwrap();
+        let mut st = McpState::new(Arc::new(Local::new(r)));
+        let s = rdy_session(
+            &mut st,
+            p(json!({"actor": "agent:ov", "run": "ov-3", "role": "reader"})),
+        )
+        .unwrap();
+        assert!(
+            tokens(&s["overview"]) <= DEFAULT,
+            "{} tokens",
+            tokens(&s["overview"])
+        );
+        assert_eq!(
+            s["overview"]["truncated"], true,
+            "300 docs do not fit: {}",
+            s["overview"]
+        );
+    }
+
+    /// A build warning the session's own reply is about to carry is reserved in its overview, as
+    /// `rdy_overview` reserves a taken one: the connection binds only as the session ends.
+    #[test]
+    fn sesov1_the_build_warning_a_session_owes_is_reserved_in_its_overview() {
+        let (_dir, mut r) = project();
+        let docs: Vec<Value> = (0..300)
+            .map(|i| json!({"op": "create", "type": "doc",
+                "fields": {"name": format!("doc-{i}"), "title": format!("A document title number {i}"), "doc_type": "page"}}))
+            .collect();
+        write(&mut r, "work", Value::Array(docs)).unwrap();
+        land(&mut r, "work").unwrap();
+        let mut st = McpState::new(Arc::new(Local::new(r)));
+        let plain = rdy_session(
+            &mut st,
+            p(json!({"actor": "agent:ov", "run": "ov-4", "role": "reader"})),
+        )
+        .unwrap();
+        let warning = DaemonBuildWarning {
+            version: "1.0.0".into(),
+            daemon_build: "aaaaaaaa".into(),
+            client_build: "bbbbbbbb".into(),
+        };
+        let owed = warning.tokens();
+        st.build_warning = Some(warning);
+        let held = rdy_session(
+            &mut st,
+            p(json!({"actor": "agent:ov", "run": "ov-5", "role": "reader"})),
+        )
+        .unwrap();
+        assert!(
+            tokens(&held["overview"]) + owed <= DEFAULT,
+            "{} tokens and {owed} for the warning",
+            tokens(&held["overview"])
+        );
+        assert!(tokens(&held["overview"]) < tokens(&plain["overview"]));
+        // a warning already told to this actor and run is not owed again
+        st.hub
+            .claims()
+            .take_build_warning(&("agent:ov".into(), Some("ov-6".into())));
+        let told = rdy_session(
+            &mut st,
+            p(json!({"actor": "agent:ov", "run": "ov-6", "role": "reader"})),
+        )
+        .unwrap();
+        assert_eq!(tokens(&told["overview"]), tokens(&plain["overview"]));
+    }
+
+    /// A project that carries a removal it does not repeat, with `extra` more targets in the
+    /// source's request: its warning is whole and outside the fit, so a big one leaves the
+    /// 1,000-token overview no room.
+    fn carrying(extra: usize) -> tempfile::TempDir {
+        let (dir, mut r) = project();
+        write(
+            &mut r,
+            "work",
+            json!([
+                {"op": "create", "type": "doc", "id": "$d", "fields": {"title": "Launch", "doc_type": "page"}},
+                {"op": "create", "type": "prose", "id": "$p", "parent": "$d", "body": "The launch code is ZEBRA-7731."}
+            ]),
+        )
+        .unwrap();
+        land(&mut r, "work").unwrap();
+        r.close().unwrap();
+        crate::mcp_carried_warning::carry_with(dir.path(), extra);
+        dir
+    }
+
+    #[test]
+    fn sesov1_an_overview_that_cannot_be_read_does_not_undo_the_session() {
+        // the warning of one target fits; the warning of sixty cannot, at the default budget
+        let small = carrying(0);
+        let mut st = McpState::new(Arc::new(Local::open(small.path()).unwrap()));
+        let s = rdy_session(
+            &mut st,
+            p(json!({"actor": "agent:ov", "run": "ov-s", "role": "reader"})),
+        )
+        .unwrap();
+        assert!(s["overview"]["redaction_warnings"].is_array(), "{s}");
+        let big = carrying(60);
+        let mut st = McpState::new(Arc::new(Local::open(big.path()).unwrap()));
+        let held = rdy_overview(&mut st, p(json!({"max_tokens": 4000})));
+        assert!(held.is_err(), "no session yet");
+        let s = rdy_session(
+            &mut st,
+            p(json!({"actor": "agent:ov", "run": "ov-s", "role": "reader", "areas": []})),
+        )
+        .unwrap_or_else(|e| panic!("the overview undid the session: {e:?}"));
+        assert_eq!(s["overview"], Value::Null, "{s}");
+        let why = s["overview_error"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{s}"));
+        assert!(why.starts_with("E_REDACTION_BUDGET: "), "{why}");
+        assert_eq!(
+            (s["view"].as_str(), s["role"].as_str()),
+            (Some("ov-s"), Some("reader"))
+        );
+        assert!(s["pending"].is_object() && s["propose"].is_object(), "{s}");
+        // the session is set, with the view and the role of the call, and a read that names a
+        // budget the warning fits in answers whole
+        assert_eq!(st.view, "ov-s");
+        assert_eq!(
+            st.session.as_ref().map(|s| s.actor.as_str()),
+            Some("agent:ov")
+        );
+        let again = rdy_overview(&mut st, p(json!({}))).unwrap_err();
+        assert_eq!(again.code, "E_REDACTION_BUDGET");
+        let whole = rdy_overview(&mut st, p(json!({"max_tokens": 4000}))).unwrap();
+        assert_eq!(whole["session"]["view"], "ov-s", "{whole}");
+        assert_eq!(
+            whole["redaction_warnings"][0]["issues"]
+                .as_array()
+                .map(Vec::len),
+            Some(61)
+        );
+    }
+
+    #[test]
+    fn sesov1_a_refused_claim_leaves_the_prior_session_as_it_was() {
+        let mut n = nested();
+        let before = (
+            n.st.view.clone(),
+            n.st.session.as_ref().map(|s| s.actor.clone()),
+        );
+        let hub = Arc::clone(&n.st.hub);
+        n.st.bound = Some(("agent:ov".into(), Some("ov-1".into())));
+        for args in [
+            // another actor and run than the connection's
+            json!({"actor": "agent:other", "run": "ov-9", "role": "writer"}),
+            // a role that is none
+            json!({"actor": "agent:ov", "run": "ov-1", "role": "boss"}),
+            // a view a writer cannot hold
+            json!({"actor": "agent:ov", "run": "ov-1", "role": "writer", "view": "canon"}),
+            // an area the pack does not have
+            json!({"actor": "agent:ov", "run": "ov-1", "role": "writer", "areas": ["nope"]}),
+        ] {
+            let e = rdy_session(&mut n.st, p(args.clone())).unwrap_err();
+            assert!(!e.code.is_empty(), "{args}");
+            assert_eq!(
+                (
+                    n.st.view.clone(),
+                    n.st.session.as_ref().map(|s| s.actor.clone())
+                ),
+                before,
+                "{args}: the prior session was touched"
+            );
+        }
+        assert!(
+            hub.claims()
+                .get(&("agent:other".to_string(), Some("ov-9".to_string())))
+                .is_none()
+        );
+        // and the session that stood still answers
+        assert!(overview(&mut n, json!({})).is_ok());
+    }
+}

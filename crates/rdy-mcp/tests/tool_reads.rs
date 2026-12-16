@@ -220,19 +220,34 @@ fn r6509_library_reads_equal_the_mcp_tools() {
         outside_tokens: 0,
     };
 
-    // overview: whole, and cut to a small budget
+    // overview: two levels by default (D-S033V), the depth it names, and cut to a small budget
     for scope in ["canon", "tag:v1.0.0"] {
         for max in [None, Some(900)] {
-            let got = rdy_overview(&mut st, params(json!({"scope": scope, "max_tokens": max})));
-            // D-S033V: an overview that names no budget reads within 1,000 tokens
-            let want_max = max.or(Some(1000));
-            let want =
-                tool_reads::overview_reply(&state, &view, &Some(scope.into()), want_max, &host);
-            assert_eq!(
-                bare(got.unwrap()),
-                want.unwrap(),
-                "overview {scope} {max:?}"
-            );
+            for depth in [None, Some(1), Some(32)] {
+                let got = rdy_overview(
+                    &mut st,
+                    params(json!({"scope": scope, "max_tokens": max, "depth": depth})),
+                );
+                // an overview that names no budget reads within 1,000 tokens
+                let want_max = max.or(Some(1000));
+                let open = tool_reads::OverviewTree {
+                    path: None,
+                    depth: Some(depth.unwrap_or(2)),
+                };
+                let want = tool_reads::overview_reply_in(
+                    &state,
+                    &view,
+                    &Some(scope.into()),
+                    want_max,
+                    &host,
+                    &open,
+                );
+                assert_eq!(
+                    bare(got.unwrap()),
+                    want.unwrap(),
+                    "overview {scope} {max:?} {depth:?}"
+                );
+            }
         }
     }
 

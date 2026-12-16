@@ -824,6 +824,65 @@ pub fn sync_status(read: &ReadState) -> Result<Option<Value>, RdyError> {
     Ok(Some(Value::Array(rows)))
 }
 
+/// The deepest tree an overview may open: the deepest a folder may nest.
+pub const OVERVIEW_MAX_DEPTH: u32 = rdy_model::tree::MAX_FOLDER_DEPTH as u32;
+
+/// Which part of the tree an overview opens. The default is the whole tree, which the CLI's
+/// status and a library read keep; a host that bounds the tree names a depth (D-S033V).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OverviewTree<'a> {
+    /// A folder or doc to open the tree at: an id, key or path. None opens it at the top.
+    pub path: Option<&'a str>,
+    /// How many levels of the tree to return, 1 ([`OVERVIEW_MAX_DEPTH`] at most): 1 is the
+    /// level of the root alone. None returns every level.
+    pub depth: Option<u32>,
+}
+
+/// Refuses a tree depth outside `1..=`[`OVERVIEW_MAX_DEPTH`].
+pub fn check_overview_depth(depth: Option<u32>) -> Result<(), RdyError> {
+    match depth {
+        Some(n) if !(1..=OVERVIEW_MAX_DEPTH).contains(&n) => Err(RdyError::new(
+            E_BAD_INPUT,
+            format!("depth must be 1 to {OVERVIEW_MAX_DEPTH}, not {n}"),
+            format!("pass depth from 1 (the top level only) to {OVERVIEW_MAX_DEPTH}"),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The root an overview opens its tree at, found in `scope` before anything is built: the full
+/// path of the folder or doc `tree.path` names (None for the top), and the levels below it as
+/// [`ReadState::tree`] counts them. A path that names no block is `E_UNKNOWN_BLOCK`; one that
+/// names a block that is neither a folder nor a doc is `E_BAD_INPUT`.
+fn overview_root(
+    st_: &ReadState,
+    scope: &Scope,
+    tree: &OverviewTree<'_>,
+) -> Result<(Option<String>, Option<u32>), RdyError> {
+    check_overview_depth(tree.depth)?;
+    let levels = tree.depth.map(|d| d - 1);
+    let Some(text) = tree.path else {
+        return Ok((None, levels));
+    };
+    if text.trim().is_empty() {
+        return Err(RdyError::new(
+            E_BAD_INPUT,
+            "path is empty",
+            "pass a folder or doc: an id, key or path, or leave path out for the top",
+        ));
+    }
+    let id = st_.resolve_id(scope, text)?;
+    let block = st_.block(scope, &id)?;
+    if !rdy_model::tree::is_tree_type(&block.block_type) {
+        return Err(RdyError::new(
+            E_BAD_INPUT,
+            format!("path names a {}, not a folder or doc", block.block_type),
+            "pass a folder or doc: an id, key or path",
+        ));
+    }
+    Ok((st_.path_of(scope, &id)?, levels))
+}
+
 /// The reply of `rdy_overview` on `scope` as a read call names it ([`scope_of`], with `view` the
 /// session view).
 pub fn overview_reply(
@@ -833,8 +892,27 @@ pub fn overview_reply(
     max_tokens: Option<usize>,
     host: &OverviewHost,
 ) -> Result<Value, RdyError> {
+    overview_reply_in(
+        read,
+        view,
+        scope,
+        max_tokens,
+        host,
+        &OverviewTree::default(),
+    )
+}
+
+/// [`overview_reply`] with the part of the tree to open.
+pub fn overview_reply_in(
+    read: &ReadState,
+    view: &str,
+    scope: &Option<String>,
+    max_tokens: Option<usize>,
+    host: &OverviewHost,
+    tree: &OverviewTree<'_>,
+) -> Result<Value, RdyError> {
     let scope = scope_of(view, read, scope)?;
-    overview_reply_at(read, &scope, max_tokens, host)
+    overview_reply_at_in(read, &scope, max_tokens, host, tree)
 }
 
 /// [`overview_reply`] on a scope the caller resolved itself.
@@ -844,6 +922,20 @@ pub fn overview_reply_at(
     max_tokens: Option<usize>,
     host: &OverviewHost,
 ) -> Result<Value, RdyError> {
+    overview_reply_at_in(st_, scope, max_tokens, host, &OverviewTree::default())
+}
+
+/// [`overview_reply_at`] with the part of the tree to open: the depth and the root are checked
+/// in `scope` first, the fixed parts and their reserve are counted next, and the tree is walked
+/// last, to what the reserve leaves.
+pub fn overview_reply_at_in(
+    st_: &ReadState,
+    scope: &Scope,
+    max_tokens: Option<usize>,
+    host: &OverviewHost,
+    open: &OverviewTree<'_>,
+) -> Result<Value, RdyError> {
+    let (root, levels) = overview_root(st_, scope, open)?;
     let position = st_.version_position(scope)?;
     let max = max_tokens.unwrap_or(4000);
     // cc6 (FW-H7): coverage is for the current state only; at a past landing or in a proposal
@@ -896,7 +988,10 @@ pub fn overview_reply_at(
         + mcp_http_tokens
         + coverage.as_ref().map_or(0, tokens_of)
         + coverage_error.as_ref().map_or(0, tokens_of);
-    let tree = fit_tree(st_.tree(scope, None, None)?, max.saturating_sub(reserve));
+    let tree = fit_tree(
+        st_.tree(scope, root.as_deref(), levels)?,
+        max.saturating_sub(reserve),
+    );
     let views: Vec<Value> = st_
         .views_with_changes()
         .into_iter()

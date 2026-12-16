@@ -30,6 +30,11 @@ fn enc<T: serde::Serialize>(value: &T) -> Vec<u8> {
 /// The store of the project at `dir`, moved aside and ingested again with one carried record
 /// over the frames that hold `ZEBRA-7731`, all `held` (the checked path of a stopped load).
 fn carry(dir: &Path) {
+    carry_with(dir, 0)
+}
+
+/// [`carry`] whose record names `extra_targets` more targets, so its warning grows with them.
+pub(crate) fn carry_with(dir: &Path, extra_targets: usize) {
     let store = dir.join(".rdy").join(rdy_store::layout::STORE_DIR);
     let aside = dir.join("store-aside");
     std::fs::rename(&store, &aside).unwrap();
@@ -105,7 +110,12 @@ fn carry(dir: &Path) {
             at_ms: 777,
         },
         reason_class: ReasonClass::Secret,
-        targets: vec![RedactTarget::Version { id, version }],
+        targets: std::iter::once(RedactTarget::Version { id, version })
+            .chain((0..extra_targets).map(|i| RedactTarget::Version {
+                id: rdy_model::BlockId::parse(&format!("d-{i:02}ABC")).unwrap(),
+                version: Hash::of(format!("extra target {i}").as_bytes()),
+            }))
+            .collect(),
         spans,
     };
     let mut batches = vec![];
