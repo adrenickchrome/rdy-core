@@ -1800,7 +1800,7 @@ impl Conn {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::client::{Attempt, connect};
+    use crate::client::{Attempt, Client, connect};
     use crate::ctl::CtlRequest;
     use crate::hello::{Hello, PROTO_VERSION};
     use rdy_engine::signing_crypto::SigningAgent;
@@ -2388,15 +2388,24 @@ mod tests {
             }
         }
 
-        /// Starts the stop of `handle`'s daemon.
-        async fn begin(self, run: &RunDir, handle: &DaemonHandle) {
+        /// True for the entries that leave the exit reason to the run loop's own word
+        /// (`Stopped` is its default), so an idle project check that wins the loop's unbiased
+        /// `select!` between the store's move and the loop's sight of the stop would name
+        /// `ProjectGone` first. A test keeps a connection open across the move and the stop for
+        /// them: no idle project check runs while one is open. The product keeps `ProjectGone`
+        /// for that race, the safer word when a store moves.
+        fn needs_open_connection(self) -> bool {
+            matches!(self, Ordinary::Stop { .. } | Ordinary::StopOp)
+        }
+
+        /// Starts the stop of `handle`'s daemon; `open` is the connection the test keeps open for
+        /// [`Self::needs_open_connection`].
+        async fn begin(self, run: &RunDir, handle: &DaemonHandle, open: Option<&mut Client>) {
             let project = run.project_id().unwrap();
             match self {
                 Ordinary::Stop { .. } => handle.stop(),
                 Ordinary::StopOp => {
-                    let Attempt::Ready(mut client) = connect(run, &hello(project)).await else {
-                        panic!("a session for the stop op");
-                    };
+                    let client = open.expect("a session for the stop op");
                     client.ctl("stop", Value::Null).await.unwrap();
                 }
                 Ordinary::Idle => assert!(handle.expire_idle(), "nothing keeps the daemon"),
@@ -2461,15 +2470,27 @@ mod tests {
         });
         let holder = held.then(|| StartGuard::try_take(run.rdy_dir()).unwrap().unwrap());
 
+        // one connection, open across the move and the stop (`Ordinary::needs_open_connection`)
+        let mut open = if entry.needs_open_connection() {
+            let Attempt::Ready(client) = connect(&run, &hello(run.project_id().unwrap())).await
+            else {
+                panic!("a session kept open across the move and the stop");
+            };
+            Some(client)
+        } else {
+            None
+        };
+
         let moved_first = matches!(entry, Ordinary::Stop { move_first: true });
         if moved_first {
             fs::rename(&store, &aside).unwrap();
         }
-        entry.begin(&run, &handle).await;
+        entry.begin(&run, &handle, open.as_mut()).await;
         if !moved_first {
             fs::rename(&store, &aside).unwrap();
         }
         assert_eq!(serving.await.unwrap().unwrap(), entry.exits(), "{entry:?}");
+        drop(open);
 
         if held {
             assert_eq!(run.recorded_socket(), Some(socket.clone()), "{entry:?}");
