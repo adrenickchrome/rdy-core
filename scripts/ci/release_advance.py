@@ -18,7 +18,10 @@ Holds that stand beside the stages (each is listed whatever the stage):
   App binding      a coordinator of release-keys/evidence-policy.json with a non-null app_id and
                    installation_id, whose app_id equals the repository variable
                    RDY_RELEASE_CONTROLLER_APP_ID; otherwise every write action is held
-  attestation      no producer exists for the attestation inputs; this script never builds one
+  attestation      the attestation input groups that no producer has made at S. CI produces only the advisory
+                   group (release-attestation-inputs.yml, a successful run at S on candidate/v<V> with its
+                   artifact); tutorials, audit and export_receipt_body are external groups and always held,
+                   each with its contract. This script never builds, encodes or downloads attestation bytes
 
 Standard library only. Run it as `/usr/bin/python3 -I -B scripts/ci/release_advance.py plan`.
 """
@@ -55,16 +58,23 @@ GATE_WORKFLOW = 'gate.yml'
 CANDIDATE_WORKFLOW = 'release-candidate.yml'
 EVIDENCE_WORKFLOW = 'release-evidence.yml'
 EVIDENCE_MEMBER = 'release-record.json'
+ATTESTATION_WORKFLOW = 'release-attestation-inputs.yml'
 
 STAGES = ('published', 'rel', 'gate', 'security', 'candidate', 'evidence', 'release')
-# Attestation input groups: the coordinator builds them with scripts/release_producers/evidence.py. No workflow
-# produces any of them in Phase 0.
+# Attestation input groups: the coordinator builds them with scripts/release_producers/evidence.py. CI produces
+# the advisory group only; the other three are external and each states its contract (the plan's Disposition).
 PRODUCER_INPUTS = (
     ('tutorials', ('tutorials',)),
     ('advisory', ('advisory_fetch', 'advisory_log')),
     ('audit', ('audit_reference', 'audit_body')),
     ('export_receipt_body', ('export_receipt_body',)),
 )
+EXTERNAL_GROUPS = {
+    'tutorials': 'external: it needs a fresh LLM agent session per target, so an agent and a model credential; '
+                 'Phase 1A adds no secret and no agent',
+    'audit': 'external: the body holds the tutorial transcripts and a provenance review',
+    'export_receipt_body': 'external: the writer makes it from rdy-design, which Actions cannot read',
+}
 APP_HOLD = 'no enrolled release-controller App'
 
 
@@ -237,25 +247,37 @@ def _newest(rows):
 
 
 def _security_state(facts):
-    """(state, detail) of the security stage: each required job needs a successful run at S from its workflow."""
+    """(state, detail) of the security stage. Each required workflow is judged by its newest completed run at S
+    with an allowed event (by run id, as the producer does), never by an older success. Without a completed run,
+    or with a newer run still in progress, it waits; a newest run that did not conclude success, or a required job
+    of it that is missing, repeated or not successful, holds."""
     trust = facts['trust']
     holds = _qualification_holds(facts)
     if holds:
         return 'hold', holds[0]['reason']
     waiting, failing = [], []
-    for name in sorted(trust['required']):
-        runs = [run for run in facts['security'].get(name, []) if run['event'] in trust['events']]
-        if any(run['status'] == 'completed' and run['conclusion'] == 'success' for run in runs):
+    for path in sorted(set(trust['required'].values())):
+        entry = facts['security'].get(path) or {}
+        if entry.get('run_id') is None:
+            waiting.append(path + ' (no completed run)')
             continue
-        if not runs or any(run['status'] != 'completed' for run in runs):
-            waiting.append(name)
-        else:
-            failing.append(name)
+        if entry.get('newer_in_progress'):
+            waiting.append(path + ' (a newer run is in progress)')
+            continue
+        where = path + ' run ' + str(entry['run_id'])
+        for name in sorted(job for job, wanted in trust['required'].items() if wanted == path):
+            named = (entry.get('jobs') or {}).get(name) or []
+            if len(named) != 1:
+                failing.append('job "' + name + '" of ' + where + ' is ' + ('missing' if not named else 'repeated'))
+            elif entry.get('conclusion') != 'success':
+                failing.append('job "' + name + '" of ' + where + ': the run concluded ' + str(entry.get('conclusion')))
+            elif named[0].get('status') != 'completed' or named[0].get('conclusion') != 'success':
+                failing.append('job "' + name + '" of ' + where + ' concluded ' + str(named[0].get('conclusion')))
     if failing:
-        return 'hold', 'no successful run at S for: ' + ', '.join(failing)
+        return 'hold', 'the newest completed run at S does not pass: ' + '; '.join(failing)
     if waiting:
-        return 'wait', 'no finished successful run at S yet for: ' + ', '.join(waiting)
-    return 'done', 'every required job passed at S'
+        return 'wait', 'no finished newest run at S yet for: ' + ', '.join(waiting)
+    return 'done', 'every required job passed in the newest completed run at S'
 
 
 def _qualification_holds(facts):
@@ -270,12 +292,18 @@ def _qualification_holds(facts):
 
 
 def _attestation_hold(facts):
-    missing = [(group, inputs) for group, inputs in PRODUCER_INPUTS if not facts['producers'].get(group)]
+    """The groups still missing: an external group always, the advisory group until CI produced it at S."""
+    missing = [(group, inputs) for group, inputs in PRODUCER_INPUTS
+               if group in EXTERNAL_GROUPS or not facts['producers'].get(group)]
     if not missing:
         return None
-    return {'kind': 'attestation', 'missing': [group for group, _ in missing],
-            'reason': 'no attestation producer for ' + ', '.join(
-                group + ' (' + ', '.join(inputs) + ')' if len(inputs) > 1 else group for group, inputs in missing)}
+    external = {group: EXTERNAL_GROUPS[group] for group, _ in missing if group in EXTERNAL_GROUPS}
+    reason = 'no attestation producer for ' + ', '.join(
+        group + ' (' + ', '.join(inputs) + ')' if len(inputs) > 1 else group for group, inputs in missing)
+    if external:
+        reason += '; ' + '; '.join(group + ' is ' + contract for group, contract in external.items())
+    return {'kind': 'attestation', 'missing': [group for group, _ in missing], 'external': external,
+            'reason': reason}
 
 
 def _row(name, state, detail, **record):
@@ -344,6 +372,10 @@ def _stage_steps(facts):
                     {'kind': 'write', 'text': 'push candidate/v' + version + ' at ' + sha})
         if run is None:
             return _row('candidate', 'wait', 'no release-candidate push run at S yet'), {'kind': 'wait'}
+        if run['status'] == 'completed' and run['conclusion'] == 'success' and run['artifact_id'] is None:
+            reason = ('the candidate artifact rdy-candidate-a' + str(run['attempt']) + ' of run ' + str(run['run_id'])
+                      + ' is missing or expired; a fresh candidate run is needed')
+            return _row('candidate', 'hold', reason, run_id=run['run_id']), {'kind': 'hold', 'reason': reason}
         return _run_stage('candidate', run, 'candidate',
                           {'run_id': run['run_id'], 'attempt': run['attempt'], 'artifact_id': run['artifact_id']})
 
@@ -531,12 +563,16 @@ class Api:
         return [{'name': row.get('name'), 'status': row.get('status'), 'conclusion': row.get('conclusion')}
                 for row in rows if isinstance(row, dict)]
 
-    def artifact_id(self, run_id, name):
+    def artifact_id(self, run_id, name, absent_ok=False):
+        """The id of the one unexpired artifact `name` of a run. With `absent_ok`, an artifact that is missing or
+        expired is None; any other bad read still fails."""
         value = self._json('/actions/runs/' + str(run_id) + '/artifacts?per_page=100')
         rows = value.get('artifacts') if isinstance(value, dict) else None
         if not isinstance(rows, list):
             raise Failure('the artifacts read for run ' + str(run_id) + ' is malformed')
         found = [row for row in rows if isinstance(row, dict) and row.get('name') == name]
+        if absent_ok and all(row.get('expired') for row in found):
+            return None
         if len(found) != 1 or found[0].get('expired') or not isinstance(found[0].get('id'), int):
             raise Failure('run ' + str(run_id) + ' has no single unexpired artifact ' + name)
         return found[0]['id']
@@ -604,17 +640,22 @@ def read_facts(api, show, main_head, version_input, app_id_var):
         gate = gate and {'run_id': gate['id'], 'attempt': gate['attempt'], 'status': gate['status'],
                          'conclusion': gate['conclusion']}
 
-    security, job_cache = {}, {}
-    for name in sorted(required):
-        security[name] = []
-        runs = [run for run in api.runs(os.path.basename(required[name]), head_sha=sha, exclude_pull_requests='true')
+    security = {}
+    for path in sorted(set(required.values())):
+        # The newest completed allowed-event run at S, by run id; a newer allowed-event run not yet completed.
+        runs = [run for run in api.runs(os.path.basename(path), head_sha=sha, exclude_pull_requests='true')
                 if run['head_sha'] == sha and run['event'] in events]
-        for run in sorted(runs, key=lambda r: (r['created_at'], r['id']), reverse=True)[:10]:
-            if run['id'] not in job_cache:
-                job_cache[run['id']] = api.jobs(run['id'])
-            security[name] += [{'run_id': run['id'], 'event': run['event'], 'status': job['status'],
-                                'conclusion': job['conclusion']}
-                               for job in job_cache[run['id']] if job['name'] == name]
+        done = [run for run in runs if run['status'] == 'completed']
+        newest = max(done, key=lambda r: r['id']) if done else None
+        entry = {'run_id': None, 'conclusion': None, 'newer_in_progress': False, 'jobs': {}}
+        if newest:
+            listed = api.jobs(newest['id'])
+            entry = {'run_id': newest['id'], 'conclusion': newest['conclusion'],
+                     'newer_in_progress': any(r['status'] != 'completed' and r['id'] > newest['id'] for r in runs),
+                     'jobs': {name: [{'status': job['status'], 'conclusion': job['conclusion']}
+                                     for job in listed if job['name'] == name]
+                              for name in sorted(required) if required[name] == path}}
+        security[path] = entry
 
     candidate_tag = api.ref_sha('tags/candidate/v' + version) is not None
     candidate = None
@@ -625,7 +666,21 @@ def read_facts(api, show, main_head, version_input, app_id_var):
             candidate = {'run_id': run['id'], 'attempt': run['attempt'], 'status': run['status'],
                          'conclusion': run['conclusion'], 'artifact_id': None}
             if run['status'] == 'completed' and run['conclusion'] == 'success':
-                candidate['artifact_id'] = api.artifact_id(run['id'], 'rdy-candidate-a' + str(run['attempt']))
+                candidate['artifact_id'] = api.artifact_id(run['id'], 'rdy-candidate-a' + str(run['attempt']),
+                                                           absent_ok=True)
+
+    # The advisory group counts as produced only by the newest push run at S on candidate/v<V> of the producer
+    # workflow, when it succeeded and its artifact is unexpired. Anything else leaves it missing; it never fails.
+    producers = {}
+    if candidate_tag:
+        runs = [r for r in api.runs(ATTESTATION_WORKFLOW, event='push', head_sha=sha)
+                if r['event'] == 'push' and r['head_sha'] == sha and r['head_branch'] == 'candidate/v' + version]
+        run = max(runs, key=lambda r: r['id']) if runs else None
+        if run and run['status'] == 'completed' and run['conclusion'] == 'success':
+            artifact_id = api.artifact_id(run['id'], 'rdy-attestation-advisory-a' + str(run['attempt']),
+                                          absent_ok=True)
+            if artifact_id is not None:
+                producers['advisory'] = {'run_id': run['id'], 'attempt': run['attempt'], 'artifact_id': artifact_id}
 
     evidence = None
     run = _newest([r for r in api.runs(EVIDENCE_WORKFLOW, event='workflow_dispatch', status='success', head_sha=sha)
@@ -642,7 +697,7 @@ def read_facts(api, show, main_head, version_input, app_id_var):
             'trust': {'pin': pin, 'required': required, 'events': events, 'jobs': jobs},
             'security': security, 'candidate_tag': candidate_tag, 'candidate': candidate, 'evidence': evidence,
             'coordinators': coordinators_of(show(sha, POLICY_PATH)), 'app_id_var': app_id_var,
-            'producers': {}}
+            'producers': producers}
 
 
 def main(argv=None, env=None):

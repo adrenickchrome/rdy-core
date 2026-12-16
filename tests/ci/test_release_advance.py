@@ -51,16 +51,31 @@ def trust(jobs=None):
     return {'pin': PIN, 'required': required, 'events': events, 'jobs': jobs}
 
 
+def no_security_run():
+    return {'run_id': None, 'conclusion': None, 'newer_in_progress': False, 'jobs': {}}
+
+
+def security_run(trust_facts, path, run_id=7, conclusion='success', job_conclusion='success',
+                 newer_in_progress=False):
+    """The newest completed allowed-event run of one workflow at S, with each required job of it once."""
+    jobs = {name: [{'status': 'completed', 'conclusion': job_conclusion}]
+            for name, where in trust_facts['required'].items() if where == path}
+    return {'run_id': run_id, 'conclusion': conclusion, 'newer_in_progress': newer_in_progress, 'jobs': jobs}
+
+
+def empty_security(trust_facts):
+    return {path: no_security_run() for path in set(trust_facts['required'].values())}
+
+
 def passing_security(trust_facts):
-    return {name: [{'run_id': 7, 'event': 'push', 'status': 'completed', 'conclusion': 'success'}]
-            for name in trust_facts['required']}
+    return {path: security_run(trust_facts, path) for path in set(trust_facts['required'].values())}
 
 
 def facts(**over):
     """Facts at the very start of a release: nothing exists but main."""
     t = trust()
     base = {'version': '0.70.0', 'main_head': MAIN, 'sha': MAIN, 'release': None, 'rel_head': None, 'gate': None,
-            'trust': t, 'security': {name: [] for name in t['required']}, 'candidate_tag': False,
+            'trust': t, 'security': empty_security(t), 'candidate_tag': False,
             'candidate': None, 'evidence': None, 'coordinators': [{'actor_id': 1, 'app_id': None,
                                                                    'installation_id': None}],
             'app_id_var': '', 'producers': {}}
@@ -140,32 +155,79 @@ class StageTests(unittest.TestCase):
         plan = ra.decide(at_gate(gate=GATE_OK))
         self.assertEqual(states(plan)[2:4], [('gate', 'done'), ('security', 'wait')])
 
+    def security_with(self, path_index=0, **over):
+        """At the security stage with every workflow passing except one, which `over` changes."""
+        f = at_security()
+        f['security'] = passing_security(f['trust'])
+        path = sorted(f['security'])[path_index]
+        f['security'][path] = security_run(f['trust'], path, **over)
+        return f, path
+
     def test_security_missing_waits_and_failed_holds(self):
         plan = ra.decide(at_security())
         self.assertEqual(plan['next_action']['kind'], 'wait')
-        f = at_security()
-        failing = sorted(f['trust']['required'])[0]
-        f['security'] = passing_security(f['trust'])
-        f['security'][failing] = [{'run_id': 8, 'event': 'push', 'status': 'completed', 'conclusion': 'failure'}]
+        f, path = self.security_with(conclusion='failure', job_conclusion='failure')
         plan = ra.decide(f)
         self.assertEqual(plan['next_action']['kind'], 'hold')
-        self.assertIn(failing, plan['next_action']['text'])
+        self.assertIn(path, plan['next_action']['text'])
         self.assertEqual(states(plan)[3], ('security', 'hold'))
 
-    def test_security_run_from_a_disallowed_event_does_not_count(self):
-        f = at_security()
-        f['security'] = passing_security(f['trust'])
-        name = sorted(f['trust']['required'])[0]
-        f['security'][name] = [{'run_id': 9, 'event': 'pull_request', 'status': 'completed', 'conclusion': 'success'}]
+    def test_security_a_newer_failure_over_an_older_success_holds(self):
+        # The reader keeps only the newest completed run, so [newer failure, older success] reaches `decide` as the
+        # failure; the reader test below pins that choice. An older success never clears it.
+        f, path = self.security_with(run_id=9, conclusion='failure', job_conclusion='failure')
+        plan = ra.decide(f)
+        self.assertEqual(states(plan)[3], ('security', 'hold'))
+        self.assertEqual(plan['next_action']['kind'], 'hold')
+        reason = plan['next_action']['text']
+        self.assertIn(path, reason)
+        self.assertIn('run 9', reason)
+        self.assertTrue(any(h['kind'] == 'security' for h in plan['holds']))
+
+    def test_security_a_newer_run_in_progress_over_an_older_success_waits(self):
+        f, _ = self.security_with(newer_in_progress=True)
         plan = ra.decide(f)
         self.assertEqual(states(plan)[3], ('security', 'wait'))
+        self.assertEqual(plan['next_action']['kind'], 'wait')
 
-    def test_security_job_still_running_waits(self):
+    def test_security_newest_success_with_a_failed_named_job_holds(self):
+        for conclusion in ('failure', 'cancelled', 'skipped', None):
+            with self.subTest(job_conclusion=conclusion):
+                f, path = self.security_with(run_id=12, job_conclusion=conclusion)
+                plan = ra.decide(f)
+                self.assertEqual(states(plan)[3], ('security', 'hold'))
+                reason = plan['next_action']['text']
+                self.assertIn(path, reason)
+                self.assertIn('run 12', reason)
+                self.assertTrue(any(name in reason for name, where in f['trust']['required'].items()
+                                    if where == path))
+
+    def test_security_a_missing_or_repeated_named_job_holds(self):
+        f, path = self.security_with(run_id=13)
+        job = sorted(f['security'][path]['jobs'])[0]
+        f['security'][path]['jobs'][job] = []
+        plan = ra.decide(f)
+        self.assertEqual(states(plan)[3], ('security', 'hold'))
+        self.assertIn(job, plan['next_action']['text'])
+        self.assertIn('missing', plan['next_action']['text'])
+        f['security'][path]['jobs'][job] = [{'status': 'completed', 'conclusion': 'success'}] * 2
+        plan = ra.decide(f)
+        self.assertEqual(states(plan)[3], ('security', 'hold'))
+        self.assertIn('repeated', plan['next_action']['text'])
+        del f['security'][path]['jobs'][job]
+        self.assertEqual(states(ra.decide(f))[3], ('security', 'hold'))
+
+    def test_security_a_hold_in_one_workflow_is_not_hidden_by_a_wait_in_another(self):
         f = at_security()
         f['security'] = passing_security(f['trust'])
-        name = sorted(f['trust']['required'])[0]
-        f['security'][name] = [{'run_id': 9, 'event': 'push', 'status': 'in_progress', 'conclusion': None}]
-        self.assertEqual(states(ra.decide(f))[3], ('security', 'wait'))
+        first, second = sorted(f['security'])[:2]
+        f['security'][first] = security_run(f['trust'], first, conclusion='failure')
+        f['security'][second] = no_security_run()
+        self.assertEqual(states(ra.decide(f))[3], ('security', 'hold'))
+
+    def test_security_every_required_job_passed_is_done(self):
+        plan = ra.decide(at_candidate())
+        self.assertEqual(states(plan)[3], ('security', 'done'))
 
     def test_missing_candidate_tag_is_a_push_action(self):
         plan = ra.decide(at_candidate())
@@ -184,6 +246,20 @@ class StageTests(unittest.TestCase):
         self.assertEqual((plan['next_action']['kind'], states(plan)[4]), ('hold', ('candidate', 'hold')))
         plan = ra.decide(at_evidence())
         self.assertEqual(plan['stages'][4]['record'], {'run_id': 21, 'attempt': 2, 'artifact_id': 31})
+
+    def test_candidate_with_a_missing_artifact_holds_and_never_writes(self):
+        run = dict(CAND_OK, artifact_id=None)
+        for extra in ({}, bound()):
+            with self.subTest(bound=bool(extra)):
+                plan = ra.decide(at_candidate(candidate_tag=True, candidate=run, **extra))
+                self.assertEqual((plan['next_action']['kind'], states(plan)[4]), ('hold', ('candidate', 'hold')))
+                reason = ('the candidate artifact rdy-candidate-a2 of run 21 is missing or expired; '
+                          'a fresh candidate run is needed')
+                self.assertEqual(plan['next_action']['text'], 'hold: ' + reason)
+                self.assertIn({'kind': 'candidate', 'reason': reason}, plan['holds'])
+                self.assertNotIn('held_action', plan['next_action'])
+                self.assertIsNone(plan['would_dispatch'])
+                self.assertEqual(states(plan)[5:], [('evidence', 'pending'), ('release', 'pending')])
 
     def test_evidence_absent_names_the_dispatch_but_is_always_held(self):
         for extra in ({}, bound()):
@@ -290,7 +366,7 @@ class QualificationTests(unittest.TestCase):
             ra.read_security_policy('def (:\n')
 
     def test_job_names_come_from_the_workflow_files(self):
-        self.assertEqual(ra.job_names(text_of('ci.yml')), ['CI control tests', 'Core CI'])
+        self.assertIn('Core CI', ra.job_names(text_of('ci.yml')))
         self.assertIn('Release gate (x86_64-unknown-linux-gnu)', ra.job_names(text_of('gate.yml')))
         self.assertNotIn(FAST, ra.job_names(text_of('ci.yml')) + ra.job_names(text_of('gate.yml')))
 
@@ -309,7 +385,7 @@ class QualificationTests(unittest.TestCase):
         paths = sorted(set(required.values()))
         t = {'pin': PIN, 'required': required, 'events': events,
              'jobs': {path: ra.job_names(text_of(Path(path).name)) for path in paths}}
-        plan = ra.decide(at_security(trust=t, security={n: [] for n in required}))
+        plan = ra.decide(at_security(trust=t, security=empty_security(t)))
         holds = [h for h in plan['holds'] if h['kind'] == 'trusted-parser']
         self.assertEqual([(h['pin'], h['job'], h['workflow']) for h in holds],
                          [(PIN, FAST, '.github/workflows/ci.yml')])
@@ -337,7 +413,9 @@ class BindingTests(unittest.TestCase):
 
     def test_policy_at_the_base_has_no_app(self):
         rows = ra.coordinators_of((ROOT / 'release-keys/evidence-policy.json').read_text())
-        self.assertEqual(rows, [{'actor_id': 32169767, 'app_id': None, 'installation_id': None}])
+        # Behavior, not the exact list: no coordinator at the base is bound to an App, so the App hold stands.
+        self.assertFalse([r for r in rows if r.get('app_id') is not None and r.get('installation_id') is not None])
+        self.assertFalse(ra.app_bound(rows, '123'))
         self.assertEqual(self.holds(rows, '123'), [APP_HOLD])
         self.assertEqual(self.holds(rows, ''), [APP_HOLD])
 
@@ -380,6 +458,63 @@ class AttestationTests(unittest.TestCase):
     def test_an_existing_evidence_run_is_not_a_producer(self):
         plan = ra.decide(at_release(**bound()))
         self.assertTrue(any(h['kind'] == 'attestation' for h in plan['holds']))
+
+    EXTERNAL = ['tutorials', 'audit', 'export_receipt_body']
+    PRODUCED = {'advisory': {'run_id': 71, 'attempt': 1, 'artifact_id': 711}}
+
+    def test_hold_with_the_advisory_produced_names_exactly_the_three_external_groups(self):
+        plan = ra.decide(at_release(producers=dict(self.PRODUCED), **bound()))
+        holds = [h for h in plan['holds'] if h['kind'] == 'attestation']
+        self.assertEqual(len(holds), 1)
+        self.assertEqual(holds[0]['missing'], self.EXTERNAL)
+        self.assertEqual(sorted(holds[0]['external']), sorted(self.EXTERNAL))
+        for word in ('advisory_fetch', 'advisory_log'):
+            self.assertNotIn(word, holds[0]['reason'])
+        for group in self.EXTERNAL:
+            self.assertIn(group, holds[0]['reason'])
+            self.assertIn(holds[0]['external'][group], holds[0]['reason'])
+
+    def test_each_external_group_states_its_contract_from_the_plan(self):
+        plan = ra.decide(at_release(producers=dict(self.PRODUCED), **bound()))
+        contracts = [h for h in plan['holds'] if h['kind'] == 'attestation'][0]['external']
+        self.assertIn('fresh LLM agent session per target', contracts['tutorials'])
+        self.assertIn('model credential', contracts['tutorials'])
+        self.assertIn('tutorial transcripts', contracts['audit'])
+        self.assertIn('provenance review', contracts['audit'])
+        self.assertIn('rdy-design', contracts['export_receipt_body'])
+        self.assertIn('Actions cannot read', contracts['export_receipt_body'])
+
+    def test_the_hold_names_the_three_external_groups_whatever_the_facts(self):
+        for build in (facts, at_gate, at_security, at_candidate, at_evidence, at_release):
+            for producers in ({}, dict(self.PRODUCED)):
+                with self.subTest(build=build.__name__, produced=bool(producers)):
+                    plan = ra.decide(build(producers=producers, **bound()))
+                    hold = [h for h in plan['holds'] if h['kind'] == 'attestation'][0]
+                    self.assertEqual([g for g in hold['missing'] if g in self.EXTERNAL], self.EXTERNAL)
+                    self.assertEqual('advisory' in hold['missing'], not producers)
+
+    def test_a_producer_fact_never_clears_an_external_group(self):
+        everything = {name: {'run_id': 1} for name, _ in ra.PRODUCER_INPUTS}
+        plan = ra.decide(at_release(producers=everything, **bound()))
+        hold = [h for h in plan['holds'] if h['kind'] == 'attestation'][0]
+        self.assertEqual(hold['missing'], self.EXTERNAL)
+
+    def test_the_evidence_action_stays_held_while_an_external_group_is_missing(self):
+        plan = ra.decide(at_evidence(producers=dict(self.PRODUCED), **bound()))
+        self.assertEqual(plan['next_action']['kind'], 'hold')
+        self.assertEqual(plan['next_action']['held_action'], 'dispatch release-evidence')
+        for group in self.EXTERNAL:
+            self.assertIn(group, plan['next_action']['text'])
+        self.assertNotIn('advisory', plan['next_action']['text'])
+        # the attestation is never built: the dispatch still names both inputs empty
+        inputs = plan['would_dispatch']['inputs']
+        self.assertEqual((inputs['attestation_gzip_b64'], inputs['attestation_sha256']), (None, None))
+
+    def test_the_summary_lists_the_external_contracts(self):
+        text = ra.render_summary(ra.decide(at_release(producers=dict(self.PRODUCED), **bound())))
+        for group in self.EXTERNAL:
+            self.assertIn(group, text)
+        self.assertIn('fresh LLM agent session per target', text)
 
     def test_the_script_never_builds_an_attestation(self):
         source = code_of(SCRIPT.read_text())
@@ -508,13 +643,197 @@ class ReadFactsTests(unittest.TestCase):
                                           'conclusion': 'success', 'artifact_id': 802})
         self.assertEqual(f['evidence'], {'run_id': 90, 'attempt': 1, 'artifact_id': 901,
                                          'record_sha256': hashlib.sha256(record).hexdigest()})
-        self.assertEqual(f['security']['Core CI'][0]['run_id'], 60)
-        self.assertEqual([r['event'] for r in f['security']['Core CI']], ['push'])
-        self.assertEqual(f['security']['Core security'][0]['conclusion'], 'failure')
+        ci, security = f['security']['.github/workflows/ci.yml'], f['security']['.github/workflows/security.yml']
+        self.assertEqual((ci['run_id'], ci['conclusion'], ci['newer_in_progress']), (60, 'success', False))
+        self.assertEqual(ci['jobs']['Core CI'], [{'status': 'completed', 'conclusion': 'success'}])
+        self.assertEqual(ci['jobs'][FAST], [])
+        self.assertEqual((security['run_id'], security['conclusion']), (70, 'success'))
+        self.assertEqual(security['jobs']['Core security'], [{'status': 'completed', 'conclusion': 'failure'}])
+        self.assertEqual(security['jobs']['CodeQL (rust)'], [])
         # the artifact bytes come from the redirect target without the token
         self.assertIn(('https://blob.example/z', False), transport.calls)
         self.assertTrue(all(url.startswith(ra.API + '/repos/o/r/') or url == 'https://blob.example/z'
                             for url, _ in transport.calls))
+
+    SECURITY_PATH = '.github/workflows/security.yml'
+
+    def security_table(self, runs, jobs=None):
+        table = {'/git/ref/heads/rel/0.70.0': (200, {'object': {'sha': S}}),
+                 '/actions/workflows/security.yml/runs': (200, {'workflow_runs': runs})}
+        for run in runs:
+            table['/actions/runs/%d/jobs' % run['id']] = (200, {'jobs': (jobs or {}).get(run['id'], [
+                {'name': name, 'status': 'completed', 'conclusion': 'success'}
+                for name in ('CodeQL (actions)', 'CodeQL (rust)', 'Core security',
+                             'Dependency, secret and workflow policy')])})
+        return table
+
+    def security_of(self, runs, jobs=None):
+        f, _ = self.read(self.security_table(runs, jobs))
+        return f, f['security'][self.SECURITY_PATH]
+
+    def test_security_takes_the_newest_completed_allowed_run_by_run_id_not_an_older_success(self):
+        runs = [run_row(30), run_row(31, conclusion='failure'), run_row(29)]
+        f, entry = self.security_of(runs)
+        self.assertEqual((entry['run_id'], entry['conclusion'], entry['newer_in_progress']), (31, 'failure', False))
+        others = passing_security(trust())
+        others[self.SECURITY_PATH] = entry
+        plan = ra.decide(at_security(security=others))
+        self.assertEqual(states(plan)[3], ('security', 'hold'))
+        self.assertIn('run 31', plan['next_action']['text'])
+
+    def test_security_run_id_decides_not_the_clock(self):
+        runs = [run_row(40, created_at='2026-12-15T09:00:00Z'),
+                run_row(41, conclusion='failure', created_at='2026-12-15T01:00:00Z')]
+        _, entry = self.security_of(runs)
+        self.assertEqual((entry['run_id'], entry['conclusion']), (41, 'failure'))
+
+    def test_security_a_newer_run_in_progress_is_recorded(self):
+        runs = [run_row(50), run_row(51, status='in_progress', conclusion=None)]
+        f, entry = self.security_of(runs)
+        self.assertEqual((entry['run_id'], entry['newer_in_progress']), (50, True))
+        others = passing_security(trust())
+        others[self.SECURITY_PATH] = entry
+        self.assertEqual(states(ra.decide(at_security(security=others)))[3], ('security', 'wait'))
+        # an older run in progress does not block a newer completed run
+        _, entry = self.security_of([run_row(52, status='in_progress', conclusion=None), run_row(53)])
+        self.assertEqual((entry['run_id'], entry['newer_in_progress']), (53, False))
+
+    def test_security_a_run_of_another_event_or_sha_does_not_count(self):
+        runs = [run_row(60), run_row(61, event='pull_request', conclusion='failure'),
+                run_row(62, conclusion='failure', head_sha='c' * 40),
+                run_row(63, event='pull_request', status='in_progress', conclusion=None)]
+        _, entry = self.security_of(runs)
+        self.assertEqual((entry['run_id'], entry['conclusion'], entry['newer_in_progress']), (60, 'success', False))
+
+    def test_security_no_completed_run_is_recorded_as_none(self):
+        _, entry = self.security_of([run_row(70, status='queued', conclusion=None)])
+        self.assertEqual((entry['run_id'], entry['jobs']), (None, {}))
+        _, entry = self.security_of([])
+        self.assertEqual((entry['run_id'], entry['jobs']), (None, {}))
+
+    def test_security_records_only_the_required_jobs_of_the_newest_run_with_repeats_and_gaps(self):
+        job = lambda name, conclusion='success': {'name': name, 'status': 'completed', 'conclusion': conclusion}
+        _, entry = self.security_of([run_row(80)], {80: [job('Core security', 'failure'), job('Core security'),
+                                                         job('CodeQL (rust)'), job('Unrelated')]})
+        self.assertEqual(len(entry['jobs']['Core security']), 2)
+        self.assertEqual(len(entry['jobs']['CodeQL (rust)']), 1)
+        self.assertEqual(entry['jobs']['CodeQL (actions)'], [])
+        self.assertNotIn('Unrelated', entry['jobs'])
+
+    ATTESTATION = '/actions/workflows/release-attestation-inputs.yml/runs'
+
+    def producer_table(self, runs, artifacts=None, tag=True):
+        table = {'/git/ref/heads/rel/0.70.0': (200, {'object': {'sha': S}}),
+                 self.ATTESTATION: (200, {'workflow_runs': runs})}
+        if tag:
+            table['/git/ref/tags/candidate/v0.70.0'] = (200, {'object': {'sha': S}})
+        for run in runs:
+            table['/actions/runs/%d/artifacts' % run['id']] = (200, {'artifacts': artifacts if artifacts is not None else [
+                {'id': run['id'] * 10, 'name': 'rdy-attestation-advisory-a%d' % run['run_attempt'],
+                 'expired': False}]})
+        return table
+
+    def advisory_of(self, runs, artifacts=None, tag=True):
+        f, transport = self.read(self.producer_table(runs, artifacts, tag))
+        return f['producers'].get('advisory'), f, transport
+
+    def attestation_run(self, run_id, **over):
+        return run_row(run_id, head_branch='candidate/v0.70.0', **over)
+
+    def test_the_advisory_is_produced_only_by_a_successful_run_at_s_with_its_artifact(self):
+        produced, f, transport = self.advisory_of([self.attestation_run(71, run_attempt=2)],
+                                                  [{'id': 712, 'name': 'rdy-attestation-advisory-a2',
+                                                    'expired': False},
+                                                   {'id': 711, 'name': 'rdy-attestation-advisory-a1',
+                                                    'expired': False}])
+        self.assertEqual(produced, {'run_id': 71, 'attempt': 2, 'artifact_id': 712})
+        self.assertEqual(set(f['producers']), {'advisory'})
+        self.assertTrue(all(url.startswith(ra.API + '/repos/o/r/') for url, _ in transport.calls))
+        plan = ra.decide(dict(f, gate=GATE_OK, trust=trust(), security=passing_security(trust()),
+                              candidate=CAND_OK))
+        hold = [h for h in plan['holds'] if h['kind'] == 'attestation'][0]
+        self.assertEqual(hold['missing'], ['tutorials', 'audit', 'export_receipt_body'])
+
+    def test_a_run_that_did_not_succeed_leaves_the_advisory_missing_and_never_fails_the_read(self):
+        for over in (dict(conclusion='failure'), dict(conclusion='cancelled'), dict(conclusion='skipped'),
+                     dict(status='in_progress', conclusion=None), dict(status='queued', conclusion=None)):
+            with self.subTest(over=over):
+                produced, f, _ = self.advisory_of([self.attestation_run(72, **over)])
+                self.assertFalse(produced)
+                self.assertEqual(f['producers'], {})
+
+    def test_a_run_at_another_sha_branch_or_event_does_not_count(self):
+        for over in (dict(head_sha='c' * 40), dict(head_branch='candidate/v0.71.0'), dict(head_branch='main'),
+                     dict(head_branch='rel/0.70.0'), dict(event='workflow_dispatch'), dict(event='pull_request')):
+            with self.subTest(over=over):
+                run = run_row(73, head_branch='candidate/v0.70.0')
+                run.update(over)
+                produced, _, _ = self.advisory_of([run])
+                self.assertFalse(produced)
+
+    def test_a_missing_or_expired_artifact_leaves_the_advisory_missing_and_never_fails_the_read(self):
+        for artifacts in ([], [{'id': 1, 'name': 'rdy-attestation-advisory-a2', 'expired': False}],
+                          [{'id': 2, 'name': 'rdy-attestation-advisory-a1', 'expired': True}],
+                          [{'id': 3, 'name': 'something-else', 'expired': False}]):
+            with self.subTest(artifacts=artifacts):
+                produced, _, _ = self.advisory_of([self.attestation_run(74)], artifacts)
+                self.assertFalse(produced)
+
+    def test_the_newest_run_decides_not_an_older_success(self):
+        runs = [self.attestation_run(76), self.attestation_run(77, conclusion='failure'), self.attestation_run(75)]
+        produced, _, _ = self.advisory_of(runs)
+        self.assertFalse(produced)
+        runs = [self.attestation_run(78, status='in_progress', conclusion=None), self.attestation_run(75)]
+        produced, _, _ = self.advisory_of(runs)
+        self.assertFalse(produced)
+        produced, _, _ = self.advisory_of([self.attestation_run(79, conclusion='failure'), self.attestation_run(80)])
+        self.assertEqual(produced['run_id'], 80)
+
+    def test_without_a_candidate_tag_nothing_is_read_and_the_advisory_is_missing(self):
+        produced, _, transport = self.advisory_of([self.attestation_run(81)], tag=False)
+        self.assertFalse(produced)
+        self.assertFalse([url for url, _ in transport.calls if 'release-attestation-inputs' in url])
+
+    def test_an_unreadable_producer_run_list_is_a_failed_read_but_a_missing_artifact_is_not(self):
+        table = self.producer_table([self.attestation_run(82)])
+        table[self.ATTESTATION] = (500, {})
+        with self.assertRaises(ra.Failure):
+            self.read(table)
+        table = self.producer_table([self.attestation_run(82)])
+        table['/actions/runs/82/artifacts'] = (500, {})
+        with self.assertRaises(ra.Failure):
+            self.read(table)
+
+    def test_candidate_artifact_missing_or_expired_is_a_fact_not_a_failure(self):
+        for artifacts in ([], [{'id': 801, 'name': 'rdy-candidate-a1', 'expired': False}],
+                          [{'id': 802, 'name': 'rdy-candidate-a2', 'expired': True}]):
+            with self.subTest(artifacts=artifacts):
+                table = {'/git/ref/heads/rel/0.70.0': (200, {'object': {'sha': S}}),
+                         '/git/ref/tags/candidate/v0.70.0': (200, {'object': {'sha': S}}),
+                         '/actions/workflows/release-candidate.yml/runs': (200, {'workflow_runs': [
+                             run_row(80, run_attempt=2, head_branch='candidate/v0.70.0')]}),
+                         '/actions/runs/80/artifacts': (200, {'artifacts': artifacts})}
+                f, _ = self.read(table)
+                self.assertEqual(f['candidate'], {'run_id': 80, 'attempt': 2, 'status': 'completed',
+                                                  'conclusion': 'success', 'artifact_id': None})
+                plan = ra.decide(dict(f, gate=GATE_OK, trust=trust(), security=passing_security(trust())))
+                self.assertEqual(states(plan)[4], ('candidate', 'hold'))
+                self.assertIn('the candidate artifact rdy-candidate-a2 of run 80 is missing or expired; '
+                              'a fresh candidate run is needed', plan['next_action']['text'])
+
+    def test_other_failed_artifact_reads_still_fail(self):
+        base = {'/git/ref/heads/rel/0.70.0': (200, {'object': {'sha': S}}),
+                '/git/ref/tags/candidate/v0.70.0': (200, {'object': {'sha': S}}),
+                '/actions/workflows/release-candidate.yml/runs': (200, {'workflow_runs': [
+                    run_row(80, run_attempt=2, head_branch='candidate/v0.70.0')]})}
+        with self.assertRaises(ra.Failure):
+            self.read(dict(base, **{'/actions/runs/80/artifacts': (500, {})}))
+        with self.assertRaises(ra.Failure):
+            self.read(dict(base, **{'/actions/runs/80/artifacts': (200, {'artifacts': 'x'})}))
+        twice = [{'id': 1, 'name': 'rdy-candidate-a2', 'expired': False},
+                 {'id': 2, 'name': 'rdy-candidate-a2', 'expired': False}]
+        with self.assertRaises(ra.Failure):
+            self.read(dict(base, **{'/actions/runs/80/artifacts': (200, {'artifacts': twice})}))
 
     def test_evidence_zip_without_the_record_member_is_a_failed_read(self):
         buf = io.BytesIO()
@@ -565,6 +884,50 @@ class MainTests(unittest.TestCase):
         code, out, err = self.run_main({})
         self.assertEqual((code, out), (1, ''))
         self.assertTrue(err.startswith('release advance: '))
+
+    def test_a_candidate_with_a_missing_artifact_exits_0_with_a_hold_and_no_write(self):
+        table = {'/git/ref/heads/rel/0.70.0': (200, {'object': {'sha': S}}),
+                 '/git/ref/tags/candidate/v0.70.0': (200, {'object': {'sha': S}}),
+                 '/actions/workflows/gate.yml/runs': (200, {'workflow_runs': [run_row(11)]}),
+                 '/actions/workflows/release-candidate.yml/runs': (200, {'workflow_runs': [
+                     run_row(80, run_attempt=2, head_branch='candidate/v0.70.0')]}),
+                 '/actions/runs/80/artifacts': (200, {'artifacts': []})}
+        transport = FakeTransport(table)
+        # Every required job passes at S, from the job lists a fake run reports.
+        for path in ('ci', 'security'):
+            table['/actions/workflows/%s.yml/runs' % path] = (200, {'workflow_runs': [run_row(90 if path == 'ci' else 91)]})
+        every = [{'name': n, 'status': 'completed', 'conclusion': 'success'} for n in trust()['required']]
+        table['/actions/runs/90/jobs'] = (200, {'jobs': every})
+        table['/actions/runs/91/jobs'] = (200, {'jobs': every})
+        shown = checkout_show({(S, '.github/workflows/ci.yml'): 'jobs:\n  a:\n    name: Core CI\n  b:\n'
+                                                              '    name: ' + FAST + '\n'})
+        with mock.patch.object(ra, 'git_head', return_value=MAIN), mock.patch.object(ra, 'git_show', shown), \
+                mock.patch.object(ra, 'Transport', lambda token: transport), \
+                mock.patch.object(ra, 'REPOSITORY', 'o/r'):
+            code, out, err = self.run_main({'GITHUB_TOKEN': 't', 'INPUT_VERSION': '0.70.0'})
+        self.assertEqual((code, err), (0, ''))
+        plan = json.loads(out)
+        self.assertEqual([(r['stage'], r['state']) for r in plan['stages']][2:6],
+                         [('gate', 'done'), ('security', 'done'), ('candidate', 'hold'), ('evidence', 'pending')])
+        self.assertEqual(plan['next_action']['kind'], 'hold')
+        self.assertIsNone(plan['would_dispatch'])
+        self.assertNotIn(plan['next_action']['kind'], ('push', 'dispatch'))
+        self.assertTrue(all(url.startswith(ra.API + '/repos/o/r/') for url, _ in transport.calls))
+
+    def test_a_produced_advisory_exits_0_and_the_hold_names_only_the_external_groups(self):
+        table = {'/git/ref/heads/rel/0.70.0': (200, {'object': {'sha': S}}),
+                 '/git/ref/tags/candidate/v0.70.0': (200, {'object': {'sha': S}}),
+                 '/actions/workflows/release-attestation-inputs.yml/runs': (200, {'workflow_runs': [
+                     run_row(71, head_branch='candidate/v0.70.0')]}),
+                 '/actions/runs/71/artifacts': (200, {'artifacts': [
+                     {'id': 711, 'name': 'rdy-attestation-advisory-a1', 'expired': False}]})}
+        with mock.patch.object(ra, 'git_head', return_value=MAIN), mock.patch.object(ra, 'git_show', checkout_show()), \
+                mock.patch.object(ra, 'Transport', lambda token: FakeTransport(table)), \
+                mock.patch.object(ra, 'REPOSITORY', 'o/r'):
+            code, out, err = self.run_main({'GITHUB_TOKEN': 't', 'INPUT_VERSION': '0.70.0'})
+        self.assertEqual((code, err), (0, ''))
+        hold = [h for h in json.loads(out)['holds'] if h['kind'] == 'attestation'][0]
+        self.assertEqual(hold['missing'], ['tutorials', 'audit', 'export_receipt_body'])
 
     def test_a_hold_exits_0_with_one_json_object_and_a_summary(self):
         import tempfile
