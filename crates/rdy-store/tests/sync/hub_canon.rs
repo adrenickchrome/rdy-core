@@ -12,12 +12,14 @@ use rdy_store::hub_canon::{
     ReplacedKind, SEED_REASON, held_ref, replaced_ref,
 };
 use rdy_store::ingest::Ingest;
+use rdy_store::overlay_reader::MoveOverlay;
 use rdy_store::segment::Location;
 use rdy_store::sync_stream::StreamPurpose;
 use rdy_store::view::{Owner, ViewHead, ViewOp, ViewOpKind};
 use rdy_store::{Store, StoreError, codec, kinds};
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 
 const ORIGIN: Location = Location {
     segment: 0,
@@ -413,6 +415,115 @@ fn scc1_prepared_move_commits_on_its_own_holder_and_not_on_another_at_equal_loca
     );
     assert_ne!(a.log_end(), end);
     a.check_holder().unwrap();
+}
+
+/// Two sibling landings X and X2 of equal frame lengths, a holder A that prepared a seed of X
+/// and an overlay built from it, and a reader of A under that overlay (it stands at the
+/// overlay's end).
+struct Overlaid {
+    a: Store,
+    x: Hash,
+    x_records: Records,
+    x2: Hash,
+    x2_records: Records,
+    reader: rdy_store::StoreReader,
+    src: Src,
+}
+
+fn overlaid(dir: &Path) -> Overlaid {
+    let mut src = Src::new(dir, "src");
+    let (x, x_records) = src.land(None, "b-00001", "one");
+    let (x2, x2_records) = src.land(None, "b-00002", "two");
+    let a = holder(dir, "a");
+    let batch = a.reader().check_move_batch(x_records.clone(), x).unwrap();
+    let prepared = a
+        .reader()
+        .prepare_move(&batch, &CanonMove::Seed, None, AT)
+        .unwrap();
+    let overlay = Arc::new(MoveOverlay::of(&prepared).unwrap());
+    let reader = a.reader().with_overlay(overlay).unwrap();
+    Overlaid {
+        a,
+        x,
+        x_records,
+        x2,
+        x2_records,
+        reader,
+        src,
+    }
+}
+
+/// A takes the write of X2, a different one of the same length as the overlay's: it stands at
+/// the position the overlay ends at.
+fn take_x2(a: &mut Store, x2: Hash, x2_records: Records, overlay_end: Location) {
+    assert_eq!(
+        mv(a, x2_records, x2, CanonMove::Seed, None).unwrap(),
+        Moved::Moved { tip: x2 }
+    );
+    assert_eq!(a.log_end(), overlay_end);
+}
+
+/// What a refused move leaves: refs, bytes and integrity of `a` as `before` and `bytes` say.
+fn assert_unchanged(a: &Store, before: &State, bytes: &BTreeMap<String, Hash>, canon: Hash) {
+    assert_eq!(&state(a), before);
+    assert_eq!(&bytes_of(a.dir()), bytes);
+    assert_eq!(a.canon_head().unwrap(), Some(canon));
+    a.check_holder().unwrap();
+}
+
+#[test]
+fn scc1_checked_move_on_an_overlaid_reader_is_not_trusted_by_its_live_holder() {
+    let dir = tempfile::tempdir().unwrap();
+    let Overlaid {
+        mut a,
+        x,
+        x_records,
+        x2,
+        x2_records,
+        reader,
+        ..
+    } = overlaid(dir.path());
+    // checked under the overlay, which holds X's block the push leaves out
+    let plan = reader
+        .check_move_batch(without_blocks(&x_records), x)
+        .unwrap();
+    let prepared_end = plan.checked_at();
+    take_x2(&mut a, x2, x2_records, prepared_end);
+    assert!(!a.reader().has_kind(kinds::LANDING, &x).unwrap());
+    let (before, bytes) = (state(&a), bytes_of(a.dir()));
+    let message = refused(a.move_canon(&plan, &CanonMove::Force, Some(x2), AT));
+    assert!(message.contains("which is not stored"), "{message}");
+    assert_unchanged(&a, &before, &bytes, x2);
+}
+
+#[test]
+fn scc1_prepared_move_on_an_overlaid_reader_is_not_applied_by_its_live_holder() {
+    let dir = tempfile::tempdir().unwrap();
+    let Overlaid {
+        mut a,
+        x,
+        x2,
+        x2_records,
+        reader,
+        mut src,
+        ..
+    } = overlaid(dir.path());
+    let (y, y_records) = src.land(Some(x), "b-00003", "three");
+    let plan = reader.check_move_batch(y_records, y).unwrap();
+    let prepared = reader
+        .prepare_move(&plan, &CanonMove::Extend, Some(x), AT)
+        .unwrap();
+    take_x2(&mut a, x2, x2_records, prepared.checked_at());
+    let (before, bytes) = (state(&a), bytes_of(a.dir()));
+    let index = a.index_dump_for_tests().unwrap();
+    // canon is X2 and X was never stored here: the move is not applied, whichever check says so
+    match a.apply_move(prepared) {
+        Ok(Moved::Behind { tip }) => assert_eq!(tip, Some(x2)),
+        Err(StoreError::Refused(m)) => assert!(m.contains("not stored"), "{m}"),
+        other => panic!("expected the move to be refused or behind, got {other:?}"),
+    }
+    assert_unchanged(&a, &before, &bytes, x2);
+    assert_eq!(a.index_dump_for_tests().unwrap(), index);
 }
 
 /// How the holder that took a plan's place came to stand at its path.

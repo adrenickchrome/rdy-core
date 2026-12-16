@@ -199,13 +199,24 @@ impl LogView {
 /// One open of a store, held by a plan checked or prepared on it. It holds a weak share of the
 /// open's `ReaderShared`, so it is equal only to the generation of that same open: while it
 /// exists the allocation is not reused for another, and a closed store's generation equals no
-/// later open's. It keeps no store, lock or reader alive.
+/// later open's. A reader under a move overlay ([`StoreReader::with_overlay`]) also holds a
+/// weak share of that overlay: it reads the store as it will be after a move, at the overlay's
+/// end, which no write of the live holder makes true, so it is the generation of no holder and
+/// of no other overlay. It keeps no store, lock, reader or overlay alive.
 #[derive(Clone, Debug)]
-pub(crate) struct OpenGeneration(std::sync::Weak<ReaderShared>);
+pub(crate) struct OpenGeneration {
+    open: std::sync::Weak<ReaderShared>,
+    overlay: Option<std::sync::Weak<MoveOverlay>>,
+}
 
 impl PartialEq for OpenGeneration {
     fn eq(&self, other: &OpenGeneration) -> bool {
-        std::sync::Weak::ptr_eq(&self.0, &other.0)
+        std::sync::Weak::ptr_eq(&self.open, &other.open)
+            && match (&self.overlay, &other.overlay) {
+                (None, None) => true,
+                (Some(a), Some(b)) => std::sync::Weak::ptr_eq(a, b),
+                _ => false,
+            }
     }
 }
 
@@ -4788,9 +4799,14 @@ impl StoreReader {
 
     /// The open of the store this reader belongs to: the same for the store, its readers and
     /// their clones, and for no other open, whatever the path or the file identity of its
-    /// directory (an identity is recycled once its directory is gone).
+    /// directory (an identity is recycled once its directory is gone). A reader under a move
+    /// overlay is of that overlay's generation, not of its holder's: a plan checked or prepared
+    /// on it is trusted by neither the live holder nor another overlay.
     pub(crate) fn open_generation(&self) -> OpenGeneration {
-        OpenGeneration(Arc::downgrade(&self.shared))
+        OpenGeneration {
+            open: Arc::downgrade(&self.shared),
+            overlay: self.overlay().map(Arc::downgrade),
+        }
     }
 
     /// trk1: the tracking fields this reader's freeze checks use (see [`Store::set_tracking`]).
