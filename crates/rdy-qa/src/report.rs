@@ -128,12 +128,49 @@ enum Panic {
     Done,
 }
 
+/// One harness whose `running <n> test(s)` header has been read and whose `test result:` line has
+/// not. A `nested` frame is a child that a test of the outer harness ran and printed.
+struct Frame {
+    n: Option<usize>,
+    nested: bool,
+}
+
+/// The test count of a libtest `running <n> test(s)` header, at the start of the line or after
+/// `test <name> ... ` (a child that printed on the row's line). The count is `None` when the
+/// header gives none (`running tests`).
+fn running_header(line: &str) -> Option<Option<usize>> {
+    let rest = match line.strip_prefix("running ") {
+        Some(rest) => rest,
+        None => {
+            let (head, rest) = line.split_once(" ... running ")?;
+            head.starts_with("test ").then_some(rest)?
+        }
+    };
+    let mut words = rest.split_whitespace();
+    let first = words.next()?;
+    if first == "tests" || first == "test" {
+        return Some(None);
+    }
+    let n = first.parse::<usize>().ok()?;
+    matches!(words.next(), Some("test" | "tests")).then_some(Some(n))
+}
+
 /// Sums every `test result:` line, collects the skip lines (`skip::SKIP_MARK`), collects the names of `test <name> ... FAILED` lines, and
 /// keeps each failing test's first panic: in a `---- <name> stdout ----` block, the lines from the
 /// first `thread '<thread>' panicked at <location>:` header (`panic_location`), the header
 /// included, up to the next output header, panic header, `failures:` or `test result:` line. A
-/// panic is kept only for a test named as failing. Counters, skips and failed names are read from
+/// panic is kept only for a test named as failing. Skips and failed names are read from
 /// every line, whether or not a panic is being read.
+///
+/// A counter is read only from the `test result:` line of the harness that owns it. A
+/// `running <n> tests` header opens a harness; a header while another harness is open (in a
+/// captured block, after `test <name> ... `, or among the rows of a `--nocapture` run) is a
+/// child's, and cargo's `Running <binary>` line closes every harness. A result line closes the nearest open
+/// harness whose count is the line's passed + failed + ignored + measured, and only an outer
+/// harness's line is added: a child's summary, ignored rows and `ok` rows earn the outer no
+/// pass. An outer harness with no result line (truncated output) counts nothing, so a later
+/// binary's header with no `Running` line before it counts as a child; a failing
+/// row is kept wherever it is read. Output with no header at all is one harness.
 pub fn parse_cargo_test(output: &str) -> TestRun {
     let mut run = TestRun::default();
     // the test whose captured output is being read, and how far its first panic is read
@@ -141,6 +178,7 @@ pub fn parse_cargo_test(output: &str) -> TestRun {
     let mut panic = Panic::Done;
     let mut found: BTreeMap<String, String> = BTreeMap::new();
     let mut skip_seen: BTreeSet<String> = BTreeSet::new();
+    let mut frames: Vec<Frame> = Vec::new();
     // stores the panic being read, once the block or the input ends
     fn flush(found: &mut BTreeMap<String, String>, block: &Option<String>, panic: &mut Panic) {
         if let (Some(name), Panic::Reading(e)) = (block, &*panic) {
@@ -164,6 +202,18 @@ pub fn parse_cargo_test(output: &str) -> TestRun {
             .strip_prefix("---- ")
             .and_then(|r| r.strip_suffix(" stdout ----"));
         let stop = line == "failures:" || line.starts_with("test result:");
+        // cargo names each binary it starts: no harness is open before that line
+        let starts_binary = line.trim_start().starts_with("Running ")
+            || line.trim_start().starts_with("Doc-tests ");
+        if starts_binary {
+            frames.clear();
+        }
+        if let Some(n) = running_header(line) {
+            frames.push(Frame {
+                n,
+                nested: !frames.is_empty(),
+            });
+        }
         if let Some(name) = header {
             flush(&mut found, &block, &mut panic);
             panic = if found.contains_key(name) {
@@ -189,18 +239,40 @@ pub fn parse_cargo_test(output: &str) -> TestRun {
         }
         let line = line.trim();
         if let Some(rest) = line.strip_prefix("test result:") {
+            let (mut passed, mut failed, mut ignored, mut measured) = (0, 0, 0, 0);
             for part in rest.split([';', '.']) {
                 let mut words = part.split_whitespace();
                 if let (Some(n), Some(what)) = (words.next(), words.next())
                     && let Ok(n) = n.parse::<usize>()
                 {
                     match what {
-                        "passed" => run.passed += n,
-                        "failed" => run.failed += n,
-                        "ignored" => run.ignored += n,
+                        "passed" => passed += n,
+                        "failed" => failed += n,
+                        "ignored" => ignored += n,
+                        "measured" => measured += n,
                         _ => {}
                     }
                 }
+            }
+            let total = passed + failed + ignored + measured;
+            // the nearest open harness that this line closes, else the lone outer one
+            let owner = frames
+                .iter()
+                .rposition(|f| f.n.is_none_or(|n| n == total))
+                .or_else(|| (frames.len() == 1 && !frames[0].nested).then_some(0));
+            let owned = match owner {
+                Some(i) => {
+                    let nested = frames[i].nested;
+                    frames.truncate(i);
+                    !nested
+                }
+                // output with no header at all
+                None => frames.is_empty(),
+            };
+            if owned {
+                run.passed += passed;
+                run.failed += failed;
+                run.ignored += ignored;
             }
         } else if let Some(rest) = line.strip_prefix("test ")
             && let Some(name) = rest.strip_suffix(" ... FAILED")
@@ -208,6 +280,7 @@ pub fn parse_cargo_test(output: &str) -> TestRun {
             run.failures.push(result_name(name).to_string());
         } else if let Some(rest) = line.strip_prefix("test ")
             && let Some(name) = rest.strip_suffix(" ... ok")
+            && frames.iter().all(|f| !f.nested)
         {
             run.completed.push(result_name(name).to_string());
         }
@@ -1456,6 +1529,94 @@ mod tests {
         let r = parse_cargo_test(out);
         assert_eq!((r.passed, r.failed, r.ignored), (3, 1, 1));
         assert_eq!(r.failures, vec!["b".to_string()]);
+    }
+
+    const CHILD_OK: &str = "running 1 test\ntest child ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n";
+
+    /// A parent harness of `n` tests whose one failing test printed `inner` in its captured block.
+    fn parent_with_inner(inner: &str) -> String {
+        format!(
+            "running 2 tests\ntest p ... FAILED\ntest q ... ok\n\nfailures:\n\n---- p stdout ----\n{inner}thread 'p' panicked at x.rs:1:1:\nboom\n\nfailures:\n    p\n\ntest result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\n"
+        )
+    }
+
+    #[test]
+    fn rr1_a_child_summary_in_a_captured_block_is_not_counted() {
+        let r = parse_cargo_test(&parent_with_inner(CHILD_OK));
+        assert_eq!((r.passed, r.failed, r.ignored), (1, 1, 0));
+        assert_eq!(r.failures, vec!["p".to_string()]);
+        assert_eq!(r.completed, vec!["q".to_string()]);
+    }
+
+    #[test]
+    fn rr2_a_child_summary_after_a_nocapture_row_is_not_counted() {
+        let out = "running 2 tests\ntest p ... running 1 test\ntest child ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\nok\ntest q ... ok\n\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n";
+        let r = parse_cargo_test(out);
+        assert_eq!((r.passed, r.failed, r.ignored), (2, 0, 0));
+        assert!(r.failures.is_empty());
+        assert_eq!(r.completed, vec!["q".to_string()]);
+    }
+
+    #[test]
+    fn rr2b_a_child_summary_between_outer_rows_is_not_counted() {
+        let out = "running 3 tests\ntest a ... ok\n\nrunning 1 test\ntest c ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s\n\ntest b ... ok\ntest d ... ignored\n\ntest result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out\n";
+        let r = parse_cargo_test(out);
+        assert_eq!((r.passed, r.failed, r.ignored), (2, 0, 1));
+        assert_eq!(r.completed, vec!["a".to_string(), "b".to_string()]);
+    }
+
+    #[test]
+    fn rr3_a_child_with_ignored_and_failing_rows_does_not_move_the_counts() {
+        let inner = "running 3 tests\ntest c1 ... ok\ntest c2 ... ignored\ntest c3 ... FAILED\n\nfailures:\n\n---- c3 stdout ----\nthread 'c3' panicked at c.rs:1:1:\ninner\n\nfailures:\n    c3\n\ntest result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out\n";
+        let r = parse_cargo_test(&parent_with_inner(inner));
+        assert_eq!((r.passed, r.failed, r.ignored), (1, 1, 0));
+        // a child's failing row is never discarded
+        assert!(r.failures.contains(&"p".to_string()), "{:?}", r.failures);
+        assert!(r.failures.contains(&"c3".to_string()), "{:?}", r.failures);
+    }
+
+    #[test]
+    fn rr4_a_child_with_the_parents_test_count_is_still_not_counted() {
+        let inner = "running 2 tests\ntest c1 ... ok\ntest c2 ... ok\n\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n";
+        let r = parse_cargo_test(&parent_with_inner(inner));
+        assert_eq!((r.passed, r.failed, r.ignored), (1, 1, 0));
+    }
+
+    #[test]
+    fn rr5_several_binaries_each_count_once() {
+        let out = format!(
+            "running 1 test\ntest a ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n\n{CHILD_OK}\nrunning 2 tests\ntest x ... ignored\ntest y ... ok\n\ntest result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out\n"
+        );
+        let r = parse_cargo_test(&out);
+        assert_eq!((r.passed, r.failed, r.ignored), (3, 0, 1));
+    }
+
+    #[test]
+    fn rr6_a_truncated_parent_never_takes_its_childs_pass() {
+        let out = format!(
+            "running 2 tests\ntest p ... FAILED\n\nfailures:\n\n---- p stdout ----\n{CHILD_OK}thread 'p' panicked at x.rs:1:1:\nboom\n"
+        );
+        let r = parse_cargo_test(&out);
+        assert_eq!((r.passed, r.failed, r.ignored), (0, 0, 0));
+        assert_eq!(r.failures, vec!["p".to_string()]);
+        assert_eq!(r.executed(), 0);
+    }
+
+    #[test]
+    fn rr7_a_named_binary_start_closes_a_truncated_binary() {
+        let both = "running 3 tests\ntest a ... ok\n     Running tests/b.rs (target/debug/deps/b-1)\nrunning 1 test\ntest b ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n";
+        assert_eq!(parse_cargo_test(both).passed, 1);
+    }
+
+    #[test]
+    fn rr8_a_nonzero_exit_keeps_the_outer_failure_and_executed_counts() {
+        let run = parse_cargo_test(&parent_with_inner(CHILD_OK));
+        let mut areas = Vec::new();
+        add_run_with_exit(&mut areas, "io", false, "exit 101", run);
+        let b = &areas[0].binaries[0];
+        assert_eq!((b.passed, b.failed, b.executed), (1, 1, 1));
+        assert_eq!(areas[0].passed, 1);
+        assert!(!area_ok(&areas[0]));
     }
 
     #[test]
