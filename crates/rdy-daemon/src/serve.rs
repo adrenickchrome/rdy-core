@@ -942,9 +942,9 @@ fn serve_thread(
         log("store closed");
         profiles::report(&root, TestEvent::Stage("store-closed"));
     }
-    // the last write has ended: a daemon whose project is gone kept its pid file and the start
-    // lock (or, without the lock, its socket) until now, so no load or successor acted on the
-    // project before (p-3MJBQ, D-122E5); after any other stop this does nothing
+    // the last write has ended: a stopped daemon, whatever stopped it, kept its pid file and the
+    // start lock (or, without the lock, its socket) until now, so no load or successor acted on
+    // the project before (p-3MJBQ, D-122E5)
     handle.drained();
     ran.map_err(ServeError::Runtime)
 }

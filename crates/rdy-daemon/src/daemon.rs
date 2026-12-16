@@ -315,6 +315,8 @@ struct Keepers {
     reason: Arc<OnceLock<ExitReason>>,
     files: RunFiles,
     run: RunDir,
+    /// Takes the start lock before this daemon's files go ([`ProjectCheck::leave`]).
+    check: Arc<ProjectCheck>,
 }
 
 /// What a hello of another build, or any hello after one, finds under the keepers' lock.
@@ -363,7 +365,8 @@ impl Keepers {
             && self.replace.load(Ordering::SeqCst)
             && !self.leaving.swap(true, Ordering::SeqCst)
         {
-            self.files.remove(&self.run);
+            // under the keepers' lock: one try at the start lock, and no wait
+            self.check.leave(false);
             return true;
         }
         false
@@ -537,15 +540,20 @@ impl DaemonHandle {
         self.idle.is_some_and(|idle| self.keepers.idle_exit(idle))
     }
 
-    /// Asks `run` to stop and returns at once. The socket and the pid file are removed here, so
-    /// no new client can reach the daemon once this returns, and `run` then leaves those paths
-    /// alone (a successor may already have re-created them); `run` drains and returns. While
-    /// admitted MCP over HTTP work runs, the pid file stays until its last permit ends. The stop
-    /// seals HTTP admission. A second stop is a no-op.
+    /// Asks `run` to stop. Like every ordinary stop (this, the `stop` op, the idle timer, a client
+    /// of another build or version) it takes the project's start lock before the socket record and
+    /// the socket go, and the daemon keeps the lock until the host's drain ends
+    /// ([`Self::drained`]; D-122E5), so no load places a store and no successor opens one while a
+    /// write is in flight. It waits for the lock up to the start timeout. When another holder
+    /// keeps the lock that long, the record, the socket and the pid file stay until the drain
+    /// instead. Either way the socket is out of reach of new clients once this returns, and `run`
+    /// then leaves those paths alone (a successor may already have re-created them); `run` drains
+    /// and returns. While admitted MCP over HTTP work runs, the pid file stays until its last
+    /// permit ends. The stop seals HTTP admission. A second stop is a no-op.
     pub fn stop(&self) {
         // before the signal, so `run` cannot get to the files first and this return before
-        // they are gone
-        self.files.remove(&self.run);
+        // the lock is held
+        self.check.leave(true);
         self.info
             .stop
             .send_if_modified(|s| !std::mem::replace(s, true));
@@ -610,13 +618,14 @@ impl DaemonHandle {
         self.check.check_async().await
     }
 
-    /// The host's word that the daemon's last write has ended. A daemon that the project check
-    /// stops leaves some run state in place when `run` returns, because a host may still finish
-    /// writes on the blocking pool (D-122E5): `daemon.pid` (p-3MJBQ), and the project's start lock
-    /// or, when the check could not take it, the listener, the socket and its record. This
-    /// removes each file while it is still this daemon's, closes the listener, and then lets the
-    /// start lock go. Every other stop has removed its files already, and then this does nothing.
-    /// While admitted MCP over HTTP work runs, all of this waits for its last permit to end.
+    /// The host's word that the daemon's last write has ended. A daemon that stops leaves some run
+    /// state in place when `run` returns, because a host may still finish writes on the blocking
+    /// pool (D-122E5): `daemon.pid` (p-3MJBQ), and the project's start lock or, when the stop
+    /// could not take it, the listener, the socket and its record. This removes each file while
+    /// it is still this daemon's, closes the listener, and then lets the start lock go. A project
+    /// with no start lock to take (it is being deleted) has had every file removed already, and
+    /// then this does nothing. While admitted MCP over HTTP work runs, all of this waits for its
+    /// last permit to end.
     pub fn drained(&self) {
         let mut files = self.files.lock();
         let start = files.drained(&self.run);
@@ -657,6 +666,18 @@ impl Daemon {
         };
         let reason = Arc::new(OnceLock::new());
         let files = RunFiles::default();
+        let check = Arc::new(ProjectCheck {
+            root: config.run.root(),
+            project: OnceLock::new(),
+            parts: OnceLock::new(),
+            reason: Arc::clone(&reason),
+            run: config.run.clone(),
+            files: files.clone(),
+            stop: Arc::clone(&info.stop),
+            start_timeout: config.start_timeout,
+            leaving: Mutex::new(false),
+            entered: Mutex::new(None),
+        });
         let keepers = Keepers {
             connections: Arc::clone(&info.connections),
             holds: Arc::new(AtomicUsize::new(0)),
@@ -670,19 +691,8 @@ impl Daemon {
             reason: Arc::clone(&reason),
             files: files.clone(),
             run: config.run.clone(),
+            check: Arc::clone(&check),
         };
-        let check = Arc::new(ProjectCheck {
-            root: config.run.root(),
-            project: OnceLock::new(),
-            parts: OnceLock::new(),
-            reason: Arc::clone(&reason),
-            run: config.run.clone(),
-            files: files.clone(),
-            stop: Arc::clone(&info.stop),
-            start_timeout: config.start_timeout,
-            leaving: Mutex::new(false),
-            entered: Mutex::new(None),
-        });
         Daemon {
             config,
             handler,
@@ -728,13 +738,14 @@ impl Daemon {
     }
 
     /// Serves connections until stopped, idle for `idle_timeout`, or replaced by another
-    /// version. Then, in order: stops accepting and drops the listener, removes the socket and
-    /// the pid file (unless `DaemonHandle::stop` already did), tells every connection to finish,
-    /// and waits for them up to `STOP_GRACE`. After `ProjectGone` the pid file stays, with the
-    /// start lock the project check took or, when it took none, with the listener, the socket and
-    /// its record (D-122E5): the host ends them with `DaemonHandle::drained` once its last write
-    /// has ended. Every connection and listener this dropped is closed once it returns, so on
-    /// Windows no instance of its own keeps the pipe's name (`sys::dropped_ends_closed`).
+    /// version. Then, in order: takes the start lock and removes the socket record and the socket
+    /// (unless a stop already did), stops accepting and drops the listener, tells every
+    /// connection to finish, and waits for them up to `STOP_GRACE`. After any stop the pid file
+    /// stays, with the start lock the stop took or, when it took none, with the listener, the
+    /// socket and its record (D-122E5): the host ends them with `DaemonHandle::drained` once its
+    /// last write has ended. Every connection and listener this dropped is closed once it
+    /// returns, so on Windows no instance of its own keeps the pipe's name
+    /// (`sys::dropped_ends_closed`).
     pub async fn run(mut self) -> io::Result<ExitReason> {
         let (mut listener, project) = self
             .listener
@@ -832,16 +843,18 @@ impl Daemon {
             }
         }
         let reason = self.reason.get().copied().unwrap_or(ExitReason::Stopped);
-        // (1) stop accepting. A daemon that keeps its socket through its drain keeps the
-        // listener open with it, so a load still finds a live peer there (D-122E5)
-        self.files.close_listener(listener);
-        // (2) the socket and the pid file, unless `DaemonHandle::stop` already removed them. A
-        // daemon whose project is gone keeps its pid file for the host (`DaemonHandle::drained`)
-        if reason == ExitReason::ProjectGone {
-            self.files.remove_endpoint(&self.config.run);
-        } else {
-            self.files.remove(&self.config.run);
+        // (1) the start lock, then the socket record and the socket, unless a stop took them
+        // already (D-122E5). The lock may wait for another holder, on the blocking pool; the
+        // listener stays open until the files are settled
+        let check = Arc::clone(&self.check);
+        if let Err(e) = tokio::task::spawn_blocking(move || check.leave(true)).await {
+            log(&format!("the stop's start lock step failed: {e}"));
         }
+        // (2) stop accepting. A daemon that keeps its socket through its drain keeps the
+        // listener open with it, so a load still finds a live peer there. The pid file stays for
+        // the host (`DaemonHandle::drained`)
+        self.files.close_listener(listener);
+        self.files.remove_endpoint(&self.config.run);
         // (3) every connection task sees `info.stop` and finishes; admission is sealed (the stop
         // is set), so every open listen hears its cancel, and an admitted call runs to its end
         while tasks.try_join_next().is_some() {}
@@ -908,15 +921,16 @@ async fn sleep_until_some(at: Option<tokio::time::Instant>) {
 /// one `bind` bound, so a project renamed or deleted while the daemon runs still has its socket
 /// removed. Before a bind nothing is this daemon's.
 ///
-/// The record and the endpoint can go before the pid file (`remove_endpoint`): a daemon that the
-/// project check stops takes no new client, and keeps `daemon.pid` until its writes in flight have
-/// drained, since a client keeps waiting while that file names a live process (p-3MJBQ).
+/// The record and the endpoint can go before the pid file (`remove_endpoint`): a daemon that
+/// stops takes no new client, and keeps `daemon.pid` until its writes in flight have drained,
+/// since a client keeps waiting while that file names a live process (p-3MJBQ).
 ///
-/// D-122E5: that check takes the project's start lock before the record and the endpoint go, and
-/// it is held here until the drain ends ([`DaemonHandle::drained`]), so no load places a store and
-/// no successor opens one while this daemon's writes drain. A check that cannot take the lock
-/// keeps the record, the endpoint, the listener and the pid file until then instead, so a load
-/// finds a live peer and is refused.
+/// D-122E5: every stop (the project check, `DaemonHandle::stop`, the `stop` op, the idle timer, a
+/// client of another build or version; [`ProjectCheck::leave`]) takes the project's start lock
+/// before the record and the endpoint go, and it is held here until the drain ends
+/// ([`DaemonHandle::drained`]), so no load places a store and no successor opens one while this
+/// daemon's writes drain. A stop that cannot take the lock keeps the record, the endpoint, the
+/// listener and the pid file until then instead, so a load finds a live peer and is refused.
 ///
 /// Admitted MCP over HTTP work ([`HttpPermit`]) is writes in flight on every stop path, whatever
 /// the start lock: while a permit lives, `daemon.pid` stays, and the host's drain waits too. The
@@ -961,6 +975,12 @@ impl Files {
         if bound.socket_id.is_some() && sys::endpoint_identity(&bound.socket) == bound.socket_id {
             remove_if_present(&bound.socket);
         }
+    }
+
+    /// A stop has taken this daemon's files: the start lock is held, they are kept until the
+    /// drain, or the record and the endpoint went already.
+    fn ended(&self) -> bool {
+        self.start.is_some() || self.kept || self.endpoint_removed
     }
 
     fn remove_pid(&mut self, run: &RunDir) {
@@ -1054,6 +1074,11 @@ impl RunFiles {
         self.lock().remove_endpoint(run);
     }
 
+    /// See [`Files::ended`].
+    fn ended(&self) -> bool {
+        self.lock().ended()
+    }
+
     /// The project check took the start lock: the record and the endpoint go now, under it, and
     /// it is held until the drain ends.
     fn remove_endpoint_under(&self, start: StartGuard, run: &RunDir) {
@@ -1126,6 +1151,23 @@ fn project_parts(rdy_dir: &Path) -> Vec<(PathBuf, FileId)> {
         .into_iter()
         .filter_map(|path| FileId::lstat(&path).ok().map(|id| (path, id)))
         .collect()
+}
+
+/// Why [`ProjectCheck::take_start`] has no start lock to hand over.
+enum NoStart {
+    /// No lock stands in the project, which is being deleted or taken apart; none is made.
+    Absent,
+    /// Another holder keeps it past the wait, or it cannot be taken at all.
+    Failed(String),
+}
+
+impl std::fmt::Display for NoStart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NoStart::Absent => f.write_str("the project is being deleted"),
+            NoStart::Failed(why) => f.write_str(why),
+        }
+    }
 }
 
 struct ProjectCheck {
@@ -1201,10 +1243,60 @@ impl ProjectCheck {
                 self.root.display()
             ));
         }
-        // before any reply: a client's retry may start a successor at once, and waits at the lock
-        match self.take_start(project) {
+        // before any reply: a client's retry may start a successor at once, and waits at the lock.
+        // An ordinary stop that came first has the lock or the files already (`Self::leave`)
+        if !self.files.ended() {
+            match self.take_start(project, self.start_timeout) {
+                Ok(start) => self.files.remove_endpoint_under(start, &self.run),
+                Err(why) => {
+                    log(&format!(
+                        "could not lock {} ({why}); the socket stays until the writes in flight end",
+                        self.run.start_lock().display()
+                    ));
+                    self.files.keep_until_drained();
+                }
+            }
+        }
+        self.stop.send_replace(true);
+        true
+    }
+
+    /// The files' side of an ordinary stop (`DaemonHandle::stop`, the `stop` op, the idle timer, a
+    /// client of another build or version), the project check's rule for a project that is gone
+    /// (D-122E5): takes the project's start lock before the socket record and the socket go, and
+    /// keeps it until the host's drain ends (`DaemonHandle::drained`), so no load places a store
+    /// and no successor opens one while a write is in flight. `wait` tries the lock until the
+    /// start timeout; without it the lock is tried once, for a caller under the keepers' lock. A
+    /// lock that cannot be had keeps the record, the socket and the pid file until the drain. A
+    /// project with no start lock standing (it is being deleted) has nothing to hold: every file
+    /// goes now. Nothing happens when a stop or the project check took the files already, or,
+    /// without `wait`, while the project check is waiting for the lock itself: it removes them.
+    fn leave(&self, wait: bool) {
+        let _leaving = if wait {
+            self.leaving.lock().unwrap_or_else(|e| e.into_inner())
+        } else {
+            match self.leaving.try_lock() {
+                Ok(leaving) => leaving,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return,
+            }
+        };
+        let Some(project) = self.project.get().copied() else {
+            self.files.remove(&self.run);
+            return;
+        };
+        if self.files.ended() {
+            return;
+        }
+        let timeout = if wait {
+            self.start_timeout
+        } else {
+            Duration::ZERO
+        };
+        match self.take_start(project, timeout) {
             Ok(start) => self.files.remove_endpoint_under(start, &self.run),
-            Err(why) => {
+            Err(NoStart::Absent) => self.files.remove(&self.run),
+            Err(NoStart::Failed(why)) => {
                 log(&format!(
                     "could not lock {} ({why}); the socket stays until the writes in flight end",
                     self.run.start_lock().display()
@@ -1212,8 +1304,6 @@ impl ProjectCheck {
                 self.files.keep_until_drained();
             }
         }
-        self.stop.send_replace(true);
-        true
     }
 
     /// The start lock of the `.rdy` that stands at the project's root now, which a load or a
@@ -1225,18 +1315,16 @@ impl ProjectCheck {
     /// it stands, and nothing is made in the project, so a delete finishes (df3). With no lock
     /// left there it cannot be taken, as with no `.rdy`. A `.rdy` that replaced it gets its lock
     /// made, as a load or a successor would make it.
-    fn take_start(&self, project: ProjectId) -> Result<StartGuard, String> {
+    fn take_start(&self, project: ProjectId, wait: Duration) -> Result<StartGuard, NoStart> {
         let rdy_dir = self.run.rdy_dir();
         let same = FileId::lstat(rdy_dir).is_ok_and(|id| id == project);
-        let until = Instant::now() + self.start_timeout;
+        let until = Instant::now() + wait;
         loop {
             let taken = if same {
                 match StartGuard::try_take_existing(rdy_dir) {
                     Ok(ExistingLock::Held(start)) => Ok(Some(start)),
                     Ok(ExistingLock::Busy) => Ok(None),
-                    Ok(ExistingLock::Absent) => {
-                        return Err("the project is being deleted".to_string());
-                    }
+                    Ok(ExistingLock::Absent) => return Err(NoStart::Absent),
                     Err(e) => Err(e),
                 }
             } else {
@@ -1251,12 +1339,12 @@ impl ProjectCheck {
                     std::thread::sleep(START_LOCK_RETRY)
                 }
                 Ok(None) => {
-                    return Err(format!(
+                    return Err(NoStart::Failed(format!(
                         "held for {} s by another process",
-                        self.start_timeout.as_secs()
-                    ));
+                        wait.as_secs()
+                    )));
                 }
-                Err(e) => return Err(e.to_string()),
+                Err(e) => return Err(NoStart::Failed(e.to_string())),
             }
         }
     }
@@ -1383,7 +1471,8 @@ impl Conn {
                 // this connection is one of them
                 if k.active() == 1 {
                     k.leaving.store(true, Ordering::SeqCst);
-                    self.files.remove(&self.run);
+                    // under the keepers' lock: one try at the start lock, and no wait
+                    self.check.leave(false);
                     check = BuildCheck::Replace;
                 } else {
                     k.replace.store(true, Ordering::SeqCst);
@@ -1414,7 +1503,8 @@ impl Conn {
         self.keepers.update(|k| {
             if k.leaving.load(Ordering::SeqCst) || self.info.sessions.is_empty() {
                 k.leaving.store(true, Ordering::SeqCst);
-                self.files.remove(&self.run);
+                // under the keepers' lock: one try at the start lock, and no wait
+                self.check.leave(false);
                 let _ = self.reason.set(ExitReason::VersionReplaced);
                 leave = true;
             }
@@ -1984,18 +2074,14 @@ mod tests {
         }
     }
 
-    impl Handler for OldWriter {
-        fn ctl(
-            &self,
-            _: &SessionInfo,
-            _: CtlRequest,
-            _: Arc<dyn SigningAgent>,
-        ) -> Result<Value, ErrorReply> {
+    impl OldWriter {
+        /// The write: held until the test lets it go, then the roll.
+        fn write(&self) {
             if let Some(entered) = self.entered.lock().unwrap().take() {
                 let _ = entered.send(());
             }
             let Some(release) = self.release.lock().unwrap().take() else {
-                return Ok(Value::Null);
+                return;
             };
             let _ = release.blocking_recv();
             let opened = fs::OpenOptions::new()
@@ -2003,6 +2089,35 @@ mod tests {
                 .create_new(true)
                 .open(self.store.join(OLD_SEGMENT));
             *self.rolled.lock().unwrap() = Some(opened.is_ok());
+        }
+    }
+
+    impl Handler for OldWriter {
+        fn ctl(
+            &self,
+            _: &SessionInfo,
+            _: CtlRequest,
+            _: Arc<dyn SigningAgent>,
+        ) -> Result<Value, ErrorReply> {
+            self.write();
+            Ok(Value::Null)
+        }
+    }
+
+    /// The host's writer thread: starts the write of an [`OldWriter`] on a thread of its own and
+    /// answers at once, as a host's writer does once its client has gone. The write outlives the
+    /// connection that asked for it, so the daemon can stop (idle, replaced) with it in flight.
+    struct Detached(Arc<OldWriter>);
+
+    impl Handler for Detached {
+        fn ctl(
+            &self,
+            _: &SessionInfo,
+            _: CtlRequest,
+            _: Arc<dyn SigningAgent>,
+        ) -> Result<Value, ErrorReply> {
+            let old = Arc::clone(&self.0);
+            std::thread::spawn(move || old.write());
             Ok(Value::Null)
         }
     }
@@ -2246,6 +2361,216 @@ mod tests {
         assert!(!run.pid_file().exists());
         assert_eq!(sys::endpoint_liveness(&socket).await, sys::Liveness::Gone);
         assert!(held.guards(run.rdy_dir()), "the holder's lock is untouched");
+    }
+
+    /// Each way an ordinary stop begins (D-122E5).
+    #[derive(Clone, Copy, Debug)]
+    enum Ordinary {
+        /// `DaemonHandle::stop`; the store moved aside before it, or after.
+        Stop { move_first: bool },
+        /// The `stop` op of a ctl client.
+        StopOp,
+        /// The idle timer's end.
+        Idle,
+        /// A hello of another build, alone.
+        Build,
+        /// A hello of another version, with no session open.
+        Version,
+    }
+
+    impl Ordinary {
+        fn exits(self) -> ExitReason {
+            match self {
+                Ordinary::Stop { .. } | Ordinary::StopOp => ExitReason::Stopped,
+                Ordinary::Idle => ExitReason::Idle,
+                Ordinary::Build => ExitReason::BuildReplaced,
+                Ordinary::Version => ExitReason::VersionReplaced,
+            }
+        }
+
+        /// Starts the stop of `handle`'s daemon.
+        async fn begin(self, run: &RunDir, handle: &DaemonHandle) {
+            let project = run.project_id().unwrap();
+            match self {
+                Ordinary::Stop { .. } => handle.stop(),
+                Ordinary::StopOp => {
+                    let Attempt::Ready(mut client) = connect(run, &hello(project)).await else {
+                        panic!("a session for the stop op");
+                    };
+                    client.ctl("stop", Value::Null).await.unwrap();
+                }
+                Ordinary::Idle => assert!(handle.expire_idle(), "nothing keeps the daemon"),
+                Ordinary::Build => {
+                    let other = Hello {
+                        build: "0123456789abcdef".to_string(),
+                        ..hello(project)
+                    };
+                    assert_ne!(other.build, crate::BUILD);
+                    assert!(matches!(connect(run, &other).await, Attempt::Exiting));
+                }
+                Ordinary::Version => {
+                    let other = Hello {
+                        version: "2.0.0".to_string(),
+                        ..hello(project)
+                    };
+                    assert!(matches!(connect(run, &other).await, Attempt::Exiting));
+                }
+            }
+        }
+    }
+
+    /// D-122E5 on every ordinary stop: with the host's write in flight, the stop takes the start
+    /// lock before its socket record and socket go, and keeps it until the host's drain ends. A
+    /// load then places no store while the old writer can still write, nothing it writes reaches a
+    /// store of a load, and the load after the drain goes ahead. `held` is a load that has the
+    /// lock when the stop comes, with no wait for it: the daemon keeps its record, its socket and
+    /// its pid file until the drain instead, so the load finds a live peer.
+    async fn an_ordinary_stop_keeps_exclusion(entry: Ordinary, held: bool) {
+        let (d, run) = project();
+        let scratch = tempfile::tempdir().unwrap();
+        let dump = dump_of_a_new_project(scratch.path());
+        let store = fake_store(d.path());
+        let aside = d.path().join("store-aside");
+        let (old, in_flight, release) = OldWriter::new(&store);
+        started(&run);
+        let mut config = DaemonConfig::new(run.clone(), VERSION.to_string());
+        config.idle_timeout = Some(Duration::from_secs(3600));
+        config.start_timeout = if held {
+            Duration::ZERO
+        } else {
+            crate::client::DEFAULT_START_TIMEOUT
+        };
+        let mut daemon = Daemon::new(config, Arc::new(Detached(Arc::clone(&old))));
+        daemon.bind().await.unwrap();
+        let handle = daemon.handle();
+        daemon.readiness().ready();
+        let serving = tokio::spawn(daemon.run());
+        let socket = handle.socket();
+        let pid = std::process::id();
+
+        // a write in flight on the host's writer, its client gone
+        let Attempt::Ready(mut writer) = connect(&run, &hello(run.project_id().unwrap())).await
+        else {
+            panic!("the writer gets a session");
+        };
+        writer.ctl("write", Value::Null).await.unwrap();
+        in_flight.await.unwrap();
+        drop(writer);
+        wait_for("the writer's connection ends", || {
+            handle.connections() == 0 && handle.sessions().is_empty()
+        });
+        let holder = held.then(|| StartGuard::try_take(run.rdy_dir()).unwrap().unwrap());
+
+        let moved_first = matches!(entry, Ordinary::Stop { move_first: true });
+        if moved_first {
+            fs::rename(&store, &aside).unwrap();
+        }
+        entry.begin(&run, &handle).await;
+        if !moved_first {
+            fs::rename(&store, &aside).unwrap();
+        }
+        assert_eq!(serving.await.unwrap().unwrap(), entry.exits(), "{entry:?}");
+
+        if held {
+            assert_eq!(run.recorded_socket(), Some(socket.clone()), "{entry:?}");
+            assert_eq!(run.pid_named(), Some(pid), "{entry:?}");
+            assert_eq!(
+                crate::client::live_daemon(d.path()),
+                Some(pid),
+                "{entry:?}: a load finds a live peer"
+            );
+        } else {
+            assert!(
+                StartGuard::try_take(run.rdy_dir()).unwrap().is_none(),
+                "{entry:?}: the stop holds the start lock through the drain"
+            );
+            assert!(!run.socket_record().exists(), "{entry:?}");
+            assert_eq!(run.pid_named(), Some(pid), "{entry:?}: daemon.pid stays");
+        }
+        let e = failed(load(&dump, d.path()).await, "the load waits");
+        assert_eq!(e.code, rdy_engine::E_LOCKED, "{entry:?}: {e:?}");
+        assert!(
+            !store.exists(),
+            "{entry:?}: no store while the writer drains"
+        );
+
+        release.send(()).unwrap();
+        wait_for("the old writer's roll", || old.rolled().is_some());
+        assert_eq!(
+            old.rolled(),
+            Some(false),
+            "{entry:?}: the roll finds no store"
+        );
+        handle.drained();
+        assert!(!run.socket_record().exists(), "{entry:?}");
+        assert!(!run.pid_file().exists(), "{entry:?}");
+        assert_eq!(sys::endpoint_liveness(&socket).await, sys::Liveness::Gone);
+        if let Some(holder) = holder {
+            assert!(
+                holder.guards(run.rdy_dir()),
+                "the holder's lock is untouched"
+            );
+            drop(holder);
+        }
+
+        load(&dump, d.path()).await.unwrap();
+        assert!(store.is_dir(), "{entry:?}: the loaded store");
+        assert!(!store.join(OLD_SEGMENT).exists(), "{entry:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn s4_stop_then_move_keeps_exclusion_through_the_drain() {
+        an_ordinary_stop_keeps_exclusion(Ordinary::Stop { move_first: false }, false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn s4_move_then_stop_keeps_exclusion_through_the_drain() {
+        an_ordinary_stop_keeps_exclusion(Ordinary::Stop { move_first: true }, false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn s4_the_stop_op_keeps_exclusion_through_the_drain() {
+        an_ordinary_stop_keeps_exclusion(Ordinary::StopOp, false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn s4_the_idle_exit_keeps_exclusion_through_the_drain() {
+        an_ordinary_stop_keeps_exclusion(Ordinary::Idle, false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn s4_a_build_replacement_keeps_exclusion_through_the_drain() {
+        an_ordinary_stop_keeps_exclusion(Ordinary::Build, false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn s4_a_version_replacement_keeps_exclusion_through_the_drain() {
+        an_ordinary_stop_keeps_exclusion(Ordinary::Version, false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn s4_a_stop_that_cannot_lock_keeps_its_socket_until_the_drain() {
+        an_ordinary_stop_keeps_exclusion(Ordinary::Stop { move_first: false }, true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn s4_the_stop_op_that_cannot_lock_keeps_its_socket_until_the_drain() {
+        an_ordinary_stop_keeps_exclusion(Ordinary::StopOp, true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn s4_the_idle_exit_that_cannot_lock_keeps_its_socket_until_the_drain() {
+        an_ordinary_stop_keeps_exclusion(Ordinary::Idle, true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn s4_a_build_replacement_that_cannot_lock_keeps_its_socket_until_the_drain() {
+        an_ordinary_stop_keeps_exclusion(Ordinary::Build, true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn s4_a_version_replacement_that_cannot_lock_keeps_its_socket_until_the_drain() {
+        an_ordinary_stop_keeps_exclusion(Ordinary::Version, true).await;
     }
 
     /// D-122E5 item 2: a load holds the start lock from its target check. A daemon whose project
