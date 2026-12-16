@@ -27,13 +27,27 @@ jobs:
         run: |
           python3 scripts/ci/install_tools.py --out "$RUNNER_TEMP/security-tools" cargo-deny
           echo "$RUNNER_TEMP/security-tools" >> "$GITHUB_PATH"
-      - name: Toolchain and locked dependencies
+      - name: Toolchain
+        run: rustup toolchain install 1.99.0 --profile minimal
+      - name: Clean export of the tagged commit
+        # The hosted workspace is under /home, and cargo-deny prints the absolute Cargo.lock path in each
+        # diagnostic span, which the producer refuses as a private path. So the advisory check runs from a clean
+        # export of HEAD under /tmp with a CARGO_HOME under /tmp. The log is never edited.
         run: |
-          rustup toolchain install 1.99.0 --profile minimal
-          cargo +1.99.0 fetch --locked
+          WORK="$(mktemp -d /tmp/rdy-advisory-src.XXXXXX)"
+          CARGO="$(mktemp -d /tmp/rdy-advisory-cargo.XXXXXX)"
+          echo "RDY_ADVISORY_WORK=$WORK" >> "$GITHUB_ENV"
+          echo "RDY_ADVISORY_CARGO=$CARGO" >> "$GITHUB_ENV"
+          git archive HEAD | tar -x -C "$WORK"
+      - name: Locked dependencies
+        run: |
+          cd "$RDY_ADVISORY_WORK"
+          CARGO_HOME="$RDY_ADVISORY_CARGO" cargo +1.99.0 fetch --locked
       - name: Fresh advisory check
         # Writes the two files only for a clean run; any refusal exits 1 and writes nothing.
-        run: /usr/bin/python3 -I -B scripts/ci/attestation_inputs.py advisory --out "$RUNNER_TEMP/attestation-advisory"
+        run: |
+          cd "$RDY_ADVISORY_WORK"
+          CARGO_HOME="$RDY_ADVISORY_CARGO" /usr/bin/python3 -I -B scripts/ci/attestation_inputs.py advisory --out "$RUNNER_TEMP/attestation-advisory"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rdy-attestation-advisory-a${{ github.run_attempt }}
@@ -41,3 +55,6 @@ jobs:
             ${{ runner.temp }}/attestation-advisory/advisory_fetch.json
             ${{ runner.temp }}/attestation-advisory/advisory_log.txt
           if-no-files-found: error
+      - name: Remove the temporary export and cargo home
+        if: always()
+        run: rm -rf -- "$RDY_ADVISORY_WORK" "$RDY_ADVISORY_CARGO"

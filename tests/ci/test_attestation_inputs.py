@@ -37,6 +37,23 @@ consumer = load('attestation_consumer_evidence', CONSUMER_EVIDENCE)
 CLEAN_LOG = (b'advisories ok\n'
              b'warning[unmaintained]: a crate is no longer maintained\n'
              b'\xe2\x9c\x93 the advisory database is fresh\n')
+
+
+def yanked_log(root):
+    """A cargo-deny advisories log in its real shape: exit 0, warning[yanked] diagnostics, each with a span line
+    that names the absolute Cargo.lock path of the checkout it ran in."""
+    out = ''
+    for number, crate in ((10, 'pin-project-lite'), (212, 'serde'), (230, 'wasmi')):
+        out += ('warning[yanked]: detected yanked crate (try `cargo update -p ' + crate + '`)\n'
+                '    \u250c\u2500 ' + root + '/Cargo.lock:' + str(number) + ':1\n'
+                '    \u2502\n'
+                ' ' + str(number) + ' \u2502 name = "' + crate + '"\n'
+                '    \u2502 \u2500\u2500\u2500\u2500\u2500\u2500 yanked version\n\n')
+    return (out + 'advisories ok\n').encode('utf-8')
+
+
+RUNNER_ROOT = '/home/runner/work/rdy-core/rdy-core'
+CLEAN_ROOT = '/tmp/rdy-advisory-src'
 CHECK = ['cargo', '+1.99.0', 'deny', '--locked', 'check', 'advisories']
 VERSION = ['cargo', '+1.99.0', 'deny', '--version']
 NOW = '2026-12-15T21:05:09Z'
@@ -160,6 +177,27 @@ class ProducerTests(unittest.TestCase):
                 self.assertNotIn(path.decode(), out + err)
                 self.assertEqual(self.written(), [])
 
+    def test_a_real_shaped_yanked_warning_under_the_hosted_workspace_is_refused_and_writes_nothing(self):
+        log = yanked_log(RUNNER_ROOT)
+        self.assertIn(b'Cargo.lock:10:1', log)
+        result, out, err, _ = produce(self.out, Runner(check=(0, log)))
+        self.assertEqual(result, 1)
+        self.assertEqual(err, 'attestation inputs: the advisory log holds a private path\n')
+        self.assertNotIn(RUNNER_ROOT, out + err)
+        self.assertEqual(self.written(), [])
+
+    def test_the_same_real_shaped_warning_under_a_tmp_checkout_is_written_verbatim(self):
+        log = yanked_log(CLEAN_ROOT)
+        self.assertIn(b'warning[yanked]', log)
+        self.assertIn(b'/tmp/rdy-advisory-src/Cargo.lock:10:1', log)
+        result, out, err, _ = produce(self.out, Runner(check=(0, log)))
+        self.assertEqual((result, err), (0, ''))
+        self.assertEqual(self.written(), ['advisory_fetch.json', 'advisory_log.txt'])
+        self.assertEqual((self.out / 'advisory_log.txt').read_bytes(), log)
+        fetch = json.loads((self.out / 'advisory_fetch.json').read_bytes())
+        self.assertEqual(fetch['log_sha256'], hashlib.sha256(log).hexdigest())
+        self.assertEqual(fetch['result'], 'clean')
+
     def test_a_version_that_cannot_be_read_writes_nothing(self):
         for version in ((1, b''), (0, b''), (0, b'cargo-deny\n'), (0, b'cargo-deny 0.18\n'),
                         (0, b'cargo-deny 0.18.3 /home/x\n'), (0, b'something 0.18.3\n'), (0, b'\xff')):
@@ -250,6 +288,30 @@ class WorkflowPolicyTests(unittest.TestCase):
         self.assertLess(self.CODE.index('install_tools.py'), self.CODE.index('cargo +1.99.0 fetch'))
         self.assertLess(self.CODE.index('cargo +1.99.0 fetch'), self.CODE.index('attestation_inputs.py'))
         self.assertLess(self.CODE.index('attestation_inputs.py'), self.CODE.index('upload-artifact'))
+
+    def test_the_advisory_producer_runs_from_a_tmp_export_with_a_tmp_cargo_home(self):
+        # The hosted workspace is under /home, and cargo-deny prints the absolute Cargo.lock path in each warning
+        # span, which the producer refuses as a private path. So the check runs from a clean /tmp export of HEAD
+        # with a clean /tmp CARGO_HOME. The log is never sanitized.
+        self.assertNotRegex(self.CODE, r'(?m)^\s+container:')
+        self.assertNotIn('GITHUB_WORKSPACE', self.CODE)
+        self.assertNotIn('github.workspace', self.CODE)
+        self.assertIn('mktemp -d /tmp/rdy-advisory-src.XXXXXX', self.CODE)
+        self.assertIn('mktemp -d /tmp/rdy-advisory-cargo.XXXXXX', self.CODE)
+        self.assertIn('git archive HEAD | tar -x -C "$WORK"', self.CODE)
+        self.assertLess(self.CODE.index('git archive HEAD'), self.CODE.index('cargo +1.99.0 fetch'))
+        for command in ('cargo +1.99.0 fetch --locked', '/usr/bin/python3 -I -B scripts/ci/attestation_inputs.py'):
+            lines = [line for line in self.CODE.splitlines() if command in line]
+            self.assertEqual(len(lines), 1, command)
+            self.assertIn('CARGO_HOME="$RDY_ADVISORY_CARGO"', lines[0])
+            step = self.CODE[:self.CODE.index(lines[0])].rsplit('- name:', 1)[1]
+            self.assertIn('cd "$RDY_ADVISORY_WORK"', step)
+        # the working tree and cargo home are removed in a last always() step
+        tail = self.CODE[self.CODE.index('if: always()'):]
+        self.assertEqual(self.CODE.count('if: always()'), 1)
+        self.assertIn('rm -rf -- "$RDY_ADVISORY_WORK" "$RDY_ADVISORY_CARGO"', tail)
+        self.assertNotIn('uses:', tail)
+        self.assertGreater(self.CODE.index('if: always()'), self.CODE.index('upload-artifact'))
 
     def test_the_artifact(self):
         step = self.CODE[self.CODE.index('upload-artifact'):]
