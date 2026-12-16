@@ -6,12 +6,14 @@
 //! tests build them, and copied frame by frame into a move batch.
 use rdy_model::*;
 use rdy_store::dump::DumpBatch;
+use rdy_store::fileid::FileId;
 use rdy_store::hub_canon::{
-    self, CANON_REF, CanonMove, HOLD_REASON, Moved, Replaced, ReplacedKind, SEED_REASON, held_ref,
-    replaced_ref,
+    self, CANON_REF, CanonMove, HOLD_REASON, MoveBatch, Moved, PreparedMove, Replaced,
+    ReplacedKind, SEED_REASON, held_ref, replaced_ref,
 };
 use rdy_store::ingest::Ingest;
 use rdy_store::segment::Location;
+use rdy_store::sync_stream::StreamPurpose;
 use rdy_store::view::{Owner, ViewHead, ViewOp, ViewOpKind};
 use rdy_store::{Store, StoreError, codec, kinds};
 use std::collections::BTreeMap;
@@ -246,6 +248,251 @@ fn format_has_hub(dir: &Path) -> bool {
         .unwrap()
         .unwrap()
         .has(rdy_store::format::FEATURE_HUB_CANON)
+}
+
+/// Every byte of a holder's directory but its derived index file, by relative path: a refused
+/// move leaves them as they were.
+fn bytes_of(dir: &Path) -> BTreeMap<String, Hash> {
+    fn walk(root: &Path, at: &Path, out: &mut BTreeMap<String, Hash>) {
+        for entry in std::fs::read_dir(at).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(root, &path, out);
+            } else if path.file_name().is_some_and(|n| n != "index.redb") {
+                let name = path.strip_prefix(root).unwrap().display().to_string();
+                out.insert(name, Hash::of(&std::fs::read(&path).unwrap()));
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(dir, dir, &mut out);
+    out
+}
+
+/// The plans a holder checked and prepared of one head it holds: a plain batch and a pushed
+/// history that carries a removal, each as a batch and as a prepared move.
+struct Plans {
+    batch: MoveBatch,
+    prepared: PreparedMove,
+    history: MoveBatch,
+    history_prepared: PreparedMove,
+}
+
+/// `records` of a landing's push, less its block: what a push leaves out of what its holder
+/// already has. The holder it was checked on resolves the block; another that lacks it cannot.
+fn without_blocks(records: &Records) -> Records {
+    records
+        .iter()
+        .filter(|(raw, _)| codec::logical_kind(*raw) != kinds::BLOCK)
+        .cloned()
+        .collect()
+}
+
+fn plans_of(holder: &Store, head: Hash, records: Records) -> Plans {
+    assert!(!records.is_empty());
+    let batch = holder.reader().check_move_batch(records, head).unwrap();
+    let prepared = holder
+        .prepare_move(&batch, &CanonMove::Seed, None, AT)
+        .unwrap();
+    let history = holder
+        .reader()
+        .check_history_move_batch(vec![], head, vec![], StreamPurpose::CanonHistory)
+        .unwrap();
+    let history_prepared = holder
+        .prepare_move(&history, &CanonMove::Seed, None, AT)
+        .unwrap();
+    assert!(history_prepared.removes());
+    Plans {
+        batch,
+        prepared,
+        history,
+        history_prepared,
+    }
+}
+
+/// Offers each of `plans` to `other`, a holder at the log position the plans were checked at that
+/// lacks what they rely on (the plain ones a block they leave out, the pushed histories their
+/// head): each must be refused, with its refs, bytes, index and integrity as they were.
+fn assert_refused_and_unchanged(other: &mut Store, plans: Plans) {
+    let dir = other.dir().to_path_buf();
+    let before = state(other);
+    let bytes = bytes_of(&dir);
+    let index = other.index_dump_for_tests().unwrap();
+    let check = |other: &Store, what: &str| {
+        assert_eq!(state(other), before, "{what}");
+        assert_eq!(bytes_of(&dir), bytes, "{what}");
+        assert_eq!(other.index_dump_for_tests().unwrap(), index, "{what}");
+        assert_eq!(other.canon_head().unwrap(), None, "{what}");
+        other.check_holder().expect(what);
+    };
+    let Plans {
+        batch,
+        prepared,
+        history,
+        history_prepared,
+    } = plans;
+    for (what, batch, says) in [
+        ("batch", &batch, "which is not stored"),
+        ("history batch", &history, "pushed head"),
+    ] {
+        let message = refused(other.move_canon(batch, &CanonMove::Seed, None, AT));
+        assert!(message.contains(says), "{what}: {message}");
+        check(other, what);
+    }
+    for (what, prepared, says) in [
+        ("prepared", prepared, "which is not stored"),
+        ("history prepared", history_prepared, "pushed head"),
+    ] {
+        let message = refused(other.apply_move(prepared));
+        assert!(message.contains(says), "{what}: {message}");
+        check(other, what);
+    }
+}
+
+#[test]
+fn scc1_checked_move_is_bound_to_its_holder_even_at_equal_log_location() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut src = Src::new(dir.path(), "src");
+    let (a_head, a_records) = src.land(None, "b-00001", "one");
+    let (_, b_records) = src.land(None, "b-00002", "two");
+    let mut a = holder(dir.path(), "a");
+    let mut b = holder(dir.path(), "b");
+    a.write(a_records.clone()).unwrap();
+    b.write(b_records).unwrap();
+    let plans = plans_of(&a, a_head, without_blocks(&a_records));
+    assert_eq!(plans.batch.checked_at(), b.log_end());
+    assert_eq!(plans.prepared.checked_at(), b.log_end());
+    assert!(!b.reader().has_kind(kinds::LANDING, &a_head).unwrap());
+    let batch = plans.batch.clone();
+    assert_refused_and_unchanged(&mut b, plans);
+
+    // The same checked plan remains valid on its originating holder at that location.
+    assert_eq!(a.log_end(), batch.checked_at());
+    assert_eq!(
+        a.move_canon(&batch, &CanonMove::Seed, None, AT).unwrap(),
+        Moved::Moved { tip: a_head }
+    );
+    a.check_holder().unwrap();
+}
+
+#[test]
+fn scc1_prepared_move_commits_on_its_own_holder_and_not_on_another_at_equal_location() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut src = Src::new(dir.path(), "src");
+    let (a_head, a_records) = src.land(None, "b-00001", "one");
+    let (_, b_records) = src.land(None, "b-00002", "two");
+    let mut a = holder(dir.path(), "a");
+    let mut b = holder(dir.path(), "b");
+    a.write(a_records.clone()).unwrap();
+    b.write(b_records).unwrap();
+    let batch = a
+        .reader()
+        .check_move_batch(without_blocks(&a_records), a_head)
+        .unwrap();
+    // prepared on A (through its reader, as a read-only caller does), applied on B
+    let prepared = a
+        .reader()
+        .prepare_move(&batch, &CanonMove::Seed, None, AT)
+        .unwrap();
+    let before = state(&b);
+    let message = refused(b.apply_move(prepared));
+    assert!(message.contains("which is not stored"), "{message}");
+    assert_eq!(state(&b), before);
+    b.check_holder().unwrap();
+    // prepared and applied on A, as the same holder: written exactly as prepared
+    let prepared = a
+        .reader()
+        .prepare_move(&batch, &CanonMove::Seed, None, AT)
+        .unwrap();
+    let frames = prepared.frames().len();
+    assert!(frames > 0);
+    let end = a.log_end();
+    assert_eq!(
+        a.apply_move(prepared).unwrap(),
+        Moved::Moved { tip: a_head }
+    );
+    assert_ne!(a.log_end(), end);
+    a.check_holder().unwrap();
+}
+
+/// How the holder that took a plan's place came to stand at its path.
+#[derive(Clone, Copy, Debug)]
+enum Replacement {
+    /// The old holder's directory was renamed away and a new holder created at the path.
+    Renamed,
+    /// The old holder's directory was deleted and a new holder created at the path, whose
+    /// directory has the very file identity the old one had (a filesystem recycles it).
+    Recreated,
+}
+
+/// A plan checked and prepared on a holder, then the holder replaced at the same path and log
+/// position by another that lacks the plan's head: the replacement refuses every plan.
+fn replaced_holder_refuses(how: Replacement) {
+    // the build's own scratch directory: a filesystem that recycles identities, where the
+    // system's may not (a memory filesystem numbers each directory anew)
+    let scratch = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    std::fs::create_dir_all(scratch).unwrap();
+    let dir = tempfile::tempdir_in(scratch).unwrap();
+    let mut src = Src::new(dir.path(), "src");
+    let (a_head, a_records) = src.land(None, "b-00001", "one");
+    let (_, b_records) = src.land(None, "b-00002", "two");
+    let path = dir.path().join("holder");
+    let mut a = holder(dir.path(), "holder");
+    a.write(a_records.clone()).unwrap();
+    let identity = FileId::lstat(&path).unwrap();
+    let plans = plans_of(&a, a_head, without_blocks(&a_records));
+    let checked_at = plans.batch.checked_at();
+    drop(a);
+    match how {
+        Replacement::Renamed => std::fs::rename(&path, dir.path().join("old-holder")).unwrap(),
+        Replacement::Recreated => {
+            std::fs::remove_dir_all(&path).unwrap();
+            // take directories until one is given the old identity (the others stay, so each
+            // is a new one), then keep that one for the new holder
+            let mut taken = 0;
+            loop {
+                std::fs::create_dir(&path).unwrap();
+                if FileId::lstat(&path).unwrap() == identity || taken == 256 {
+                    break;
+                }
+                std::fs::rename(&path, dir.path().join(format!("taken-{taken}"))).unwrap();
+                taken += 1;
+            }
+            let collided = FileId::lstat(&path).unwrap() == identity;
+            assert!(
+                collided || !recycles_identities(dir.path()),
+                "a filesystem that recycles identities gave the new directory another"
+            );
+            eprintln!("the new holder's directory has the old one's identity: {collided}");
+        }
+    }
+    let mut b = holder(dir.path(), "holder");
+    b.write(b_records).unwrap();
+    assert_eq!(checked_at, b.log_end());
+    assert!(!b.reader().has_kind(kinds::LANDING, &a_head).unwrap());
+    assert_refused_and_unchanged(&mut b, plans);
+}
+
+/// Whether a directory made where another was just removed has that one's identity here.
+fn recycles_identities(dir: &Path) -> bool {
+    let probe = dir.join("probe");
+    std::fs::create_dir(&probe).unwrap();
+    let first = FileId::lstat(&probe).unwrap();
+    std::fs::remove_dir(&probe).unwrap();
+    std::fs::create_dir(&probe).unwrap();
+    let again = FileId::lstat(&probe).unwrap();
+    std::fs::remove_dir(&probe).unwrap();
+    first == again
+}
+
+#[test]
+fn scc1_checked_move_rechecks_replaced_holder_at_same_path_and_location() {
+    replaced_holder_refuses(Replacement::Renamed);
+}
+
+#[test]
+fn scc1_checked_move_rechecks_recreated_holder_with_the_same_file_identity() {
+    replaced_holder_refuses(Replacement::Recreated);
 }
 
 #[test]

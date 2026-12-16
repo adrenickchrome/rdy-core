@@ -58,7 +58,7 @@ use crate::kinds;
 use crate::object_refs::{ObjectKey, ObjectRef, portable_kinds, portable_refs_of};
 use crate::segment::Location;
 use crate::snapshot::{FoldRefusal, SnapshotSource};
-use crate::store::{Store, StoreReader};
+use crate::store::{OpenGeneration, Store, StoreReader};
 use crate::take_batch::TakeError;
 use crate::view::{ResolvedOp, ViewHead, ViewOp, ViewOpKind};
 use rdy_model::{Answer, Block, Hash, LandingRecord, SnapshotDelta, StateSnapshot, Tag};
@@ -346,6 +346,10 @@ pub struct MoveBatch {
     head: Hash,
     head_kind: u8,
     checked_at: Location,
+    /// The open of the holder that checked this plan. A log position is not a holder: another
+    /// holder, or a new one at the same path, can stand at the same position without what the
+    /// checks found of this one, so a plan is only trusted by the open it was checked on.
+    checked_on: OpenGeneration,
     /// A pushed history that carries a removal (D-FNRXT): its batch files and target. The move
     /// takes it through the store's checked take, with the move's refs in the same batch
     /// ([`Store::move_canon_with`]); `records` then holds its present records only.
@@ -924,6 +928,7 @@ impl StoreReader {
             head,
             head_kind,
             checked_at,
+            checked_on: self.open_generation(),
             history: None,
             facts,
         })
@@ -979,6 +984,7 @@ impl StoreReader {
             head,
             head_kind,
             checked_at,
+            checked_on: self.open_generation(),
             history: Some(Arc::new(HistoryFiles {
                 files,
                 target: crate::take_batch::HistoryTarget {
@@ -1724,6 +1730,9 @@ pub struct PreparedMove {
     write: Option<crate::store::PreparedWrite>,
     delta: Option<IndexDelta>,
     checked_at: Location,
+    /// The open of the store it was prepared over. A holder at the same path and position, one
+    /// that replaced this one, is not the store it was prepared over.
+    prepared_on: OpenGeneration,
     /// The directory of the store it was prepared over.
     dir: std::path::PathBuf,
     /// The removal epoch of the store it was prepared over.
@@ -1820,11 +1829,29 @@ fn prepare_over<E>(
     tag_rule: impl FnOnce(&StoreReader, &[CarriedTag]) -> Result<Vec<Hash>, E>,
 ) -> Result<PreparedMove, TakeError<E>> {
     let rechecked;
-    let plan = if batch.history.is_some() || checked_at == batch.checked_at {
+    // A plan checked by another open of a holder (another holder, or one that replaced it at the
+    // same path and position) was checked over what that one held: its checks run again here.
+    let checked_here = batch.checked_on == reader.open_generation();
+    let plan = if checked_here && (batch.history.is_some() || checked_at == batch.checked_at) {
         batch
+    } else if let Some(history) = &batch.history {
+        // a history's take checks run under the writer, but its head and the holder's mode
+        // were checked at the plan's check too: they run again over this holder
+        let files = history
+            .files
+            .iter()
+            .map(File::try_clone)
+            .collect::<Result<Vec<_>, _>>()?;
+        rechecked = reader.check_history_move_batch(
+            batch.records.clone(),
+            batch.head,
+            files,
+            history.target.purpose,
+        )?;
+        &rechecked
     } else {
-        // the holder moved since the check: its context checks run again, over the holder as
-        // it is now; the records' own facts stay theirs
+        // the holder moved since the check, or another one checked it: the context checks run
+        // again, over the holder as it is now; the records' own facts stay theirs
         rechecked =
             reader.check_move_batch_with(batch.records.clone(), batch.head, batch.facts.clone())?;
         &rechecked
@@ -1839,6 +1866,7 @@ fn prepare_over<E>(
         write: None,
         delta: None,
         checked_at,
+        prepared_on: reader.open_generation(),
         dir: reader.dir().to_path_buf(),
         epoch: reader.redaction_epoch(),
         removes: plan.history.is_some(),
@@ -2030,11 +2058,13 @@ impl Store {
         self.write_prepared(prepared)
     }
 
-    /// Whether `prepared` was prepared on this holder as it is now: the same store, the same
-    /// `indexed_upto` and removal epoch and, for a write, the same log end, segment size and
-    /// features.
+    /// Whether `prepared` was prepared on this holder as it is now: the same open of the same
+    /// store, the same `indexed_upto` and removal epoch and, for a write, the same log end,
+    /// segment size and features. A holder that took the place of the one it was prepared on
+    /// is another open: the same path, position and features do not make it the same holder.
     fn still_prepared(&self, prepared: &PreparedMove) -> Result<bool, StoreError> {
-        if self.dir() != prepared.dir
+        if self.reader().open_generation() != prepared.prepared_on
+            || self.dir() != prepared.dir
             || self.reader().index().indexed_upto()? != prepared.checked_at
             || self.redaction_epoch() != prepared.epoch
         {

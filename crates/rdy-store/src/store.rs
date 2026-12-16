@@ -196,6 +196,19 @@ impl LogView {
     }
 }
 
+/// One open of a store, held by a plan checked or prepared on it. It holds a weak share of the
+/// open's `ReaderShared`, so it is equal only to the generation of that same open: while it
+/// exists the allocation is not reused for another, and a closed store's generation equals no
+/// later open's. It keeps no store, lock or reader alive.
+#[derive(Clone, Debug)]
+pub(crate) struct OpenGeneration(std::sync::Weak<ReaderShared>);
+
+impl PartialEq for OpenGeneration {
+    fn eq(&self, other: &OpenGeneration) -> bool {
+        std::sync::Weak::ptr_eq(&self.0, &other.0)
+    }
+}
+
 /// What every reader of one store shares, whatever index it holds.
 struct ReaderShared {
     dir: PathBuf,
@@ -4771,6 +4784,13 @@ impl StoreReader {
 
     pub fn dir(&self) -> &Path {
         &self.shared.dir
+    }
+
+    /// The open of the store this reader belongs to: the same for the store, its readers and
+    /// their clones, and for no other open, whatever the path or the file identity of its
+    /// directory (an identity is recycled once its directory is gone).
+    pub(crate) fn open_generation(&self) -> OpenGeneration {
+        OpenGeneration(Arc::downgrade(&self.shared))
     }
 
     /// trk1: the tracking fields this reader's freeze checks use (see [`Store::set_tracking`]).
