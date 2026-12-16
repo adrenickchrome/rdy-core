@@ -237,7 +237,12 @@ impl World {
         p.reply()
     }
 
-    fn daemon(&self, args: Value) -> Reply {
+    /// The daemon's `search` op is the CLI's: it keeps its own default budget. A call that names
+    /// none is held to the MCP default (D-S033V) by naming it.
+    fn daemon(&self, mut args: Value) -> Reply {
+        if args.get("max_tokens").is_none() {
+            args["max_tokens"] = json!(1000);
+        }
         let cx = rdy_daemon::OpContext {
             engine: &*self.engine,
             session: &self.session,
@@ -718,6 +723,8 @@ async fn vxs7_each_mode_pages_and_briefs_only_its_own_results() {
     for mode in &modes {
         let mut whole = mode.clone();
         whole["scope"] = json!("canon");
+        // the whole list in one page: more than the 1,000-token default holds (D-S033V)
+        whole["max_tokens"] = json!(4000);
         let all = ids(&w.all(whole.clone()).await.ok());
         assert!(all.len() >= 20, "{mode}: {all:?}");
         // one small page after another gives the whole list, in order

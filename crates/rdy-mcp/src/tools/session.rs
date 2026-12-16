@@ -193,7 +193,13 @@ pub fn rdy_overview(st: &mut McpState, p: ScopeParams) -> Result<Value, RdyError
         mcp_http: st.engine.mcp_http().map(|h| h.to_json()),
         outside_tokens: warning_tokens + reminder_tokens,
     };
-    let mut out = overview_reply(&st_, &st.view, &p.scope, p.max_tokens, &host)?;
+    let mut out = overview_reply(
+        &st_,
+        &st.view,
+        &p.scope,
+        Some(read_tokens(p.max_tokens)),
+        &host,
+    )?;
     // D-CRXNA: each upgrade backup beside the store with its size, as `rdy status` lists them;
     // a local fact added whole, like the warnings. None, no member
     if let Some(b) = rdy_engine::maintenance::backups_json(&st.engine.root()) {

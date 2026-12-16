@@ -134,19 +134,18 @@ fn mht7_http_facts_fit_overview_budget() {
     assert_eq!(small["mcp_http"]["enabled"], true, "{small}");
     assert!(small["mcp_http"]["url"].is_string(), "{small}");
     assert_eq!(small["mcp_http"]["active_calls"], 1, "{small}");
-    // the default budget is the effective one when the call states none
+    // the default budget (1,000 tokens, D-S033V) is the effective one when the call states none
     let (err, plain) = legacy_call(&ep, "rdy_overview", json!({}), "agent:c");
     assert!(!err, "{plain}");
-    assert!(
-        plain.to_string().len() / 4 <= 4000,
-        "{}",
-        plain.to_string().len()
-    );
+    let (err, thousand) = legacy_call(&ep, "rdy_overview", json!({"max_tokens": 1000}), "agent:d");
+    assert!(!err, "{thousand}");
+    assert_eq!(plain["tree"], thousand["tree"], "{plain}");
     assert_eq!(plain["mcp_http"], small["mcp_http"], "{plain}");
+    assert_eq!(plain["mcp_http"]["enabled"], true, "{plain}");
     // the tree gave way for the facts, not the other way round
     assert!(
-        small["tree"].to_string().len() < plain["tree"].to_string().len(),
-        "the small budget cut the tree"
+        plain["tree"].to_string().len() < small["tree"].to_string().len(),
+        "the smaller budget cut the tree"
     );
 }
 

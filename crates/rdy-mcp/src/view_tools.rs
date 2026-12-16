@@ -2,7 +2,7 @@
 //! undo), the
 //! views paragraph of `rdy_schema`, and `rdy_log`. The request itself is run by
 //! `rdy_engine::view_api::run_view`, the dispatcher the daemon's `view` op shares.
-use crate::tools::{McpState, budget, check_tokens, session};
+use crate::tools::{McpState, budget, check_tokens, read_tokens, session};
 use rdy_engine::tool_reads::{LogInput, Paged, log_reply};
 use rdy_engine::view_api::{OwnerInput, ViewRequest, run_view};
 use rdy_engine::*;
@@ -99,6 +99,8 @@ pub fn rdy_view(st: &mut McpState, p: ViewParams) -> Result<Value, RdyError> {
     check_tokens(p.max_tokens)?;
     let s = session(st)?;
     let person = human_actor_for_env(&st.engine.root())?;
+    // D-S033V: list, show and compare read within the default budget. The other ops keep
+    // `max_tokens` as the budget of their consequences, with the engine's own default.
     let max_tokens = p.max_tokens;
     let req = ViewRequest {
         op: p.op,
@@ -135,7 +137,7 @@ pub fn rdy_view(st: &mut McpState, p: ViewParams) -> Result<Value, RdyError> {
     let mut v = run_view(&*st.engine, &s, &person, &st.view, req)?;
     match op.as_str() {
         "list" => {
-            let max = max_tokens.unwrap_or(4000);
+            let max = read_tokens(max_tokens);
             let over = serde_json::to_string(&v).map(|t| t.len() / 4).unwrap_or(0) > max;
             if over && let Some(rows) = v["views"].as_array_mut() {
                 for row in rows {
@@ -145,9 +147,9 @@ pub fn rdy_view(st: &mut McpState, p: ViewParams) -> Result<Value, RdyError> {
                     }
                 }
             }
-            Ok(budget(v, max_tokens))
+            Ok(budget(v, Some(max)))
         }
-        "compare" | "show" => Ok(budget(v.take(), max_tokens)),
+        "compare" | "show" => Ok(budget(v.take(), Some(read_tokens(max_tokens)))),
         _ => Ok(v),
     }
 }
@@ -168,7 +170,7 @@ pub fn rdy_log(st: &mut McpState, p: LogParams) -> Result<Value, RdyError> {
             p.limit,
             trust.as_ref(),
         )?;
-        return verified_budget(rows, p.max_tokens);
+        return verified_budget(rows, Some(read_tokens(p.max_tokens)));
     }
     let Paged { mut reply, next } = log_reply(
         &st.engine.read(),
@@ -176,7 +178,7 @@ pub fn rdy_log(st: &mut McpState, p: LogParams) -> Result<Value, RdyError> {
         &LogInput {
             since: p.since.as_deref(),
             limit: p.limit,
-            max_tokens: p.max_tokens,
+            max_tokens: Some(read_tokens(p.max_tokens)),
             landing: p.landing.as_deref(),
             page: p.page.as_deref(),
             verify,

@@ -403,7 +403,10 @@ fn rf12_context_stays_twenty_and_brief_stays_one_level() {
     session(&mut c, "reader");
     // context: 20 rows, and it says there are more
     let ctx = c
-        .call("rdy_context", json!({"id": k, "scope": "view:w2"}))
+        .call(
+            "rdy_context",
+            json!({"id": k, "scope": "view:w2", "max_tokens": 4000}),
+        )
         .ok();
     assert_eq!(ctx["history"].as_array().unwrap().len(), 20, "{ctx}");
     assert_eq!(ctx["history_more"], true);

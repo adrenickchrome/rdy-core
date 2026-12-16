@@ -1,5 +1,5 @@
 //! msrch1: `rdy_search`, the find-text tool. The search itself is `ReadState::search_input`.
-use crate::tools::{McpState, check_tokens, scope_of, session};
+use crate::tools::{McpState, check_tokens, read_tokens, scope_of, session};
 use rdy_engine::search::SearchFilters;
 use rdy_engine::tool_reads;
 use rdy_engine::*;
@@ -93,7 +93,7 @@ pub fn rdy_search(st: &mut McpState, p: SearchParams) -> Result<Value, RdyError>
         &scope,
         &input,
         p.page.as_deref(),
-        p.max_tokens,
+        Some(read_tokens(p.max_tokens)),
         p.brief.unwrap_or(false).then_some(&*briefs),
     )
 }

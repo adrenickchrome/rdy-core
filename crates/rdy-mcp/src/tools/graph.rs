@@ -25,7 +25,7 @@ pub fn rdy_context(st: &mut McpState, p: IdParams) -> Result<Value, RdyError> {
             "read_only": true,
             "text": read.entries.join(read.sep),
         });
-        return Ok(budget(v, p.max_tokens));
+        return Ok(budget(v, Some(read_tokens(p.max_tokens))));
     }
     let (scope, id) = read_target(&st.view, &st_, &p.id, &p.scope)?;
     let ctx = st_.context(&scope, &id)?;
@@ -40,7 +40,7 @@ pub fn rdy_context(st: &mut McpState, p: IdParams) -> Result<Value, RdyError> {
         v["history_more"] = json!(h.more);
         v["history"] = json!(h.entries);
     }
-    Ok(budget(v, p.max_tokens))
+    Ok(budget(v, Some(read_tokens(p.max_tokens))))
 }
 
 pub fn rdy_impact(st: &mut McpState, p: IdParams) -> Result<Value, RdyError> {
@@ -55,7 +55,7 @@ pub fn rdy_impact(st: &mut McpState, p: IdParams) -> Result<Value, RdyError> {
     if !by_area.is_empty() {
         v["by_area"] = json!(by_area);
     }
-    Ok(budget(v, p.max_tokens))
+    Ok(budget(v, Some(read_tokens(p.max_tokens))))
 }
 
 /// What `rdy_suspects` takes (D-T0GXT). The engine owns the token cut, so the reply is not budgeted again.
@@ -82,8 +82,7 @@ pub fn rdy_suspects(st: &mut McpState, p: SuspectsParams) -> Result<Value, RdyEr
         &scope,
         &scope_text,
         p.page.as_deref(),
-        p.max_tokens
-            .unwrap_or(rdy_engine::suspect_reply::SUSPECTS_DEFAULT_TOKENS),
+        read_tokens(p.max_tokens),
     )
 }
 
