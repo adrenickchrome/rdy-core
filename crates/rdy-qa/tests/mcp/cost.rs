@@ -36,6 +36,9 @@ const EDIT_ID: &str = "p-Q4N8W";
 const EDIT_BODY: &str =
     "Patterns say what the subject must look like. A guard holds what no pattern can say.";
 const PROPOSAL_TITLE: &str = "Tighten the guard prose";
+/// Readiness needs a plain-words summary; without one the proposal cannot land.
+const PROPOSAL_SUMMARY: &str =
+    "Tighten the guard prose so it states what patterns and guards each express.";
 /// A hang guard for one call.
 const CALL_DEADLINE: Duration = Duration::from_secs(60);
 
@@ -172,7 +175,11 @@ fn script(c: &mut McpClient) -> Vec<(String, String, bool)> {
         "rdy_write",
         json!({"ops": [{"op": "update", "id": EDIT_ID, "base": base, "body": EDIT_BODY}], "brief": token}),
     );
-    step(c, "rdy_propose", json!({"title": PROPOSAL_TITLE}));
+    step(
+        c,
+        "rdy_propose",
+        json!({"title": PROPOSAL_TITLE, "summary": PROPOSAL_SUMMARY}),
+    );
     out
 }
 
@@ -231,10 +238,24 @@ fn measure() -> CostReport {
         "{}",
         by("rdy_write")
     );
+    let proposal = by("rdy_propose");
     assert!(
-        by("rdy_propose").to_string().contains("p-"),
-        "{}",
-        by("rdy_propose")
+        proposal["ref"]
+            .as_str()
+            .is_some_and(|r| r.starts_with("P-")),
+        "{proposal}"
+    );
+    assert!(
+        proposal["id"].as_str().is_some_and(|i| !i.is_empty()),
+        "{proposal}"
+    );
+    assert_eq!(proposal["ready"], true, "{proposal}");
+    let issues = proposal["issues"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no issues array: {proposal}"));
+    assert!(
+        issues.iter().all(|i| i["severity"] != "error"),
+        "{proposal}"
     );
     let total_bytes = calls.iter().map(|c| c.bytes).sum();
     CostReport {

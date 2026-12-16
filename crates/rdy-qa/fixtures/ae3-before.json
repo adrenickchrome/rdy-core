@@ -30,11 +30,11 @@
     },
     {
       "tool": "rdy_propose",
-      "bytes": 1711,
+      "bytes": 1873,
       "ok": true
     }
   ],
-  "total_bytes": 22887,
+  "total_bytes": 23049,
   "tools_list_bytes": 29410,
   "descriptions_bytes": 1814,
   "instructions_bytes": 621
