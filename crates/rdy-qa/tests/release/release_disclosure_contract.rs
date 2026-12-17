@@ -298,8 +298,11 @@ fn drv1_successor_preserves_predecessor_surfaces() {
         let text =
             std::fs::read_to_string(root.join(file)).unwrap_or_else(|e| panic!("{file}: {e}"));
         assert!(
-            text.contains(&format!("fixtures/contracts/{CURRENT}\"")),
-            "{file} selects {CURRENT}"
+            text.contains(&format!(
+                "fixtures/contracts/{}\"",
+                crate::release_ae3_contract::selected_by(file)
+            )),
+            "{file} selects the current fixture"
         );
         for old in [PREDECESSOR, SUCCESSOR].into_iter().chain(FORMER) {
             assert!(
@@ -423,6 +426,7 @@ fn drv6_predecessor_fixtures_keep_their_bytes() {
     want.push("rdy-0680-v1.json".to_string());
     want.push("rdy-0700-v1.json".to_string());
     want.push(CURRENT.to_string());
+    want.push("ae3-v1.json".to_string());
     want.sort();
     assert_eq!(
         names, want,

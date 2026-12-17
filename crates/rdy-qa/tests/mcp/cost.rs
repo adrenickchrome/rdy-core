@@ -320,6 +320,181 @@ fn cost1_the_frozen_baseline_is_what_the_base_binary_counts() {
     }
 }
 
+/// One count before and after the change to the MCP surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Pair {
+    before: usize,
+    after: usize,
+}
+
+/// One call's count before and after.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct CallPair {
+    tool: String,
+    before: usize,
+    after: usize,
+    ok: bool,
+}
+
+/// cost3: the six calls of [`CostReport`], paired with the frozen counts of `ae3-before.json`.
+/// `fixtures/ae3-after.json` pins the pairs. The listing is counted apart and gates nothing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct AfterReport {
+    /// The commit whose binary the `before` counts describe.
+    before_base: String,
+    corpus: String,
+    corpus_sha256: String,
+    /// The six calls, in order.
+    calls: Vec<CallPair>,
+    /// The six calls' bytes, summed.
+    total: Pair,
+    /// The session-led run: `after` is the six calls without `rdy_overview`, which the session
+    /// now carries; `before` is the baseline's six calls, which had to make that call.
+    session_led: Pair,
+    /// `after` as a share of the baseline's six-call total, in thousandths, rounded down.
+    total_permille: usize,
+    session_led_permille: usize,
+    /// `rdy_read`'s `after` as a share of its `before`, in thousandths, rounded down.
+    read_permille: usize,
+    tools_list_bytes: Pair,
+    descriptions_bytes: Pair,
+    instructions_bytes: Pair,
+}
+
+fn bytes_of(r: &CostReport, tool: &str) -> usize {
+    r.calls
+        .iter()
+        .find(|c| c.tool == tool)
+        .unwrap_or_else(|| panic!("{tool} is not among the calls"))
+        .bytes
+}
+
+fn after_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/ae3-after.json")
+}
+
+fn pair_up(before: &CostReport, now: &CostReport) -> AfterReport {
+    assert_eq!(before.base, BASE);
+    assert_eq!(before.corpus, now.corpus);
+    assert_eq!(
+        before.corpus_sha256, now.corpus_sha256,
+        "the corpus moved since the baseline"
+    );
+    let tools = |r: &CostReport| r.calls.iter().map(|c| c.tool.clone()).collect::<Vec<_>>();
+    assert_eq!(tools(before), tools(now));
+    let calls: Vec<CallPair> = before
+        .calls
+        .iter()
+        .zip(&now.calls)
+        .map(|(b, a)| CallPair {
+            tool: b.tool.clone(),
+            before: b.bytes,
+            after: a.bytes,
+            ok: b.ok && a.ok,
+        })
+        .collect();
+    let led = |r: &CostReport| r.total_bytes - bytes_of(r, "rdy_overview");
+    let permille = |n: usize, of: usize| n * 1000 / of;
+    AfterReport {
+        before_base: before.base.clone(),
+        corpus: now.corpus.clone(),
+        corpus_sha256: now.corpus_sha256.clone(),
+        calls,
+        total: Pair {
+            before: before.total_bytes,
+            after: now.total_bytes,
+        },
+        session_led: Pair {
+            before: before.total_bytes,
+            after: led(now),
+        },
+        total_permille: permille(now.total_bytes, before.total_bytes),
+        session_led_permille: permille(led(now), before.total_bytes),
+        read_permille: permille(bytes_of(now, "rdy_read"), bytes_of(before, "rdy_read")),
+        tools_list_bytes: Pair {
+            before: before.tools_list_bytes,
+            after: now.tools_list_bytes,
+        },
+        descriptions_bytes: Pair {
+            before: before.descriptions_bytes,
+            after: now.descriptions_bytes,
+        },
+        instructions_bytes: Pair {
+            before: before.instructions_bytes,
+            after: now.instructions_bytes,
+        },
+    }
+}
+
+/// The frozen counts, as the base binary made them; the file is never written here.
+fn frozen_before() -> CostReport {
+    let text = std::fs::read_to_string(frozen_path()).expect("fixtures/ae3-before.json");
+    serde_json::from_str(&text).expect("the baseline parses")
+}
+
+/// cost3 (D-S033V): the first-run session, replayed unchanged on this binary, costs what the
+/// six calls of `ae3-before.json` cost less the cut. The bounds are for this corpus, bare
+/// `fixtures/pattern-matching`: its overview is two levels and already under 1,000 tokens, so
+/// the cut is in `rdy_read` and in leaving out the overview the session already carries
+/// (`rdy_session` returns it, as D-S033V says). The six calls are at most 65% of the baseline,
+/// the session-led calls at most 50%; `rdy_read` and `rdy_overview` answer within 1,000 tokens,
+/// `rdy_read` in at most 30% of its baseline bytes and `rdy_overview` in no more than its
+/// baseline; the session carries at least the overview. The counts must also be exactly those of
+/// `fixtures/ae3-after.json`. Write that file, from the binary under test, with
+/// `RDY_QA_BLESS_AFTER=1 cargo test -p rdy-qa --release --test mcp cost3_`.
+#[test]
+fn cost3_the_first_run_session_costs_less_than_the_baseline() {
+    let before = frozen_before();
+    let now = measure();
+    let after = pair_up(&before, &now);
+    let shown = serde_json::to_string_pretty(&after).unwrap();
+    assert!(
+        after
+            .calls
+            .iter()
+            .all(|c| c.ok && c.before > 0 && c.after > 0)
+    );
+    let (total, led) = (after.total, after.session_led);
+    assert!(
+        total.after * 100 <= total.before * 65,
+        "the six calls: {} of {} bytes; measured:\n{shown}",
+        total.after,
+        total.before
+    );
+    assert!(
+        led.after * 100 <= total.before * 50,
+        "the calls without rdy_overview: {} of {} bytes; measured:\n{shown}",
+        led.after,
+        total.before
+    );
+    let read = bytes_of(&now, "rdy_read");
+    assert!(read / 4 <= 1000, "rdy_read: {read} bytes");
+    assert!(
+        read * 100 <= bytes_of(&before, "rdy_read") * 30,
+        "rdy_read: {read} of {} bytes",
+        bytes_of(&before, "rdy_read")
+    );
+    let overview = bytes_of(&now, "rdy_overview");
+    assert!(overview / 4 <= 1000, "rdy_overview: {overview} bytes");
+    assert!(
+        overview <= bytes_of(&before, "rdy_overview"),
+        "rdy_overview grew: {overview} bytes"
+    );
+    assert!(
+        bytes_of(&now, "rdy_session") >= overview,
+        "the session carries the overview"
+    );
+    if std::env::var_os("RDY_QA_BLESS_AFTER").is_some() {
+        std::fs::write(after_path(), shown.clone() + "\n").expect("write the paired counts");
+    }
+    let text = std::fs::read_to_string(after_path()).expect("fixtures/ae3-after.json");
+    let pinned: AfterReport = serde_json::from_str(&text).expect("the paired counts parse");
+    assert_eq!(
+        pinned, after,
+        "the counts differ from fixtures/ae3-after.json; measured:\n{shown}"
+    );
+}
+
 /// cost2: every MCP read answers within 1,000 tokens unless `max_tokens` says otherwise
 /// (D-S033V). The tools run in this process on a `Local` engine, on a store whose reads all
 /// outgrow 1,000 tokens (4 bytes a token). The expected default is written out here, not read

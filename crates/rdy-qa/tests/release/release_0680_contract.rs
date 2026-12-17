@@ -272,7 +272,10 @@ fn r68011_contract_0680_names_its_predecessor() {
         let text =
             std::fs::read_to_string(root().join(file)).unwrap_or_else(|e| panic!("{file}: {e}"));
         assert!(
-            text.contains("fixtures/contracts/m5c-v1.json\""),
+            text.contains(&format!(
+                "fixtures/contracts/{}\"",
+                crate::release_ae3_contract::selected_by(file)
+            )),
             "{file} selects {SUCCESSOR}"
         );
         for earlier in PREVIOUSLY_SELECTED {
@@ -305,6 +308,7 @@ fn r68011_contract_0680_names_its_predecessor() {
         .map(|(n, _)| *n)
         .chain([SELECTED, SUCCESSOR])
         .chain(["m5c-v1.json"])
+        .chain(["ae3-v1.json"])
         .collect();
     want.sort();
     assert_eq!(

@@ -113,8 +113,11 @@ fn wck1_successor_starts_from_the_integrated_fixture() {
         let text =
             std::fs::read_to_string(root().join(file)).unwrap_or_else(|e| panic!("{file}: {e}"));
         assert!(
-            text.contains(&format!("fixtures/contracts/{SELECTED}\"")),
-            "{file} selects {SELECTED}"
+            text.contains(&format!(
+                "fixtures/contracts/{}\"",
+                crate::release_ae3_contract::selected_by(file)
+            )),
+            "{file} selects the current fixture"
         );
         for earlier in [PREDECESSOR, CURRENT]
             .into_iter()
@@ -526,6 +529,7 @@ fn wck9_old_packs_formats_and_contract_hashes_stay_equal() {
         .chain([CURRENT, SELECTED])
         .chain(["rdy-0680-v1.json"])
         .chain(["rdy-0700-v1.json"])
+        .chain(["ae3-v1.json"])
         .collect();
     want.sort();
     assert_eq!(

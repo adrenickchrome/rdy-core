@@ -32,7 +32,10 @@ fn r7001_predecessor_is_frozen_and_successor_selected() {
     ] {
         let text = std::fs::read_to_string(root.join(selector)).unwrap();
         assert!(
-            text.contains("fixtures/contracts/m5c-v1.json\""),
+            text.contains(&format!(
+                "fixtures/contracts/{}\"",
+                crate::release_ae3_contract::selected_by(selector)
+            )),
             "{selector} selects the current successor"
         );
         assert!(

@@ -176,6 +176,7 @@ fn vxs1_successor_starts_from_the_integrated_fixture() {
         .chain([SUCCESSOR])
         .chain(["rdy-0680-v1.json"])
         .chain(["m5c-v1.json"])
+        .chain(["ae3-v1.json"])
         .collect();
     want.sort();
     assert_eq!(
@@ -187,7 +188,10 @@ fn vxs1_successor_starts_from_the_integrated_fixture() {
         let text =
             std::fs::read_to_string(root.join(file)).unwrap_or_else(|e| panic!("{file}: {e}"));
         assert!(
-            text.contains("fixtures/contracts/m5c-v1.json\""),
+            text.contains(&format!(
+                "fixtures/contracts/{}\"",
+                crate::release_ae3_contract::selected_by(file)
+            )),
             "{file} selects {SUCCESSOR}"
         );
         for earlier in [PREDECESSOR, CURRENT].into_iter().chain(FORMER) {
@@ -591,11 +595,12 @@ const KEPT_TREES: [(&str, usize, &str); 12] = [
     // assessment (0.61.0) moved the P-ids, hashes and ids of the rdy_answer, rdy_review_next and
     // rdy_review_submit goldens, and the Base fact lost its ", current"; Task 8 (0.61.0) added
     // the `vector_neighbors` rows of the decisions that rdy_import--writer creates; the frozen
-    // coverage fact (0.62.0) moved the P-ids and hashes again and adds its card line
+    // coverage fact (0.62.0) moved the P-ids and hashes again and adds its card line; the MCP
+    // cost cut (0.72.0) moved the rdy_session and rdy_write goldens, [`LATER_OWNED`]
     (
         "tests/golden/mcp",
-        28,
-        "36c826084efec3f90f599c9be60d5930bf4f1867e3d7169fb69772bbbf559b51",
+        26,
+        "e49ed79bf998ef0e9323b514c433e40003de25da07a17f7581ced333925d0777",
     ),
     // the shorter stored assessment (0.61.0) moved the ids and hashes of propose--module-warning,
     // and the frozen coverage fact (0.62.0) moved them again; its propose reply also carries
@@ -662,8 +667,10 @@ const KEPT_TREES: [(&str, usize, &str); 12] = [
 /// state fixtures and wire fixture, the redacted disclosure review, whose removal
 /// manifest binds frame places that span maps moved, neighbor plans' (0.61.0) first-use
 /// fixtures of `neighbor_plan`, the view write's wire fixture (0.67.0), and the wire fixtures v1,
-/// v2 and v3a that the hub's pull cursor recaptured (0.68.0; v4 is owned since 0.67.0).
-const LATER_OWNED: [&str; 31] = [
+/// v2 and v3a that the hub's pull cursor recaptured (0.68.0; v4 is owned since 0.67.0), and the
+/// two MCP goldens the MCP cost cut moved (0.72.0): the session's overview and the write's
+/// committed versions.
+const LATER_OWNED: [&str; 33] = [
     "v4-f1-dedup-spans",
     "dedup-spans-1",
     "v4-f1-reduction",
@@ -687,6 +694,7 @@ const LATER_OWNED: [&str; 31] = [
     "rdy_propose--with-advice.json",
     "rdy_propose--with-consequences.json",
     "rdy_resolve--accept.json",
+    "rdy_session--writer-with-areas.json",
     "rdy_tensions--canon.json",
     "rdy_view--create.json",
     "rdy_view--exclude.json",
@@ -694,6 +702,7 @@ const LATER_OWNED: [&str; 31] = [
     "rdy_view--include.json",
     "rdy_view--show-with-conflict.json",
     "rdy_view--undo.json",
+    "rdy_write--stable-with-brief.json",
     "v1/redacted.json",
 ];
 
