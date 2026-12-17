@@ -492,8 +492,13 @@ async fn r6203_http_listing_is_byte_stable_and_replies_are_minified() {
             ("rdy_schema", json!({"tool": "rdy_write"}), false),
             ("rdy_schema", json!({"tool": "rdy_no_such_tool"}), true),
         ] {
+            // every call names its session: no tool runs without one (E_NO_SESSION)
             let v = http
-                .rpc("tools/call", json!({"name": tool, "arguments": args}))
+                .rpc(
+                    "tools/call",
+                    json!({"name": tool, "arguments": args,
+                        "_meta": {"rdy/actor": "agent:r6203", "rdy/run": "r1"}}),
+                )
                 .await;
             let text = v["result"]["content"][0]["text"].as_str().expect("text");
             let parsed: Value = serde_json::from_str(text).expect("JSON text");

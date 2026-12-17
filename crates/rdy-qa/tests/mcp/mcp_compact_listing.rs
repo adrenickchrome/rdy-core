@@ -89,15 +89,27 @@ const REPLACED_IN_M5C: [(&str, &str, &[&str]); 4] = [
     ),
 ];
 
-/// The sentence replaced when rdy_suspects took the 1000-token read default, in both signed
+/// The sentences replaced when rdy_search and rdy_suspects took the 1000-token read default, in both signed
 /// description fixtures. Each replacement must appear in full help.
-const REPLACED_IN_READ_DEFAULT: [(&str, &str, &[&str]); 1] = [(
-    "rdy_suspects",
-    "max_tokens defaults to 4000; a cut result drops items from the end and carries next: pass it as page with the same scope until next is absent.",
-    &[
-        "max_tokens defaults to 1000; a cut result drops items from the end and carries next: pass it as page with the same scope until next is absent.",
-    ],
-)];
+const REPLACED_IN_READ_DEFAULT: [(&str, &str, &[&str]); 3] = [
+    (
+        "rdy_suspects",
+        "max_tokens defaults to 4000; a cut result drops items from the end and carries next: pass it as page with the same scope until next is absent.",
+        &[
+            "max_tokens defaults to 1000; a cut result drops items from the end and carries next: pass it as page with the same scope until next is absent.",
+        ],
+    ),
+    (
+        "rdy_search",
+        "The budget for this page of matches (default 4000).",
+        &["The budget for this page of matches (default 1000)."],
+    ),
+    (
+        "rdy_suspects",
+        "The budget of the reply, at most 100000 (default 4000).",
+        &["The budget of the reply, at most 100000 (default 1000)."],
+    ),
+];
 
 /// A connection on a fresh project, bound to an agent session; the project directory lives as
 /// long as the connection.
@@ -518,6 +530,12 @@ fn r6202_unlisted_calls_reply_in_minified_json_on_stdio() {
     let home = tempfile::tempdir().unwrap();
     let mut c = McpClient::start_with_args(dir.path(), home.path(), &["--tools", "read"]);
     assert!(!c.tools().iter().any(|t| t["name"] == "rdy_write"));
+    // no tool runs without a session (E_NO_SESSION), listed or not
+    c.call(
+        "rdy_session",
+        json!({"actor": "agent:r6202", "run": "r1", "role": "reader"}),
+    )
+    .ok();
     for (tool, args, is_error) in [
         ("rdy_schema", json!({"tool": "rdy_tags"}), false),
         ("rdy_schema", json!({"tool": "rdy_write"}), false),
