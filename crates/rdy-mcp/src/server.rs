@@ -2321,7 +2321,7 @@ mod mcp1_id_tests {
                 server
                     .run(
                         "rdy_overview",
-                        Ok(ScopeParams::default()),
+                        Ok(OverviewParams::default()),
                         tools::rdy_overview,
                     )
                     .await,

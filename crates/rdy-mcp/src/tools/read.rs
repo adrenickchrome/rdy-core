@@ -54,13 +54,20 @@ fn read_entries(st: &McpState, q: &read_page::ReadQuery) -> Result<ReadEntries, 
 }
 
 /// pshow1: a proposal version reads as its own compact text and the structured `proposal`.
-fn read_proposal(st: &mut McpState, id: &str, p: &ReadParams) -> Result<Value, RdyError> {
-    tool_reads::read_proposal(&st.engine.read(), id, p.format.as_deref(), p.max_tokens)
+fn read_proposal(
+    st: &mut McpState,
+    id: &str,
+    p: &ReadParams,
+    max_tokens: Option<usize>,
+) -> Result<Value, RdyError> {
+    tool_reads::read_proposal(&st.engine.read(), id, p.format.as_deref(), max_tokens)
 }
 
 pub fn rdy_read(st: &mut McpState, p: ReadParams) -> Result<Value, RdyError> {
     check_tokens(p.max_tokens)?;
     session(st)?;
+    // D-S033V: a first page and a continuation alike read within the default budget
+    let max_tokens = Some(read_tokens(p.max_tokens));
     if let Some(cursor) = &p.page {
         if p.id.is_some() || p.format.is_some() || p.pattern.is_some() {
             return Err(RdyError::new(
@@ -107,7 +114,7 @@ pub fn rdy_read(st: &mut McpState, p: ReadParams) -> Result<Value, RdyError> {
         if from >= read.entries.len() {
             return Err(bad_cursor());
         }
-        return Ok(read_page_of(st, q, read, &token, from, p.max_tokens));
+        return Ok(read_page_of(st, q, read, &token, from, max_tokens));
     }
     let Some(id) = p.id.as_deref() else {
         return Err(RdyError::new(
@@ -124,7 +131,7 @@ pub fn rdy_read(st: &mut McpState, p: ReadParams) -> Result<Value, RdyError> {
                 "omit pattern",
             ));
         }
-        return read_proposal(st, id, &p);
+        return read_proposal(st, id, &p, max_tokens);
     }
     let q = read_page::ReadQuery {
         id: id.to_string(),
@@ -135,5 +142,5 @@ pub fn rdy_read(st: &mut McpState, p: ReadParams) -> Result<Value, RdyError> {
     };
     let read = read_entries(st, &q)?;
     let token = read.token(&q);
-    Ok(read_page_of(st, q, read, &token, 0, p.max_tokens))
+    Ok(read_page_of(st, q, read, &token, 0, max_tokens))
 }

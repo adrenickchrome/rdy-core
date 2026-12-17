@@ -180,6 +180,7 @@ pub fn child_daemon_entry() {
             return 1;
         }
         let readiness = d.readiness();
+        let handle = d.handle();
         readiness.progress("starting");
         let task = tokio::spawn(d.run());
         tokio::time::sleep(progress).await;
@@ -192,6 +193,9 @@ pub fn child_daemon_entry() {
         match task.await {
             Ok(Ok(reason)) => {
                 eprintln!("race1 child: exited: {reason:?}");
+                // the host's word that its last write has ended: a stopped daemon keeps its pid
+                // file and the start lock until then (D-122E5)
+                handle.drained();
                 0
             }
             Ok(Err(e)) => {

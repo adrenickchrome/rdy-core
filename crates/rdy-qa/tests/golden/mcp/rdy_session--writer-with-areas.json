@@ -2,6 +2,82 @@
   "areas": [
     "payments"
   ],
+  "overview": {
+    "canon": {
+      "landings": 4
+    },
+    "coverage": {
+      "dimensions": {
+        "complete": 28,
+        "connected": 86,
+        "consistent": 86,
+        "current": 100,
+        "governed": 50,
+        "grounded": 0
+      },
+      "issues_total": 16,
+      "kinds": [],
+      "score": 58,
+      "similar_kinds": []
+    },
+    "daemon": null,
+    "open_report": {
+      "catch_up_commits": 0,
+      "caught_up_frames": 0,
+      "index_rebuilt": false,
+      "quarantined": [],
+      "redb_repaired": false,
+      "unclean_shutdown": false
+    },
+    "pack": "rdy-qa",
+    "project": {
+      "description": null,
+      "name": "<folder>",
+      "repo_id": "<repo>"
+    },
+    "reminder": "Call rdy_instructions at the start of every task.",
+    "session": {
+      "actor": "agent:a",
+      "view": "a"
+    },
+    "tree": [
+      {
+        "doc_type": "overview",
+        "id": "d-TNT6J",
+        "name": "spec",
+        "path": "spec",
+        "title": "Spec",
+        "type": "doc"
+      },
+      {
+        "children": [
+          {
+            "doc_type": "overview",
+            "id": "d-7X1KQ",
+            "name": "fees",
+            "path": "payments/fees",
+            "title": "T",
+            "type": "doc"
+          }
+        ],
+        "id": "fd-TXFCD",
+        "name": "payments",
+        "path": "payments",
+        "type": "folder"
+      }
+    ],
+    "version_position": {
+      "frozen": false,
+      "label": "no version yet · view a, 0 unlanded changes",
+      "landings_since": 4,
+      "version": null,
+      "view": {
+        "name": "a",
+        "unlanded_changes": 0
+      }
+    },
+    "views": []
+  },
   "pending": {
     "blocking": 0,
     "items": 0

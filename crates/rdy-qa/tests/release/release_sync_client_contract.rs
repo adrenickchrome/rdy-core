@@ -532,7 +532,7 @@ fn scc1_successor_starts_from_the_shipped_predecessor() {
         // selected file
         let selects = |name: &str| text.contains(&format!("fixtures/contracts/{name}\""));
         assert!(
-            selects("m5c-v1.json"),
+            selects(crate::release_ae3_contract::selected_by(file)),
             "{file} selects {CURRENT} or a later successor"
         );
         assert!(
@@ -1066,6 +1066,7 @@ fn scc7_predecessor_fixtures_keep_their_bytes() {
         .chain([CURRENT])
         .chain(LATER)
         .chain(["m5c-v1.json"])
+        .chain(["ae3-v1.json"])
         .collect();
     want.sort();
     assert_eq!(

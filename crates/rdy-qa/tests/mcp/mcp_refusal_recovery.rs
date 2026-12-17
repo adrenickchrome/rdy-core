@@ -5,8 +5,8 @@ use rdy_engine::engine::Local;
 use rdy_engine::{Rdy, RdyError};
 use rdy_mcp::params::parse_params;
 use rdy_mcp::tools::{
-    ERROR_ROWS, IdParams, LinksParams, McpState, PlanParams, rdy_answer, rdy_context, rdy_pending,
-    rdy_plan, rdy_session, rdy_write,
+    ContextParams, ERROR_ROWS, LinksParams, McpState, PlanParams, rdy_answer, rdy_context,
+    rdy_pending, rdy_plan, rdy_session, rdy_write,
 };
 use rdy_qa::edit_loop::{spec_doc, stable_spec};
 use rdy_qa::fixtures::project;
@@ -200,7 +200,7 @@ fn r5909_mcp_and_cli_follow_refusal_fixes() {
         e.fix,
         "rdy_links reads links between projects. To read a block, use rdy_context {id}; use rdy_trace {id} for its decision links, or rdy_impact {id} for its dependents."
     );
-    rdy_context(&mut st, p::<IdParams>(json!({"id": a}))).unwrap();
+    rdy_context(&mut st, p::<ContextParams>(json!({"id": a}))).unwrap();
 
     // W-core-10: a placeholder belongs to its write
     let e = write(

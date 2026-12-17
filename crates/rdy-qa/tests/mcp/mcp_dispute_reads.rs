@@ -86,7 +86,8 @@ fn mcp(r: Rdy) -> McpState {
 
 /// The log rows by landing id.
 fn rows_by_landing(st: &mut McpState) -> BTreeMap<String, Value> {
-    let rows = rdy_log(st, p(json!({}))).unwrap();
+    // the rows of every landing: a read that names no budget stops at 1,000 tokens (D-S033V)
+    let rows = rdy_log(st, p(json!({"max_tokens": 4000}))).unwrap();
     rows.as_array()
         .unwrap()
         .iter()

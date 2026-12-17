@@ -89,6 +89,28 @@ const REPLACED_IN_M5C: [(&str, &str, &[&str]); 4] = [
     ),
 ];
 
+/// The sentences replaced when rdy_search and rdy_suspects took the 1000-token read default, in both signed
+/// description fixtures. Each replacement must appear in full help.
+const REPLACED_IN_READ_DEFAULT: [(&str, &str, &[&str]); 3] = [
+    (
+        "rdy_suspects",
+        "max_tokens defaults to 4000; a cut result drops items from the end and carries next: pass it as page with the same scope until next is absent.",
+        &[
+            "max_tokens defaults to 1000; a cut result drops items from the end and carries next: pass it as page with the same scope until next is absent.",
+        ],
+    ),
+    (
+        "rdy_search",
+        "The budget for this page of matches (default 4000).",
+        &["The budget for this page of matches (default 1000)."],
+    ),
+    (
+        "rdy_suspects",
+        "The budget of the reply, at most 100000 (default 4000).",
+        &["The budget of the reply, at most 100000 (default 1000)."],
+    ),
+];
+
 /// A connection on a fresh project, bound to an agent session; the project directory lives as
 /// long as the connection.
 fn session() -> (tempfile::TempDir, McpClient) {
@@ -262,6 +284,7 @@ fn r6202_old_descriptions_are_preserved() {
     let mut missing = vec![];
     let mut stale = vec![];
     let mut m5c_seen = [0; REPLACED_IN_M5C.len()];
+    let mut rd_seen = [0; REPLACED_IN_READ_DEFAULT.len()];
     for (version, text) in [("0.60.0", DESCRIPTIONS_0600), ("0.61.0", DESCRIPTIONS_0610)] {
         let old = fixture(text);
         assert_eq!(old.len(), TOOLS, "{version}");
@@ -276,10 +299,18 @@ fn r6202_old_descriptions_are_preserved() {
                 if let Some((i, _)) = m5c_replaced {
                     m5c_seen[i] += 1;
                 }
+                let rd_replaced = REPLACED_IN_READ_DEFAULT
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (t, s, _))| *t == tool && *s == sentence);
+                if let Some((i, _)) = rd_replaced {
+                    rd_seen[i] += 1;
+                }
                 let replaced = REPLACED_IN_0610
                     .iter()
                     .find(|(t, s, _)| version == "0.60.0" && *t == tool && *s == sentence)
-                    .or_else(|| m5c_replaced.map(|(_, entry)| entry));
+                    .or_else(|| m5c_replaced.map(|(_, entry)| entry))
+                    .or_else(|| rd_replaced.map(|(_, entry)| entry));
                 match replaced {
                     Some((_, _, with)) => {
                         if help.contains(&sentence) {
@@ -302,6 +333,11 @@ fn r6202_old_descriptions_are_preserved() {
         [2; REPLACED_IN_M5C.len()],
         "each M5c replacement belongs to both signed fixtures"
     );
+    assert_eq!(
+        rd_seen,
+        [2; REPLACED_IN_READ_DEFAULT.len()],
+        "each read-default replacement belongs to both signed fixtures"
+    );
     assert!(
         missing.is_empty(),
         "sentences in neither full help nor the owning ruleset:\n{}",
@@ -312,6 +348,28 @@ fn r6202_old_descriptions_are_preserved() {
         "listed as replaced but still in full help:\n{}",
         stale.join("\n")
     );
+}
+
+/// The two reads that default to 1000 tokens say so in full help; 4000 stays where it is true.
+#[test]
+fn r6202_read_default_budget_is_stated_in_full_help() {
+    let (_dir, mut c) = session();
+    let text = |c: &mut McpClient, tool: &str| help_text(&c.tool_help(tool));
+    let search = text(&mut c, "rdy_search");
+    assert!(search.contains("(default 1000)"), "{search}");
+    let suspects = text(&mut c, "rdy_suspects");
+    assert!(
+        suspects.contains("max_tokens defaults to 1000"),
+        "{suspects}"
+    );
+    assert!(suspects.contains("(default 1000)"), "{suspects}");
+    for tool in [&search, &suspects] {
+        assert!(!tool.contains("default 4000") && !tool.contains("defaults to 4000"));
+    }
+    for tool in ["rdy_diff", "rdy_query", "rdy_inbox", "rdy_redact"] {
+        let t = text(&mut c, tool);
+        assert!(t.contains("4000"), "{tool} lost its 4000 default");
+    }
 }
 
 #[test]
@@ -433,4 +491,70 @@ fn r6202_listing_is_byte_stable() {
     // a call in between changes nothing
     a.call("rdy_overview", json!({})).ok();
     assert_eq!(serde_json::to_string(&a.tools_result()).unwrap(), first);
+}
+
+/// D-6XAC2: on the release binary a listed description is one line of at most 120 bytes and a
+/// parameter note at most 30 bytes; every tool's detail comes back through `rdy_schema {tool}`.
+#[test]
+fn r6202_listed_text_is_short_and_detail_is_retrievable() {
+    let (_dir, mut c) = session();
+    let listed = c.tools();
+    assert_eq!(listed.len(), TOOLS);
+    for t in &listed {
+        let name = t["name"].as_str().unwrap();
+        let d = t["description"].as_str().unwrap_or_default();
+        assert!(
+            !d.is_empty() && d.len() <= 120 && !d.contains('\n'),
+            "{name}: {d:?}"
+        );
+        let mut found = vec![];
+        notes(&t["inputSchema"], &mut found);
+        for n in found {
+            assert!(n.len() <= 30, "{name} lists a {}-byte note: {n}", n.len());
+        }
+        let help = schema_help(&mut c, name);
+        assert_eq!(help["tool"], json!(name));
+        assert!(
+            help["description"].as_str().unwrap().len() >= d.len(),
+            "{name}: help is shorter than its caption"
+        );
+    }
+}
+
+/// D-6XAC2, D-PJE1F: with a read-only set an unlisted tool still answers, and a success and an
+/// error reply are each minified JSON on stdio.
+#[test]
+fn r6202_unlisted_calls_reply_in_minified_json_on_stdio() {
+    let (dir, r) = project();
+    drop(r);
+    let home = tempfile::tempdir().unwrap();
+    let mut c = McpClient::start_with_args(dir.path(), home.path(), &["--tools", "read"]);
+    assert!(!c.tools().iter().any(|t| t["name"] == "rdy_write"));
+    // no tool runs without a session (E_NO_SESSION), listed or not
+    c.call(
+        "rdy_session",
+        json!({"actor": "agent:r6202", "run": "r1", "role": "reader"}),
+    )
+    .ok();
+    for (tool, args, is_error) in [
+        ("rdy_schema", json!({"tool": "rdy_tags"}), false),
+        ("rdy_schema", json!({"tool": "rdy_write"}), false),
+        ("rdy_schema", json!({"tool": "rdy_no_such_tool"}), true),
+    ] {
+        let id = c.next_id();
+        c.send_raw(
+            &json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": {"name": tool, "arguments": args}})
+            .to_string(),
+        );
+        let v = c.recv(id, rdy_qa::mcp::DEADLINE);
+        let text = v["result"]["content"][0]["text"].as_str().expect("text");
+        let parsed: Value = serde_json::from_str(text).expect("JSON text");
+        assert_eq!(text, parsed.to_string(), "{tool}: not minified");
+        assert_eq!(
+            v["result"]["isError"] == json!(true),
+            is_error,
+            "{tool}: {v}"
+        );
+    }
 }

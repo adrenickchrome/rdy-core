@@ -1,0 +1,66 @@
+{
+  "before_base": "80c46b660ceb886b1f26280d8141fe9d1835efe1",
+  "corpus": "fixtures/pattern-matching",
+  "corpus_sha256": "e85514a225e449658494531abd2abfef31f5891ff52889d371fa1fcfc8ee8480",
+  "calls": [
+    {
+      "tool": "rdy_session",
+      "before": 109,
+      "after": 3036,
+      "ok": true
+    },
+    {
+      "tool": "rdy_overview",
+      "before": 2852,
+      "after": 2852,
+      "ok": true
+    },
+    {
+      "tool": "rdy_read",
+      "before": 15944,
+      "after": 3950,
+      "ok": true
+    },
+    {
+      "tool": "rdy_brief",
+      "before": 1105,
+      "after": 1105,
+      "ok": true
+    },
+    {
+      "tool": "rdy_write",
+      "before": 1166,
+      "after": 1256,
+      "ok": true
+    },
+    {
+      "tool": "rdy_propose",
+      "before": 1873,
+      "after": 1873,
+      "ok": true
+    }
+  ],
+  "total": {
+    "before": 23049,
+    "after": 14072
+  },
+  "session_led": {
+    "before": 23049,
+    "after": 11220
+  },
+  "total_permille": 610,
+  "session_led_permille": 486,
+  "read_permille": 247,
+  "tools_list_bytes": {
+    "before": 29410,
+    "after": 29518
+  },
+  "descriptions_bytes": {
+    "before": 1814,
+    "after": 1814
+  },
+  "instructions_bytes": {
+    "before": 621,
+    "after": 621
+  }
+}

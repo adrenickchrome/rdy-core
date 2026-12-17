@@ -1,5 +1,5 @@
 //! msrch1: `rdy_search`, the find-text tool. The search itself is `ReadState::search_input`.
-use crate::tools::{McpState, check_tokens, scope_of, session};
+use crate::tools::{McpState, check_tokens, read_tokens, scope_of, session};
 use rdy_engine::search::SearchFilters;
 use rdy_engine::tool_reads;
 use rdy_engine::*;
@@ -22,7 +22,7 @@ pub struct SearchParams {
     pub ignore_case: Option<bool>,
     /// "canon", a view name, "tag:<version>", "landing:<id>", "proposal:P-<id>@<n>" or "view:<name>". Defaults to the session view.
     pub scope: Option<String>,
-    /// The budget for this page of matches (default 4000).
+    /// The budget for this page of matches (default 1000).
     pub max_tokens: Option<usize>,
     /// Continue a cut search: its next cursor, with the same query, flags and scope.
     pub page: Option<String>,
@@ -93,7 +93,7 @@ pub fn rdy_search(st: &mut McpState, p: SearchParams) -> Result<Value, RdyError>
         &scope,
         &input,
         p.page.as_deref(),
-        p.max_tokens,
+        Some(read_tokens(p.max_tokens)),
         p.brief.unwrap_or(false).then_some(&*briefs),
     )
 }

@@ -54,10 +54,12 @@ fn qly1_successor_starts_from_the_integrated_fixture() {
         "crates/rdy-cli/src/contract.rs",
     ] {
         let source = std::fs::read_to_string(root.join(selector)).unwrap();
+        // the successor of this fixture, ae3-v1.json, is selected where release_ae3_contract.rs says
+        let selected = crate::release_ae3_contract::selected_by(selector);
         assert!(
-            source.contains(&format!(".join(\"fixtures/contracts/{SUCCESSOR}\")"))
+            source.contains(&format!(".join(\"fixtures/contracts/{selected}\")"))
                 || source.contains(&format!(
-                    ".join(\"../rdy-qa/fixtures/contracts/{SUCCESSOR}\")"
+                    ".join(\"../rdy-qa/fixtures/contracts/{selected}\")"
                 )),
             "{selector}"
         );

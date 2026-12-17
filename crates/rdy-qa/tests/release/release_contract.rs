@@ -1,7 +1,7 @@
 //! ok14: the Release 1 contract inventory (D-TXFHR: the contract surfaces; D-E30RA: Release 1
 //! ships after M3a; D-XTWM9; D-69AY3). One machine-readable fixture holds thirteen rows, one for
 //! each surface the decision lists. The released baseline, `fixtures/contracts/release-1.json`,
-//! is frozen at the Release 1 tag; the current fixture, `fixtures/contracts/rdy-0700-v1.json`,
+//! is frozen at the Release 1 tag; the current fixture, `fixtures/contracts/ae3-v1.json`,
 //! is that baseline with the additions since, and every live comparison and capture uses it. Every row is generated from the code that owns the surface (its registry, parser, schema
 //! or an existing fixture), and the tests compare the live generation with the fixture. The members
 //! that [`DESCRIPTIVE`] lists are the exception: they describe a layout or a rule in words for the
@@ -106,8 +106,11 @@ fn workspace_root() -> PathBuf {
 /// predecessor `hub-ports-v1.json`, whose bytes `release_hub_ports_contract.rs` and
 /// `release_0590_contract.rs`, `release_0610_contract.rs` and `release_0630_contract.rs` pin; `release_0640_contract.rs` pins `rdy-0640-v1.json`, `release_0650_contract.rs` pins `rdy-0650-v1.json`, `release_0660_contract.rs` pins `rdy-0660-v1.json`, `release_0670_contract.rs` pins `rdy-0670-v1.json` and `release_0680_contract.rs` the current one; `m5a-v1.json`, frozen beside it, is pinned by
 /// `release_m5a_contract.rs`. A later contract change is a successor fixture.
+///
+/// `ae3-v1.json` is the successor of the frozen `m5c-v1.json`: the MCP cost cut's additions and
+/// no other change (`release_ae3_contract.rs`).
 fn fixture_path() -> PathBuf {
-    qa_root().join("fixtures/contracts/m5c-v1.json")
+    qa_root().join("fixtures/contracts/ae3-v1.json")
 }
 
 fn capture_mode() -> bool {
@@ -8357,6 +8360,9 @@ fn empty_arrays(path: &str, v: &Value, out: &mut Vec<String>) {
 /// vxs6: a search refusal has no issues. vxs7: nor has a like-mode refusal.
 /// Task 8 (0.61.0): `rdy_decide` and `rdy_supersede` list the content blocks near the decision
 /// they create; those blocks have no link to it, so the rows share no link.
+/// ae3 (0.72.0): `rdy_session` returns the overview, so its shape holds the three empty arrays
+/// that `rdy_overview`'s holds, in this fixture's project: no coverage kind, no similar kind and
+/// no quarantined frame.
 const EMPTY_IN_FIXTURE: &[&str] = &[
     "cli/approve/stdout/consequences[]/because/values",
     "cli/approve/stdout/signatures",
@@ -8631,6 +8637,9 @@ const EMPTY_IN_FIXTURE: &[&str] = &[
     "mcp/rdy_schema/ok/fields?/since/values",
     "mcp/rdy_search like refused/refused/issues",
     "mcp/rdy_search refused/refused/issues",
+    "mcp/rdy_session/ok/overview/coverage/kinds",
+    "mcp/rdy_session/ok/overview/coverage/similar_kinds",
+    "mcp/rdy_session/ok/overview/open_report/quarantined",
     "mcp/rdy_supersede/ok/consequences",
     "mcp/rdy_supersede/ok/on_change/checks",
     "mcp/rdy_supersede/ok/on_change/resolved",

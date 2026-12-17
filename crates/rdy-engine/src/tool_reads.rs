@@ -824,6 +824,65 @@ pub fn sync_status(read: &ReadState) -> Result<Option<Value>, RdyError> {
     Ok(Some(Value::Array(rows)))
 }
 
+/// The deepest tree an overview may open: the deepest a folder may nest.
+pub const OVERVIEW_MAX_DEPTH: u32 = rdy_model::tree::MAX_FOLDER_DEPTH as u32;
+
+/// Which part of the tree an overview opens. The default is the whole tree, which the CLI's
+/// status and a library read keep; a host that bounds the tree names a depth (D-S033V).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OverviewTree<'a> {
+    /// A folder or doc to open the tree at: an id, key or path. None opens it at the top.
+    pub path: Option<&'a str>,
+    /// How many levels of the tree to return, 1 ([`OVERVIEW_MAX_DEPTH`] at most): 1 is the
+    /// level of the root alone. None returns every level.
+    pub depth: Option<u32>,
+}
+
+/// Refuses a tree depth outside `1..=`[`OVERVIEW_MAX_DEPTH`].
+pub fn check_overview_depth(depth: Option<u32>) -> Result<(), RdyError> {
+    match depth {
+        Some(n) if !(1..=OVERVIEW_MAX_DEPTH).contains(&n) => Err(RdyError::new(
+            E_BAD_INPUT,
+            format!("depth must be 1 to {OVERVIEW_MAX_DEPTH}, not {n}"),
+            format!("pass depth from 1 (the top level only) to {OVERVIEW_MAX_DEPTH}"),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The root an overview opens its tree at, found in `scope` before anything is built: the full
+/// path of the folder or doc `tree.path` names (None for the top), and the levels below it as
+/// [`ReadState::tree`] counts them. A path that names no block is `E_UNKNOWN_BLOCK`; one that
+/// names a block that is neither a folder nor a doc is `E_BAD_INPUT`.
+fn overview_root(
+    st_: &ReadState,
+    scope: &Scope,
+    tree: &OverviewTree<'_>,
+) -> Result<(Option<String>, Option<u32>), RdyError> {
+    check_overview_depth(tree.depth)?;
+    let levels = tree.depth.map(|d| d - 1);
+    let Some(text) = tree.path else {
+        return Ok((None, levels));
+    };
+    if text.trim().is_empty() {
+        return Err(RdyError::new(
+            E_BAD_INPUT,
+            "path is empty",
+            "pass a folder or doc: an id, key or path, or leave path out for the top",
+        ));
+    }
+    let id = st_.resolve_id(scope, text)?;
+    let block = st_.block(scope, &id)?;
+    if !rdy_model::tree::is_tree_type(&block.block_type) {
+        return Err(RdyError::new(
+            E_BAD_INPUT,
+            format!("path names a {}, not a folder or doc", block.block_type),
+            "pass a folder or doc: an id, key or path",
+        ));
+    }
+    Ok((st_.path_of(scope, &id)?, levels))
+}
+
 /// The reply of `rdy_overview` on `scope` as a read call names it ([`scope_of`], with `view` the
 /// session view).
 pub fn overview_reply(
@@ -833,8 +892,27 @@ pub fn overview_reply(
     max_tokens: Option<usize>,
     host: &OverviewHost,
 ) -> Result<Value, RdyError> {
+    overview_reply_in(
+        read,
+        view,
+        scope,
+        max_tokens,
+        host,
+        &OverviewTree::default(),
+    )
+}
+
+/// [`overview_reply`] with the part of the tree to open.
+pub fn overview_reply_in(
+    read: &ReadState,
+    view: &str,
+    scope: &Option<String>,
+    max_tokens: Option<usize>,
+    host: &OverviewHost,
+    tree: &OverviewTree<'_>,
+) -> Result<Value, RdyError> {
     let scope = scope_of(view, read, scope)?;
-    overview_reply_at(read, &scope, max_tokens, host)
+    overview_reply_at_in(read, &scope, max_tokens, host, tree)
 }
 
 /// [`overview_reply`] on a scope the caller resolved itself.
@@ -844,6 +922,20 @@ pub fn overview_reply_at(
     max_tokens: Option<usize>,
     host: &OverviewHost,
 ) -> Result<Value, RdyError> {
+    overview_reply_at_in(st_, scope, max_tokens, host, &OverviewTree::default())
+}
+
+/// [`overview_reply_at`] with the part of the tree to open: the depth and the root are checked
+/// in `scope` first, the fixed parts and their reserve are counted next, and the tree is walked
+/// last, to what the reserve leaves.
+pub fn overview_reply_at_in(
+    st_: &ReadState,
+    scope: &Scope,
+    max_tokens: Option<usize>,
+    host: &OverviewHost,
+    open: &OverviewTree<'_>,
+) -> Result<Value, RdyError> {
+    let (root, levels) = overview_root(st_, scope, open)?;
     let position = st_.version_position(scope)?;
     let max = max_tokens.unwrap_or(4000);
     // cc6 (FW-H7): coverage is for the current state only; at a past landing or in a proposal
@@ -896,7 +988,10 @@ pub fn overview_reply_at(
         + mcp_http_tokens
         + coverage.as_ref().map_or(0, tokens_of)
         + coverage_error.as_ref().map_or(0, tokens_of);
-    let tree = fit_tree(st_.tree(scope, None, None)?, max.saturating_sub(reserve));
+    let tree = fit_tree(
+        st_.tree(scope, root.as_deref(), levels)?,
+        max.saturating_sub(reserve),
+    );
     let views: Vec<Value> = st_
         .views_with_changes()
         .into_iter()
@@ -1950,4 +2045,213 @@ pub fn stored_content_show(sc: &StoredContent) -> Value {
         v["redaction"] = json!({"id": h.to_string()});
     }
     v
+}
+
+/// How many versions `rdy_context` carries of a block's history.
+pub const CONTEXT_HISTORY: usize = 20;
+
+/// The most ids one `rdy_context` call may name (D-S033V). A path is bounded by the budget.
+pub const CONTEXT_MAX_IDS: usize = 100;
+
+/// How many cut ids a many-block `rdy_context` reply names, to continue at.
+const CONTEXT_OMITTED_NAMED: usize = 20;
+
+/// What a `rdy_context` call names: exactly one of these.
+#[derive(Clone, Copy, Debug)]
+pub enum ContextSelector<'a> {
+    /// The ids, in the caller's order.
+    Ids(&'a [String]),
+    /// A block, folder or doc: its blocks in tree order, itself first.
+    Path(&'a str),
+}
+
+/// One block's context as `rdy_context` returns it for a single id: the context, its conflict,
+/// and (with `history`, outside inflight) its justification and newest versions.
+pub fn context_value(
+    st_: &ReadState,
+    scope: &Scope,
+    id: &BlockId,
+    history: bool,
+) -> Result<Value, RdyError> {
+    let ctx = st_.context(scope, id)?;
+    let mut v = serde_json::to_value(ctx).expect("context json");
+    if let Some(c) = st_.conflict_info(scope, id)? {
+        v["conflict"] = json!(c);
+    }
+    // cgr1: inflight is an analysis scope with no history; its context carries `inflight` instead
+    if history && *scope != Scope::Inflight {
+        let h = st_.history(scope, id, CONTEXT_HISTORY)?;
+        v["justification"] = json!(h.entries.first().and_then(|e| e.justification.clone()));
+        v["history_more"] = json!(h.more);
+        v["history"] = json!(h.entries);
+    }
+    Ok(v)
+}
+
+/// `text` cut to `max` characters, marked with an ellipsis.
+fn clip(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(max).collect();
+    format!("{head}…")
+}
+
+fn context_input_error(message: impl Into<String>, fix: &str) -> RdyError {
+    RdyError::new(E_BAD_INPUT, message, fix)
+}
+
+/// The reply of `rdy_context` for many blocks (D-S033V): `{blocks: [...]}`, read from the one
+/// snapshot `st_` and the one `scope`. Each block is its single-id context without the history
+/// (a missing id is `{id, error}` and costs the others nothing). The reply fits `max_tokens`:
+/// whole blocks from the front, then `truncated`, `omitted` (how many blocks left) and
+/// `omitted_ids` (the first of them, to read next). A local error says what the scope refuses
+/// and never what another scope holds.
+pub fn context_set_reply(
+    st_: &ReadState,
+    view: &str,
+    scope: &Option<String>,
+    selector: ContextSelector<'_>,
+    max_tokens: usize,
+) -> Result<Value, RdyError> {
+    let scope = scope_of(view, st_, scope)?;
+    // each entry: the text the caller used, and what it resolved to in this scope
+    let mut entries: Vec<(String, Result<BlockId, RdyError>)> = vec![];
+    match selector {
+        ContextSelector::Ids(ids) => {
+            if ids.is_empty() {
+                return Err(context_input_error(
+                    "ids is empty",
+                    "name at least one id, or use id or path",
+                ));
+            }
+            if ids.len() > CONTEXT_MAX_IDS {
+                return Err(RdyError::new(
+                    E_LIMIT,
+                    format!(
+                        "ids names {} blocks, over the limit of {CONTEXT_MAX_IDS}",
+                        ids.len()
+                    ),
+                    format!(
+                        "name at most {CONTEXT_MAX_IDS} ids, or read a folder or doc with path"
+                    ),
+                ));
+            }
+            if ids.iter().any(|t| t.trim().is_empty()) {
+                return Err(context_input_error(
+                    "ids holds an empty id",
+                    "name each block by an id, key or path",
+                ));
+            }
+            let mut seen_text = std::collections::BTreeSet::new();
+            let mut seen_id = std::collections::BTreeSet::new();
+            for t in ids {
+                let t = t.trim();
+                if !seen_text.insert(t.to_string()) {
+                    continue;
+                }
+                let found = if rdy_model::reference::foreign_ref(t).is_some() {
+                    Err(RdyError::new(
+                        E_BAD_INPUT,
+                        "a cited block has no local context in a set",
+                        "read it alone with id",
+                    ))
+                } else if t.contains('@') {
+                    Err(RdyError::new(
+                        E_BAD_INPUT,
+                        "a pinned id reads under its own version",
+                        "read it alone with id",
+                    ))
+                } else {
+                    st_.resolve_id(&scope, t)
+                        // the resolve error names what this scope holds, nothing of another
+                        .map_err(|e| {
+                            // the fix of a missing block may name another view that holds it
+                            let fix = if e.code == E_UNKNOWN_BLOCK {
+                                "check the id with rdy_overview or rdy_search".to_string()
+                            } else {
+                                e.fix
+                            };
+                            RdyError::new(e.code, clip(&e.message, 120), fix)
+                        })
+                };
+                match found {
+                    Ok(id) if !seen_id.insert(id.clone()) => {}
+                    other => entries.push((clip(t, 80), other)),
+                }
+            }
+        }
+        ContextSelector::Path(text) => {
+            if text.trim().is_empty() {
+                return Err(context_input_error(
+                    "path is empty",
+                    "pass a folder, doc or block: an id, key or path",
+                ));
+            }
+            let root = st_.resolve_id(&scope, text.trim())?;
+            let m = st_.materialized(&scope)?;
+            let first = m.get(&root).ok_or_else(|| {
+                RdyError::new(
+                    E_UNKNOWN_BLOCK,
+                    format!("no block {root}"),
+                    "check the path with rdy_overview",
+                )
+            })?;
+            let mut stack = vec![first];
+            while let Some(b) = stack.pop() {
+                entries.push((b.id.to_string(), Ok(b.id.clone())));
+                stack.extend(m.children(Some(&b.id)).into_iter().rev());
+            }
+        }
+    }
+    // the reply's own frame, then whole blocks while they fit
+    let total = entries.len();
+    let frame =
+        tokens_of(&json!({"blocks": [], "truncated": true, "omitted": total, "omitted_ids": []}))
+            + 40;
+    let room = max_tokens.saturating_sub(frame);
+    let (mut blocks, mut used) = (vec![], 0usize);
+    for (text, found) in &entries {
+        let item = match found {
+            Ok(id) => match context_value(st_, &scope, id, false) {
+                Ok(v) => v,
+                Err(e) => item_error(text, e.clone()),
+            },
+            Err(e) => item_error(text, e.clone()),
+        };
+        let cost = tokens_of(&item) + 1;
+        if used + cost > room {
+            // a first block that alone outgrows the budget is cut to it, so a read always moves
+            if blocks.is_empty() {
+                blocks.push(budget(item, Some(room.max(1))));
+            }
+            break;
+        }
+        used += cost;
+        blocks.push(item);
+    }
+    let kept = blocks.len();
+    let mut out = json!({"blocks": blocks});
+    if kept < total {
+        let left: Vec<String> = entries[kept..]
+            .iter()
+            .take(CONTEXT_OMITTED_NAMED)
+            .map(|(t, _)| t.clone())
+            .collect();
+        out["truncated"] = json!(true);
+        out["omitted"] = json!(total - kept);
+        out["omitted_ids"] = json!(left);
+    }
+    Ok(out)
+}
+
+/// A block's local error in a many-block reply. The fix of a missing block may name another
+/// view that holds it, so it is replaced; what a scope does not hold is all the caller learns.
+fn item_error(text: &str, e: RdyError) -> Value {
+    let fix = if e.code == E_UNKNOWN_BLOCK {
+        "check the id with rdy_overview or rdy_search".to_string()
+    } else {
+        e.fix
+    };
+    json!({"id": text, "error": {"code": e.code, "message": clip(&e.message, 120), "fix": fix}})
 }

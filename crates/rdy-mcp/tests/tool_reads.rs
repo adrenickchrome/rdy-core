@@ -120,7 +120,8 @@ fn rpl38_mcp_read_and_search_use_the_engine_reply() {
             filters: SearchFilters::default(),
         },
         None,
-        None,
+        // D-S033V: a search that names no budget reads within 1,000 tokens
+        Some(1000),
         None,
     )
     .unwrap();
@@ -219,16 +220,34 @@ fn r6509_library_reads_equal_the_mcp_tools() {
         outside_tokens: 0,
     };
 
-    // overview: whole, and cut to a small budget
+    // overview: two levels by default (D-S033V), the depth it names, and cut to a small budget
     for scope in ["canon", "tag:v1.0.0"] {
         for max in [None, Some(900)] {
-            let got = rdy_overview(&mut st, params(json!({"scope": scope, "max_tokens": max})));
-            let want = tool_reads::overview_reply(&state, &view, &Some(scope.into()), max, &host);
-            assert_eq!(
-                bare(got.unwrap()),
-                want.unwrap(),
-                "overview {scope} {max:?}"
-            );
+            for depth in [None, Some(1), Some(32)] {
+                let got = rdy_overview(
+                    &mut st,
+                    params(json!({"scope": scope, "max_tokens": max, "depth": depth})),
+                );
+                // an overview that names no budget reads within 1,000 tokens
+                let want_max = max.or(Some(1000));
+                let open = tool_reads::OverviewTree {
+                    path: None,
+                    depth: Some(depth.unwrap_or(2)),
+                };
+                let want = tool_reads::overview_reply_in(
+                    &state,
+                    &view,
+                    &Some(scope.into()),
+                    want_max,
+                    &host,
+                    &open,
+                );
+                assert_eq!(
+                    bare(got.unwrap()),
+                    want.unwrap(),
+                    "overview {scope} {max:?} {depth:?}"
+                );
+            }
         }
     }
 
@@ -314,19 +333,28 @@ fn r6509_library_reads_equal_the_mcp_tools() {
         .reply
     );
     // one landing and its change list, cut so the diff carries a cursor
-    for (scope, max) in [("canon", None), ("tag:v1.0.0", Some(600))] {
+    // (scope, the tool's budget, the builder's budget, whether the change list is cut); a tool
+    // call that names no budget reads within 1,000 tokens (D-S033V)
+    let cases = [
+        ("canon", Some(4000), Some(4000), Some(false)),
+        ("canon", None, Some(1000), None),
+        ("tag:v1.0.0", Some(600), Some(600), Some(true)),
+    ];
+    for (scope, max, want_max, cut) in cases {
         let mut got = log(&mut st, json!({"landing": landings[0], "max_tokens": max}));
         let want = built(
             scope,
             LogInput {
                 landing: Some(&landings[0]),
-                max_tokens: max,
+                max_tokens: want_max,
                 ..Default::default()
             },
         );
         let next = got["diff"].as_object_mut().unwrap().remove("next");
         assert_eq!(next.as_ref().and_then(Value::as_str), want.next.as_deref());
-        assert_eq!(next.is_some(), max.is_some(), "{scope}");
+        if let Some(cut) = cut {
+            assert_eq!(next.is_some(), cut, "{scope}");
+        }
         assert_eq!(bare(got), want.reply, "log landing {scope}");
     }
 }

@@ -2,15 +2,15 @@
 
 use crate::params::Parameters;
 use crate::server::RdyServer;
-use crate::tools::{self, DiffParams, IdParams, SuspectsParams, TraceParams};
+use crate::tools::{self, ContextParams, DiffParams, IdParams, SuspectsParams, TraceParams};
 use rmcp::{model::CallToolResult, tool, tool_router};
 
 #[tool_router(router = graph_router, vis = "pub(crate)")]
 impl RdyServer {
     #[tool(
-        description = "By id or path: everything about one block: fields, body, version (use as base for updates), doc, links in and out, decision status, governing decisions, suspects. Also the block's history (newest 20 versions: change, author, the importer of an imported change, justification, landing and approver) and the justification of the change that last wrote it. history_more says the block has older versions than those 20; truncated and omitted say max_tokens cut entries from the reply. `id` may be `id@version` or a ref line `[id@version] …`, read under that version. Governing decisions include live decisions that affect an entity the block describes."
+        description = "By id or path: everything about one block: fields, body, version (use as base for updates), doc, links in and out, decision status, governing decisions, suspects. With ids (up to 100) or path (a folder or doc, in tree order) each block's context comes without its history, a missing id as its own error and a cut said by truncated and omitted. Also the block's history (newest 20 versions: change, author, the importer of an imported change, justification, landing and approver) and the justification of the change that last wrote it. history_more says the block has older versions than those 20; truncated and omitted say max_tokens cut entries from the reply. `id` may be `id@version` or a ref line `[id@version] …`, read under that version. Governing decisions include live decisions that affect an entity the block describes."
     )]
-    async fn rdy_context(&self, Parameters(p): Parameters<IdParams>) -> CallToolResult {
+    async fn rdy_context(&self, Parameters(p): Parameters<ContextParams>) -> CallToolResult {
         self.run("rdy_context", p, tools::rdy_context).await
     }
 
@@ -36,7 +36,7 @@ impl RdyServer {
     }
 
     #[tool(
-        description = "References and premises (depends_on, conditional_on, implements, decided_by, reflects) whose target changed or was deleted since the block pinned it, or links of any kind to a decision that was superseded or revoked. After checking a \"changed\" suspect, clear it with a repin op in rdy_write. Returns items and total. max_tokens defaults to 4000; a cut result drops items from the end and carries next: pass it as page with the same scope until next is absent."
+        description = "References and premises (depends_on, conditional_on, implements, decided_by, reflects) whose target changed or was deleted since the block pinned it, or links of any kind to a decision that was superseded or revoked. After checking a \"changed\" suspect, clear it with a repin op in rdy_write. Returns items and total. max_tokens defaults to 1000; a cut result drops items from the end and carries next: pass it as page with the same scope until next is absent."
     )]
     async fn rdy_suspects(&self, Parameters(p): Parameters<SuspectsParams>) -> CallToolResult {
         self.run("rdy_suspects", p, tools::rdy_suspects).await

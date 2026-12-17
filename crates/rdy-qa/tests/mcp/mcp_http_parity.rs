@@ -39,7 +39,7 @@ const NORMALIZATIONS: [&str; 9] = [
     "protocol envelope: the modern revision's own `result.resultType: \"complete\"` member is dropped; it is not part of the tool's reply",
     "request ids: the JSON-RPC `id` and `jsonrpc` members are dropped",
     "fixture paths: each world's project, scratch, home and config folders, as absolute paths in any spelling of their separators, read `<root>`",
-    "generated identities: a block, landing or proposal id (`d-XXXXX`) reads `<id:n>`; a hash reads `<hex:n>` only where a named member holds it whole (`HASH_MEMBERS`, 64 or 32 hex digits) or where a text anchors it (`P-<hex>@n`, `D-XXXXX@<hex>`, `cq-`, `pi-`, `in-` and `rule-` ids, `canon at <hex>`, `for` or `fit` and a 64-digit hash, a redaction record line); a number of any length is never a hash; the name of a supplied temporary folder (`rdyd...`), which is also the project's name, reads `<tmp:n>` wherever it stands alone, and no other text does",
+    "generated identities: a block, landing or proposal id (`d-XXXXX`) reads `<id:n>`; a hash reads `<hex:n>` only where a named member holds it whole (`HASH_MEMBERS`, 64 or 32 hex digits, or a member of a write's `versions`) or where a text anchors it (`P-<hex>@n`, `D-XXXXX@<hex>`, `cq-`, `pi-`, `in-` and `rule-` ids, `canon at <hex>`, `for` or `fit` and a 64-digit hash, a redaction record line); a number of any length is never a hash; the name of a supplied temporary folder (`rdyd...`), which is also the project's name, reads `<tmp:n>` wherever it stands alone, and no other text does",
     "the order of the records of one kind in a redaction dry run's `text`: the engine lists them by hash, so each run of one kind compares in the order of the names its JSON part gave them",
     "the pending card an answer leads to (`next` in an `rdy_answer` reply): the engine picks it by a generated id, so it reads `<next>`",
     "the allocation of the log file in an `rdy_compact` reply (`on_disk_bytes`): the filesystem rounds it to its block size, so it reads `<disk>`; `log_bytes` and every other size are kept",
@@ -242,7 +242,8 @@ impl Sut {
                 ];
                 if rev == MODERN {
                     h.push(("mcp-method", method.into()));
-                    if let Some(name) = params["name"].as_str() {
+                    // a tool call names its tool, a resource read its URI
+                    if let Some(name) = params["name"].as_str().or(params["uri"].as_str()) {
                         h.push(("mcp-name", name.into()));
                     }
                 }
@@ -450,6 +451,11 @@ fn replace_group(mask: &Mask, s: &str, f: &dyn Fn(&str) -> String) -> String {
     }
     out.push_str(&s[at..]);
     out
+}
+
+/// Whether `path` is a member of a `versions` object: the version of one block, by its id.
+fn in_versions(path: &str) -> bool {
+    path.rsplit('/').nth(1) == Some("versions")
 }
 
 fn is_hash(s: &str) -> bool {
@@ -761,8 +767,11 @@ impl Norm<'_> {
             {
                 Value::String(self.text(&self.records(s), true))
             }
-            // a hash held whole by an identity member
-            Value::String(s) if HASH_MEMBERS.contains(&key) && is_hash(s) => {
+            // a hash held whole by an identity member, or by a block's entry in a write's
+            // `versions` (its members are block ids, and a block's hash covers its id)
+            Value::String(s)
+                if (HASH_MEMBERS.contains(&key) || in_versions(path)) && is_hash(s) =>
+            {
                 Value::String(identity(self.seen, "hex", s))
             }
             // the schema's examples are documentation: the same text in every world
@@ -1351,6 +1360,7 @@ async fn mht8_every_tool_has_stdio_http_parity() {
 enum Scenario {
     Claims,
     Budgets,
+    Overview,
     Person,
     Signing,
 }
@@ -1368,6 +1378,7 @@ async fn run_on(via: Via, setup: Setup, scenario: Scenario) -> (Vec<Row>, Sut) {
     match scenario {
         Scenario::Claims => claims(&mut run).await,
         Scenario::Budgets => budgets(&mut run).await,
+        Scenario::Overview => overview(&mut run).await,
         Scenario::Person => person(&mut run).await,
         Scenario::Signing => signing(&mut run).await,
     }
@@ -1571,6 +1582,124 @@ async fn mht8_claim_parse_kungfu_and_error_order_match_stdio() {
     // the missing-claim refusal is the shared one on each wire
     let last_malformed = &rows[13].reply["result"]["content"][0]["text"];
     assert_eq!(last_malformed["code"], "E_NO_SESSION", "{last_malformed}");
+}
+
+// ------------------------------------------------------------------------ overview depth
+
+impl Run<'_> {
+    /// A `resources/read` of `uri` as this wire sends it, under the world's claim. Its row is the
+    /// whole reply; the JSON the resource holds comes back.
+    async fn resource(&mut self, uri: &str) -> Value {
+        let meta = self.sut.meta(None);
+        let v = self
+            .sut
+            .rpc("resources/read", json!({"uri": uri, "_meta": meta}))
+            .await;
+        let mut v = decoded(&v);
+        let text = v["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{uri} has no text: {v}"))
+            .to_string();
+        let held: Value = serde_json::from_str(&text)
+            .unwrap_or_else(|e| panic!("{uri} is not JSON: {e}: {text}"));
+        // the modern revision's own cache members are its envelope, not the resource
+        if let Some(r) = v["result"].as_object_mut() {
+            r.remove("cacheScope");
+            r.remove("ttlMs");
+        }
+        // compared as the JSON it holds, as a tool's text is
+        v["result"]["contents"][0]["text"] = held.clone();
+        self.rows.push(Row {
+            tool: "resources/read".into(),
+            kind: Kind::Result,
+            err: is_error(&v),
+            reply: self.sut.norm(&v),
+        });
+        held
+    }
+}
+
+/// Nested folders a/b/c with a doc in the deepest, and a doc at the top, as one write.
+fn nested_tree() -> Value {
+    json!({"ops": [
+        {"op": "create", "type": "folder", "id": "$a", "fields": {"name": "a"}},
+        {"op": "create", "type": "folder", "id": "$b", "parent": "$a", "fields": {"name": "b"}},
+        {"op": "create", "type": "folder", "id": "$c", "parent": "$b", "fields": {"name": "c"}},
+        {"op": "create", "type": "doc", "id": "$leaf", "parent": "$c", "fields": {"name": "leaf", "title": "Leaf", "doc_type": "page"}}
+    ]})
+}
+
+/// `rdy_overview`'s depth and path, the overview `rdy_session` returns, and the project resource
+/// (D-S033V): on each wire the same replies, in the same order.
+async fn overview(x: &mut Run<'_>) {
+    let session = json!({"actor": ACTOR, "run": RUN, "role": "writer"});
+    let first = x.ok("rdy_session", session.clone()).await;
+    assert!(first["overview"]["tree"].is_array(), "{first}");
+    assert!(first.get("overview_error").is_none(), "{first}");
+    x.ok("rdy_write", nested_tree()).await;
+    let default = x.ok("rdy_overview", json!({})).await;
+    let tree = default["tree"].as_array().unwrap();
+    let a = tree.iter().find(|n| n["path"] == "a").expect("folder a");
+    assert_eq!(a["children"][0]["path"], "a/b", "{default}");
+    assert_eq!(a["children"][0]["collapsed"], 2, "two levels: {default}");
+    let opened = x.ok("rdy_overview", json!({"depth": 32})).await;
+    assert!(opened.to_string().contains("a/b/c/leaf"), "{opened}");
+    let top = x.ok("rdy_overview", json!({"depth": 1})).await;
+    assert_eq!(
+        top["tree"].as_array().map(Vec::len),
+        default["tree"].as_array().map(Vec::len)
+    );
+    let at = x.ok("rdy_overview", json!({"path": "a/b"})).await;
+    assert_eq!(at["tree"][0]["path"], "a/b", "{at}");
+    x.ok("rdy_overview", json!({"path": "a/b", "depth": 1}))
+        .await;
+    let doc = x
+        .ok("rdy_overview", json!({"path": "a/b/c/leaf", "depth": 5}))
+        .await;
+    assert_eq!(doc["tree"].as_array().map(Vec::len), Some(1), "{doc}");
+    // a refusal is the same on each wire: bad depth, unknown root, a block that is no folder
+    // or doc, a path that is empty, and a depth that is no whole number
+    for args in [
+        json!({"depth": 0}),
+        json!({"depth": 33}),
+        json!({"depth": -1}),
+        json!({"depth": "2"}),
+        json!({"depth": 1.5}),
+        json!({"path": "a/nope"}),
+        json!({"path": ""}),
+        json!({"path": 7}),
+        json!({"max_tokens": 100_001}),
+    ] {
+        let r = x.step("rdy_overview", Kind::Refusal, args.clone()).await;
+        assert!(r["code"].is_string(), "{args}: {r}");
+    }
+    let spec = x.sut.spec.section.to_string();
+    let r = x
+        .step("rdy_overview", Kind::Refusal, json!({"path": spec}))
+        .await;
+    assert_eq!(r["code"], "E_BAD_INPUT", "{r}");
+    // the session carries what the overview gives now, and the project resource the same at its
+    // own budget
+    let again = x.ok("rdy_session", session).await;
+    let now = x.ok("rdy_overview", json!({})).await;
+    assert_eq!(again["overview"], now);
+    let resource_budget = x.ok("rdy_overview", json!({"max_tokens": 4000})).await;
+    let project = x.resource("rdy://project").await;
+    assert_eq!(
+        project, resource_budget,
+        "rdy://project is the overview at 4000 tokens"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mht8_overview_depth_session_and_project_resource_match_stdio() {
+    let rows = same_on_every_wire(Setup::default, Scenario::Overview).await;
+    assert!(rows.iter().any(|r| r.tool == "resources/read" && !r.err));
+    assert!(
+        rows.iter()
+            .filter(|r| r.tool == "rdy_overview" && r.kind == Kind::Refusal)
+            .all(|r| r.err)
+    );
 }
 
 // ------------------------------------------------------------------------ budgets and marks

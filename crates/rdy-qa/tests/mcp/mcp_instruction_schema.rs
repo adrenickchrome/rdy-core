@@ -227,15 +227,10 @@ fn ain1_unknown_area_warns_without_losing_the_instruction() {
         )
         .ok();
     let j = w["created"]["$j"].as_str().unwrap().to_string();
-    assert_eq!(
-        w["warnings"],
-        json!([
-            warning(&id, "billing"),
-            warning(&id, "ops"),
-            warning(&j, "audit")
-        ]),
-        "{w}"
-    );
+    // D-S033V: a warning is shown once per block, code and session; the two the first write
+    // showed for `id` are counted, not shown again
+    assert_eq!(w["warnings"], json!([warning(&j, "audit")]), "{w}");
+    assert_eq!(w["warnings_repeated"], 2, "{w}");
     // a known area, and no area at all: no warning
     let w = c
         .call(
@@ -247,15 +242,26 @@ fn ain1_unknown_area_warns_without_losing_the_instruction() {
         )
         .ok();
     assert_eq!(w["warnings"], json!([]), "{w}");
-    // an unknown area warns again on the update that writes it, and a move after it, which
-    // changes no selector, does not
+    // an unknown area warns on the update that writes it, and a move after it, which changes no
+    // selector, does not. `j` was told its warning of this code, so the update's is counted;
+    // a new session is told it again (D-S033V)
     let w = c
         .call(
             "rdy_write",
             json!({"ops": [{"op": "update", "id": j, "fields": {"applies_to": ["area:gone"]}}]}),
         )
         .ok();
+    assert_eq!(w["warnings"], json!([]), "{w}");
+    assert_eq!(w["warnings_repeated"], 1, "{w}");
+    session(&mut c);
+    let w = c
+        .call(
+            "rdy_write",
+            json!({"ops": [{"op": "update", "id": j, "fields": {"applies_to": ["area:gone", "area:gone"]}}]}),
+        )
+        .ok();
     assert_eq!(w["warnings"], json!([warning(&j, "gone")]), "{w}");
+    assert!(w.get("warnings_repeated").is_none(), "{w}");
     let w = c
         .call(
             "rdy_write",

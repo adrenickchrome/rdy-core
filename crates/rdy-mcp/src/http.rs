@@ -167,7 +167,7 @@ pub struct Slot {
 #[derive(Default)]
 struct Saved {
     reads: ReadRegistry,
-    reported: BTreeSet<(String, String, String)>,
+    reported: BTreeSet<(String, String)>,
     seen_gen: u64,
 }
 
@@ -1130,6 +1130,80 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(60), wait)
             .await
             .expect("every place in the queue is released");
+    }
+
+    /// D-S033V over HTTP: a claim's reported block warnings are its own, kept between its
+    /// requests, and another claim's requests neither spend nor lend them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wonce1_parallel_claims_keep_their_own_reported_warnings_between_requests() {
+        let (_d, engine) = project();
+        let mcp = HttpMcp::new(engine, NotifyHub::new());
+        let run = |actor: &'static str, run: &'static str, name: &'static str, args: Value| {
+            let mcp = &mcp;
+            async move {
+                static NEXT: AtomicUsize = AtomicUsize::new(1);
+                let id = NEXT.fetch_add(1, Ordering::SeqCst) as u64;
+                let p = post(
+                    mcp,
+                    &headers(LEGACY),
+                    call(id, name, args, claim(actor, run)),
+                )
+                .await;
+                let (err, v) = tool(&p);
+                assert!(!err, "{v}");
+                v
+            }
+        };
+        let skeleton = |v: &Value| {
+            v["warnings"]
+                .as_array()
+                .unwrap_or_else(|| panic!("no warnings: {v}"))
+                .iter()
+                .filter(|w| w["code"] == "W_SKELETON_MISSING")
+                .count()
+        };
+        let repeated = |v: &Value| v["warnings_repeated"].as_u64().unwrap_or(0) as usize;
+        let make = |name: &str| {
+            json!({"ops": [
+                {"op": "create", "type": "doc", "id": "$d", "fields": {"name": name, "title": name, "doc_type": "overview"}},
+                {"op": "create", "type": "section", "id": "$s", "parent": "$d", "fields": {"title": "Notes"}}
+            ]})
+        };
+        let kungfu = |v: &Value| {
+            v["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w["code"] == "W_KUNGFU")
+        };
+        // a view is its claim's own: each claim makes the doc of its own
+        let a1 = run("agent:a", "a1", "rdy_write", make("plan-a")).await;
+        let told = skeleton(&a1);
+        assert!(told >= 2, "{a1}");
+        assert_eq!(repeated(&a1), 0, "{a1}");
+        // the protocol's own warning names no block: it is told beside them, as it always is
+        assert!(kungfu(&a1), "{a1}");
+        let section_a = a1["created"]["$s"].as_str().unwrap().to_string();
+        let add = |section: &str, n: u32| json!({"ops": [{"op": "create", "type": "claim", "parent": section, "body": format!("Claim {n}.")}]});
+        // the claim's next request is another request, and tells none of it again
+        let a2 = run("agent:a", "a1", "rdy_write", add(&section_a, 1)).await;
+        assert_eq!((skeleton(&a2), repeated(&a2)), (0, told), "{a2}");
+        // another claim is told its own, though a's are spent
+        let b1 = run("agent:b", "b1", "rdy_write", make("plan-b")).await;
+        assert_eq!((skeleton(&b1), repeated(&b1)), (told, 0), "{b1}");
+        assert!(kungfu(&b1), "{b1}");
+        let section_b = b1["created"]["$s"].as_str().unwrap().to_string();
+        let b2 = run("agent:b", "b1", "rdy_write", add(&section_b, 2)).await;
+        assert_eq!((skeleton(&b2), repeated(&b2)), (0, told), "{b2}");
+        let a3 = run("agent:a", "a1", "rdy_write", add(&section_a, 3)).await;
+        assert_eq!((skeleton(&a3), repeated(&a3)), (0, told), "{a3}");
+        // a session of a's own again: a is told, b is not
+        let args = json!({"actor": "agent:a", "run": "a1", "role": "writer"});
+        run("agent:a", "a1", "rdy_session", args).await;
+        let a4 = run("agent:a", "a1", "rdy_write", add(&section_a, 4)).await;
+        assert_eq!((skeleton(&a4), repeated(&a4)), (told, 0), "{a4}");
+        let b3 = run("agent:b", "b1", "rdy_write", add(&section_b, 5)).await;
+        assert_eq!((skeleton(&b3), repeated(&b3)), (0, told), "{b3}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

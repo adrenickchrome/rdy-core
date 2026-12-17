@@ -270,6 +270,14 @@ const STUB_BANNER: &[u8] = b"\nrunning 1 test\n";
 /// group is killed: a hang guard.
 const JOIN_GUARD: Duration = DEADLINE;
 
+/// How long a failure caused by the end of the server's stdout waits to observe the server's
+/// termination before it reports (a hang guard, never a delay: it returns at the exit).
+const EXIT_OBSERVE: Duration = Duration::from_secs(5);
+
+/// The words of a `CRITICAL` failure that the server's stdout or stdin ended (the server is gone),
+/// as opposed to a deadline passing with the server still there.
+pub const SERVER_GONE: [&str; 2] = ["closed its input", "closed its output"];
+
 /// How many bytes of the server's stderr a `CRITICAL` failure shows, from its end.
 const CRITICAL_STDERR_TAIL: usize = 2048;
 
@@ -1943,6 +1951,19 @@ impl McpClient {
         );
     }
 
+    /// The server's stdout ended before the reply `what` names. The end of the stream is the
+    /// proof that the server is going away, so the report waits (bounded, `EXIT_OBSERVE`) to
+    /// observe its termination and names its exit status, rather than guessing from the time
+    /// the call took. A caller tells this failure from a missed deadline by its words ("closed
+    /// its output", [`SERVER_GONE`]), never by the elapsed time.
+    fn closed_output(&mut self, what: &str) -> ! {
+        let end = Instant::now() + EXIT_OBSERVE;
+        while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.critical(what)
+    }
+
     /// The raw JSON-RPC response with `id`, waiting at most `budget`.
     pub fn recv(&mut self, id: u64, budget: Duration) -> Value {
         if let Some(i) = self.pending.iter().position(|v| v["id"] == json!(id)) {
@@ -1953,6 +1974,9 @@ impl McpClient {
             let left = end.saturating_duration_since(Instant::now());
             let line = match self.lines.recv_timeout(left) {
                 Ok(Incoming::Line(l)) => l,
+                Ok(Incoming::Closed) | Err(RecvTimeoutError::Disconnected) => self.closed_output(
+                    &format!("the server closed its output before the reply to request {id}"),
+                ),
                 _ => self.critical(&format!("no reply to request {id} within {budget:?}")),
             };
             let Ok(v) = serde_json::from_str::<Value>(&line) else {
@@ -1980,6 +2004,9 @@ impl McpClient {
             let left = end.saturating_duration_since(Instant::now());
             let line = match self.lines.recv_timeout(left) {
                 Ok(Incoming::Line(l)) => l,
+                Ok(Incoming::Closed) | Err(RecvTimeoutError::Disconnected) => {
+                    self.closed_output("the server closed its output before the next reply")
+                }
                 _ => self.critical(&format!("no reply within {budget:?}")),
             };
             let Ok(v) = serde_json::from_str::<Value>(&line) else {
@@ -2099,6 +2126,10 @@ impl McpClient {
         reply
     }
 
+    pub fn server_pid(&self) -> u32 {
+        self.pid
+    }
+
     pub fn tools(&mut self) -> Vec<Value> {
         let id = self.next_id();
         self.send(&json!({"jsonrpc": "2.0", "id": id, "method": "tools/list", "params": {}}));
@@ -2198,6 +2229,56 @@ mod tests {
     const CAP: usize = platform::RELEASE_CHILD_OUTPUT_MAX;
     /// A peer's reply to `initialize`.
     const INIT: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{},"serverInfo":{"name":"peer","version":"0"}}}"#;
+
+    /// A started client of a stub peer that ends its output with `exit_code` once it has been
+    /// initialized (an unbounded client, as the swarm's proxies are).
+    fn ends_after_init(exit_code: i32) -> McpClient {
+        let script = format!("read\nsay {INIT}\nread\nexit {exit_code}");
+        let mut cmd = platform::script_command(&script, None);
+        cmd.stderr(Stdio::null());
+        McpClient::launch(cmd)
+    }
+
+    /// The text of the panic `f` ends in.
+    fn failure_of(f: impl FnOnce() + std::panic::UnwindSafe) -> String {
+        let p = std::panic::catch_unwind(f).expect_err("the call must fail");
+        p.downcast_ref::<String>()
+            .cloned()
+            .or_else(|| p.downcast_ref::<&str>().map(|s| (*s).to_string()))
+            .unwrap_or_default()
+    }
+
+    /// The end of the server's output is named as that, with the termination observed, whatever
+    /// the budget: it is never reported as a reply that did not come in time.
+    #[test]
+    fn nb10_the_end_of_the_servers_output_is_not_a_missed_deadline() {
+        let mut c = ends_after_init(3);
+        let text = failure_of(std::panic::AssertUnwindSafe(|| {
+            c.recv(7, Duration::from_secs(120));
+        }));
+        assert!(
+            text.contains("the server closed its output before the reply to request 7"),
+            "{text}"
+        );
+        // the exit is observed before the report, not raced with: the status is named
+        assert!(text.contains("had exited (exit status: 3)"), "{text}");
+        assert!(!text.contains("no reply to request"), "{text}");
+        assert!(SERVER_GONE.iter().any(|w| text.contains(w)));
+    }
+
+    /// A server that is still there and says nothing is a missed deadline, which no caller may
+    /// take for the end of the stream.
+    #[test]
+    fn nb10_a_silent_live_server_is_a_missed_deadline() {
+        let mut c = fake();
+        let _ = c.recv(99, Duration::from_secs(5));
+        let text = failure_of(std::panic::AssertUnwindSafe(|| {
+            c.recv(7, Duration::from_millis(300));
+        }));
+        assert!(text.contains("no reply to request 7 within"), "{text}");
+        assert!(text.contains("was still running"), "{text}");
+        assert!(!SERVER_GONE.iter().any(|w| text.contains(w)), "{text}");
+    }
 
     /// A peer script that answers `initialize`, reads the `initialized` notification, then runs
     /// `then`.

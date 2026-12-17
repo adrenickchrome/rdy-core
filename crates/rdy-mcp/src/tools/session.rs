@@ -3,7 +3,7 @@
 use super::*;
 use rdy_engine::engine::open_report_json;
 use rdy_engine::pending::PendingQuery;
-use rdy_engine::tool_reads::{OverviewHost, overview_reply, tags_reply};
+use rdy_engine::tool_reads::{OverviewHost, OverviewTree, overview_reply_in, tags_reply};
 use rdy_engine::*;
 use rdy_model::Role;
 use schemars::JsonSchema;
@@ -26,6 +26,24 @@ pub struct SessionParams {
     pub areas: Option<Vec<String>>,
     /// The harness session id the rules hook printed: rdy pairs it with this actor and run, so a compaction retires the session's rules.
     pub harness_session: Option<String>,
+}
+
+/// The levels of the tree `rdy_overview` returns when the call names no `depth` (D-S033V).
+pub const OVERVIEW_DEFAULT_DEPTH: u32 = 2;
+
+/// The most levels `rdy_overview` may return: how deep folders may nest.
+pub use rdy_engine::tool_reads::OVERVIEW_MAX_DEPTH;
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OverviewParams {
+    /// "canon", a view name (an existing view, or your session's), "tag:<version>", "landing:<id>", "proposal:P-<id>@<n>" or "view:<name>". Defaults to the session view.
+    pub scope: Option<String>,
+    /// Open the tree at a folder or doc: an id, key or path. A doc comes back alone.
+    pub path: Option<String>,
+    /// How many levels of the tree to return, 1 to 32 (default 2).
+    pub depth: Option<u32>,
+    pub max_tokens: Option<usize>,
 }
 
 /// The role of a session that names none (D-4PHYQ).
@@ -165,18 +183,62 @@ pub fn rdy_session(st: &mut McpState, p: SessionParams) -> Result<Value, RdyErro
     if !warnings.is_empty() {
         out["warnings"] = json!(warnings);
     }
+    // D-S033V: the overview `rdy_overview` gives at its defaults, so a first task needs no call
+    // for it. The session is set by now: an overview that cannot be read is `null` with its
+    // reason, and never undoes the session.
+    let owed = owed_build_warning_tokens(st, &key);
+    match overview(st, &OverviewParams::default(), owed) {
+        Ok(o) => out["overview"] = o,
+        Err(e) => {
+            out["overview"] = Value::Null;
+            out["overview_error"] = json!(format!("{}: {}", e.code, e.message));
+        }
+    }
     Ok(out)
 }
 
-pub fn rdy_overview(st: &mut McpState, p: ScopeParams) -> Result<Value, RdyError> {
-    check_tokens(p.max_tokens)?;
-    let s = session(st)?;
-    let st_ = st.engine.read();
+/// The tokens of the build warning (D-CCC6E) the reply of `rdy_session` is about to carry. A
+/// connection's first session binds it only as it ends, so the warning is not yet taken while
+/// the overview is built: its size is reserved here, as a taken warning's is.
+fn owed_build_warning_tokens(st: &McpState, key: &crate::claims::Key) -> usize {
+    if let Some(w) = &st.build_warning_due {
+        return tokens_of(w) + 4;
+    }
+    match &st.build_warning {
+        Some(w)
+            if st.bound.is_none()
+                && !st
+                    .hub
+                    .claims()
+                    .get(key)
+                    .is_some_and(|s| s.daemon_build_warned) =>
+        {
+            w.tokens()
+        }
+        _ => 0,
+    }
+}
+
+pub fn rdy_overview(st: &mut McpState, p: OverviewParams) -> Result<Value, RdyError> {
     // a build warning this reply will carry is whole and outside the fit, as the carried ones
     let warning_tokens = st
         .build_warning_due
         .as_ref()
         .map_or(0, |w| tokens_of(w) + 4);
+    overview(st, &p, warning_tokens)
+}
+
+/// The reply of `rdy_overview` for `p`; `warning_tokens` is the build warning the reply carries
+/// after it, whole and outside the fit. The tree is checked and opened in the selected scope,
+/// after the reserve for what the reply carries is counted.
+fn overview(
+    st: &mut McpState,
+    p: &OverviewParams,
+    warning_tokens: usize,
+) -> Result<Value, RdyError> {
+    check_tokens(p.max_tokens)?;
+    let s = session(st)?;
+    let st_ = st.engine.read();
     // ain4: the reminder this reply carries, whole and outside the fit, as the warnings
     let reminder_tokens = if super::reminder_due(st, &s) {
         super::REMINDER_TOKENS
@@ -193,7 +255,18 @@ pub fn rdy_overview(st: &mut McpState, p: ScopeParams) -> Result<Value, RdyError
         mcp_http: st.engine.mcp_http().map(|h| h.to_json()),
         outside_tokens: warning_tokens + reminder_tokens,
     };
-    let mut out = overview_reply(&st_, &st.view, &p.scope, p.max_tokens, &host)?;
+    let tree = OverviewTree {
+        path: p.path.as_deref(),
+        depth: Some(p.depth.unwrap_or(OVERVIEW_DEFAULT_DEPTH)),
+    };
+    let mut out = overview_reply_in(
+        &st_,
+        &st.view,
+        &p.scope,
+        Some(read_tokens(p.max_tokens)),
+        &host,
+        &tree,
+    )?;
     // D-CRXNA: each upgrade backup beside the store with its size, as `rdy status` lists them;
     // a local fact added whole, like the warnings. None, no member
     if let Some(b) = rdy_engine::maintenance::backups_json(&st.engine.root()) {

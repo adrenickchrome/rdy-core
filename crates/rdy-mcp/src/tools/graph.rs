@@ -1,46 +1,81 @@
 //! rdy_context, rdy_impact, rdy_suspects and rdy_trace: one block's neighbourhood and its why.
 
 use super::*;
-use rdy_engine::tool_reads::{TraceInput, trace_reply};
+use rdy_engine::tool_reads::{ContextSelector, TraceInput, trace_reply};
 use rdy_engine::*;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-/// How many versions `rdy_context` carries of a block's history.
-pub const CONTEXT_HISTORY: usize = 20;
+pub use rdy_engine::tool_reads::CONTEXT_HISTORY;
 
-pub fn rdy_context(st: &mut McpState, p: IdParams) -> Result<Value, RdyError> {
+/// What `rdy_context` takes (D-S033V): exactly one of `id`, `ids` and `path`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ContextParams {
+    /// A block id or a path. rdy_context also takes `id@version` or a whole ref line `[id@version] …`, and reads under that version; it also takes `<alias>:<id>`, a block cited from a linked project, which it reads without history.
+    pub id: Option<String>,
+    /// Up to 100 block ids, keys or paths, each once in the order given. The reply is `blocks`: each block's context without its history, or `{id, error}` for one the scope does not hold.
+    pub ids: Option<Vec<String>>,
+    /// A block, folder or doc: its blocks in tree order, itself first, as `blocks`.
+    pub path: Option<String>,
+    /// "canon", a view name (an existing view, or your session's), "tag:<version>", "landing:<id>", "proposal:P-<id>@<n>" or "view:<name>". Defaults to the session view.
+    pub scope: Option<String>,
+    /// rdy_impact only: traversal depth (default 3). rdy_context accepts it and ignores it.
+    pub depth: Option<u32>,
+    /// The budget of the reply, at most 100000 (default 1000). A cut of `ids` or `path` keeps whole blocks and says `truncated`, `omitted` and `omitted_ids`.
+    pub max_tokens: Option<usize>,
+}
+
+pub fn rdy_context(st: &mut McpState, p: ContextParams) -> Result<Value, RdyError> {
     check_tokens(p.max_tokens)?;
+    let named =
+        usize::from(p.id.is_some()) + usize::from(p.ids.is_some()) + usize::from(p.path.is_some());
+    if named != 1 {
+        return Err(RdyError::new(
+            E_BAD_INPUT,
+            if named == 0 {
+                "rdy_context needs one of id, ids or path"
+            } else {
+                "rdy_context takes only one of id, ids and path"
+            },
+            "pass exactly one of id, ids or path",
+        ));
+    }
     session(st)?;
     let st_ = st.engine.read();
+    if p.ids.is_some() || p.path.is_some() {
+        let selector = match (&p.ids, &p.path) {
+            (Some(ids), _) => ContextSelector::Ids(ids),
+            (_, Some(path)) => ContextSelector::Path(path),
+            _ => unreachable!("one selector is named"),
+        };
+        return rdy_engine::tool_reads::context_set_reply(
+            &st_,
+            &st.view,
+            &p.scope,
+            selector,
+            read_tokens(p.max_tokens),
+        );
+    }
+    let id_text = p.id.unwrap_or_default();
     // repo links: `<alias>:<id>` is a block cited from a linked project. It has no local
     // neighbourhood or history: the context is its read-only text with its provenance.
-    if rdy_model::reference::foreign_ref(p.id.trim()).is_some() {
-        let read =
-            rdy_engine::tool_reads::read_entries(&st_, &p.id, &st.view, &p.scope, "compact", None)?;
+    if rdy_model::reference::foreign_ref(id_text.trim()).is_some() {
+        let read = rdy_engine::tool_reads::read_entries(
+            &st_, &id_text, &st.view, &p.scope, "compact", None,
+        )?;
         let v = json!({
-            "id": p.id.trim(),
+            "id": id_text.trim(),
             "cited": true,
             "read_only": true,
             "text": read.entries.join(read.sep),
         });
-        return Ok(budget(v, p.max_tokens));
+        return Ok(budget(v, Some(read_tokens(p.max_tokens))));
     }
-    let (scope, id) = read_target(&st.view, &st_, &p.id, &p.scope)?;
-    let ctx = st_.context(&scope, &id)?;
-    let mut v = serde_json::to_value(ctx).expect("context json");
-    if let Some(c) = st_.conflict_info(&scope, &id)? {
-        v["conflict"] = json!(c);
-    }
-    // cgr1: inflight is an analysis scope with no history; its context carries `inflight` instead
-    if scope != Scope::Inflight {
-        let h = st_.history(&scope, &id, CONTEXT_HISTORY)?;
-        v["justification"] = json!(h.entries.first().and_then(|e| e.justification.clone()));
-        v["history_more"] = json!(h.more);
-        v["history"] = json!(h.entries);
-    }
-    Ok(budget(v, p.max_tokens))
+    let (scope, id) = read_target(&st.view, &st_, &id_text, &p.scope)?;
+    let v = rdy_engine::tool_reads::context_value(&st_, &scope, &id, true)?;
+    Ok(budget(v, Some(read_tokens(p.max_tokens))))
 }
 
 pub fn rdy_impact(st: &mut McpState, p: IdParams) -> Result<Value, RdyError> {
@@ -55,7 +90,7 @@ pub fn rdy_impact(st: &mut McpState, p: IdParams) -> Result<Value, RdyError> {
     if !by_area.is_empty() {
         v["by_area"] = json!(by_area);
     }
-    Ok(budget(v, p.max_tokens))
+    Ok(budget(v, Some(read_tokens(p.max_tokens))))
 }
 
 /// What `rdy_suspects` takes (D-T0GXT). The engine owns the token cut, so the reply is not budgeted again.
@@ -64,7 +99,7 @@ pub fn rdy_impact(st: &mut McpState, p: IdParams) -> Result<Value, RdyError> {
 pub struct SuspectsParams {
     /// "canon", a view name (an existing view, or your session's), "tag:<version>", "landing:<id>", "proposal:P-<id>@<n>" or "view:<name>". Defaults to the session view.
     pub scope: Option<String>,
-    /// The budget of the reply, at most 100000 (default 4000).
+    /// The budget of the reply, at most 100000 (default 1000).
     pub max_tokens: Option<usize>,
     /// next from the previous page, with the same scope.
     pub page: Option<String>,
@@ -82,8 +117,7 @@ pub fn rdy_suspects(st: &mut McpState, p: SuspectsParams) -> Result<Value, RdyEr
         &scope,
         &scope_text,
         p.page.as_deref(),
-        p.max_tokens
-            .unwrap_or(rdy_engine::suspect_reply::SUSPECTS_DEFAULT_TOKENS),
+        read_tokens(p.max_tokens),
     )
 }
 

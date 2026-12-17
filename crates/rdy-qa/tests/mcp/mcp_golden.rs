@@ -223,6 +223,15 @@ pub(crate) fn run_session() -> Vec<(String, String)> {
         &mut a,
         p(json!({"actor": "agent:a", "run": "a", "role": "writer", "areas": ["payments"]})),
     );
+    // the overview the session carries names the project by its folder and by a repo id made at
+    // init: a golden holds neither
+    let v = v.map(|mut v| {
+        if let Some(project) = v.pointer_mut("/overview/project") {
+            project["name"] = json!("<folder>");
+            project["repo_id"] = json!("<repo>");
+        }
+        v
+    });
     out.ok("rdy_session--writer-with-areas", v);
     let mut b = session(&eng, "agent:b", "b", "writer", None);
     let mut rv = session(&eng, "agent:r", "r", "reviewer", None);

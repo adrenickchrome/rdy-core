@@ -1,0 +1,41 @@
+{
+  "base": "80c46b660ceb886b1f26280d8141fe9d1835efe1",
+  "corpus": "fixtures/pattern-matching",
+  "corpus_sha256": "e85514a225e449658494531abd2abfef31f5891ff52889d371fa1fcfc8ee8480",
+  "calls": [
+    {
+      "tool": "rdy_session",
+      "bytes": 109,
+      "ok": true
+    },
+    {
+      "tool": "rdy_overview",
+      "bytes": 2852,
+      "ok": true
+    },
+    {
+      "tool": "rdy_read",
+      "bytes": 15944,
+      "ok": true
+    },
+    {
+      "tool": "rdy_brief",
+      "bytes": 1105,
+      "ok": true
+    },
+    {
+      "tool": "rdy_write",
+      "bytes": 1166,
+      "ok": true
+    },
+    {
+      "tool": "rdy_propose",
+      "bytes": 1873,
+      "ok": true
+    }
+  ],
+  "total_bytes": 23049,
+  "tools_list_bytes": 29410,
+  "descriptions_bytes": 1814,
+  "instructions_bytes": 621
+}

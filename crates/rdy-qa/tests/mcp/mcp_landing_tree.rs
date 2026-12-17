@@ -238,7 +238,14 @@ fn read_in(st: &mut McpState, args: Value) -> Result<Value, rdy_engine::RdyError
 
 /// Warms canon: the overview and a read of the current tree, as a session that has worked.
 fn warm_canon(st: &mut McpState) {
-    let o = rdy_overview(st, ScopeParams::default()).unwrap();
+    let o = rdy_overview(
+        st,
+        OverviewParams {
+            depth: Some(OVERVIEW_MAX_DEPTH),
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let mut rows = vec![];
     flatten(o["tree"].as_array().unwrap(), &mut rows);
     for (id, ..) in rows {

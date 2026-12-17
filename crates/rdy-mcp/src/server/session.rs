@@ -2,7 +2,7 @@
 
 use crate::params::Parameters;
 use crate::server::RdyServer;
-use crate::tools::{self, ScopeParams, SessionParams, TagParams, TagsParams};
+use crate::tools::{self, OverviewParams, SessionParams, TagParams, TagsParams};
 use rmcp::{model::CallToolResult, tool, tool_router};
 
 #[tool_router(router = session_router, vis = "pub(crate)")]
@@ -17,7 +17,7 @@ impl RdyServer {
     #[tool(
         description = "Project overview: pack, the folder and doc tree, views, canon history and the version position. Also coverage (the current score, its dimensions and the issue count) and the entity kinds. Coverage is for the current state only: at a past landing the overview leaves coverage out. The same holds for a proposal version."
     )]
-    async fn rdy_overview(&self, Parameters(p): Parameters<ScopeParams>) -> CallToolResult {
+    async fn rdy_overview(&self, Parameters(p): Parameters<OverviewParams>) -> CallToolResult {
         self.run("rdy_overview", p, tools::rdy_overview).await
     }
 

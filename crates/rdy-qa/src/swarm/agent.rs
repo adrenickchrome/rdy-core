@@ -415,11 +415,11 @@ impl Link {
             Err(p) => {
                 let text = panic_text(&*p);
                 // a dead proxy: the daemon went away and the proxy with it. It either refuses
-                // the write, or exits with the request unanswered, which the client reports
-                // as a missing reply at once (a hang takes the whole budget).
-                let exited =
-                    text.contains("no reply to request") && started.elapsed() < CALL_BUDGET / 2;
-                if text.contains("closed its input") || exited {
+                // the write ("closed its input"), or ends its output with the request
+                // unanswered ("closed its output"): both are the end of the stream, observed.
+                // A reply that merely did not come in time is not, however soon it was given up
+                // on: it stays fatal.
+                if server_gone(&text) {
                     let took = started.elapsed();
                     self.lost(act, &format!("{text} ({took:?} into call {})", self.calls))
                 } else {
@@ -447,13 +447,16 @@ impl Link {
                 act,
                 &format!(
                     "lost the daemon {when}: {why} [gate: expects kill {}, killing {}, epoch {}, \
-                     {}; this actor's epoch {}, recovered {}]; the end of the daemon log: {:?}",
+                     {}; this actor's epoch {}, recovered {}; proxy pid {}, daemon pid file {}]; \
+                     the end of the daemon log: {:?}",
                     self.gate.expects_kill(),
                     self.gate.is_killing(),
                     self.gate.epoch(),
                     self.gate.kill_times(),
                     self.epoch,
                     self.recovered,
+                    self.client.server_pid(),
+                    daemon_pid_note(&self.at.dir),
                     daemon_log_tail(&self.at.dir),
                 ),
             )
@@ -542,6 +545,22 @@ fn daemon_log_tail(dir: &std::path::Path) -> String {
         return format!("{} unreadable", log.display());
     };
     String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(TAIL)..]).into_owned()
+}
+
+/// The daemon pid the project's pid file names right now, as words: with the proxy's own pid in
+/// the failure, it tells the daemon the run killed from one a later client started.
+fn daemon_pid_note(dir: &std::path::Path) -> String {
+    let file = rdy_daemon::RunDir::of_project(dir).pid_file();
+    match std::fs::read(&file) {
+        Ok(bytes) => rdy_daemon::sys::parse_pid_record(&bytes)
+            .map_or("unparsable".to_string(), |r| r.pid().to_string()),
+        Err(e) => format!("unreadable ({e})"),
+    }
+}
+
+/// Whether a client's failure text says the server's stream ended (`mcp::SERVER_GONE`).
+fn server_gone(text: &str) -> bool {
+    crate::mcp::SERVER_GONE.iter().any(|w| text.contains(w))
 }
 
 fn may_lose(expects_kill: bool, killing: bool, epoch: u32) -> bool {
@@ -3135,6 +3154,22 @@ mod tests {
         // a refusal the table lists is journaled and does not fail the run
         let res = Res::Refused("E_VIEW_CLOSED".into(), "closed".into());
         assert_eq!(judge("propose", &res).1, None);
+    }
+
+    /// ISSUE-3083: the end of the proxy's stream is what makes a call lost, never how soon a
+    /// missed deadline was given up on.
+    #[test]
+    fn nb10_only_the_end_of_the_stream_is_a_lost_call() {
+        assert!(server_gone(
+            "CRITICAL: the server closed its input (server pid 1 had exited (exit status: 1); x)"
+        ));
+        assert!(server_gone(
+            "CRITICAL: the server closed its output before the reply to request 4 (server pid 1)"
+        ));
+        assert!(!server_gone(
+            "CRITICAL: no reply to request 4 within 30s (server pid 1 was still running; x)"
+        ));
+        assert!(!server_gone("CRITICAL: no reply within 30s (server pid 1)"));
     }
 
     #[test]
