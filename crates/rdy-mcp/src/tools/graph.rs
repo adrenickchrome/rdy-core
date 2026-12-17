@@ -99,7 +99,7 @@ pub fn rdy_impact(st: &mut McpState, p: IdParams) -> Result<Value, RdyError> {
 pub struct SuspectsParams {
     /// "canon", a view name (an existing view, or your session's), "tag:<version>", "landing:<id>", "proposal:P-<id>@<n>" or "view:<name>". Defaults to the session view.
     pub scope: Option<String>,
-    /// The budget of the reply, at most 100000 (default 4000).
+    /// The budget of the reply, at most 100000 (default 1000).
     pub max_tokens: Option<usize>,
     /// next from the previous page, with the same scope.
     pub page: Option<String>,

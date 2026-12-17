@@ -489,7 +489,7 @@ async fn r6203_http_listing_is_byte_stable_and_replies_are_minified() {
             bytes.push(http.rpc("tools/list", json!({})).await["result"].to_string());
         }
         for (tool, args, is_error) in [
-            ("rdy_tags", json!({}), false),
+            ("rdy_schema", json!({"tool": "rdy_write"}), false),
             ("rdy_schema", json!({"tool": "rdy_no_such_tool"}), true),
         ] {
             let v = http

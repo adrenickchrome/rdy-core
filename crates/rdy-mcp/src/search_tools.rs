@@ -22,7 +22,7 @@ pub struct SearchParams {
     pub ignore_case: Option<bool>,
     /// "canon", a view name, "tag:<version>", "landing:<id>", "proposal:P-<id>@<n>" or "view:<name>". Defaults to the session view.
     pub scope: Option<String>,
-    /// The budget for this page of matches (default 4000).
+    /// The budget for this page of matches (default 1000).
     pub max_tokens: Option<usize>,
     /// Continue a cut search: its next cursor, with the same query, flags and scope.
     pub page: Option<String>,
