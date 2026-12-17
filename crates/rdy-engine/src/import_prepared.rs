@@ -123,6 +123,7 @@ impl Rdy {
             change: ids.last().cloned().unwrap_or_default(),
             changes: ids,
             created,
+            versions: None,
             names: BTreeMap::new(),
             keys,
             inherited: BTreeMap::new(),

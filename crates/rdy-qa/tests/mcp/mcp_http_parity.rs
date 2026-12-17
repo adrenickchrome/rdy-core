@@ -39,7 +39,7 @@ const NORMALIZATIONS: [&str; 9] = [
     "protocol envelope: the modern revision's own `result.resultType: \"complete\"` member is dropped; it is not part of the tool's reply",
     "request ids: the JSON-RPC `id` and `jsonrpc` members are dropped",
     "fixture paths: each world's project, scratch, home and config folders, as absolute paths in any spelling of their separators, read `<root>`",
-    "generated identities: a block, landing or proposal id (`d-XXXXX`) reads `<id:n>`; a hash reads `<hex:n>` only where a named member holds it whole (`HASH_MEMBERS`, 64 or 32 hex digits) or where a text anchors it (`P-<hex>@n`, `D-XXXXX@<hex>`, `cq-`, `pi-`, `in-` and `rule-` ids, `canon at <hex>`, `for` or `fit` and a 64-digit hash, a redaction record line); a number of any length is never a hash; the name of a supplied temporary folder (`rdyd...`), which is also the project's name, reads `<tmp:n>` wherever it stands alone, and no other text does",
+    "generated identities: a block, landing or proposal id (`d-XXXXX`) reads `<id:n>`; a hash reads `<hex:n>` only where a named member holds it whole (`HASH_MEMBERS`, 64 or 32 hex digits, or a member of a write's `versions`) or where a text anchors it (`P-<hex>@n`, `D-XXXXX@<hex>`, `cq-`, `pi-`, `in-` and `rule-` ids, `canon at <hex>`, `for` or `fit` and a 64-digit hash, a redaction record line); a number of any length is never a hash; the name of a supplied temporary folder (`rdyd...`), which is also the project's name, reads `<tmp:n>` wherever it stands alone, and no other text does",
     "the order of the records of one kind in a redaction dry run's `text`: the engine lists them by hash, so each run of one kind compares in the order of the names its JSON part gave them",
     "the pending card an answer leads to (`next` in an `rdy_answer` reply): the engine picks it by a generated id, so it reads `<next>`",
     "the allocation of the log file in an `rdy_compact` reply (`on_disk_bytes`): the filesystem rounds it to its block size, so it reads `<disk>`; `log_bytes` and every other size are kept",
@@ -453,6 +453,11 @@ fn replace_group(mask: &Mask, s: &str, f: &dyn Fn(&str) -> String) -> String {
     out
 }
 
+/// Whether `path` is a member of a `versions` object: the version of one block, by its id.
+fn in_versions(path: &str) -> bool {
+    path.rsplit('/').nth(1) == Some("versions")
+}
+
 fn is_hash(s: &str) -> bool {
     matches!(s.len(), 32 | 64) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
@@ -762,8 +767,11 @@ impl Norm<'_> {
             {
                 Value::String(self.text(&self.records(s), true))
             }
-            // a hash held whole by an identity member
-            Value::String(s) if HASH_MEMBERS.contains(&key) && is_hash(s) => {
+            // a hash held whole by an identity member, or by a block's entry in a write's
+            // `versions` (its members are block ids, and a block's hash covers its id)
+            Value::String(s)
+                if (HASH_MEMBERS.contains(&key) || in_versions(path)) && is_hash(s) =>
+            {
                 Value::String(identity(self.seen, "hex", s))
             }
             // the schema's examples are documentation: the same text in every world

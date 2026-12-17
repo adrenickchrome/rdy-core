@@ -1425,3 +1425,378 @@ mod context_sets {
         }
     }
 }
+
+/// cost5: a write result lists the version its committed change gave each surviving block it
+/// touched (D-S033V), read from that change and never from a later head. The tools run in this
+/// process on a `Local` engine; a version is checked against `rdy_context`, which reads the
+/// view, and against `rdy_context` of `id@version`, which reads that version whatever has
+/// been written since.
+mod write_versions {
+    use super::*;
+    use rdy_engine::RdyError;
+    use rdy_engine::engine::Local;
+    use rdy_mcp::entity_tools::rdy_accept;
+    use rdy_mcp::tools::{
+        McpState, rdy_context, rdy_decide, rdy_revoke, rdy_session, rdy_supersede, rdy_write,
+    };
+    use rdy_qa::fixtures::project;
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    fn p<T: serde::de::DeserializeOwned>(v: Value) -> T {
+        serde_json::from_value(v).unwrap()
+    }
+
+    struct World {
+        _dir: tempfile::TempDir,
+        engine: Arc<Local>,
+        st: McpState,
+    }
+
+    fn session(engine: &Arc<Local>) -> McpState {
+        let mut st = McpState::new(engine.clone());
+        rdy_session(
+            &mut st,
+            p(json!({"actor": "agent:wv", "run": "wv-1", "role": "writer"})),
+        )
+        .unwrap();
+        st
+    }
+
+    fn world() -> World {
+        let (dir, r) = project();
+        let engine = Arc::new(Local::new(r));
+        let st = session(&engine);
+        World {
+            _dir: dir,
+            engine,
+            st,
+        }
+    }
+
+    fn write(st: &mut McpState, ops: Value) -> Value {
+        rdy_write(st, p(json!({"ops": ops}))).unwrap()
+    }
+
+    fn live(st: &mut McpState, id: &str) -> Value {
+        rdy_context(st, p(json!({"id": id}))).unwrap()["version"].clone()
+    }
+
+    /// The version that `change` wrote to `id`, as the block's history names it: a readback
+    /// scoped to that one change, whatever was written to the block after it.
+    fn written_by(st: &mut McpState, id: &str, change: &Value) -> Value {
+        let c = rdy_context(st, p(json!({"id": id}))).unwrap();
+        let rows: Vec<&Value> = c["history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|h| h["change"] == *change)
+            .collect();
+        assert_eq!(rows.len(), 1, "{id} has one version from {change}: {c}");
+        rows[0]["version"].clone()
+    }
+
+    /// Every block `v` lists has, as its version, what its own change wrote.
+    fn assert_committed(st: &mut McpState, v: &Value) {
+        for (i, ver) in v["versions"].as_object().unwrap() {
+            assert_eq!(*ver, written_by(st, i, &v["change"]), "{i}: {v}");
+        }
+    }
+
+    fn keys(v: &Value) -> BTreeSet<String> {
+        v["versions"]
+            .as_object()
+            .unwrap_or_else(|| panic!("no versions object: {v}"))
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    fn set(ids: &[&str]) -> BTreeSet<String> {
+        ids.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn id(v: &Value, name: &str) -> String {
+        v["created"][name].as_str().unwrap().to_string()
+    }
+
+    /// A doc, a section and claims `$c0..` under it.
+    fn doc(st: &mut McpState, claims: usize) -> Value {
+        let mut ops = vec![
+            json!({"op": "create", "type": "doc", "id": "$d", "fields": {"name": "w", "title": "W", "doc_type": "page"}}),
+            json!({"op": "create", "type": "section", "id": "$s", "parent": "$d", "fields": {"title": "S"}}),
+        ];
+        for i in 0..claims {
+            ops.push(json!({"op": "create", "type": "claim", "id": format!("$c{i}"), "parent": "$s", "body": format!("Claim {i}.")}));
+        }
+        write(st, Value::Array(ops))
+    }
+
+    #[test]
+    fn wver1_a_create_lists_every_created_block_at_its_read_version() {
+        let mut w = world();
+        let v = doc(&mut w.st, 2);
+        let created: BTreeSet<String> = v["created"]
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|x| x.as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(keys(&v), created, "{v}");
+        for (i, ver) in v["versions"].as_object().unwrap() {
+            assert_eq!(*ver, live(&mut w.st, i), "{i}");
+        }
+        assert_committed(&mut w.st, &v);
+    }
+
+    #[test]
+    fn wver1_a_listed_version_is_the_next_base_and_a_stale_one_is_refused() {
+        let mut w = world();
+        let v = doc(&mut w.st, 1);
+        let c = id(&v, "$c0");
+        let first = v["versions"][&c].clone();
+        let u = write(
+            &mut w.st,
+            json!([{"op": "update", "id": c, "base": first, "body": "Two."}]),
+        );
+        let second = u["versions"][&c].clone();
+        assert_ne!(first, second);
+        let e = rdy_write(
+            &mut w.st,
+            p(json!({"ops": [{"op": "update", "id": c, "base": first, "body": "Three."}]})),
+        )
+        .unwrap_err();
+        assert_eq!(e.code, "E_STALE_BASE");
+        // the refusal wrote nothing and says nothing of versions
+        assert_eq!(live(&mut w.st, &c), second);
+        assert!(!serde_json::to_string(&e).unwrap().contains("versions"));
+        write(
+            &mut w.st,
+            json!([{"op": "update", "id": c, "base": second, "body": "Three."}]),
+        );
+    }
+
+    #[test]
+    fn wver1_an_update_that_moves_the_block_lists_it_once() {
+        let mut w = world();
+        let v = doc(&mut w.st, 2);
+        let (s, a, b) = (id(&v, "$s"), id(&v, "$c0"), id(&v, "$c1"));
+        let u = write(
+            &mut w.st,
+            json!([{"op": "update", "id": a, "body": "A2.", "move_to": {"parent": s, "after": b}}]),
+        );
+        assert_eq!(keys(&u), set(&[&a]), "{u}");
+        assert_eq!(u["versions"][&a], live(&mut w.st, &a));
+    }
+
+    #[test]
+    fn wver1_a_block_changed_twice_in_one_write_is_refused_and_lists_nothing() {
+        let mut w = world();
+        let v = doc(&mut w.st, 1);
+        let (s, c) = (id(&v, "$s"), id(&v, "$c0"));
+        let before = live(&mut w.st, &c);
+        for ops in [
+            json!([
+                {"op": "update", "id": c, "body": "One."},
+                {"op": "update", "id": c, "body": "Two."}
+            ]),
+            json!([
+                {"op": "update", "id": c, "body": "One."},
+                {"op": "move", "id": c, "parent": s}
+            ]),
+            json!([
+                {"op": "create", "type": "claim", "id": "$n", "parent": s, "body": "New."},
+                {"op": "update", "id": "$n", "body": "Newer."}
+            ]),
+        ] {
+            let e = rdy_write(&mut w.st, p(json!({"ops": ops}))).unwrap_err();
+            assert_eq!(e.code, "E_BAD_INPUT", "{e:?}");
+            assert!(!serde_json::to_string(&e).unwrap().contains("versions"));
+        }
+        assert_eq!(live(&mut w.st, &c), before, "a refusal writes nothing");
+    }
+
+    #[test]
+    fn wver1_a_delete_is_absent_a_move_is_listed_and_a_mixed_batch_lists_the_survivors() {
+        let mut w = world();
+        let v = doc(&mut w.st, 4);
+        let (s, a, b, c, d) = (
+            id(&v, "$s"),
+            id(&v, "$c0"),
+            id(&v, "$c1"),
+            id(&v, "$c2"),
+            id(&v, "$c3"),
+        );
+        let del = write(&mut w.st, json!([{"op": "delete", "id": a}]));
+        assert_eq!(
+            del["versions"],
+            json!({}),
+            "a write that only deletes has no version to list: {del}"
+        );
+        let m = write(
+            &mut w.st,
+            json!([{"op": "move", "id": c, "parent": s, "before": b}]),
+        );
+        assert_eq!(keys(&m), set(&[&c]), "{m}");
+        assert_eq!(m["versions"][&c], live(&mut w.st, &c));
+        // create, update, move and delete in one write: the deleted block has no entry
+        let x = write(
+            &mut w.st,
+            json!([
+                {"op": "create", "type": "claim", "id": "$n", "parent": s, "body": "New."},
+                {"op": "update", "id": d, "body": "D2."},
+                {"op": "move", "id": c, "parent": s, "after": d},
+                {"op": "delete", "id": b}
+            ]),
+        );
+        let n = id(&x, "$n");
+        assert_eq!(keys(&x), set(&[&n, &c, &d]), "{x}");
+        for i in [&n, &c, &d] {
+            assert_eq!(x["versions"][i], live(&mut w.st, i), "{i}");
+        }
+        assert_committed(&mut w.st, &x);
+        assert!(x["versions"].get(&b).is_none());
+        assert!(rdy_context(&mut w.st, p(json!({"id": b}))).is_err());
+    }
+
+    #[test]
+    fn wver1_a_rebalance_lists_the_siblings_it_re_keys() {
+        let mut w = world();
+        let v = doc(&mut w.st, 1);
+        let s = id(&v, "$s");
+        // inserting before the first child again and again lengthens the order keys
+        let mut first = id(&v, "$c0");
+        for i in 0..40 {
+            let n = write(
+                &mut w.st,
+                json!([{"op": "create", "type": "claim", "id": "$n", "parent": s, "before": first, "body": format!("N{i}.")}]),
+            );
+            first = id(&n, "$n");
+        }
+        let r = write(&mut w.st, json!([{"op": "rebalance", "parent": s}]));
+        let listed = keys(&r);
+        assert!(listed.len() > 1, "{r}");
+        for i in &listed {
+            assert_eq!(r["versions"][i], live(&mut w.st, i), "{i}");
+        }
+        assert_committed(&mut w.st, &r);
+    }
+
+    #[test]
+    fn wver1_a_doc_move_lists_the_blocks_whose_keys_followed_it() {
+        let mut w = world();
+        let v = write(
+            &mut w.st,
+            json!([
+                {"op": "create", "type": "folder", "id": "$f", "fields": {"name": "area", "title": "Area"}},
+                {"op": "create", "type": "doc", "id": "$d", "fields": {"name": "w", "title": "W", "doc_type": "page"}}
+            ]),
+        );
+        let (f, d) = (id(&v, "$f"), id(&v, "$d"));
+        let m = write(&mut w.st, json!([{"op": "move", "id": d, "parent": f}]));
+        let listed = keys(&m);
+        assert!(listed.contains(&d), "{m}");
+        for i in &listed {
+            assert_eq!(m["versions"][i], live(&mut w.st, i), "{i}");
+        }
+        assert_committed(&mut w.st, &m);
+    }
+
+    #[test]
+    fn wver1_decide_supersede_and_revoke_list_the_decision_they_create() {
+        let mut w = world();
+        let one = |w: &mut World, v: Value| {
+            let new = id(&v, "$decision");
+            assert_eq!(keys(&v), set(&[&new]), "{v}");
+            assert_eq!(v["versions"][&new], live(&mut w.st, &new), "{v}");
+            assert_committed(&mut w.st, &v);
+            new
+        };
+        let d = rdy_decide(&mut w.st, p(json!({"statement": "Use one ledger."}))).unwrap();
+        let first = one(&mut w, d);
+        let s = rdy_supersede(
+            &mut w.st,
+            p(json!({"old": first, "decision": {"statement": "Use two ledgers."}})),
+        )
+        .unwrap();
+        let second = one(&mut w, s);
+        let r = rdy_revoke(
+            &mut w.st,
+            p(json!({"target": second, "reason": "no ledger at all"})),
+        )
+        .unwrap();
+        one(&mut w, r);
+    }
+
+    #[test]
+    fn wver1_accept_lists_the_blocks_it_links() {
+        let mut w = world();
+        let v = write(
+            &mut w.st,
+            json!([
+                {"op": "create", "type": "doc", "id": "$d", "fields": {"name": "ops", "title": "Ops", "doc_type": "overview"}},
+                {"op": "create", "type": "section", "id": "$s", "parent": "$d", "fields": {"title": "Summary"}},
+                {"op": "create", "type": "entity", "id": "$e", "parent": "$s", "fields": {"name": "Ledger service", "aliases": ["ledger"]}}
+            ]),
+        );
+        let s = id(&v, "$s");
+        let c = write(
+            &mut w.st,
+            json!([{"op": "create", "type": "claim", "id": "$c", "parent": s, "body": "The ledger is append-only."}]),
+        );
+        let claim = id(&c, "$c");
+        let a = rdy_accept(&mut w.st, p(json!({"suggestions": c["suggestions"]}))).unwrap();
+        assert_eq!(keys(&a), set(&[&claim]), "{a}");
+        assert_eq!(a["versions"][&claim], live(&mut w.st, &claim), "{a}");
+        assert_committed(&mut w.st, &a);
+        assert_ne!(a["versions"][&claim], c["versions"][&claim]);
+    }
+
+    /// The first write's result is its own commit's, whatever a second session writes to the
+    /// block before the result is read: its version names the first write's block under a
+    /// scoped readback of `id@version`, and is no longer the view's.
+    #[test]
+    fn wver1_a_competing_later_write_changes_nothing_in_an_earlier_result() {
+        let mut w = world();
+        let v = doc(&mut w.st, 1);
+        let c = id(&v, "$c0");
+        let mut other = session(&w.engine);
+        let mine = write(
+            &mut w.st,
+            json!([{"op": "update", "id": c, "body": "Mine."}]),
+        );
+        let theirs = write(
+            &mut other,
+            json!([{"op": "update", "id": c, "body": "Theirs."}]),
+        );
+        let (mine_v, theirs_v) = (mine["versions"][&c].clone(), theirs["versions"][&c].clone());
+        assert_ne!(mine_v, theirs_v);
+        let head = rdy_context(&mut w.st, p(json!({"id": c}))).unwrap();
+        assert_eq!(head["version"], theirs_v);
+        assert_eq!(head["body"], "Theirs.");
+        // the readback scoped to each write's own change finds that write's version, and the
+        // first result still names it though the view has moved on
+        assert_eq!(written_by(&mut w.st, &c, &mine["change"]), mine_v);
+        assert_eq!(written_by(&mut w.st, &c, &theirs["change"]), theirs_v);
+        assert_ne!(live(&mut w.st, &c), mine_v);
+    }
+
+    /// A write the engine refuses names no version and leaves the block as it was.
+    #[test]
+    fn wver1_a_refused_write_has_no_versions_and_writes_nothing() {
+        let mut w = world();
+        let v = doc(&mut w.st, 1);
+        let c = id(&v, "$c0");
+        let before = live(&mut w.st, &c);
+        let e: RdyError = rdy_write(
+            &mut w.st,
+            p(json!({"ops": [
+                {"op": "update", "id": c, "body": "Never."},
+                {"op": "update", "id": "c-ZZZZZ", "body": "No such block."}
+            ]})),
+        )
+        .unwrap_err();
+        assert!(!e.code.is_empty());
+        assert_eq!(live(&mut w.st, &c), before);
+    }
+}

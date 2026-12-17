@@ -404,6 +404,13 @@ pub struct ParsedJustification {
 pub struct WriteResult {
     pub change: String,
     pub created: BTreeMap<String, String>,
+    /// D-S033V: the version of every block the committed change leaves in the view, by block id:
+    /// each block an op of the change names, once, at the version the change gave it (a block
+    /// the change deletes has none). Read from the change's own ops, never from a later head, so
+    /// a version is the `base` for the next op on its block. Absent on an import, which lists
+    /// its blocks in `created` and answers no versions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub versions: Option<BTreeMap<String, String>>,
     /// Names rdy assigned to created docs and folders, by block id.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub names: BTreeMap<String, String>,
@@ -3848,6 +3855,8 @@ impl Rdy {
             claim,
         )?;
         self.commit_seed = seed;
+        // D-S033V: the versions are the committed change's own, taken before its ops move
+        let versions = committed_versions(&ops);
         self.publish(Delta::Commit {
             view: req.view.clone(),
             change: id,
@@ -3905,6 +3914,7 @@ impl Rdy {
         Ok(WriteResult {
             change: id.to_string(),
             created,
+            versions: Some(versions),
             names,
             keys,
             inherited: BTreeMap::new(),
@@ -3916,6 +3926,25 @@ impl Rdy {
             briefing,
         })
     }
+}
+
+/// D-S033V: the version of each block that the ops of one committed change leave in the view,
+/// by block id. The ops are the change's own, in order: a block that several ops touch has the
+/// version of the last one, and a block the last op deletes has none. A version is the hash of
+/// the block the change stores, so it is what a read of the view reports until a later change
+/// writes the block again, and it never depends on what the view holds now.
+pub(crate) fn committed_versions(ops: &[Op]) -> BTreeMap<String, String> {
+    let mut last: BTreeMap<&BlockId, Option<Hash>> = BTreeMap::new();
+    for op in ops {
+        let version = match op {
+            Op::Create { block } | Op::Update { block, .. } => Some(block.version_hash()),
+            Op::Delete { .. } => None,
+        };
+        last.insert(op.block_id(), version);
+    }
+    last.into_iter()
+        .filter_map(|(id, v)| Some((id.to_string(), v?.to_string())))
+        .collect()
 }
 
 /// The engine's input boundary for removed content (plan Redaction): a block that `ops` write
@@ -4267,5 +4296,231 @@ impl Rdy {
         })?;
         let pins: BTreeSet<&BlockId> = selected.iter().map(|(t, _)| t).collect();
         Ok((id, pins.len()))
+    }
+}
+
+/// wver1 (D-S033V): a write result lists the version its change gave each surviving block.
+#[cfg(test)]
+mod committed_versions_tests {
+    use super::*;
+    use rdy_model::Role;
+    use serde_json::{Value, json};
+
+    fn writer() -> Session {
+        Session::human("human:founder".into(), Role::Writer).unwrap()
+    }
+
+    fn rdy() -> (tempfile::TempDir, Rdy) {
+        let dir = tempfile::tempdir().unwrap();
+        let r = Rdy::init(dir.path(), "rdy-standard").unwrap();
+        (dir, r)
+    }
+
+    fn put(r: &mut Rdy, ops: Value) -> WriteResult {
+        r.write(
+            &writer(),
+            WriteRequest {
+                view: "work".into(),
+                ops: serde_json::from_value(ops).unwrap(),
+                justification: None,
+                message: "w".into(),
+            },
+        )
+        .unwrap()
+    }
+
+    fn live(r: &Rdy, id: &str) -> Option<String> {
+        let m = r.read().materialized(&Scope::View("work".into())).unwrap();
+        m.get(&BlockId::parse(id).unwrap())
+            .map(|b| b.version_hash().to_string())
+    }
+
+    fn versions(w: &WriteResult) -> &BTreeMap<String, String> {
+        w.versions.as_ref().expect("a write lists versions")
+    }
+
+    /// A doc, a section and claims `$c0..` under it.
+    fn seed(r: &mut Rdy, claims: usize) -> WriteResult {
+        let mut ops = vec![
+            json!({"op": "create", "type": "doc", "id": "$d", "fields": {"name": "w", "title": "W", "doc_type": "page"}}),
+            json!({"op": "create", "type": "section", "id": "$s", "parent": "$d", "fields": {"title": "S"}}),
+        ];
+        for i in 0..claims {
+            ops.push(json!({"op": "create", "type": "claim", "id": format!("$c{i}"), "parent": "$s", "body": format!("Claim {i}.")}));
+        }
+        put(r, Value::Array(ops))
+    }
+
+    #[test]
+    fn wver1_the_fold_keeps_the_last_op_of_a_block_and_drops_a_deleted_one() {
+        let (_d, mut r) = rdy();
+        let w = seed(&mut r, 2);
+        let (a, b) = (w.created["$c0"].clone(), w.created["$c1"].clone());
+        let m = r.read().materialized(&Scope::View("work".into())).unwrap();
+        let block = |id: &str, body: &str| {
+            let mut x = m.get(&BlockId::parse(id).unwrap()).unwrap().clone();
+            x.body = body.into();
+            x
+        };
+        let base = |id: &str| m.get(&BlockId::parse(id).unwrap()).unwrap().version_hash();
+        let (a1, a2) = (block(&a, "one"), block(&a, "two"));
+        let ops = vec![
+            Op::Update {
+                base: base(&a),
+                block: a1,
+            },
+            Op::Update {
+                base: base(&a),
+                block: a2.clone(),
+            },
+            Op::Delete {
+                base: base(&b),
+                id: BlockId::parse(&b).unwrap(),
+            },
+        ];
+        let v = committed_versions(&ops);
+        assert_eq!(v.len(), 1, "{v:?}");
+        assert_eq!(v[&a], a2.version_hash().to_string());
+        assert!(committed_versions(&[]).is_empty());
+    }
+
+    #[test]
+    fn wver1_create_update_and_move_list_one_final_version_each() {
+        let (_d, mut r) = rdy();
+        let w = seed(&mut r, 3);
+        let v = versions(&w);
+        let mut want: Vec<&String> = w.created.values().collect();
+        want.sort();
+        assert_eq!(v.keys().collect::<Vec<_>>(), want, "{v:?}");
+        for (id, ver) in v {
+            assert_eq!(Some(ver), live(&r, id).as_ref(), "{id}");
+        }
+        let (s, c0, c1, c2) = (
+            w.created["$s"].clone(),
+            w.created["$c0"].clone(),
+            w.created["$c1"].clone(),
+            w.created["$c2"].clone(),
+        );
+        let u = put(
+            &mut r,
+            json!([
+                {"op": "update", "id": c0, "body": "First."},
+                {"op": "update", "id": c1, "body": "B2."}
+            ]),
+        );
+        let v = versions(&u);
+        assert_eq!(v.len(), 2, "{v:?}");
+        assert_eq!(Some(&v[&c0]), live(&r, &c0).as_ref());
+        assert_eq!(Some(&v[&c1]), live(&r, &c1).as_ref());
+        // a move is an update of the block: it is listed at its new version
+        let m = put(
+            &mut r,
+            json!([{"op": "move", "id": c2, "parent": s, "before": c0}]),
+        );
+        let v = versions(&m);
+        assert_eq!(v.keys().collect::<Vec<_>>(), vec![&c2], "{v:?}");
+        assert_eq!(Some(&v[&c2]), live(&r, &c2).as_ref());
+    }
+
+    #[test]
+    fn wver1_a_delete_has_no_version_and_a_mixed_batch_lists_the_survivors() {
+        let (_d, mut r) = rdy();
+        let w = seed(&mut r, 3);
+        let (s, a, b, c) = (
+            w.created["$s"].clone(),
+            w.created["$c0"].clone(),
+            w.created["$c1"].clone(),
+            w.created["$c2"].clone(),
+        );
+        let only_delete = put(&mut r, json!([{"op": "delete", "id": a}]));
+        assert!(versions(&only_delete).is_empty(), "{only_delete:?}");
+        let x = put(
+            &mut r,
+            json!([
+                {"op": "create", "type": "claim", "id": "$n", "parent": s, "body": "New."},
+                {"op": "move", "id": c, "parent": s, "before": b},
+                {"op": "delete", "id": b}
+            ]),
+        );
+        // b is deleted in the write: no version; the rest are final
+        let v = versions(&x);
+        let mut want = vec![x.created["$n"].clone(), c.clone()];
+        want.sort();
+        assert_eq!(v.keys().cloned().collect::<Vec<_>>(), want, "{v:?}");
+        for (id, ver) in v {
+            assert_eq!(Some(ver), live(&r, id).as_ref(), "{id}");
+        }
+        assert!(live(&r, &b).is_none());
+    }
+
+    #[test]
+    fn wver1_a_rebalance_lists_the_re_keyed_siblings() {
+        let (_d, mut r) = rdy();
+        let w = seed(&mut r, 1);
+        let s = w.created["$s"].clone();
+        let mut first = w.created["$c0"].clone();
+        // inserting before the first child again and again lengthens the order keys
+        for i in 0..40 {
+            let n = put(
+                &mut r,
+                json!([{"op": "create", "type": "claim", "id": "$n", "parent": s, "before": first, "body": format!("N{i}.")}]),
+            );
+            first = n.created["$n"].clone();
+        }
+        let m = put(&mut r, json!([{"op": "rebalance", "parent": s}]));
+        let v = versions(&m);
+        assert!(v.len() > 1, "{m:?}");
+        for (id, ver) in v {
+            assert_eq!(Some(ver), live(&r, id).as_ref(), "{id}");
+        }
+    }
+
+    #[test]
+    fn wver1_a_later_write_changes_nothing_in_an_earlier_result() {
+        let (_d, mut r) = rdy();
+        let w = seed(&mut r, 1);
+        let c = w.created["$c0"].clone();
+        let first = put(&mut r, json!([{"op": "update", "id": c, "body": "Mine."}]));
+        let mine = first.versions.clone().unwrap();
+        let at_commit = live(&r, &c).unwrap();
+        // a competing write lands before the result is read: the result is still the first
+        let second = put(
+            &mut r,
+            json!([{"op": "update", "id": c, "body": "Theirs."}]),
+        );
+        assert_ne!(live(&r, &c), Some(at_commit.clone()));
+        assert_eq!(mine[&c], at_commit);
+        assert_ne!(second.versions.unwrap()[&c], mine[&c]);
+        // and it is the version the first write's change stored
+        let m = r.read().materialized(&Scope::View("work".into())).unwrap();
+        let cur = m.get(&BlockId::parse(&c).unwrap()).unwrap();
+        assert_eq!(cur.body, "Theirs.");
+    }
+
+    #[test]
+    fn wver1_a_refused_write_returns_no_versions() {
+        let (_d, mut r) = rdy();
+        let w = seed(&mut r, 1);
+        let c = w.created["$c0"].clone();
+        let stale = live(&r, &c).unwrap();
+        put(
+            &mut r,
+            json!([{"op": "update", "id": c, "body": "Moved on."}]),
+        );
+        let e = r
+            .write(
+                &writer(),
+                WriteRequest {
+                    view: "work".into(),
+                    ops: serde_json::from_value(
+                        json!([{"op": "update", "id": c, "base": stale, "body": "Late."}]),
+                    )
+                    .unwrap(),
+                    justification: None,
+                    message: "w".into(),
+                },
+            )
+            .unwrap_err();
+        assert_eq!(e.code, "E_STALE_BASE");
     }
 }
