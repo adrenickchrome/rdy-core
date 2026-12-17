@@ -239,6 +239,25 @@ impl Http {
             .expect("the closing engine says so");
     }
 
+    async fn rpc(&self, method: &str, params: Value) -> Value {
+        let id = self.next.fetch_add(1, Ordering::SeqCst) + 1;
+        let body = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        let p = self
+            .mcp
+            .post(
+                &[
+                    ("host", "localhost"),
+                    ("accept", "application/json, text/event-stream"),
+                    ("content-type", "application/json"),
+                    ("mcp-protocol-version", "2025-11-25"),
+                ],
+                body.to_string().into_bytes(),
+            )
+            .await;
+        assert_eq!(p.status, 200, "{p:?}");
+        p.reply()
+    }
+
     async fn names(&self) -> Vec<String> {
         let id = self.next.fetch_add(1, Ordering::SeqCst) + 1;
         let body = json!({"jsonrpc": "2.0", "id": id, "method": "tools/list", "params": {}});
@@ -455,4 +474,38 @@ fn r6203_the_proxy_forwards_the_flag() {
     assert_eq!(names(&mut plain).len(), 65);
     let mut read = McpClient::start_proxy_with_args(&s, &["--tools", "read"]);
     assert_eq!(names(&mut read), expected("read"));
+}
+
+/// D-6XAC2, D-PJE1F: over HTTP the listing is the same bytes on every start and call, an
+/// unlisted tool answers, and success and error replies are minified JSON.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r6203_http_listing_is_byte_stable_and_replies_are_minified() {
+    let (dir, _home) = world();
+    local(dir.path(), "mcp:\n  tools: read\n");
+    let mut bytes = vec![];
+    for _ in 0..2 {
+        let http = Http::over(dir.path());
+        for _ in 0..2 {
+            bytes.push(http.rpc("tools/list", json!({})).await["result"].to_string());
+        }
+        for (tool, args, is_error) in [
+            ("rdy_tags", json!({}), false),
+            ("rdy_schema", json!({"tool": "rdy_no_such_tool"}), true),
+        ] {
+            let v = http
+                .rpc("tools/call", json!({"name": tool, "arguments": args}))
+                .await;
+            let text = v["result"]["content"][0]["text"].as_str().expect("text");
+            let parsed: Value = serde_json::from_str(text).expect("JSON text");
+            assert_eq!(text, parsed.to_string(), "{tool}: not minified");
+            assert_eq!(
+                v["result"]["isError"] == json!(true),
+                is_error,
+                "{tool}: {v}"
+            );
+        }
+        http.close().await;
+    }
+    assert!(bytes.windows(2).all(|w| w[0] == w[1]), "the listing moved");
+    assert!(bytes[0].len() <= 48_000);
 }

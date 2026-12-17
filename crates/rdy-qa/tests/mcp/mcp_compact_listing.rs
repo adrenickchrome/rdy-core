@@ -434,3 +434,63 @@ fn r6202_listing_is_byte_stable() {
     a.call("rdy_overview", json!({})).ok();
     assert_eq!(serde_json::to_string(&a.tools_result()).unwrap(), first);
 }
+
+/// D-6XAC2: on the release binary a listed description is one line of at most 120 bytes and a
+/// parameter note at most 30 bytes; every tool's detail comes back through `rdy_schema {tool}`.
+#[test]
+fn r6202_listed_text_is_short_and_detail_is_retrievable() {
+    let (_dir, mut c) = session();
+    let listed = c.tools();
+    assert_eq!(listed.len(), TOOLS);
+    for t in &listed {
+        let name = t["name"].as_str().unwrap();
+        let d = t["description"].as_str().unwrap_or_default();
+        assert!(
+            !d.is_empty() && d.len() <= 120 && !d.contains('\n'),
+            "{name}: {d:?}"
+        );
+        let mut found = vec![];
+        notes(&t["inputSchema"], &mut found);
+        for n in found {
+            assert!(n.len() <= 30, "{name} lists a {}-byte note: {n}", n.len());
+        }
+        let help = schema_help(&mut c, name);
+        assert_eq!(help["tool"], json!(name));
+        assert!(
+            help["description"].as_str().unwrap().len() >= d.len(),
+            "{name}: help is shorter than its caption"
+        );
+    }
+}
+
+/// D-6XAC2, D-PJE1F: with a read-only set an unlisted tool still answers, and a success and an
+/// error reply are each minified JSON on stdio.
+#[test]
+fn r6202_unlisted_calls_reply_in_minified_json_on_stdio() {
+    let (dir, r) = project();
+    drop(r);
+    let home = tempfile::tempdir().unwrap();
+    let mut c = McpClient::start_with_args(dir.path(), home.path(), &["--tools", "read"]);
+    assert!(!c.tools().iter().any(|t| t["name"] == "rdy_write"));
+    for (tool, args, is_error) in [
+        ("rdy_tags", json!({}), false),
+        ("rdy_schema", json!({"tool": "rdy_write"}), false),
+        ("rdy_schema", json!({"tool": "rdy_no_such_tool"}), true),
+    ] {
+        let id = c.next_id();
+        c.send_raw(
+            &json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": {"name": tool, "arguments": args}})
+            .to_string(),
+        );
+        let v = c.recv(id, rdy_qa::mcp::DEADLINE);
+        let text = v["result"]["content"][0]["text"].as_str().expect("text");
+        let parsed: Value = serde_json::from_str(text).expect("JSON text");
+        assert_eq!(text, parsed.to_string(), "{tool}: not minified");
+        assert_eq!(
+            v["result"]["isError"] == json!(true),
+            is_error,
+            "{tool}: {v}"
+        );
+    }
+}

@@ -412,3 +412,26 @@ fn r64010_kungfu_row_names_every_case() {
         "Call rdy_instructions and load the ruleset named by the warning."
     );
 }
+
+/// D-6XAC2: a listed description is one line of at most 120 bytes; the detail is in full help.
+#[test]
+fn r6202_listed_descriptions_are_one_short_line_and_help_keeps_the_detail() {
+    for t in listing() {
+        let d = t.description.as_deref().unwrap_or_default();
+        assert!(
+            !d.is_empty() && d.len() <= 120,
+            "{} lists a {}-byte description",
+            t.name,
+            d.len()
+        );
+        assert!(!d.contains('\n'), "{} description has a line break", t.name);
+        let full = help(&t.name).expect("help for a listed tool");
+        assert!(
+            full["description"]
+                .as_str()
+                .is_some_and(|f| f.len() >= d.len()),
+            "{}: full help is not at least the caption",
+            t.name
+        );
+    }
+}
