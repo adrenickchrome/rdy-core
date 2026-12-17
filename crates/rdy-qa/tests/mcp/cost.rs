@@ -1141,3 +1141,287 @@ mod overview_depth {
         assert!(overview(&mut n, json!({})).is_ok());
     }
 }
+
+/// `rdy_context` takes `ids` or `path` as well as `id` (D-S033V).
+mod context_sets {
+    use super::*;
+    use rdy_engine::RdyError;
+    use rdy_engine::engine::Local;
+    use rdy_mcp::tools::{McpState, rdy_context, rdy_session};
+    use rdy_qa::fixtures::{project, write};
+    use std::sync::Arc;
+
+    const SECRET: &str = "Hidden body that only the other view holds.";
+
+    fn p<T: serde::de::DeserializeOwned>(v: Value) -> T {
+        serde_json::from_value(v).unwrap()
+    }
+
+    struct Set {
+        _dir: tempfile::TempDir,
+        st: McpState,
+        doc: String,
+        /// The three terms, in tree order.
+        terms: Vec<String>,
+        /// A block only another view holds.
+        secret: String,
+    }
+
+    /// Doc `top` (key `top`) holds a section and three terms, with a long claim list below them;
+    /// all landed. Another view, `other`, holds one more block. The session writes in `mine`.
+    fn set() -> Set {
+        let (dir, mut r) = project();
+        let mut ops = vec![
+            json!({"op": "create", "type": "doc", "id": "$d", "fields": {"name": "top", "title": "Top", "doc_type": "page"}}),
+            json!({"op": "create", "type": "section", "id": "$s", "parent": "$d", "fields": {"title": "Terms"}}),
+            json!({"op": "create", "type": "term", "id": "$t0", "parent": "$s", "fields": {"name": "Alpha"}, "body": "First term."}),
+            json!({"op": "create", "type": "term", "id": "$t1", "parent": "$s", "fields": {"name": "Beta"}, "body": "Second term."}),
+            json!({"op": "create", "type": "term", "id": "$t2", "parent": "$s", "fields": {"name": "Gamma"}, "body": "Third term."}),
+        ];
+        for i in 0..60 {
+            ops.push(json!({"op": "create", "type": "claim", "id": format!("$c{i}"), "parent": "$s",
+                "body": format!("Claim {i} is a sentence that runs long enough to cost real tokens in a read.")}));
+        }
+        let w = write(&mut r, "seed", Value::Array(ops)).unwrap();
+        let doc = w.created["$d"].to_string();
+        let section = w.created["$s"].to_string();
+        let terms = (0..3)
+            .map(|i| w.created[&format!("$t{i}")].to_string())
+            .collect();
+        land(&mut r, "seed").unwrap();
+        let o = write(
+            &mut r,
+            "other",
+            json!([{"op": "create", "type": "claim", "id": "$x", "parent": section, "body": SECRET}]),
+        )
+        .unwrap();
+        let secret = o.created["$x"].to_string();
+        write(
+            &mut r,
+            "mine",
+            json!([{"op": "create", "type": "claim", "parent": section, "body": "Mine."}]),
+        )
+        .unwrap();
+        let mut st = McpState::new(Arc::new(Local::new(r)));
+        rdy_session(
+            &mut st,
+            p(json!({"actor": "agent:ctx", "run": "ctx-1", "role": "writer", "view": "mine"})),
+        )
+        .unwrap();
+        Set {
+            _dir: dir,
+            st,
+            doc,
+            terms,
+            secret,
+        }
+    }
+
+    fn ctx(s: &mut Set, args: Value) -> Result<Value, RdyError> {
+        rdy_context(&mut s.st, p(args))
+    }
+
+    fn ids_of(v: &Value) -> Vec<String> {
+        v["blocks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["id"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn ctxs1_a_single_id_keeps_its_shape() {
+        let mut s = set();
+        let a = json!({"id": s.terms[0]});
+        let v = ctx(&mut s, a).unwrap();
+        assert_eq!(v["id"], json!(s.terms[0]));
+        assert!(v.get("blocks").is_none());
+        assert!(v["history"].is_array());
+    }
+
+    #[test]
+    fn ctxs1_exactly_one_selector_is_named() {
+        let mut s = set();
+        let t = s.terms[0].clone();
+        for args in [
+            json!({}),
+            json!({"id": t, "ids": [t]}),
+            json!({"id": t, "path": "top"}),
+            json!({"ids": [t], "path": "top"}),
+            json!({"id": t, "ids": [t], "path": "top"}),
+        ] {
+            let e = ctx(&mut s, args.clone()).unwrap_err();
+            assert_eq!(e.code, "E_BAD_INPUT", "{args}");
+        }
+    }
+
+    #[test]
+    fn ctxs1_empty_ids_and_empty_entries_are_refused() {
+        let mut s = set();
+        let t = s.terms[0].clone();
+        for args in [
+            json!({"ids": []}),
+            json!({"ids": [t, ""]}),
+            json!({"ids": ["  "]}),
+            json!({"path": ""}),
+        ] {
+            let e = ctx(&mut s, args.clone()).unwrap_err();
+            assert_eq!(e.code, "E_BAD_INPUT", "{args}");
+        }
+    }
+
+    #[test]
+    fn ctxs1_ids_repeat_once_in_first_occurrence_order() {
+        let mut s = set();
+        let (a, b, c) = (s.terms[0].clone(), s.terms[1].clone(), s.terms[2].clone());
+        let v = ctx(
+            &mut s,
+            json!({"ids": [c, a, c, b, a, "top"], "max_tokens": 20000}),
+        )
+        .unwrap();
+        let got = ids_of(&v);
+        assert_eq!(got[..3], [c.clone(), a.clone(), b.clone()][..]);
+        // the doc is named by its key: one more block, last
+        assert_eq!(got.len(), 4, "{got:?}");
+        assert_eq!(got[3], s.doc);
+        assert!(v.get("truncated").is_none());
+        // the same block by id and by key is one block
+        let a = json!({"ids": [s.doc, "top"]});
+        let v = ctx(&mut s, a).unwrap();
+        assert_eq!(ids_of(&v).len(), 1);
+    }
+
+    #[test]
+    fn ctxs1_an_absent_id_is_its_own_error_and_costs_the_rest_nothing() {
+        let mut s = set();
+        let (a, b) = (s.terms[0].clone(), s.terms[1].clone());
+        let v = ctx(
+            &mut s,
+            json!({"ids": [a, "t-ZZZZZ", b], "max_tokens": 20000}),
+        )
+        .unwrap();
+        let blocks = v["blocks"].as_array().unwrap();
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[0]["id"], json!(a));
+        assert!(blocks[0].get("error").is_none());
+        assert_eq!(blocks[1]["id"], json!("t-ZZZZZ"));
+        assert_eq!(blocks[1]["error"]["code"], json!("E_UNKNOWN_BLOCK"));
+        assert_eq!(blocks[2]["id"], json!(b));
+    }
+
+    #[test]
+    fn ctxs1_a_block_of_another_view_is_absent_and_its_body_is_not_said() {
+        let mut s = set();
+        let a = s.terms[0].clone();
+        let args = json!({"ids": [s.secret, a], "max_tokens": 20000});
+        let v = ctx(&mut s, args).unwrap();
+        let blocks = v["blocks"].as_array().unwrap();
+        assert_eq!(blocks[0]["error"]["code"], json!("E_UNKNOWN_BLOCK"));
+        assert_eq!(blocks[1]["id"], json!(a));
+        let text = v.to_string();
+        assert!(!text.contains(SECRET), "{text}");
+        assert!(!text.contains("other"), "{text}");
+        // a path never reaches into it either
+        let v = ctx(&mut s, json!({"path": "top", "max_tokens": 100000})).unwrap();
+        assert!(!v.to_string().contains(SECRET));
+        // and an explicit foreign scope that does not exist is refused whole
+        assert!(ctx(&mut s, json!({"ids": [a], "scope": "view:nobody"})).is_err());
+    }
+
+    #[test]
+    fn ctxs1_a_path_reads_its_blocks_in_tree_order() {
+        let mut s = set();
+        let v = ctx(&mut s, json!({"path": "top", "max_tokens": 100000})).unwrap();
+        let got = ids_of(&v);
+        // doc, section, then the terms and claims in the order they were written
+        assert_eq!(got[0], s.doc);
+        assert_eq!(got[2..5], s.terms[..]);
+        // 1 doc, 1 section, 3 terms, 60 claims, and the session's own claim
+        assert_eq!(got.len(), 66);
+        assert!(v.get("truncated").is_none());
+        assert!(ctx(&mut s, json!({"path": "no-such-doc"})).is_err());
+    }
+
+    #[test]
+    fn ctxs1_a_set_is_one_scope_and_the_scope_applies_to_every_block() {
+        let mut s = set();
+        let args = json!({"ids": [s.secret], "scope": "view:other", "max_tokens": 5000});
+        let v = ctx(&mut s, args).unwrap();
+        assert_eq!(v["blocks"][0]["id"], json!(s.secret));
+        assert!(v["blocks"][0].get("error").is_none());
+        let v = ctx(
+            &mut s,
+            json!({"path": "top", "scope": "canon", "max_tokens": 100000}),
+        )
+        .unwrap();
+        assert_eq!(ids_of(&v).len(), 65);
+    }
+
+    #[test]
+    fn ctxs1_the_reply_fits_the_budget_and_says_what_it_cut() {
+        let mut s = set();
+        for max in [None, Some(300), Some(2000)] {
+            let mut args = json!({"path": "top"});
+            if let Some(m) = max {
+                args["max_tokens"] = json!(m);
+            }
+            let v = ctx(&mut s, args).unwrap();
+            let limit = max.unwrap_or(1000);
+            assert!(
+                v.to_string().len() / 4 <= limit,
+                "{max:?}: {}",
+                v.to_string().len() / 4
+            );
+            assert_eq!(v["truncated"], json!(true), "{max:?}");
+            let kept = v["blocks"].as_array().unwrap().len();
+            assert!(kept >= 1);
+            assert_eq!(v["omitted"], json!(66 - kept));
+            // the first cut block is what to read next
+            assert_eq!(
+                v["omitted_ids"].as_array().unwrap().len(),
+                20.min(66 - kept)
+            );
+        }
+        // continuing at the omitted ids reads the rest in order, without a gap
+        let first = ctx(&mut s, json!({"path": "top", "max_tokens": 1000})).unwrap();
+        let next: Vec<Value> = first["omitted_ids"].as_array().unwrap().clone();
+        let more = ctx(&mut s, json!({"ids": next, "max_tokens": 100000})).unwrap();
+        assert_eq!(
+            ids_of(&more),
+            next.iter()
+                .map(|v| v.as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn ctxs1_oversized_input_is_refused() {
+        let mut s = set();
+        let many: Vec<String> = (0..101).map(|i| format!("t-{i:05}")).collect();
+        let e = ctx(&mut s, json!({"ids": many})).unwrap_err();
+        assert_eq!(e.code, "E_LIMIT");
+        let a = json!({"ids": [s.terms[0]], "max_tokens": 100_001});
+        let e = ctx(&mut s, a).unwrap_err();
+        assert_eq!(e.code, "E_LIMIT");
+        // a single huge id text is one local error, not a failure
+        let long = "x".repeat(100_000);
+        let v = ctx(&mut s, json!({"ids": [long], "max_tokens": 1000})).unwrap();
+        assert!(v.to_string().len() / 4 <= 1000);
+        assert!(v["blocks"][0].get("error").is_some());
+    }
+
+    #[test]
+    fn ctxs1_a_pinned_or_cited_id_in_a_set_is_its_own_error() {
+        let mut s = set();
+        let a = s.terms[0].clone();
+        let v = ctx(
+            &mut s,
+            json!({"ids": [format!("{a}@abcdef012345"), "other-repo:t-ZZZZZ"], "max_tokens": 5000}),
+        )
+        .unwrap();
+        for b in v["blocks"].as_array().unwrap() {
+            assert_eq!(b["error"]["code"], json!("E_BAD_INPUT"), "{b}");
+        }
+    }
+}
