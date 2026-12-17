@@ -13,7 +13,7 @@ pub use rdy_engine::tool_reads::CONTEXT_HISTORY;
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ContextParams {
-    /// A block id or a path. Also `id@version` or a whole ref line `[id@version] …`, read under that version, and `<alias>:<id>`, a block cited from a linked project, read without history.
+    /// A block id or a path. rdy_context also takes `id@version` or a whole ref line `[id@version] …`, and reads under that version; it also takes `<alias>:<id>`, a block cited from a linked project, which it reads without history.
     pub id: Option<String>,
     /// Up to 100 block ids, keys or paths, each once in the order given. The reply is `blocks`: each block's context without its history, or `{id, error}` for one the scope does not hold.
     pub ids: Option<Vec<String>>,
@@ -21,7 +21,7 @@ pub struct ContextParams {
     pub path: Option<String>,
     /// "canon", a view name (an existing view, or your session's), "tag:<version>", "landing:<id>", "proposal:P-<id>@<n>" or "view:<name>". Defaults to the session view.
     pub scope: Option<String>,
-    /// Accepted and ignored: only rdy_impact walks by depth.
+    /// rdy_impact only: traversal depth (default 3). rdy_context accepts it and ignores it.
     pub depth: Option<u32>,
     /// The budget of the reply, at most 100000 (default 1000). A cut of `ids` or `path` keeps whole blocks and says `truncated`, `omitted` and `omitted_ids`.
     pub max_tokens: Option<usize>,
