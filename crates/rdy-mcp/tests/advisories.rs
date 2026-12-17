@@ -89,9 +89,33 @@ fn adv1_a_skeleton_warning_is_reported_once_per_doc_per_session() {
     );
 }
 
+/// D-S033V: the identity of a block warning is its block, its code and the session. Its words
+/// are not: a doc whose type changes owes a new section, and its warning is the same repeat.
 #[test]
-fn adv1_only_advisories_are_deduplicated() {
-    assert_eq!(ADVISORY_ONCE, ["W_SKELETON_MISSING"]);
+fn adv1_a_block_warning_repeats_by_block_and_code_whatever_its_message() {
+    let (_d, mut st) = state();
+    let (first, _) = doc(&mut st, "Plan", "overview");
+    let d = first["created"]["$d"].as_str().unwrap().to_string();
+    assert_eq!(skeleton(&first).len(), 2, "{first}");
+    let retyped = write(
+        &mut st,
+        json!([{"op": "update", "id": d, "fields": {"doc_type": "constraints"}}]),
+    );
+    assert!(
+        skeleton(&retyped).is_empty(),
+        "a new message of a spent identity is not told again: {retyped}"
+    );
+    assert_eq!(retyped["warnings_repeated"], 1, "{retyped}");
+    session(&mut st);
+    let fresh = write(
+        &mut st,
+        json!([{"op": "update", "id": d, "fields": {"title": "Plan 2"}}]),
+    );
+    assert_eq!(
+        skeleton(&fresh),
+        vec!["required section \"Constraints\" is missing"],
+        "a new session hears the doc's present warning: {fresh}"
+    );
 }
 
 #[test]

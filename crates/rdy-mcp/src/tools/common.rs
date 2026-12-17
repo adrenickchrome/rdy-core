@@ -44,9 +44,6 @@ pub(super) fn limit(what: impl Into<String>, fix: impl Into<String>) -> RdyError
 
 pub(crate) use rdy_engine::tool_reads::check_tokens;
 
-/// Warning codes that are advisory: reported once per doc per MCP session (adv1).
-pub const ADVISORY_ONCE: [&str; 1] = ["W_SKELETON_MISSING"];
-
 pub struct McpState {
     /// The one door to the project: reads from the published state, writes on the writer.
     pub engine: Arc<dyn Engine>,
@@ -56,9 +53,10 @@ pub struct McpState {
     pub sid: Option<u64>,
     /// The pack generation this session has heard of (its `pack_changed` notice).
     pub seen_gen: u64,
-    /// The advisories this session has reported, as `(code, block or "", message)` (adv1).
-    /// Cleared by a successful `rdy_session`.
-    pub reported: std::collections::BTreeSet<(String, String, String)>,
+    /// The block warnings this session has reported, as `(code, block)` (adv1, D-S033V): a block's
+    /// warning of one code is shown once per session, whatever its message. Cleared by a
+    /// successful `rdy_session`.
+    pub reported: std::collections::BTreeSet<(String, String)>,
     /// The cut reads this session can page on, by token (rpag1). In memory only.
     pub reads: read_page::ReadRegistry,
     /// Who holds this session's review leases: the daemon's session id (`RdyServer::new` sets it
@@ -169,24 +167,32 @@ pub fn error_json(e: &RdyError) -> Value {
         .unwrap_or_else(|_| json!({"code": e.code, "message": e.message, "fix": e.fix}))
 }
 
-/// adv1: drop the advisory warnings (`ADVISORY_ONCE`) this session already reported and count
-/// them in `warnings_repeated`. The `warnings` array stays, possibly empty.
+/// adv1, D-S033V: drop the block warnings this session already reported and count them in
+/// `warnings_repeated`. A block warning is a `W_` warning that names a block; its identity is
+/// that block and its code, so a new message of a spent identity is a repeat. A call tells the
+/// messages of an identity it reports first all together, and its own exact repeats are counted.
+/// A warning that names no block (a protocol or project warning) and anything that is not a
+/// warning is never dropped. The `warnings` array stays, possibly empty.
 pub(crate) fn report_once(st: &mut McpState, mut v: Value) -> Value {
     let Some(warnings) = v.get_mut("warnings").and_then(Value::as_array_mut) else {
         return v;
     };
+    // the identities this call is first to tell, and the messages it has told of them
+    let mut opened = std::collections::BTreeSet::new();
+    let mut told = std::collections::BTreeSet::new();
     let mut dropped = 0u64;
     warnings.retain(|w| {
-        let code = w["code"].as_str().unwrap_or("");
-        if !ADVISORY_ONCE.contains(&code) {
+        let (code, block) = (w["code"].as_str().unwrap_or(""), w["block"].as_str());
+        let Some(block) = block.filter(|b| !b.is_empty() && code.starts_with("W_")) else {
             return true;
+        };
+        let identity = (code.to_string(), block.to_string());
+        let message = w["message"].as_str().unwrap_or("").to_string();
+        if st.reported.insert(identity.clone()) {
+            opened.insert(identity.clone());
         }
-        let key = (
-            code.to_string(),
-            w["block"].as_str().unwrap_or("").to_string(),
-            w["message"].as_str().unwrap_or("").to_string(),
-        );
-        let fresh = st.reported.insert(key);
+        // an earlier call told an identity not in `opened`: nothing more of it
+        let fresh = opened.contains(&identity) && told.insert((identity, message));
         if !fresh {
             dropped += 1;
         }
@@ -217,3 +223,221 @@ pub(crate) fn session(st: &McpState) -> Result<Session, RdyError> {
 pub(crate) use rdy_engine::tool_reads::scope_of;
 
 pub(super) use rdy_engine::tool_reads::read_target;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rdy_engine::engine::Local;
+
+    fn state() -> (tempfile::TempDir, McpState) {
+        let dir = tempfile::tempdir().unwrap();
+        let r = Rdy::init(dir.path(), "rdy-standard").unwrap();
+        (dir, McpState::new(Arc::new(Local::new(r))))
+    }
+
+    fn warning(code: &str, block: Option<&str>, message: &str) -> Value {
+        json!({"code": code, "block": block, "message": message, "fix": "fix it"})
+    }
+
+    fn reply(warnings: Vec<Value>) -> Value {
+        json!({"change": "ch-1", "warnings": warnings})
+    }
+
+    fn messages(v: &Value) -> Vec<&str> {
+        v["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| w["message"].as_str().unwrap())
+            .collect()
+    }
+
+    /// wonce1: a block's warning of one code is shown once per session, whatever its message.
+    #[test]
+    fn wonce1_the_message_is_not_part_of_the_identity() {
+        let (_d, mut st) = state();
+        let first = report_once(
+            &mut st,
+            reply(vec![warning("W_CARD_WORDS", Some("d-1"), "one")]),
+        );
+        assert_eq!(messages(&first), ["one"]);
+        assert!(first.get("warnings_repeated").is_none(), "{first}");
+        let again = report_once(
+            &mut st,
+            reply(vec![warning("W_CARD_WORDS", Some("d-1"), "two")]),
+        );
+        assert!(messages(&again).is_empty(), "{again}");
+        assert_eq!(again["warnings_repeated"], 1, "{again}");
+        assert!(again["warnings"].is_array(), "the key stays: {again}");
+        // the same words again are a repeat too
+        let same = report_once(
+            &mut st,
+            reply(vec![warning("W_CARD_WORDS", Some("d-1"), "one")]),
+        );
+        assert_eq!(same["warnings_repeated"], 1, "{same}");
+    }
+
+    /// wonce1: every warning code that names a block is deduplicated, not a fixed list of them.
+    #[test]
+    fn wonce1_every_block_warning_code_is_deduplicated() {
+        let (_d, mut st) = state();
+        let codes = [
+            "W_SKELETON_MISSING",
+            "W_CARD_WORDS",
+            "W_AS_BUILT_OVERRIDE",
+            "W_REPIN_NOOP",
+            "W_INSTRUCTION_SELECTOR",
+            "W_BRIEF_STALE",
+        ];
+        let all = || codes.iter().map(|c| warning(c, Some("d-1"), "m")).collect();
+        let first = report_once(&mut st, reply(all()));
+        assert_eq!(messages(&first).len(), codes.len(), "{first}");
+        let again = report_once(&mut st, reply(all()));
+        assert!(messages(&again).is_empty(), "{again}");
+        assert_eq!(again["warnings_repeated"], codes.len(), "{again}");
+    }
+
+    /// wonce1: the block and the code each make a new identity, on their own.
+    #[test]
+    fn wonce1_a_new_block_or_a_new_code_is_shown() {
+        let (_d, mut st) = state();
+        report_once(
+            &mut st,
+            reply(vec![warning("W_CARD_WORDS", Some("d-1"), "m")]),
+        );
+        let other_block = report_once(
+            &mut st,
+            reply(vec![warning("W_CARD_WORDS", Some("d-2"), "m")]),
+        );
+        assert_eq!(messages(&other_block), ["m"], "{other_block}");
+        assert!(
+            other_block.get("warnings_repeated").is_none(),
+            "{other_block}"
+        );
+        let other_code = report_once(
+            &mut st,
+            reply(vec![warning("W_REPIN_NOOP", Some("d-1"), "m")]),
+        );
+        assert_eq!(messages(&other_code), ["m"], "{other_code}");
+        // all three identities are spent now, in any message
+        let all = report_once(
+            &mut st,
+            reply(vec![
+                warning("W_CARD_WORDS", Some("d-1"), "x"),
+                warning("W_CARD_WORDS", Some("d-2"), "y"),
+                warning("W_REPIN_NOOP", Some("d-1"), "z"),
+                warning("W_REPIN_NOOP", Some("d-2"), "z"),
+            ]),
+        );
+        assert_eq!(messages(&all), ["z"], "only the new identity: {all}");
+        assert_eq!(all["warnings_repeated"], 3, "{all}");
+    }
+
+    /// wonce1: one call tells a block's warnings of one code together, once each, and says no
+    /// more of them later; its own exact repeats are counted.
+    #[test]
+    fn wonce1_one_call_reports_each_message_of_a_new_identity_once() {
+        let (_d, mut st) = state();
+        let first = report_once(
+            &mut st,
+            reply(vec![
+                warning("W_SKELETON_MISSING", Some("d-1"), "Summary"),
+                warning("W_SKELETON_MISSING", Some("d-1"), "Goals"),
+                warning("W_SKELETON_MISSING", Some("d-1"), "Summary"),
+            ]),
+        );
+        assert_eq!(messages(&first), ["Summary", "Goals"], "{first}");
+        assert_eq!(first["warnings_repeated"], 1, "{first}");
+        let later = report_once(
+            &mut st,
+            reply(vec![warning(
+                "W_SKELETON_MISSING",
+                Some("d-1"),
+                "Constraints",
+            )]),
+        );
+        assert!(messages(&later).is_empty(), "{later}");
+        assert_eq!(later["warnings_repeated"], 1, "{later}");
+    }
+
+    /// wonce1: the order of what is kept, and the count of what is not, with other warnings
+    /// between.
+    #[test]
+    fn wonce1_the_kept_warnings_keep_their_order_and_the_count_is_exact() {
+        let (_d, mut st) = state();
+        report_once(
+            &mut st,
+            reply(vec![warning("W_CARD_WORDS", Some("d-1"), "m")]),
+        );
+        let v = report_once(
+            &mut st,
+            reply(vec![
+                warning("W_CARD_WORDS", Some("d-1"), "a"),
+                warning("W_CARD_WORDS", Some("d-3"), "b"),
+                warning("W_CARD_WORDS", Some("d-1"), "c"),
+                warning("W_CARD_WORDS", Some("d-2"), "d"),
+            ]),
+        );
+        assert_eq!(messages(&v), ["b", "d"], "{v}");
+        assert_eq!(v["warnings_repeated"], 2, "{v}");
+        assert_eq!(v["change"], "ch-1");
+    }
+
+    /// wonce1: a warning that names no block is a protocol or project warning: it comes with
+    /// every reply that has it, and is never counted. So is a code that is not a warning's.
+    #[test]
+    fn wonce1_warnings_that_name_no_block_are_never_suppressed() {
+        let (_d, mut st) = state();
+        let protocol = || {
+            reply(vec![
+                warning(W_KUNGFU, None, "a ruleset covers this action"),
+                warning(W_DAEMON_BUILD, None, "another build"),
+                warning("W_CONFIG_UNKNOWN", None, "unknown key"),
+                warning("W_HUB_FLOOR", Some(""), "empty block"),
+                json!({"code": "W_NO_BLOCK_KEY", "message": "no key at all"}),
+                warning("E_STALE_BASE", Some("d-1"), "an error is no warning"),
+            ])
+        };
+        for _ in 0..3 {
+            let v = report_once(&mut st, protocol());
+            assert_eq!(messages(&v).len(), 6, "{v}");
+            assert!(v.get("warnings_repeated").is_none(), "{v}");
+        }
+    }
+
+    /// wonce1: a reply with no warnings is its own.
+    #[test]
+    fn wonce1_a_reply_without_warnings_is_unchanged() {
+        let (_d, mut st) = state();
+        for v in [
+            json!({"change": "ch-1"}),
+            json!({"warnings": []}),
+            json!({"warnings": "none"}),
+        ] {
+            assert_eq!(report_once(&mut st, v.clone()), v);
+        }
+    }
+
+    /// wonce1: a session of its own hears each warning again, and a state of its own has no
+    /// memory of another's.
+    #[test]
+    fn wonce1_a_new_session_and_another_state_hear_again() {
+        let (_d, mut one) = state();
+        let (_e, mut two) = state();
+        let w = || reply(vec![warning("W_CARD_WORDS", Some("d-1"), "m")]);
+        assert_eq!(messages(&report_once(&mut one, w())), ["m"]);
+        assert_eq!(messages(&report_once(&mut two, w())), ["m"]);
+        assert!(messages(&report_once(&mut one, w())).is_empty());
+        crate::tools::rdy_session(
+            &mut one,
+            serde_json::from_value(
+                json!({"actor": "agent:wonce", "run": "wonce-1", "role": "writer"}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(messages(&report_once(&mut one, w())), ["m"]);
+        assert!(messages(&report_once(&mut one, w())).is_empty());
+        assert!(messages(&report_once(&mut two, w())).is_empty());
+    }
+}

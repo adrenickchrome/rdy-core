@@ -1800,3 +1800,254 @@ mod write_versions {
         assert_eq!(live(&mut w.st, &c), before);
     }
 }
+
+/// D-S033V: a warning is shown once per block, code and session. The words of a warning are not
+/// part of its identity; the repeats a reply leaves out are counted in `warnings_repeated`.
+mod warn_once {
+    use super::*;
+    use rdy_engine::engine::Local;
+    use rdy_mcp::tools::{McpState, rdy_session, rdy_write};
+    use rdy_qa::fixtures::project;
+    use std::sync::Arc;
+
+    fn p<T: serde::de::DeserializeOwned>(v: Value) -> T {
+        serde_json::from_value(v).unwrap()
+    }
+
+    fn open(engine: &Arc<Local>, actor: &str, run: &str) -> McpState {
+        let mut st = McpState::new(engine.clone());
+        rdy_session(
+            &mut st,
+            p(json!({"actor": actor, "run": run, "role": "writer"})),
+        )
+        .unwrap();
+        st
+    }
+
+    fn write(st: &mut McpState, ops: Value) -> Value {
+        rdy_write(st, p(json!({"ops": ops}))).unwrap()
+    }
+
+    /// The skeleton warnings of a reply, as (block, message).
+    fn skeleton(v: &Value) -> Vec<(String, String)> {
+        v["warnings"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no warnings array: {v}"))
+            .iter()
+            .filter(|w| w["code"] == "W_SKELETON_MISSING")
+            .map(|w| {
+                (
+                    w["block"].as_str().unwrap().to_string(),
+                    w["message"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    }
+
+    fn repeated(v: &Value) -> u64 {
+        v.get("warnings_repeated")
+            .map_or(0, |n| n.as_u64().unwrap())
+    }
+
+    /// A doc of a type with required sections that it lacks, and one section.
+    fn doc(st: &mut McpState, name: &str, doc_type: &str) -> Value {
+        write(
+            st,
+            json!([
+                {"op": "create", "type": "doc", "id": "$d", "fields": {"name": name, "title": name, "doc_type": doc_type}},
+                {"op": "create", "type": "section", "id": "$s", "parent": "$d", "fields": {"title": "Notes"}}
+            ]),
+        )
+    }
+
+    fn claim(st: &mut McpState, parent: &str, body: &str) -> Value {
+        write(
+            st,
+            json!([{"op": "create", "type": "claim", "parent": parent, "body": body}]),
+        )
+    }
+
+    fn id(v: &Value, name: &str) -> String {
+        v["created"][name].as_str().unwrap().to_string()
+    }
+
+    struct World {
+        _dir: tempfile::TempDir,
+        engine: Arc<Local>,
+    }
+
+    fn world() -> World {
+        let (dir, r) = project();
+        World {
+            _dir: dir,
+            engine: Arc::new(Local::new(r)),
+        }
+    }
+
+    #[test]
+    fn wonce1_one_call_and_its_repeats_in_one_session() {
+        let w = world();
+        let mut st = open(&w.engine, "agent:wo", "wo-1");
+        let first = doc(&mut st, "plan", "overview");
+        let (d, s) = (id(&first, "$d"), id(&first, "$s"));
+        let told = skeleton(&first);
+        assert!(told.len() >= 2, "{first}");
+        assert!(told.iter().all(|(b, _)| *b == d), "{first}");
+        assert_eq!(repeated(&first), 0, "{first}");
+        // the next calls touch the same doc: nothing of it is told again, and the count says so
+        for n in 0..3 {
+            let again = claim(&mut st, &s, &format!("Claim {n}."));
+            assert!(skeleton(&again).is_empty(), "{again}");
+            assert_eq!(repeated(&again) as usize, told.len(), "{again}");
+            assert!(again["warnings"].is_array(), "the key stays: {again}");
+        }
+    }
+
+    #[test]
+    fn wonce1_a_new_message_of_the_same_block_and_code_is_a_repeat() {
+        let w = world();
+        let mut st = open(&w.engine, "agent:wo", "wo-2");
+        let first = doc(&mut st, "plan", "overview");
+        let d = id(&first, "$d");
+        // the doc's type changes: its missing sections, and so the words, are another's
+        let moved = write(
+            &mut st,
+            json!([{"op": "update", "id": d, "fields": {"doc_type": "constraints"}}]),
+        );
+        assert!(skeleton(&moved).is_empty(), "{moved}");
+        assert!(repeated(&moved) >= 1, "{moved}");
+    }
+
+    #[test]
+    fn wonce1_another_block_of_the_same_code_is_told() {
+        let w = world();
+        let mut st = open(&w.engine, "agent:wo", "wo-3");
+        let one = doc(&mut st, "plan-one", "overview");
+        let two = doc(&mut st, "plan-two", "overview");
+        assert_eq!(skeleton(&one).len(), skeleton(&two).len(), "{one} {two}");
+        assert!(!skeleton(&two).is_empty(), "{two}");
+        assert_ne!(skeleton(&one)[0].0, skeleton(&two)[0].0);
+        assert_eq!(repeated(&two), 0, "{two}");
+    }
+
+    #[test]
+    fn wonce1_a_new_session_hears_the_warnings_again() {
+        let w = world();
+        let mut st = open(&w.engine, "agent:wo", "wo-4");
+        let first = doc(&mut st, "plan", "overview");
+        let s = id(&first, "$s");
+        assert!(skeleton(&claim(&mut st, &s, "One.")).is_empty());
+        rdy_session(
+            &mut st,
+            p(json!({"actor": "agent:wo", "run": "wo-4", "role": "writer"})),
+        )
+        .unwrap();
+        let fresh = claim(&mut st, &s, "Two.");
+        assert_eq!(skeleton(&fresh).len(), skeleton(&first).len(), "{fresh}");
+        assert_eq!(repeated(&fresh), 0, "{fresh}");
+        assert!(skeleton(&claim(&mut st, &s, "Three.")).is_empty());
+    }
+
+    /// A reconnect is a new connection: its state has no memory of the old one's session, and
+    /// the old one's repeats stay counted as they were.
+    #[test]
+    fn wonce1_a_reconnect_hears_the_warnings_again() {
+        let w = world();
+        let mut before = open(&w.engine, "agent:wo", "wo-5");
+        let first = doc(&mut before, "plan", "overview");
+        let s = id(&first, "$s");
+        assert!(skeleton(&claim(&mut before, &s, "One.")).is_empty());
+        let mut after = open(&w.engine, "agent:wo", "wo-5");
+        let again = claim(&mut after, &s, "Two.");
+        assert_eq!(skeleton(&again).len(), skeleton(&first).len(), "{again}");
+        assert!(skeleton(&claim(&mut after, &s, "Three.")).is_empty());
+        assert!(skeleton(&claim(&mut before, &s, "Four.")).is_empty());
+    }
+
+    /// Two claims, each with a doc of its own (a view belongs to its claim): each is told its doc
+    /// once, and the warnings the other has spent do not spend its own.
+    #[test]
+    fn wonce1_two_claims_each_hear_their_own_once() {
+        let w = world();
+        let mut a = open(&w.engine, "agent:wo-a", "wo-a1");
+        let mut b = open(&w.engine, "agent:wo-b", "wo-b1");
+        let first_a = doc(&mut a, "plan-a", "overview");
+        let sa = id(&first_a, "$s");
+        for n in 0..2 {
+            assert!(skeleton(&claim(&mut a, &sa, &format!("A{n}."))).is_empty());
+        }
+        let first_b = doc(&mut b, "plan-b", "overview");
+        let sb = id(&first_b, "$s");
+        assert_eq!(
+            skeleton(&first_b).len(),
+            skeleton(&first_a).len(),
+            "{first_b}"
+        );
+        assert_eq!(repeated(&first_b), 0, "{first_b}");
+        for n in 0..2 {
+            assert!(skeleton(&claim(&mut b, &sb, &format!("B{n}."))).is_empty());
+            assert!(skeleton(&claim(&mut a, &sa, &format!("A{n}."))).is_empty());
+        }
+    }
+
+    /// Claims that write at once, each to a doc of its own: each is told its warnings exactly
+    /// once, in its first call.
+    #[test]
+    fn wonce1_parallel_claims_are_each_told_once() {
+        let w = world();
+        let told: Vec<(usize, usize, usize)> = std::thread::scope(|scope| {
+            let runs: Vec<_> = (0..4)
+                .map(|i| {
+                    let engine = w.engine.clone();
+                    scope.spawn(move || {
+                        let mut st = open(&engine, &format!("agent:wo-p{i}"), &format!("wo-p{i}"));
+                        let first = doc(&mut st, &format!("plan-{i}"), "overview");
+                        let s = id(&first, "$s");
+                        let (one, two) = (
+                            claim(&mut st, &s, &format!("P{i} 1.")),
+                            claim(&mut st, &s, &format!("P{i} 2.")),
+                        );
+                        (
+                            skeleton(&first).len(),
+                            skeleton(&one).len(),
+                            skeleton(&two).len(),
+                        )
+                    })
+                })
+                .collect();
+            runs.into_iter().map(|r| r.join().unwrap()).collect()
+        });
+        assert!(
+            told.iter().all(|t| t.0 >= 2 && t.1 == 0 && t.2 == 0),
+            "{told:?}"
+        );
+    }
+
+    /// A refusal is not a warning: it comes as it is, every time, and spends no identity.
+    #[test]
+    fn wonce1_a_refusal_is_not_suppressed_and_spends_nothing() {
+        let w = world();
+        let mut st = open(&w.engine, "agent:wo", "wo-7");
+        let bad = json!({"ops": [{"op": "update", "id": "c-ZZZZZ", "body": "No such block."}]});
+        let codes: Vec<String> = (0..3)
+            .map(|_| {
+                rdy_write(&mut st, p(bad.clone()))
+                    .unwrap_err()
+                    .code
+                    .to_string()
+            })
+            .collect();
+        assert!(
+            codes.iter().all(|c| *c == codes[0] && !c.is_empty()),
+            "{codes:?}"
+        );
+        let first = doc(&mut st, "plan", "overview");
+        assert!(!skeleton(&first).is_empty(), "{first}");
+        for _ in 0..2 {
+            assert_eq!(
+                rdy_write(&mut st, p(bad.clone())).unwrap_err().code,
+                codes[0]
+            );
+        }
+    }
+}
