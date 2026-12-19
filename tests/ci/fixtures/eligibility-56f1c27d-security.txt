@@ -1,4 +1,4 @@
-# Excerpt of scripts/release/eligibility.py at the trusted signer revision 3dac36753d9512773f91a2650c79e2805941ecbd (lines 70-98),
+# Excerpt of scripts/release/eligibility.py at the trusted signer revision 56f1c27d0c59de9273c338558b4bf642d6a5bc15 (lines 70-99),
 # kept as test data: the reader parses it with ast and never imports it.
 REPOSITORY = cand.REPOSITORY
 REPOSITORY_ID = ev.REPOSITORY_ID
@@ -16,16 +16,17 @@ CANDIDATE_WORKFLOW = '.github/workflows/release-candidate.yml'
 CANDIDATE_EVENTS = ('push', 'workflow_dispatch')
 CANDIDATE_JOBS = (('Candidate source and version',) + tuple('Native candidate (' + t + ')' for t in TARGETS)
                   + ('Candidate manifest',))
+GATE_WORKFLOW = '.github/workflows/gate.yml'
 SECURITY_WORKFLOWS = {
     'CodeQL (actions)': '.github/workflows/security.yml',
     'CodeQL (rust)': '.github/workflows/security.yml',
     'Core CI': '.github/workflows/ci.yml',
     'Core security': '.github/workflows/security.yml',
     'Dependency, secret and workflow policy': '.github/workflows/security.yml',
-    'Fast gate (Linux x86-64)': '.github/workflows/ci.yml',
+    'Release gate (x86_64-unknown-linux-gnu)': GATE_WORKFLOW,
 }
 # A pull_request run tests a merge commit, not S.
 SECURITY_EVENTS = ('push', 'schedule', 'workflow_dispatch')
-ALERT_REF = 'refs/heads/main'
-BLOCKING_SEVERITIES = ('high', 'critical')
-
+# A gate.yml dispatch is the proof run on GitHub-hosted runners and is never evidence: only a push of S to
+# rel/** runs the gate on our machines.
+GATE_EVENTS = ('push',)

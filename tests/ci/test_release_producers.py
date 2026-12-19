@@ -49,7 +49,7 @@ YAML_MISSING = ('PyYAML 6.0.3 is required: install it with '
                 'pip install --require-hashes -r tests/ci/requirements-release-producers.txt')
 
 # The reviewed signer revision and the pinned actions (the base already uses each of them).
-H = '3dac36753d9512773f91a2650c79e2805941ecbd'
+H = '56f1c27d0c59de9273c338558b4bf642d6a5bc15'
 CHECKOUT = 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
 UPLOAD = 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
 DOWNLOAD = 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333'
@@ -2527,7 +2527,7 @@ class NativeBoundary(EvidenceCase):
                          ('macos26', '20261101.1', 'ARM64', 'arm64'))
         self.assertEqual((record['run_id'], record['run_attempt'], record['job']), (888001, 2, 'install-mac'))
         self.assertEqual(inst.RECIPE_SHA256, sha(inst.RECIPE.encode()))
-        self.assertEqual(inst.LOCK_SHA256, '126dfc4360e2630c9d9ccaec4118e78d7653891779306fbe8d46e182830415fc')
+        self.assertEqual(inst.LOCK_SHA256, '4b98adc964177456bced6f85d61dcb4f86a21859fccb765e876a922af7c7bd23')
         for name, kwargs in (('lockfile', dict(lock_sha256=digest(1))), ('machine', dict(machine='x86_64')),
                              ('runner arch', dict(env=dict(env, RUNNER_ARCH='X64'))),
                              ('source', dict(observed=dict(observed, git='9' * 40 + '\n'))),
@@ -2608,21 +2608,18 @@ class NativeBoundary(EvidenceCase):
 import shlex  # noqa: E402
 from unittest import mock  # noqa: E402
 
-P_HELPERS = '43d8fd503ad055b3e123824038594bfc716c380e'   # the reviewed helper commit P (Tasks 1-3)
-CALLER_PIN = 'f17ab53482c2ed753c280e7e12850e39fe48efd4'  # release.yml's literal signer pin (C11)
-# Git object ids of the unchanged signer closure (C11) and of the helpers at P. The working tree must hold
+P_HELPERS = '73a5dea850a1ce3ab7ae5c36c7b5940384a033e5'   # the reviewed helper commit P (C0: the install pin to H)
+CALLER_PIN = '5ee477211fbd7e6562664e2d9d7eefcd2e53e56d'  # C1: the commit that pins H and P in the three workflows
+# Git object ids of the signer closure at H and CALLER_PIN, and of the helpers at P. The working tree must hold
 # exactly these objects; a clone that has the commit must agree, and only a shallow clone may lack it.
 CLOSURE = (
-    ('scripts/release', H, 'e5c9774e114687cfa58f81aaf134a2dd32cec31e'),
+    ('scripts/release', H, 'a6af019e68ae8100dba6a1c3c6ccd8187d39e533'),
     ('.github/workflows/release-sign.yml', H, 'df5a59519ff7af82c4ea910da5727676132a1359'),
-    ('.github/workflows/release-candidate.yml', H, '2fde8a7534997b726cefc4c8aa055feacd5f2d3f'),
-    ('.github/workflows/release.yml', CALLER_PIN, '4c82cca267147348ea1e9ab4b459bd8d6d0a8506'),
-    ('scripts/release_producers', P_HELPERS, 'b45a29c939492c04c7a4b24a4d3797d68a4c44a1'),
+    ('.github/workflows/release-candidate.yml', H, '2aa6caef406b48ac62ea879da39b0b89692fb6ca'),
+    ('.github/workflows/release.yml', CALLER_PIN, '1c28a7cc08eb05b267f8c62e8a2128a3da6bdcd7'),
+    ('scripts/release_producers', P_HELPERS, '28b2a3ddef19a3a4687e30ea854d1839e458539a'),
 )
 RELEASE1_CHANGES = ('scripts/release', '.github/workflows/release-candidate.yml')
-# release.yml's header comment was rewritten (comment lines only) after the pin commit: the working copy holds
-# this object, while the pin commit still holds the object listed in CLOSURE.
-WORKING_COPY_OBJECTS = {'.github/workflows/release.yml': '2ef93571af2bc9f09044eb1e849470f953925e25'}
 CHECKOUT_PATHS = {'trusted': H, 'producer': P_HELPERS}
 HOSTED = 'ubuntu-24.04'                     # the standard hosted label of every job that is not native
 RUNNER_VARIABLES = ('GITHUB_EVENT_PATH', 'GITHUB_STEP_SUMMARY', 'RUNNER_TEMP')
@@ -2852,7 +2849,7 @@ class WiredWorkflows(WorkflowCase, Refusals):
         for path, commit, object_id in CLOSURE:
             with self.subTest(path=path):
                 if path not in RELEASE1_CHANGES:
-                    self.assertEqual(git_object_id(ROOT / path), WORKING_COPY_OBJECTS.get(path, object_id))
+                    self.assertEqual(git_object_id(ROOT / path), object_id)
                 if git('cat-file', '-e', commit + '^{commit}').returncode == 0:
                     self.assertEqual(git('rev-parse', commit + ':' + path).stdout.strip(), object_id)
                     self.assertEqual(git('merge-base', '--is-ancestor', commit, 'HEAD').returncode, 0)
