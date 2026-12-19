@@ -305,6 +305,9 @@ JOB_LINES = {
     ('release-candidate.yml', 'install-linux'): 'install_check',
     ('release-candidate.yml', 'install-windows'): 'install_check',
 }
+# The one job after the release gate that has no budget line: the publish job makes the release once every job
+# above passed. gate_budget.line_of gives it no line, so no measurement counts it; its limit is a hang guard only.
+NO_BUDGET_LINE = {('release-candidate.yml', 'publish'): 15}
 HANG_GUARD_MINUTES = {'gate': 45, 'candidate_build': 50, 'candidate_check': 1, 'manifest': 1, 'budget': 1, 'sign': 1,
                       'install_check': 30}
 
@@ -317,8 +320,8 @@ def timeout_seconds(job):
     return 60 * value
 
 
-def longest_path(doc):
-    """The longest sum of timeouts along `needs` in one workflow, in seconds."""
+def longest_path(doc, skip=()):
+    """The longest sum of timeouts along `needs` in one workflow, in seconds, over the jobs not in `skip`."""
     jobs = doc['jobs']
     memo = {}
 
@@ -328,7 +331,7 @@ def longest_path(doc):
             needs = [needs] if isinstance(needs, str) else needs
             memo[name] = timeout_seconds(jobs[name]) + max([finish(n) for n in needs] or [0])
         return memo[name]
-    return max(finish(name) for name in jobs)
+    return max(finish(name) for name in jobs if name not in skip)
 
 
 class OneNumber(unittest.TestCase):
@@ -388,20 +391,31 @@ class HardStops(unittest.TestCase):
         for name in ('gate.yml', 'release-candidate.yml'):
             for job_id, job in workflow(name)['jobs'].items():
                 with self.subTest(workflow=name, job=job_id):
+                    if (name, job_id) in NO_BUDGET_LINE:
+                        # a hang guard that no budget line backs: the budget table never counts this job
+                        self.assertNotIn((name, job_id), JOB_LINES)
+                        self.assertIsNone(BUDGET.line_of(name, job['name']))
+                        self.assertEqual(timeout_seconds(job), 60 * NO_BUDGET_LINE[(name, job_id)])
+                        seen.add((name, job_id))
+                        continue
                     self.assertIn((name, job_id), JOB_LINES)
                     line = JOB_LINES[(name, job_id)]
                     self.assertEqual(timeout_seconds(job), 60 * HANG_GUARD_MINUTES[line])
                     self.assertGreaterEqual(timeout_seconds(job), lines[line])
                     seen.add((name, job_id))
-        self.assertEqual(seen, set(JOB_LINES))
+        self.assertEqual(seen, set(JOB_LINES) | set(NO_BUDGET_LINE))
+        self.assertEqual(list(NO_BUDGET_LINE), [('release-candidate.yml', 'publish')])
 
     def test_the_budget_job_not_a_job_limit_holds_the_ceiling(self):
         # The longest path of job limits is longer than the target, so the target never stops a healthy run;
         # the budget job alone reports a release over the ceiling, and no job limit is a budget verdict.
-        path = longest_path(workflow('gate.yml')) + longest_path(workflow('release-candidate.yml'))
+        candidate = workflow('release-candidate.yml')
+        path = longest_path(workflow('gate.yml')) + longest_path(candidate, skip=('publish',))
         self.assertGreater(path, RELEASE_GATE_CEILING_SECONDS)
-        # check, the slowest build, assemble, budget, sign, the slowest install: the candidate's longest path
-        self.assertEqual(longest_path(workflow('release-candidate.yml')), 60 + 3000 + 60 + 60 + 60 + 1800)
+        # check, the slowest build, assemble, budget, sign, the slowest install: the candidate's longest path over
+        # the jobs that have a budget line. The publish job runs after all of them and has no line.
+        self.assertEqual(longest_path(candidate, skip=('publish',)), 60 + 3000 + 60 + 60 + 60 + 1800)
+        self.assertEqual(longest_path(candidate), 60 + 3000 + 60 + 60 + 60 + 1800 + 15 * 60)
 
     def test_every_gate_run_has_the_release_tier_and_a_clock_inside_its_hang_guard(self):
         gate_line = budget_file()['lines']['gate']

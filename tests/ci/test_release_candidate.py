@@ -47,6 +47,8 @@ import test_release_guide as guide_tests  # noqa: E402
 REHEARSE = load('rehearse')
 ControllerError = CANDIDATE.ControllerError
 WORKFLOW = (ROOT / '.github/workflows/release-candidate.yml').read_text()
+# The sign job of release-candidate.yml as it was at the base of the publish change (50902361), by its text.
+BASE_SIGN_JOB_SHA256 = '1e9fe2aee1b9ef7a2a9f7c25797690503b4effe6bbd4ba841c51d54675b785e2'
 
 MAC = 'aarch64-apple-darwin'
 LINUX = 'x86_64-unknown-linux-gnu'
@@ -465,10 +467,14 @@ class rsig4_Candidate(Fixture):
         jobs = workflow_jobs(WORKFLOW)
         self.assertEqual(sorted(jobs), ['assemble', 'budget', 'build-linux', 'build-mac', 'build-windows', 'check',
                                         'checker-linux', 'checker-mac', 'checker-windows',
-                                        'install-linux', 'install-mac', 'install-windows', 'sign'])
+                                        'install-linux', 'install-mac', 'install-windows', 'publish', 'sign'])
         self.assertIn('\npermissions: {}\n', WORKFLOW)
         self.assertNotIn('continue-on-error', WORKFLOW)
-        self.assertNotIn('secrets.', WORKFLOW)
+        # The two publisher App secrets are named once each, in the publish job only (its own pin is below).
+        self.assertEqual(re.findall(r'secrets\.[A-Z_]+', WORKFLOW),
+                         ['secrets.RDY_RELEASE_PUBLISHER_APP_ID', 'secrets.RDY_RELEASE_PUBLISHER_APP_PRIVATE_KEY'])
+        for job, block in jobs.items():
+            self.assertEqual('secrets.' in block, job == 'publish', job)
         # Only the sign job holds an OIDC token, and it alone removes that token in an always() step.
         for job, block in jobs.items():
             if job != 'sign':
@@ -562,6 +568,72 @@ class rsig4_Candidate(Fixture):
         self.assertIn('group: rdy-core-candidate-${{ github.ref }}\n  cancel-in-progress: false\n', WORKFLOW)
         self.assertNotIn('rdy-core-release-authority', WORKFLOW)
         self.assertNotIn('rehearse', WORKFLOW)
+
+    def test_fac1007_publish_is_the_last_job_and_needs_every_other_to_succeed(self):
+        jobs = workflow_jobs(WORKFLOW)
+        self.assertEqual(list(jobs)[-1], 'publish')
+        publish = jobs['publish']
+        others = [job for job in jobs if job != 'publish']
+        self.assertEqual(len(others), 13)
+        needs = re.search(r'^    needs: \[(.*)\]$', publish, re.M).group(1).split(', ')
+        self.assertEqual(sorted(needs), sorted(others))
+        # an explicit success check on each of them, and never a cancelled run: a skipped or failed job stops it
+        results = ' && '.join("needs." + name + ".result == 'success'" for name in needs)
+        self.assertEqual(re.search(r'^    if: (.*)$', publish, re.M).group(1), '${{ !cancelled() && ' + results + ' }}')
+        self.assertNotIn('always()', publish)
+        self.assertNotIn('continue-on-error', publish)
+        self.assertIn('    name: Publish release\n', publish)
+        self.assertIn('    runs-on: ubuntu-24.04\n', publish)
+        self.assertIn('    # a hang guard, not a budget verdict\n    timeout-minutes: 15\n', publish)
+        self.assertIn('    environment: release\n    permissions:\n      contents: read\n    env:\n', publish)
+        self.assertNotIn('id-token', publish)
+        self.assertNotIn('write', publish.replace('permission-contents: write', ''))
+        # only publish runs in the release environment: its deployment policy admits the candidate tag
+        for job, block in jobs.items():
+            self.assertEqual('    environment: release\n' in block, job == 'publish', job)
+        self.assertEqual(WORKFLOW.count('contents: write'), 1)
+        # VERSION and COMMIT come from the check job through env, never as an expression in a shell word
+        self.assertIn('    env:\n      COMMIT: ${{ needs.check.outputs.commit }}\n'
+                      '      VERSION: ${{ needs.check.outputs.version }}\n    steps:\n', publish)
+        self.assertEqual(re.findall(r'uses: (\S+)', publish), [
+            'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1',
+            'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333',
+            'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333',
+            'actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349'])
+        self.assertIn('        with:\n          ref: ${{ needs.check.outputs.commit }}\n'
+                      '          persist-credentials: false\n', publish)
+        self.assertIn('          artifact-ids: ${{ needs.assemble.outputs.artifact_id }}\n'
+                      '          path: ${{ runner.temp }}/candidate\n          merge-multiple: true\n'
+                      '          digest-mismatch: error\n', publish)
+        self.assertIn('          artifact-ids: ${{ needs.sign.outputs.signature_artifact_id }}\n'
+                      '          path: ${{ runner.temp }}/signature\n          merge-multiple: true\n'
+                      '          digest-mismatch: error\n', publish)
+        self.assertEqual(publish.count('digest-mismatch: error'), 2)
+        # the App token: minted by the pinned action, for contents: write, from the two environment secrets
+        self.assertIn('        id: token\n        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349'
+                      ' # v2, checked 2026-10-31\n        with:\n'
+                      '          app-id: ${{ secrets.RDY_RELEASE_PUBLISHER_APP_ID }}\n'
+                      '          private-key: ${{ secrets.RDY_RELEASE_PUBLISHER_APP_PRIVATE_KEY }}\n'
+                      '          permission-contents: write\n', publish)
+        # the token reaches the script through env only
+        self.assertEqual(publish.count('steps.token.outputs.token'), 1)
+        self.assertIn('        env:\n          GH_TOKEN: ${{ steps.token.outputs.token }}\n        run: >-\n', publish)
+        run = publish[publish.index('        run: >-\n'):]
+        self.assertNotIn('${{', run)
+        self.assertNotIn('GH_TOKEN', run)
+        self.assertIn('/usr/bin/python3 -I -B scripts/ci/release_publish.py publish --version "$VERSION" '
+                      '--commit "$COMMIT"', run)
+        self.assertIn('--candidate "$RUNNER_TEMP/candidate"', run)
+        self.assertIn('--source "$GITHUB_WORKSPACE" --summary "$GITHUB_STEP_SUMMARY"', run)
+        # the script reads the candidate and the signature by the folders that the two downloads fill
+        self.assertEqual(run.count('"$RUNNER_TEMP"/signature/*'), 1)
+        # the rest of the file is the base's: the trigger, the lane and the one signing job
+        self.assertIn('name: release-candidate\non:\n  push:\n    tags: ["candidate/v*"]\npermissions: {}\n'
+                      'concurrency:\n  group: rdy-core-candidate-${{ github.ref }}\n  cancel-in-progress: false\njobs:\n',
+                      WORKFLOW)
+        self.assertEqual(hashlib.sha256(jobs['sign'].encode()).hexdigest(), BASE_SIGN_JOB_SHA256)
+        self.assertEqual(jobs['sign'].count('\n'), 56)
+        self.assertIn('    environment: release-sign-ci\n', jobs['sign'])
 
     def test_r6201_failed_job_rerun_keeps_earlier_receipts(self):
         # A rerun of the failed jobs on the Release 1 path (three targets, schema 2): the macOS build passed in
@@ -673,7 +745,7 @@ class rsig4_Candidate(Fixture):
         jobs = workflow_jobs(WORKFLOW)
         self.assertEqual(sorted(jobs), sorted(['assemble', 'budget', 'build-linux', 'build-mac', 'build-windows',
                                                'check', 'install-linux', 'install-mac', 'install-windows', 'sign',
-                                               'checker-linux', 'checker-mac', 'checker-windows']))
+                                               'checker-linux', 'checker-mac', 'checker-windows', 'publish']))
         for name, target, runner, binary in (('checker-mac', MAC, 'macos-26', 'qa-release-install'),
                                              ('checker-linux', LINUX, 'ubuntu-26.04', 'qa-release-install'),
                                              ('checker-windows', WINDOWS, 'windows-2025', 'qa-release-install.exe')):
