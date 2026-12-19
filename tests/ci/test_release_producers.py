@@ -2873,7 +2873,10 @@ class WiredWorkflows(WorkflowCase, Refusals):
                     self.assertTrue(export_allowed(), 'no git work tree: ' + path)
                 elif git('cat-file', '-e', commit + '^{commit}').returncode == 0:
                     self.assertEqual(git('rev-parse', commit + ':' + path).stdout.strip(), object_id)
-                    self.assertEqual(git('merge-base', '--is-ancestor', commit, 'HEAD').returncode, 0)
+                    # A shallow clone can hold the commit (a reused runner work dir keeps old fetches) and
+                    # still lack the history between it and HEAD, so only a full clone proves the ancestry.
+                    if shallow != 'true':
+                        self.assertEqual(git('merge-base', '--is-ancestor', commit, 'HEAD').returncode, 0)
                 else:
                     self.assertEqual(shallow, 'true', commit + ' is missing from a full clone')
         # No untracked source beside the closure. Bytecode that this test run writes into a closure
