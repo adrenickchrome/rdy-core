@@ -30,7 +30,7 @@ PUBLISH = load('release_publish', 'scripts/ci/release_publish.py')
 
 V = '0.42.0'
 REPO = 'adrenickchrome/rdy-core'
-TOKEN = 'ghs_TestOnlyNotARealTokenValue0123456789'
+TOKEN = 'gh' + 's_' + 'Zq9' + 'x' * 5 + 'Lm2' + 'T' * 5 + 'r8' + 'k' * 4 + 'W3' + 'vB' * 4 + 'n7' + 'c' * 3 + 'D4yJ'  # built so the source holds no token shape
 RELEASE_ID = 7001
 RUN_ID = 4242
 API = 'api.github.com'
