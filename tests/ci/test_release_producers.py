@@ -414,8 +414,13 @@ class Parser(WorkflowCase):
         # H calls the disposable signer as one argv element: executable in git, with a fixed interpreter.
         # Linux passes the whole shebang argument as one word, so the isolated flags are one argument (rprd3).
         signer = 'scripts/release_producers/rehearsal_test_signer.py'
-        staged = subprocess.run(['git', '-C', str(ROOT), 'ls-files', '-s', signer], capture_output=True, text=True)
-        self.assertTrue(staged.stdout.startswith('100755 '), staged.stdout)
+        if in_git_work_tree():
+            staged = git('ls-files', '-s', signer)
+            self.assertTrue(staged.stdout.startswith('100755 '), staged.stdout)
+        else:
+            # A tracked-files export (the routed test runner) has no index; it keeps the executable bit.
+            self.assertTrue(export_allowed(), 'no git work tree: ' + signer)
+            self.assertTrue((ROOT / signer).stat().st_mode & 0o111, signer + ' is not executable')
         self.assertEqual((ROOT / signer).read_text().splitlines()[0], '#!/usr/bin/python3 -IB')
 
 
@@ -2672,6 +2677,19 @@ def git(*args):
     return subprocess.run(['git', '-C', str(ROOT)] + list(args), capture_output=True, text=True)
 
 
+def in_git_work_tree():
+    return git('rev-parse', '--is-inside-work-tree').stdout.strip() == 'true'
+
+
+def export_allowed():
+    """True unless RDY_QA_REQUIRE_ALL=1 turns a missing git work tree into a failure.
+
+    The routed test runner runs a tracked-files export with no `.git`: the checks that read the index
+    or the commit history cannot run there, and a source gate or a full clone still runs every one.
+    """
+    return os.environ.get('RDY_QA_REQUIRE_ALL') != '1'
+
+
 def git_blob_id(data):
     return hashlib.sha1(b'blob ' + str(len(data)).encode() + b'\0' + data).hexdigest()
 
@@ -2850,7 +2868,10 @@ class WiredWorkflows(WorkflowCase, Refusals):
             with self.subTest(path=path):
                 if path not in RELEASE1_CHANGES:
                     self.assertEqual(git_object_id(ROOT / path), object_id)
-                if git('cat-file', '-e', commit + '^{commit}').returncode == 0:
+                if not in_git_work_tree():
+                    # A tracked-files export holds the working-tree bytes checked above and no commits.
+                    self.assertTrue(export_allowed(), 'no git work tree: ' + path)
+                elif git('cat-file', '-e', commit + '^{commit}').returncode == 0:
                     self.assertEqual(git('rev-parse', commit + ':' + path).stdout.strip(), object_id)
                     self.assertEqual(git('merge-base', '--is-ancestor', commit, 'HEAD').returncode, 0)
                 else:
