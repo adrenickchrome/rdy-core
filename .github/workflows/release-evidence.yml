@@ -57,13 +57,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: adrenickchrome/rdy-core
-          ref: 3dac36753d9512773f91a2650c79e2805941ecbd
+          ref: 56f1c27d0c59de9273c338558b4bf642d6a5bc15
           path: trusted
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: adrenickchrome/rdy-core
-          ref: 43d8fd503ad055b3e123824038594bfc716c380e
+          ref: 73a5dea850a1ce3ab7ae5c36c7b5940384a033e5
           path: producer
           persist-credentials: false
       - name: Authenticate the dispatch and its attestation
@@ -84,13 +84,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: adrenickchrome/rdy-core
-          ref: 3dac36753d9512773f91a2650c79e2805941ecbd
+          ref: 56f1c27d0c59de9273c338558b4bf642d6a5bc15
           path: trusted
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: adrenickchrome/rdy-core
-          ref: 43d8fd503ad055b3e123824038594bfc716c380e
+          ref: 73a5dea850a1ce3ab7ae5c36c7b5940384a033e5
           path: producer
           persist-credentials: false
       - name: Toolchain
@@ -134,13 +134,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: adrenickchrome/rdy-core
-          ref: 3dac36753d9512773f91a2650c79e2805941ecbd
+          ref: 56f1c27d0c59de9273c338558b4bf642d6a5bc15
           path: trusted
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: adrenickchrome/rdy-core
-          ref: 43d8fd503ad055b3e123824038594bfc716c380e
+          ref: 73a5dea850a1ce3ab7ae5c36c7b5940384a033e5
           path: producer
           persist-credentials: false
       - name: Toolchain
@@ -192,13 +192,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: adrenickchrome/rdy-core
-          ref: 3dac36753d9512773f91a2650c79e2805941ecbd
+          ref: 56f1c27d0c59de9273c338558b4bf642d6a5bc15
           path: trusted
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: adrenickchrome/rdy-core
-          ref: 43d8fd503ad055b3e123824038594bfc716c380e
+          ref: 73a5dea850a1ce3ab7ae5c36c7b5940384a033e5
           path: producer
           persist-credentials: false
       - name: Seal the release evidence
