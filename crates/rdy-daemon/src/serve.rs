@@ -350,9 +350,19 @@ fn start_checked(
     // MCP over HTTP enters through the daemon's keepers: its work counts as active clients
     let _ = shared.http.set(handle.http_admission());
     if let Err(err) = start_point(StartPoint::Bound) {
-        handle.stop();
+        // the start lock is this process's: the record, the endpoint and the pid file go under
+        // it, and it goes last, once the listener and the store are closed
+        let held = match start {
+            Some(start) => handle.stop_failed_start(start),
+            None => {
+                handle.stop();
+                handle.drained();
+                None
+            }
+        };
         drop(daemon);
         close(&shared);
+        drop(held);
         return Err(err);
     }
     // (4b) the site, once the daemon owns the project: the store lock is held and the socket is
@@ -1276,6 +1286,52 @@ mod tests {
             Ok(signalled) => assert!(!signalled),
             Err(e) => assert_eq!(e.kind(), io::ErrorKind::NotFound, "{e}"),
         }
+    }
+
+    /// A start that fails once its endpoint is bound and recorded, with the start lock still
+    /// this process's, leaves no record, no pid file and no held start lock: its stop takes the
+    /// lock it holds and does not wait for it (wx17).
+    #[test]
+    fn wx17_a_start_that_fails_once_bound_leaves_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let project = std::fs::canonicalize(d.path()).unwrap();
+        Rdy::init(&project, "rdy-standard")
+            .unwrap()
+            .close()
+            .unwrap();
+        let run = RunDir::of_project(&project);
+        let record = run.socket_record();
+        let served = with_start_hook_for_tests(
+            move |point| match point {
+                StartPoint::Bound => {
+                    assert!(record.exists(), "the record stands at Bound");
+                    Err(io::Error::other("the test fails this start"))
+                }
+                _ => Ok(()),
+            },
+            || {
+                serve(ServeOptions {
+                    project: project.clone(),
+                    version: "1.0.0".into(),
+                    detach: false,
+                    idle_timeout: None,
+                    human_actor: None,
+                    site_lan_override: None,
+                })
+            },
+        );
+        assert!(
+            matches!(&served, Err(e) if e.to_string().contains("the test fails this start")),
+            "{served:?}"
+        );
+        assert!(!run.socket_record().exists(), "daemon.sock");
+        assert!(!run.pid_file().exists(), "daemon.pid");
+        assert!(
+            crate::lock::FileLock::try_take(&run.start_lock())
+                .unwrap()
+                .is_some(),
+            "start.lock is free"
+        );
     }
 
     #[test]

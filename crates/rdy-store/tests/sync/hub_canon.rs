@@ -253,15 +253,20 @@ fn format_has_hub(dir: &Path) -> bool {
 }
 
 /// Every byte of a holder's directory but its derived index file, by relative path: a refused
-/// move leaves them as they were.
+/// move leaves them as they were. The store's `lock` file, which a live holder locks over its
+/// whole range and never writes, counts by its length: on Windows a read of a locked range fails
+/// (os error 33), and its metadata is readable while it is locked.
 fn bytes_of(dir: &Path) -> BTreeMap<String, Hash> {
     fn walk(root: &Path, at: &Path, out: &mut BTreeMap<String, Hash>) {
         for entry in std::fs::read_dir(at).unwrap() {
             let path = entry.unwrap().path();
+            let name = path.strip_prefix(root).unwrap().display().to_string();
             if path.is_dir() {
                 walk(root, &path, out);
+            } else if path.parent() == Some(root) && path.file_name().is_some_and(|n| n == "lock") {
+                let len = std::fs::metadata(&path).unwrap().len();
+                out.insert(name, Hash::of(&len.to_le_bytes()));
             } else if path.file_name().is_some_and(|n| n != "index.redb") {
-                let name = path.strip_prefix(root).unwrap().display().to_string();
                 out.insert(name, Hash::of(&std::fs::read(&path).unwrap()));
             }
         }

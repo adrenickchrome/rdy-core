@@ -633,6 +633,18 @@ impl DaemonHandle {
         // last: no load or successor acts before every file of this daemon is gone
         drop(start);
     }
+
+    /// A start that fails once its endpoint is bound and recorded, before `run`, while this
+    /// process still holds the project's start lock (`start`). An ordinary stop would wait for
+    /// that lock, which this process holds, and keep every file until a drain that never comes.
+    /// This stop takes the held lock instead: the record and the endpoint go under it, then the
+    /// pid file. It hands the lock back, for the caller to let go once its store is closed.
+    #[must_use]
+    pub fn stop_failed_start(&self, start: StartGuard) -> Option<StartGuard> {
+        self.files.remove_endpoint_under(start, &self.run);
+        self.stop();
+        self.files.lock().drained(&self.run)
+    }
 }
 
 pub struct Daemon {
