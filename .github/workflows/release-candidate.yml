@@ -10,8 +10,10 @@
 # check and the assembly passed, with the release key in AWS KMS through OIDC (environment release-sign-ci).
 # Each native install job then installs the signed archive of its target with the install checker that its
 # checker job built beside the builds, on the target's own runner; a failed install leaves the final timing
-# report incomplete and never retracts the signature. Nothing here needs a secret or writes code or a ref to
-# the repository; only the budget job may open an issue. A reserved or released version never builds again.
+# report incomplete and never retracts the signature. The publish job then makes the release from those bytes,
+# once every job has passed (environment release, the publisher App token). Nothing here writes code or a ref
+# to the repository; only the budget job may open an issue and only the publish job holds a secret. A reserved
+# or released version never builds again.
 name: release-candidate
 on:
   push:
@@ -745,3 +747,55 @@ jobs:
           & ./scripts/release/install-windows.ps1 -Download $download -Checker (Join-Path $env:RUNNER_TEMP 'checker\qa-release-install.exe') `
             -Version $env:VERSION -Commit $env:COMMIT -Work $work
           if ($LASTEXITCODE -ne 0) { exit 1 }
+  publish:
+    # The release, made from the bytes of this run once every job above passed. It creates one draft at S named
+    # rdy <V> with release/notes.md, uploads the eight assets, reads them back, publishes the draft as the latest
+    # release and reads that back (scripts/ci/release_publish.py). It refuses when release v<V> or tag v<V> already
+    # exists, and it never deletes or replaces a release, a tag or an asset. The publisher App token is minted here,
+    # in the release environment (a candidate/v* tag); the job token stays read-only. A job that fails after the
+    # draft exists leaves the draft for a person to check.
+    name: Publish release
+    needs: [check, build-mac, build-linux, build-windows, checker-mac, checker-linux, checker-windows, assemble, budget, sign, install-mac, install-linux, install-windows]
+    if: ${{ !cancelled() && needs.check.result == 'success' && needs.build-mac.result == 'success' && needs.build-linux.result == 'success' && needs.build-windows.result == 'success' && needs.checker-mac.result == 'success' && needs.checker-linux.result == 'success' && needs.checker-windows.result == 'success' && needs.assemble.result == 'success' && needs.budget.result == 'success' && needs.sign.result == 'success' && needs.install-mac.result == 'success' && needs.install-linux.result == 'success' && needs.install-windows.result == 'success' }}
+    runs-on: ubuntu-24.04
+    # a hang guard, not a budget verdict
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: read
+    env:
+      COMMIT: ${{ needs.check.outputs.commit }}
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.check.outputs.commit }}
+          persist-credentials: false
+      - name: Download the signed candidate
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.assemble.outputs.artifact_id }}
+          path: ${{ runner.temp }}/candidate
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Download its signature
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.sign.outputs.signature_artifact_id }}
+          path: ${{ runner.temp }}/signature
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Mint the publisher token
+        id: token
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2, checked 2026-10-31
+        with:
+          app-id: ${{ secrets.RDY_RELEASE_PUBLISHER_APP_ID }}
+          private-key: ${{ secrets.RDY_RELEASE_PUBLISHER_APP_PRIVATE_KEY }}
+          permission-contents: write
+      - name: Create the draft, upload the assets, publish it and read it back
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+        run: >-
+          /usr/bin/python3 -I -B scripts/ci/release_publish.py publish --version "$VERSION" --commit "$COMMIT"
+          --candidate "$RUNNER_TEMP/candidate" --signature "$RUNNER_TEMP"/signature/*
+          --source "$GITHUB_WORKSPACE" --summary "$GITHUB_STEP_SUMMARY"
