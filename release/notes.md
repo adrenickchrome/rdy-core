@@ -1,16 +1,17 @@
 **Your intent, ready for anyone who needs it.** rdy stores what you intend and decided, and gives it to whoever needs it in a form they can use: a docs site for people, briefings and instructions for agents. Before an agent writes, rdy shows it what governs the change and what depends on it. After the write, rdy shows what the change affected. Nothing joins the accepted design until a person approves it.
 
-A daemon that serves for a long time keeps less memory: it no longer keeps coverage data that no read needs. When you delete a project while its daemon runs, the delete now removes the whole `.rdy` folder. The store and dump formats and the store features do not change, so rdy 0.70.0 opens a 0.69.0 store as it is. This release keeps the compatibility promise of Release 1. See "About Release 1" below.
+You can now ask rdy for rows, not only for blocks: `rdy_query` and `rdy q` take a query. MCP reads give fewer tokens by default. A `repin` that changes no pin no longer fails a whole write. The store and dump formats and the store features do not change, so rdy 0.71.0 opens a 0.70.0 store as it is. You do not need to dump and load. This release keeps the compatibility promise of Release 1. See "About Release 1" below.
 
 ## What you get
 
 - **Docs and decisions as one project.** Write docs, requirements, terms and decisions as linked blocks, not loose files.
-- **Agents work through MCP.** Claude Code, or any MCP client, reads and writes through rdy's tools, over stdio or a local HTTP endpoint. Each agent gets a briefing before it edits.
+- **Agents work through MCP.** Claude Code, or any MCP client, reads and writes through rdy's tools, over stdio or a local HTTP endpoint. Each agent gets a briefing before it edits. An MCP read gives 1,000 tokens when a call names no `max_tokens`, and `rdy_session` hands back the project overview.
 - **Instructions for agents.** rdy's own agent guide is built in. Keep your rules in rdy too, each with its reason. Every agent gets the rules it needs at the start of a task, and your own rules follow you to every project.
 - **Warnings when work skips rdy.** Optional hooks warn when a commit changes decided code and cites no decision, or when an agent edits rdy's files directly. They never block.
 - **Proposals and approvals.** Agent work lands in a view. You see the impact, then approve it or not.
 - **Docs that match the release.** Record which release ships each decision. A public site then shows only what has shipped, and a release check catches content that is ahead of the build.
 - **Find similar content.** Rank search hits by relevance, or find the blocks most like a block or a draft text. rdy scores the words and links that blocks share, with no model.
+- **Ask for rows.** `rdy_query` and `rdy q` take a query: a filter, then stages such as `follow`, `select`, `count by`, `sort` and `limit`. You get rows, in a fixed order, with a cap on cost.
 - **It catches drift.** When a decision changes, rdy marks every page that rests on it. It also flags a page that states a different number for a recorded value.
 - **Linked projects.** Cite the decisions and instructions that another project delivers through rdyhub. Your project keeps the version it cites until a person adopts a newer one.
 - **Bring your Markdown.** Import a folder of Markdown files as docs. A preview shows what maps, and what does not, before anything is written.
@@ -27,26 +28,26 @@ To install from the archive instead:
 **macOS (Apple silicon):**
 
 ```sh
-curl -LO https://github.com/adrenickchrome/rdy-core/releases/download/v0.70.0/rdy-0.70.0-aarch64-apple-darwin.tar.gz
-tar -xzf rdy-0.70.0-aarch64-apple-darwin.tar.gz
-mkdir -p ~/.local/bin && mv rdy-0.70.0-aarch64-apple-darwin/rdy ~/.local/bin/
+curl -LO https://github.com/adrenickchrome/rdy-core/releases/download/v0.71.0/rdy-0.71.0-aarch64-apple-darwin.tar.gz
+tar -xzf rdy-0.71.0-aarch64-apple-darwin.tar.gz
+mkdir -p ~/.local/bin && mv rdy-0.71.0-aarch64-apple-darwin/rdy ~/.local/bin/
 ```
 
 **Linux (x86_64):**
 
 ```sh
-curl -LO https://github.com/adrenickchrome/rdy-core/releases/download/v0.70.0/rdy-0.70.0-x86_64-unknown-linux-gnu.tar.gz
-tar -xzf rdy-0.70.0-x86_64-unknown-linux-gnu.tar.gz
-mkdir -p ~/.local/bin && mv rdy-0.70.0-x86_64-unknown-linux-gnu/rdy ~/.local/bin/
+curl -LO https://github.com/adrenickchrome/rdy-core/releases/download/v0.71.0/rdy-0.71.0-x86_64-unknown-linux-gnu.tar.gz
+tar -xzf rdy-0.71.0-x86_64-unknown-linux-gnu.tar.gz
+mkdir -p ~/.local/bin && mv rdy-0.71.0-x86_64-unknown-linux-gnu/rdy ~/.local/bin/
 ```
 
 **Windows (x86_64), in PowerShell:**
 
 ```powershell
-Invoke-WebRequest -OutFile rdy-0.70.0-x86_64-pc-windows-msvc.tar.gz https://github.com/adrenickchrome/rdy-core/releases/download/v0.70.0/rdy-0.70.0-x86_64-pc-windows-msvc.tar.gz
-tar.exe -xzf rdy-0.70.0-x86_64-pc-windows-msvc.tar.gz
+Invoke-WebRequest -OutFile rdy-0.71.0-x86_64-pc-windows-msvc.tar.gz https://github.com/adrenickchrome/rdy-core/releases/download/v0.71.0/rdy-0.71.0-x86_64-pc-windows-msvc.tar.gz
+tar.exe -xzf rdy-0.71.0-x86_64-pc-windows-msvc.tar.gz
 New-Item -ItemType Directory -Force "$HOME\.local\bin" | Out-Null
-Move-Item -Force rdy-0.70.0-x86_64-pc-windows-msvc\rdy.exe "$HOME\.local\bin\"
+Move-Item -Force rdy-0.71.0-x86_64-pc-windows-msvc\rdy.exe "$HOME\.local\bin\"
 ```
 
 On macOS and Linux, if `~/.local/bin` is not on your PATH, add `export PATH="$HOME/.local/bin:$PATH"` to your shell profile. On Windows, add `$HOME\.local\bin` to your PATH. Then check:
@@ -55,7 +56,7 @@ On macOS and Linux, if `~/.local/bin` is not on your PATH, add `export PATH="$HO
 rdy --version
 ```
 
-It prints `rdy 0.70.0`.
+It prints `rdy 0.71.0`.
 
 On macOS, if you downloaded the archive in a browser instead of with curl, macOS may block the binary. Run `xattr -d com.apple.quarantine ~/.local/bin/rdy` once.
 
@@ -75,7 +76,7 @@ Each installer checks the release signature and the archive's SHA-256 before it 
 
 ## Release key
 
-This release is signed by rdy's machine release key, the same key that signed 0.46.0, 0.47.0, 0.48.0, 0.49.0, 0.50.0, 0.51.0, 0.52.0, 0.53.0, 0.54.0, 0.55.0, 0.56.0, 0.57.0, 0.60.0, 0.61.0, 0.62.0, 0.63.0, 0.64.0, 0.65.0, 0.66.0, 0.67.0, 0.68.0 and 0.69.0. To check the signature of your download, follow "Verify the download" in the README. The allowed-signers line for v0.70.0:
+This release is signed by rdy's machine release key, the same key that signed 0.46.0, 0.47.0, 0.48.0, 0.49.0, 0.50.0, 0.51.0, 0.52.0, 0.53.0, 0.54.0, 0.55.0, 0.56.0, 0.57.0, 0.60.0, 0.61.0, 0.62.0, 0.63.0, 0.64.0, 0.65.0, 0.66.0, 0.67.0, 0.68.0, 0.69.0 and 0.70.0. To check the signature of your download, follow "Verify the download" in the README. The allowed-signers line for v0.71.0:
 
 ```text
 rdy-release namespaces="rdy-release-v1" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIUyk+U70yjuD/Ixg86ti9BBo0Kc/NL0ps3KAOAIVC/8
@@ -83,7 +84,7 @@ rdy-release namespaces="rdy-release-v1" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIUy
 
 Fingerprint: `SHA256:Tj8hfra0U07asaeSZkt1b5e1HGJ+w8vMzLrn+G6/+/M`.
 
-Compare this line and fingerprint with the ones in the README at v0.70.0. Use the key only when both match.
+Compare this line and fingerprint with the ones in the README at v0.71.0. Use the key only when both match.
 
 ## Try it: your first project
 
@@ -117,13 +118,13 @@ Compare this line and fingerprint with the ones in the README at v0.70.0. Use th
 
    A session lasts as long as one `rdy mcp` process, and keeps one actor and one run. To start another run, start a new `rdy mcp` process. On the same process, a second `rdy_session` with another actor or run gets `E_BAD_INPUT`. A client that starts a new process for each call must start a new session each time.
 
-   The agent starts its session with `rdy_session`. The call takes `actor`, its own `agent:` actor such as `agent:claude`, `run`, a name for the work, and `role`, `reader` or `writer` (default `writer`). rdy's guide tells it to. Approving stays with you: an agent cannot start an approver session over MCP.
+   The agent starts its session with `rdy_session`. The call takes `actor`, its own `agent:` actor such as `agent:claude`, `run`, a name for the work, and `role`, `reader` or `writer` (default `writer`). The reply also holds the project overview. rdy's guide tells it to. Approving stays with you: an agent cannot start an approver session over MCP.
 
 4. **Ask your agent for something real.** For example:
 
    > Start an rdy session in your own view, then read its overview. Help me design retention for an AI support assistant. Our intent is to keep only the customer data we need, for as short a time as we can, and be able to explain the choices. Start with a decision to delete raw conversations after 30 days and keep anonymised metrics for 2 years. Create the storage docs and link them to the decision. Propose the first design for my approval.
 
-   The agent first loads its rules with `rdy_instructions`. Each ruleset has its own `kungfu` value and names the tools it covers. The agent passes each tool the value of the ruleset that covers it. On a later `rdy_instructions` call, it passes `kungfu` as a list of every value that it holds, the bootstrap's included. A call without the value, or with an old one, still runs, with the warning `W_KUNGFU`. A write to content whose `lifecycle` is `stable` must cite a brief token, in the write's `brief`. A write to draft content needs none, so the first writes in a new project need no brief. `rdy_brief` takes block ids or a path, and gives its token in `base.token`. For a write, pass the briefing token as `brief` beside `ops`. A brief reply holds it in `base.token`; an `E_BRIEF_REQUIRED` reply holds it in `briefing.base.token`. A list of decision ids is not a briefing token. Without ids or a path, `rdy_brief` refuses with `E_BAD_INPUT`. When `rdy_decide` or `rdy_write` creates blocks, its result also gives a token for those blocks, in `briefing.token`.
+   The agent first loads its rules with `rdy_instructions`. Each ruleset has its own `kungfu` value and names the tools it covers. The agent passes each tool the value of the ruleset that covers it. On a later `rdy_instructions` call, it passes `kungfu` as a list of every value that it holds, the bootstrap's included. A call without the value, or with an old one, still runs, with the warning `W_KUNGFU`. A write to content whose `lifecycle` is `stable` must cite a brief token, in the write's `brief`. A write to draft content needs none, so the first writes in a new project need no brief. `rdy_brief` takes block ids or a path, and gives its token in `base.token`. For a write, pass the briefing token as `brief` beside `ops`. A brief reply holds it in `base.token`; an `E_BRIEF_REQUIRED` reply holds it in `briefing.base.token`. A list of decision ids is not a briefing token. Without ids or a path, `rdy_brief` refuses with `E_BAD_INPUT`. When `rdy_decide` or `rdy_write` creates blocks, its result also gives a token for those blocks, in `briefing.token`. An agent that wants more of a read passes `max_tokens`. An MCP read gives 1,000 tokens when it names none.
 
    A doc type can ask for sections: a doc with `doc_type: overview` needs Summary and Goals. Create the doc and its required sections in one write. If you split them, expect `W_SKELETON_MISSING` until the sections exist. It is a warning, not a refusal.
 
@@ -159,26 +160,43 @@ Compare this line and fingerprint with the ones in the README at v0.70.0. Use th
 
    The site keeps running after `rdy site` exits. To stop it, close your agent's session first: quit the agent, or end the `rdy mcp` process that your client started. `rdy mcp` ends when its standard input closes. Then run `rdy serve --stop` in the project folder. An `rdy mcp` that is still open logs `E_DAEMON_GONE`. `rdy serve --stop` prints `stopped`, or `no daemon running` when none was running. Your meta project has its own daemon, which starts at the agent's first `rdy_instructions` call. Stop it with `rdy serve --stop --project <path>`. Use the path that `rdy setup` printed when it created the project. By default, the path is `.rdy/meta` in your home folder, such as `~/.rdy/meta`.
 
-## What changed since 0.69.0
+## What changed since 0.70.0
+
+### New features
+
+- **Ask for rows with a query.** `rdy_query` takes a new parameter, `query`. A query is a filter, then stages after a lone `|`: `where`, `follow <in|out> <link> [min..max] [as name]`, `select`, `count`, `count by`, `distinct`, `sort` and `limit`. A query returns rows, not blocks: `{columns, rows, total, steps, next?}`. `rdy q` takes the same text and prints rows, with `-` for a null value. With no stage, `rdy q` prints the same output as before. `rdy q --json` gives the row result with no paging.
+- **A query guide.** `rdy_schema` gives the query grammar and examples in the new result field `query`. `rdy q --help` shows the same guide.
+- **Limits of a query.** A query holds at most 4,000 characters and 16 stages. It uses at most 4,000,000 steps, and it holds at most 250,000 rows after any stage. A query over a limit gets `E_LIMIT`. A malformed query gets `E_BAD_INPUT`, with a message such as `query: <what> at column <n>`. A cut page drops rows from the end: pass `next` as `page`, with the same query and scope. A changed match set gets `E_PAGE_STALE`: start again with no cursor.
+- **Read many blocks in one call.** `rdy_context` takes `ids`, up to 100 block ids, in place of `id`. It also takes `path`, a block, a folder or a doc. Pass one of `id`, `ids` and `path`. The reply for `ids` or `path` lists `blocks`. When the budget cuts the reply, rdy keeps whole blocks and adds `truncated`, `omitted` and `omitted_ids`. More than 100 ids gets `E_LIMIT`.
+- **The overview in the session.** The reply of `rdy_session` holds the project overview in `overview`. When rdy cannot read it, the reply holds `overview_error`.
+- **Versions in a write result.** The result of `rdy_write`, `rdy_decide`, `rdy_supersede` and `rdy_revoke` lists `versions`: the version of each block that the write touched. Use one as the `base` of the next op on that block.
 
 ### Changes
 
-- **Less memory in a daemon that serves for a long time.** A daemon keeps the coverage of canon, of the change in flight and of each view, so that the next read can start from it. When a coverage read keeps its new result, rdy now drops the data that it kept from the earlier state for the same scope. After a write, rdy keeps that data only for canon, the change in flight and each open view that includes a change. An emptied or closed view keeps none: its next read works out its coverage again. The results do not change. In a soak test of 400 landings on the bench machine, the daemon's anonymous resident memory at landing 400 was about 558 MB, about 136 MB less than without this change. Memory still grows a little after the caches fill: see the known issues.
-- **Upgrade to 0.70.0.** You need no step of your own. Store format 19, dump format 4 and the store features stay as in rdy 0.69.0. rdy 0.70.0 opens a 0.69.0 store as it is, and loads every earlier dump. The agent guide's text changes, so the rulesets whose text changed get new kungfu values. After the upgrade, each agent calls `rdy_instructions` again for its current values.
+- **A `repin` that changes no pin is skipped.** A `repin` op without `code: true` that changes no pin used to refuse the whole `rdy_write` with `E_BAD_INPUT`. Now rdy skips that op, commits the other ops of the write, and adds the new warning `W_REPIN_NOOP` for each skipped repin. If no other op remains, rdy still refuses the write with `E_BAD_INPUT`, and the refusal carries the `W_REPIN_NOOP` issues. What to do: a client that relied on the refusal now sees success and a warning. Read `rdy_suspects` and the block's own pins before you try again.
+- **MCP reads give 1,000 tokens when a call names no `max_tokens`.** `rdy_search` and `rdy_suspects` gave 4,000 tokens, and the other reads gave the engine default. Now `rdy_search`, `rdy_suspects`, `rdy_overview`, `rdy_read`, `rdy_context`, `rdy_impact`, `rdy_log` and the list, show and compare reads of `rdy_view` give 1,000. `rdy_query` keeps 4,000, and `rdy_brief`, `rdy_diff` and the consequences of a write keep their own defaults. What to do: pass `max_tokens`, up to 100000, when you need a bigger first page. Page through the rest with `next`.
+- **`rdy_overview` returns two levels of the tree.** It used to return the whole tree up to the token budget. It now takes `path`, which opens the tree at a folder or a doc, and `depth`, from 1 to 32. A `path` that names no block gets `E_UNKNOWN_BLOCK`. A `path` that names neither a folder nor a doc, or a `depth` outside its range, gets `E_BAD_INPUT`. What to do: pass `depth` for more levels.
+- **A block warning shows once for each session.** rdy shows a warning for a block once for each block, code and session. A later repeat comes back as `warnings_repeated`, a count, not as a list entry. The `warnings` key stays, and it can be empty. What to do: a client that counts the warnings in each reply sees fewer. Read `warnings_repeated` as "rdy already told this session".
+- **`rdy_query` takes `filter` or `query`.** `filter` is no longer required. A client that sends `filter` works as before. A client that sends neither, or both, gets `E_BAD_INPUT`.
+
+- **Upgrade to 0.71.0.** You need no step of your own. Store format 19, dump format 4 and the store features stay as in rdy 0.70.0. rdy 0.71.0 opens a 0.70.0 store as it is, and loads every earlier dump. You do not need to dump and load. The agent guide's text changes, so the rulesets whose text changed get new kungfu values. After the upgrade, each agent calls `rdy_instructions` again for its current values.
 
 ### Fixes
 
-- **Deleting a project while its daemon runs.** When you deleted a project's `.rdy` folder while its daemon ran, the daemon's check of its project could make the file `.rdy/run/start.reservation` again during the delete. The delete could then fail with "Directory not empty". The check now opens that file only when it exists, so the delete removes the whole folder.
+- **`fields.summary` reads the authored field.** A custom field named `summary` no longer aliases the computed `summary` column. A filter reads `fields.summary` as the authored field. A query reads the computed `summary` column on its own.
+- **A fetched dump is checked end to end.** When `rdy clone` by URL or a history fetch gets a dump, rdy reads it to its end and checks every record hash. Then it links the partial dump into place.
+- **A damaged dedup span map stops the open.** A damaged length in the middle of a dedup span map used to cut the map. Now rdy refuses the store as corrupt. Run `rdy fsck`.
+- **A source of foreign deliveries holds at most 100,000 entries.** rdy refuses another delivery or revocation. The message reads "source <name> holds the maximum of 100000 entries".
+- **A take of hub canon refuses an unresolved landing depth.** When rdy cannot resolve the depth of a landing, the take refuses. It used to use 0.
+- **A check module that runs out of host memory.** A memory or table growth that fails for lack of host memory is now a fault of rdy. It is no longer a trap of the module.
+- **The daemon and the store.** A stop of the daemon now takes the start lock and holds it through the drain. A reader under a move overlay has its own generation. Checked and prepared moves bind to the holder open that made them.
 
 ### Project and build
 
-- **A shorter Windows gate.** The `cli` and `io` test areas are each two test binaries now: `cli` and `cli_extra`, `io` and `io_more`. On Windows, the gate's test pool runs three heavy test binaries at once, not two. The first launch of each gate job builds in a new, empty target folder. On Windows, the gate's capacity samples read the CPU time from the kernel. Every test still runs.
-- **A status read in the gate's build.** In the gate's test build, which checks integer overflow, a daemon status read could fail with an internal error when it read the index cache's statistics during a write to the index. The read now waits until the write ends. The release build was not affected.
-- **Memory measures.** A build with the `qa-memory-census` feature measures the memory that each part of a serving daemon keeps. The bench's soak proofs use it. No release build has this feature.
-- **Hook runs in tests.** The test fixtures can now run hooks with no deadline, so a slow test machine does not end a hook run early. In normal use, the deadlines of hook runs and their cancel do not change.
-- **Steadier tests.** Several tests that failed at random are fixed: the site tests now wait for the site's worker, the tests that copy an open project on Windows copy it safely, and on Windows, the test harness waits until each process of a test job has ended. A test's watched commands now fail after 600 s and name the test, the command and its output so far.
-- **For a hub that runs rdy as a library.** The changes only add to the API, for example `hooks::RunPolicy` and `hooks::hook_run` in `rdy-engine`. Code outside rdy-core that compiled with rdy 0.69.0 still compiles.
-- **The contract.** No captured surface changed, so this release adds no contract. `crates/rdy-qa/fixtures/contracts/rdy-0680-v1.json` still matches every surface of rdy 0.70.0.
+- **Two new contracts.** The folder `crates/rdy-qa/fixtures/contracts/` gains `m5c-v1.json` for the query language and `ae3-v1.json` for the MCP cost pass.
+- **The gate.** The gate helper reuses a warm build target, with its checks. The opt-in flag `--prune-warm-targets` retires old warm targets and keeps the newest 3 and the current one.
+- **Release workflows.** The workflows `release-advance.yml` and `release-attestation-inputs.yml` are new. `release-advance.yml` runs a read-only release advancer dry run. `release-attestation-inputs.yml` produces the advisory attestation input. `release-candidate.yml` gets a last job that publishes the release from the candidate tag run. The install proof runs on publish. The install producer pins to the reviewed signer. These changes do not touch the binary.
+- **Tests.** A test checks a Windows census of retained batch buffers. A fixture holds the contract of the repin warning, and a test checks an uppercase cursor.
 
 ## Feedback
 
@@ -278,7 +296,6 @@ This is early. Tell us what worked and what did not: https://github.com/adrenick
   - Fuel counts come from wasmi 2.0.2's default operator costs. A later wasmi can change them, so a module near a fuel limit can pass in one release of rdy and fail in the next.
   - A module rule's reach can be slow when a written block has very many referencers. In a debug build, a block with 100,000 referencers did not finish in 7 minutes.
   - Two proposals that each add one block to a module rule's selection can both land on their old assessments. A later scan of the whole selection can then fail on the rule's fuel.
-  - A memory growth that fails for a lack of system memory returns -1 to the module. rdy then keeps the result as a trap of the module, not as a fault of rdy.
   - The verdict cache counts key and text bytes, not heap bytes. In one measurement, a full cache held about 474 MiB of heap.
   - The example module's JSON reader stops at the judged block's closing brace, and accepts some text that is not valid JSON. rdy always sends valid JSON, so the example reads its input right. Use a full JSON parser in your own module.
 - Snapshot deltas and the daemon:
@@ -327,13 +344,26 @@ This is early. Tell us what worked and what did not: https://github.com/adrenick
 - The corrected card in an `E_PROPOSAL_MOVED` refusal has no `base_status`. Read `rdy_pending` for it.
 - A print through a profile of your session's own view that is not recorded yet is refused as "no view". A recorded view works.
 - With `tensions.premise_shift` set to advisory, a valid confirm answer can get `E_PLAN_ITEM` after the pin refresh. Read the plan again, then answer.
+- Queries:
+  - In the text output of `rdy q` with stages, an empty list prints as nothing. A column can seem to vanish, such as `via` in a one-hop row. `rdy q --json` and `rdy_query` show the list.
+  - The second example in the query guide, `path ^= reference and planned = true | follow out decided_by as d | select path id d.id d.key d.status`, gives the path and id of the decision `d`, not of the note, because a bare column reads the current block. Select `start.path` and `start.id` for the note.
+  - After `select d.key`, a later `sort key` is refused with "unknown column key". A later stage names an emitted column as you wrote it in `select`.
+  - The daemon and `rdy q` return up to 250,000 rows with no limit on bytes.
+  - `tension` reads the open tensions at read time, also for a past scope.
+  - The adapter host of rdy-adapter has no query mode.
+- MCP reads and the daemon:
+  - A stop or an upgrade of the daemon can wait about 30 seconds for the start lock.
+  - A default MCP read can pass its budget of 1,000 tokens.
+  - A page can cut a large block.
+  - The default budget of the diff in `rdy_log` is now 1,000 tokens.
+  - The schema of `depth` in `rdy_overview` shows a minimum of 0, but rdy refuses a depth under 1.
 
 ## Third-party source (MPL-2.0)
 
 rdy is licensed MIT OR Apache-2.0. The binaries also contain two libraries under the [Mozilla Public License 2.0](https://www.mozilla.org/MPL/2.0/): `imbl` 7.0.2 and `imbl-sized-chunks` 0.2.0. This release attaches the exact source code of each, as its crates.io crate file. Each SHA-256 matches rdy's `Cargo.lock` at this release:
 
-- [imbl-7.0.2.crate](https://github.com/adrenickchrome/rdy-core/releases/download/v0.70.0/imbl-7.0.2.crate) — SHA-256: `46bad832b9b463ed9398b8506488cc2e3b897a9d44f13af115f382aac71f4fec`
-- [imbl-sized-chunks-0.2.0.crate](https://github.com/adrenickchrome/rdy-core/releases/download/v0.70.0/imbl-sized-chunks-0.2.0.crate) — SHA-256: `2a0813be332553f857953298749fa19549e8b61b80589757c29b4e2a804fa9c6`
+- [imbl-7.0.2.crate](https://github.com/adrenickchrome/rdy-core/releases/download/v0.71.0/imbl-7.0.2.crate) — SHA-256: `46bad832b9b463ed9398b8506488cc2e3b897a9d44f13af115f382aac71f4fec`
+- [imbl-sized-chunks-0.2.0.crate](https://github.com/adrenickchrome/rdy-core/releases/download/v0.71.0/imbl-sized-chunks-0.2.0.crate) — SHA-256: `2a0813be332553f857953298749fa19549e8b61b80589757c29b4e2a804fa9c6`
 
 Each archive's `THIRD-PARTY-NOTICES.txt` gives the license of every library in the binary.
 
@@ -392,11 +422,11 @@ cd '/path/to/download' &&
 'printf' '%s\n' 'rdy-release namespaces="rdy-release-v1" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIUyk+U70yjuD/Ixg86ti9BBo0Kc/NL0ps3KAOAIVC/8' > '/path/to/download/release-allowed-signers' &&
 'ssh-keygen' '-Y' 'verify' '-f' 'release-allowed-signers' '-I' 'rdy-release' '-n' 'rdy-release-v1' '-s' 'SHA256SUMS.sig' < '/path/to/download/SHA256SUMS' &&
 'shasum' '-a' '256' '-c' '--ignore-missing' 'SHA256SUMS' &&
-'mkdir' '/path/to/unpack' '/path/to/rdy-0.70.0' &&
-'tar' '-xzf' '/path/to/download/rdy-0.70.0-aarch64-apple-darwin.tar.gz' '-C' '/path/to/unpack' &&
-'mkdir' '-p' '/path/to/rdy-0.70.0/bin' &&
-'install' '-m' '755' '/path/to/unpack/rdy-0.70.0-aarch64-apple-darwin/rdy' '/path/to/rdy-0.70.0/bin/rdy' &&
-'/path/to/rdy-0.70.0/bin/rdy' '--version'
+'mkdir' '/path/to/unpack' '/path/to/rdy-0.71.0' &&
+'tar' '-xzf' '/path/to/download/rdy-0.71.0-aarch64-apple-darwin.tar.gz' '-C' '/path/to/unpack' &&
+'mkdir' '-p' '/path/to/rdy-0.71.0/bin' &&
+'install' '-m' '755' '/path/to/unpack/rdy-0.71.0-aarch64-apple-darwin/rdy' '/path/to/rdy-0.71.0/bin/rdy' &&
+'/path/to/rdy-0.71.0/bin/rdy' '--version'
 ```
 
 On Linux amd64:
@@ -406,11 +436,11 @@ cd '/path/to/download' &&
 'printf' '%s\n' 'rdy-release namespaces="rdy-release-v1" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIUyk+U70yjuD/Ixg86ti9BBo0Kc/NL0ps3KAOAIVC/8' > '/path/to/download/release-allowed-signers' &&
 'ssh-keygen' '-Y' 'verify' '-f' 'release-allowed-signers' '-I' 'rdy-release' '-n' 'rdy-release-v1' '-s' 'SHA256SUMS.sig' < '/path/to/download/SHA256SUMS' &&
 'sha256sum' '-c' '--ignore-missing' 'SHA256SUMS' &&
-'mkdir' '/path/to/unpack' '/path/to/rdy-0.70.0' &&
-'tar' '-xzf' '/path/to/download/rdy-0.70.0-x86_64-unknown-linux-gnu.tar.gz' '-C' '/path/to/unpack' &&
-'mkdir' '-p' '/path/to/rdy-0.70.0/bin' &&
-'install' '-m' '755' '/path/to/unpack/rdy-0.70.0-x86_64-unknown-linux-gnu/rdy' '/path/to/rdy-0.70.0/bin/rdy' &&
-'/path/to/rdy-0.70.0/bin/rdy' '--version'
+'mkdir' '/path/to/unpack' '/path/to/rdy-0.71.0' &&
+'tar' '-xzf' '/path/to/download/rdy-0.71.0-x86_64-unknown-linux-gnu.tar.gz' '-C' '/path/to/unpack' &&
+'mkdir' '-p' '/path/to/rdy-0.71.0/bin' &&
+'install' '-m' '755' '/path/to/unpack/rdy-0.71.0-x86_64-unknown-linux-gnu/rdy' '/path/to/rdy-0.71.0/bin/rdy' &&
+'/path/to/rdy-0.71.0/bin/rdy' '--version'
 ```
 
 On Windows amd64, in PowerShell:
@@ -423,16 +453,16 @@ $s = [IO.File]::Open('C:\path\to\download\release-allowed-signers', [IO.FileMode
 & 'cmd.exe' '/d' '/c' 'ssh-keygen.exe -Y verify -f release-allowed-signers -I rdy-release -n rdy-release-v1 -s SHA256SUMS.sig < SHA256SUMS'
 if ($LASTEXITCODE -ne 0) { throw 'a step failed' }
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $n = 0; foreach ($line in [IO.File]::ReadAllLines('C:\path\to\download\SHA256SUMS')) { $want = $line.Substring(0, 64); $name = $line.Substring(66); $file = [IO.Path]::Combine('C:\path\to\download', $name); if (Test-Path -LiteralPath $file) { $got = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLower(); if ($got -cne $want) { throw ($name + ': FAILED') }; [Console]::Out.Write($name + ': OK' + [char]10); $n++ } }; if ($n -eq 0) { throw 'no archive was checked' }
-foreach ($dir in @('C:\path\to\unpack', 'C:\path\to\rdy-0.70.0')) { if (Test-Path -LiteralPath $dir) { throw ($dir + ' exists') }; [void][IO.Directory]::CreateDirectory($dir) }
-& (Join-Path $env:SystemRoot 'System32\tar.exe') '-xzf' 'C:\path\to\download\rdy-0.70.0-x86_64-pc-windows-msvc.tar.gz' '-C' 'C:\path\to\unpack'
+foreach ($dir in @('C:\path\to\unpack', 'C:\path\to\rdy-0.71.0')) { if (Test-Path -LiteralPath $dir) { throw ($dir + ' exists') }; [void][IO.Directory]::CreateDirectory($dir) }
+& (Join-Path $env:SystemRoot 'System32\tar.exe') '-xzf' 'C:\path\to\download\rdy-0.71.0-x86_64-pc-windows-msvc.tar.gz' '-C' 'C:\path\to\unpack'
 if ($LASTEXITCODE -ne 0) { throw 'a step failed' }
-[void][IO.Directory]::CreateDirectory('C:\path\to\rdy-0.70.0\bin')
-[IO.File]::Copy('C:\path\to\unpack\rdy-0.70.0-x86_64-pc-windows-msvc\rdy.exe', 'C:\path\to\rdy-0.70.0\bin\rdy.exe')
-& 'C:\path\to\rdy-0.70.0\bin\rdy.exe' '--version'
+[void][IO.Directory]::CreateDirectory('C:\path\to\rdy-0.71.0\bin')
+[IO.File]::Copy('C:\path\to\unpack\rdy-0.71.0-x86_64-pc-windows-msvc\rdy.exe', 'C:\path\to\rdy-0.71.0\bin\rdy.exe')
+& 'C:\path\to\rdy-0.71.0\bin\rdy.exe' '--version'
 if ($LASTEXITCODE -ne 0) { throw 'a step failed' }
 }
 # Add the version's bin directory to PATH in this session:
-# $env:Path = 'C:\path\to\rdy-0.70.0\bin;' + $env:Path
+# $env:Path = 'C:\path\to\rdy-0.71.0\bin;' + $env:Path
 # rdy needs SSH_AUTH_SOCK, even when ssh works without it. Set it to the agent pipe:
 # $env:SSH_AUTH_SOCK = '\\.\pipe\openssh-ssh-agent'
 ```
@@ -446,16 +476,16 @@ cd '/path/to/download' &&
 'printf' '%s\n' 'rdy-release namespaces="rdy-release-v1" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIUyk+U70yjuD/Ixg86ti9BBo0Kc/NL0ps3KAOAIVC/8' > '/path/to/download/release-allowed-signers' &&
 'ssh-keygen' '-Y' 'verify' '-f' 'release-allowed-signers' '-I' 'rdy-release' '-n' 'rdy-release-v1' '-s' 'SHA256SUMS.sig' < '/path/to/download/SHA256SUMS' &&
 'shasum' '-a' '256' '-c' '--ignore-missing' 'SHA256SUMS' &&
-'xattr' '-d' 'com.apple.quarantine' '/path/to/download/rdy-0.70.0-aarch64-apple-darwin.tar.gz' &&
-'mkdir' '/path/to/unpack' '/path/to/rdy-0.70.0' &&
-'tar' '-xzf' '/path/to/download/rdy-0.70.0-aarch64-apple-darwin.tar.gz' '-C' '/path/to/unpack' &&
-'mkdir' '-p' '/path/to/rdy-0.70.0/bin' &&
-'install' '-m' '755' '/path/to/unpack/rdy-0.70.0-aarch64-apple-darwin/rdy' '/path/to/rdy-0.70.0/bin/rdy' &&
-'/path/to/rdy-0.70.0/bin/rdy' '--version'
+'xattr' '-d' 'com.apple.quarantine' '/path/to/download/rdy-0.71.0-aarch64-apple-darwin.tar.gz' &&
+'mkdir' '/path/to/unpack' '/path/to/rdy-0.71.0' &&
+'tar' '-xzf' '/path/to/download/rdy-0.71.0-aarch64-apple-darwin.tar.gz' '-C' '/path/to/unpack' &&
+'mkdir' '-p' '/path/to/rdy-0.71.0/bin' &&
+'install' '-m' '755' '/path/to/unpack/rdy-0.71.0-aarch64-apple-darwin/rdy' '/path/to/rdy-0.71.0/bin/rdy' &&
+'/path/to/rdy-0.71.0/bin/rdy' '--version'
 ```
 
 Add the version's bin directory to PATH in this shell.
-Replace `<version-prefix>` with the version prefix, such as `/path/to/rdy-0.70.0`:
+Replace `<version-prefix>` with the version prefix, such as `/path/to/rdy-0.71.0`:
 
 ```sh
 export PATH="<version-prefix>/bin:$PATH"
