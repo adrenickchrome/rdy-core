@@ -269,11 +269,13 @@ class Boundaries(unittest.TestCase):
         for word in ('secrets.', 'create-github-app-token', 'RDY_RELEASE_PUBLISHER', 'RDY_PUBLISHER_TOKEN',
                      'gh release', 'contents: write', 'concurrency'):
             self.assertNotIn(word, signer_text)
-        # The publisher App lives in the caller's promote job only. The web App lives in the notify workflow only.
+        # The publisher App lives in the caller's promote job and the candidate run's publish job only. The web App
+        # lives in the notify workflow only.
         for name in all_workflows():
             text = text_of(name)
-            if name != 'release.yml':
+            if name not in ('release.yml', 'release-candidate.yml'):
                 self.assertNotIn('RDY_RELEASE_PUBLISHER', text, name)
+            if name != 'release.yml':
                 self.assertNotIn('RDY_PUBLISHER_TOKEN', text, name)
             if name != NOTIFY_PATH.name:
                 self.assertNotIn('RDY_WEB_DISPATCH', text, name)
@@ -293,18 +295,23 @@ class Boundaries(unittest.TestCase):
             self.assertNotIn('id-token', job_permissions(caller[job]))
             self.assertNotIn('create-github-app-token', caller[job])
         self.assertEqual(job_permissions(caller['promote']), {'actions': 'read', 'contents': 'read'})
-        # The candidate workflow has no secret and no repository write. Only its sign job holds OIDC and an
-        # environment (release-sign-ci), and that job builds nothing.
+        # The candidate workflow's one secret holder is its publish job (environment release, the publisher App
+        # token, the job token read-only). Only its sign job holds OIDC and an environment (release-sign-ci), and that
+        # job builds nothing. No job has a repository write permission.
         candidate = code_of(text_of('release-candidate.yml'))
-        self.assertNotIn('secrets.', candidate)
-        self.assertNotRegex(candidate, r'contents: write\b')
+        self.assertEqual(re.findall(r'secrets\.[A-Z_]+', candidate),
+                         ['secrets.RDY_RELEASE_PUBLISHER_APP_PRIVATE_KEY'])
+        self.assertNotRegex(candidate, r'(?m)^\s+contents: write\b')
         candidate_jobs = jobs_of(text_of('release-candidate.yml'))
         for job, block in candidate_jobs.items():
             with self.subTest(job=job):
                 holds = job == 'sign'
                 self.assertEqual((job_permissions(block) or {}).get('id-token') == 'write', holds)
                 self.assertEqual('environment: release-sign-ci' in block, holds)
-                self.assertEqual('environment:' in block, holds)
+                self.assertEqual('environment: release\n' in block, job == 'publish')
+                self.assertEqual('environment:' in block, job in ('sign', 'publish'))
+                self.assertEqual('secrets.' in block, job == 'publish')
+        self.assertEqual(job_permissions(candidate_jobs['publish']), {'contents': 'read'})
         self.assertEqual(job_permissions(candidate_jobs['sign']), {'contents': 'read', 'id-token': 'write'})
         for word in ('cargo', 'qa-release-package', 'candidate.py', 'secrets.'):
             self.assertNotIn(word, candidate_jobs['sign'])
