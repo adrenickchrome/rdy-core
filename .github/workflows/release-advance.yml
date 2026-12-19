@@ -1,10 +1,15 @@
-# The read-only release advancer (Phase 0). Every 30 minutes, and on demand, it reads GitHub for the release
-# chain of one version V and prints the next step and each hold: the stage, the would-be push or dispatch, the
-# trusted-parser qualification, the App binding and the attestation producers. It is a dry run. It writes
-# nothing: no push, no dispatch, no release, no comment. The job token is read only and reaches the one script.
+# The release advancer. Every 30 minutes, and on demand, it reads GitHub for the release chain of one version V
+# and prints the next step: published, rel, gate, security, candidate, publish. The candidate run publishes the
+# release in its own last job, so the advancer only waits on that job. The `advance` job writes nothing: no push,
+# no dispatch, no release, no comment. Its token is read only, and it has no environment, App token, identity
+# token or stored credential. The rel/<V> push stays a hand step.
 #
-# No job has an environment, an App token, an identity token, a write permission or a stored credential. The
-# optional version input reaches the script through env only, never as an expression in a shell word.
+# The one write is the `push` job, which runs only when the plan says push-candidate: the tag candidate/v<V> is
+# absent and the gate and security stages passed. With no controller key stored it prints the dry-run line and
+# succeeds. With the key it mints the controller App token and creates the ref once, then reads it back.
+#
+# The optional version input and the plan's outputs reach the scripts through env only, never as an expression in
+# a shell word.
 name: release-advance
 on:
   schedule:
@@ -21,12 +26,16 @@ concurrency:
   cancel-in-progress: true
 jobs:
   advance:
-    name: Release advance plan (dry run)
+    name: Release advance plan
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       actions: read
       contents: read
+    outputs:
+      action: ${{ steps.plan.outputs.action }}
+      version: ${{ steps.plan.outputs.version }}
+      sha: ${{ steps.plan.outputs.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -34,8 +43,55 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - name: Plan the next release step
+        id: plan
         env:
           GITHUB_TOKEN: ${{ github.token }}
           INPUT_VERSION: ${{ inputs.version }}
-          RDY_RELEASE_CONTROLLER_APP_ID: ${{ vars.RDY_RELEASE_CONTROLLER_APP_ID }}
-        run: /usr/bin/python3 -I -B scripts/ci/release_advance.py plan --summary "$GITHUB_STEP_SUMMARY"
+        run: /usr/bin/python3 -I -B scripts/ci/release_advance.py plan --summary "$GITHUB_STEP_SUMMARY" --github-output "$GITHUB_OUTPUT"
+  push:
+    name: Push the candidate tag
+    needs: advance
+    if: needs.advance.outputs.action == 'push-candidate'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: release-controller
+    permissions:
+      contents: read
+    steps:
+      - name: Check that the controller key is stored
+        id: key
+        env:
+          KEY: ${{ secrets.RDY_RELEASE_CONTROLLER_APP_PRIVATE_KEY }}
+        run: |
+          if [ -n "$KEY" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Print the dry-run plan line
+        if: steps.key.outputs.present != 'true'
+        env:
+          VERSION: ${{ needs.advance.outputs.version }}
+          SHA: ${{ needs.advance.outputs.sha }}
+        run: 'echo "key absent: would push candidate/v$VERSION at $SHA"'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.key.outputs.present == 'true'
+        with:
+          ref: main
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Mint the controller token
+        id: token
+        if: steps.key.outputs.present == 'true'
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2, checked 2026-10-31
+        with:
+          app-id: ${{ vars.RDY_RELEASE_CONTROLLER_APP_ID }}
+          private-key: ${{ secrets.RDY_RELEASE_CONTROLLER_APP_PRIVATE_KEY }}
+          permission-contents: write
+      - name: Push the candidate tag
+        if: steps.key.outputs.present == 'true'
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          PUSH_VERSION: ${{ needs.advance.outputs.version }}
+          PUSH_SHA: ${{ needs.advance.outputs.sha }}
+        run: /usr/bin/python3 -I -B scripts/ci/release_advance.py push
