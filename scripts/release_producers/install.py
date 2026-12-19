@@ -43,12 +43,12 @@ cand, ev, gh, elig = common._release()
 rehearse = ev.rehearse
 ControllerError = cand.ControllerError
 
-H = '3dac36753d9512773f91a2650c79e2805941ecbd'
+H = '56f1c27d0c59de9273c338558b4bf642d6a5bc15'
 RUST = '1.99.0'
 RECIPE = ('cargo +1.99.0 build --locked --offline --release -p rdy-qa --bin qa-release-install '
           '--target <fixed-native-target>\n')
 RECIPE_SHA256 = 'a5abc9b8e8689be5a7853ee48280f5017295f4d0e2380af89783829d2b909057'
-LOCK_SHA256 = '126dfc4360e2630c9d9ccaec4118e78d7653891779306fbe8d46e182830415fc'
+LOCK_SHA256 = '4b98adc964177456bced6f85d61dcb4f86a21859fccb765e876a922af7c7bd23'
 CHECKER = 'qa-release-install'
 CHECKER_MAX = 256 * cand.MIB
 # The runner and machine each native target must report: no emulation, no other architecture.

@@ -3,7 +3,7 @@ failed-read exit and the workflow's read-only policy.
 
 Nothing here reaches the network or needs a `.git`. `decide` runs on fake facts; the readers take file text as a
 string; the REST client runs on a fake transport. The trusted `eligibility.py` text is the fixture of the
-`3dac3675` SECURITY_WORKFLOWS block, and the workflow files are read from the working tree.
+`56f1c27d` SECURITY_WORKFLOWS block, and the workflow files are read from the working tree.
 """
 import copy
 import importlib.util
@@ -18,7 +18,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / '.github/workflows'
-FIXTURE = Path(__file__).resolve().parent / 'fixtures' / 'eligibility-3dac3675-security.txt'
+FIXTURE = Path(__file__).resolve().parent / 'fixtures' / 'eligibility-56f1c27d-security.txt'
 SCRIPT = ROOT / 'scripts/ci/release_advance.py'
 
 spec = importlib.util.spec_from_file_location('release_advance', SCRIPT)
@@ -26,10 +26,12 @@ ra = importlib.util.module_from_spec(spec)
 sys.modules['release_advance'] = ra
 spec.loader.exec_module(ra)
 
-PIN = '3dac36753d9512773f91a2650c79e2805941ecbd'
+PIN = '56f1c27d0c59de9273c338558b4bf642d6a5bc15'
 S = 'a' * 40
 MAIN = 'b' * 40
-FAST = 'Fast gate (Linux x86-64)'
+GATE_JOB = 'Release gate (x86_64-unknown-linux-gnu)'
+GATE_PATH = '.github/workflows/gate.yml'
+FAST = 'Fast gate (Linux x86-64)'   # the job the previous signer required and main no longer defines
 APP_HOLD = 'no enrolled release-controller App'
 
 
@@ -350,7 +352,8 @@ class QualificationTests(unittest.TestCase):
 
     def test_security_workflows_are_read_with_ast_from_the_fixture(self):
         required, events = ra.read_security_policy(FIXTURE.read_text())
-        self.assertEqual(required[FAST], '.github/workflows/ci.yml')
+        self.assertEqual(required[GATE_JOB], GATE_PATH)
+        self.assertNotIn(FAST, required)
         self.assertEqual(len(required), 6)
         self.assertEqual(events, ['push', 'schedule', 'workflow_dispatch'])
 
@@ -379,9 +382,18 @@ class QualificationTests(unittest.TestCase):
                '  b:\n    name: Y ${{ inputs.z }}\n  c:\n    name: Z ${{ matrix.q }}\nname: after\n'
         self.assertEqual(ra.job_names(text), ['X (one)', 'X (two)', 'Y ${{ inputs.z }}', 'Z ${{ matrix.q }}'])
 
-    def test_fast_gate_hold_at_the_base_files(self):
-        """The base workflow files at the fixture pin: the parser requires a job that main no longer defines."""
+    def old_parser_trust(self):
+        """The base workflow files under a parser that still requires the job main no longer defines."""
         required, events = ra.read_security_policy(FIXTURE.read_text())
+        required = dict(required, **{FAST: '.github/workflows/ci.yml'})
+        paths = sorted(set(required.values()))
+        return {'pin': PIN, 'required': required, 'events': events,
+                'jobs': {path: ra.job_names(text_of(Path(path).name)) for path in paths}}
+
+    def test_a_required_job_main_does_not_define_holds(self):
+        """The parser requires a job that main no longer defines: the hold names it."""
+        required, events = ra.read_security_policy(FIXTURE.read_text())
+        required = dict(required, **{FAST: '.github/workflows/ci.yml'})
         paths = sorted(set(required.values()))
         t = {'pin': PIN, 'required': required, 'events': events,
              'jobs': {path: ra.job_names(text_of(Path(path).name)) for path in paths}}
@@ -394,12 +406,19 @@ class QualificationTests(unittest.TestCase):
         self.assertEqual(states(plan)[3], ('security', 'hold'))
 
     def test_the_hold_is_listed_whatever_the_stage(self):
-        required, events = ra.read_security_policy(FIXTURE.read_text())
-        t = {'pin': PIN, 'required': required, 'events': events,
-             'jobs': {path: ra.job_names(text_of(Path(path).name)) for path in set(required.values())}}
-        plan = ra.decide(facts(trust=t))
+        plan = ra.decide(facts(trust=self.old_parser_trust()))
         self.assertEqual(plan['next_action']['text'], 'hold: ' + APP_HOLD)
         self.assertEqual([h['job'] for h in plan['holds'] if h['kind'] == 'trusted-parser'], [FAST])
+
+    def test_no_hold_at_the_pin_with_the_base_files(self):
+        """At the re-pinned signer every required job exists in the base workflow files."""
+        required, events = ra.read_security_policy(FIXTURE.read_text())
+        paths = sorted(set(required.values()))
+        t = {'pin': PIN, 'required': required, 'events': events,
+             'jobs': {path: ra.job_names(text_of(Path(path).name)) for path in paths}}
+        self.assertIn(GATE_JOB, t['jobs'][GATE_PATH])
+        plan = ra.decide(at_security(trust=t, security=empty_security(t)))
+        self.assertEqual([h for h in plan['holds'] if h['kind'] == 'trusted-parser'], [])
 
     def test_no_qualification_hold_when_every_job_exists(self):
         plan = ra.decide(at_candidate())
@@ -411,13 +430,21 @@ class BindingTests(unittest.TestCase):
         plan = ra.decide(facts(coordinators=coordinators, app_id_var=var))
         return [h['reason'] for h in plan['holds'] if h['kind'] == 'app']
 
-    def test_policy_at_the_base_has_no_app(self):
+    def test_policy_binds_the_app_on_a_coordinator_other_than_the_founder(self):
         rows = ra.coordinators_of((ROOT / 'release-keys/evidence-policy.json').read_text())
-        # Behavior, not the exact list: no coordinator at the base is bound to an App, so the App hold stands.
-        self.assertFalse([r for r in rows if r.get('app_id') is not None and r.get('installation_id') is not None])
-        self.assertFalse(ra.app_bound(rows, '123'))
-        self.assertEqual(self.holds(rows, '123'), [APP_HOLD])
-        self.assertEqual(self.holds(rows, ''), [APP_HOLD])
+        founder = [r for r in rows if r.get('actor_id') == 32169767]
+        self.assertEqual(founder, [{'actor_id': 32169767, 'app_id': None, 'installation_id': None}])
+        bound_rows = [r for r in rows if r.get('app_id') is not None and r.get('installation_id') is not None]
+        self.assertEqual(bound_rows, [{'actor_id': 369616383, 'app_id': 6239579, 'installation_id': 193417365}])
+        self.assertNotIn(bound_rows[0]['actor_id'], [r['actor_id'] for r in founder])
+        # The App hold clears only with the repository variable that names the bound App.
+        self.assertTrue(ra.app_bound(rows, '6239579'))
+        self.assertTrue(ra.app_bound(rows, ' 6239579\n'))
+        self.assertEqual(self.holds(rows, '6239579'), [])
+        for var in ('', None, '123', '32169767', '369616383', '193417365'):
+            with self.subTest(var=var):
+                self.assertFalse(ra.app_bound(rows, var))
+                self.assertEqual(self.holds(rows, var), [APP_HOLD])
 
     def test_binding_absent_null_ids_wrong_id_and_correct_id(self):
         self.assertEqual(self.holds([], '4242'), [APP_HOLD])
@@ -585,13 +612,14 @@ class ReadFactsTests(unittest.TestCase):
         self.assertEqual((f['version'], f['sha'], f['rel_head'], f['gate'], f['candidate_tag']),
                          ('0.70.0', MAIN, None, None, False))
         self.assertEqual(f['trust']['pin'], PIN)
-        self.assertIn(FAST, f['trust']['required'])
-        self.assertNotIn(FAST, f['trust']['jobs']['.github/workflows/ci.yml'])
+        self.assertEqual(f['trust']['required'][GATE_JOB], GATE_PATH)
+        self.assertIn(GATE_JOB, f['trust']['jobs'][GATE_PATH])
+        self.assertNotIn(FAST, f['trust']['required'])
         self.assertTrue(transport.calls)
         plan = ra.decide(f)
         self.assertEqual(plan['next_action']['held_action'], 'push rel/0.70.0 at ' + MAIN)
         kinds = {h['kind'] for h in plan['holds']}
-        self.assertEqual(kinds, {'trusted-parser', 'app', 'attestation'})
+        self.assertEqual(kinds, {'app', 'attestation'})
 
     def test_version_defaults_to_the_workspace_version(self):
         f, _ = self.read({}, version='')
@@ -617,6 +645,8 @@ class ReadFactsTests(unittest.TestCase):
                                                        'conclusion': 'success'}]}),
             '/actions/runs/61/jobs': (200, {'jobs': [{'name': 'Core CI', 'status': 'completed',
                                                        'conclusion': 'success'}]}),
+            '/actions/runs/5/jobs': (200, {'jobs': [{'name': GATE_JOB, 'status': 'completed',
+                                                      'conclusion': 'success'}]}),
             '/actions/runs/70/jobs': (200, {'jobs': [{'name': 'Core security', 'status': 'completed',
                                                        'conclusion': 'failure'}]}),
             '/actions/workflows/release-candidate.yml/runs': (200, {'workflow_runs': [
@@ -646,7 +676,10 @@ class ReadFactsTests(unittest.TestCase):
         ci, security = f['security']['.github/workflows/ci.yml'], f['security']['.github/workflows/security.yml']
         self.assertEqual((ci['run_id'], ci['conclusion'], ci['newer_in_progress']), (60, 'success', False))
         self.assertEqual(ci['jobs']['Core CI'], [{'status': 'completed', 'conclusion': 'success'}])
-        self.assertEqual(ci['jobs'][FAST], [])
+        self.assertEqual(ci['jobs'], {'Core CI': [{'status': 'completed', 'conclusion': 'success'}]})
+        gate = f['security'][GATE_PATH]
+        self.assertEqual((gate['run_id'], gate['conclusion']), (5, 'success'))
+        self.assertEqual(gate['jobs'], {GATE_JOB: [{'status': 'completed', 'conclusion': 'success'}]})
         self.assertEqual((security['run_id'], security['conclusion']), (70, 'success'))
         self.assertEqual(security['jobs']['Core security'], [{'status': 'completed', 'conclusion': 'failure'}])
         self.assertEqual(security['jobs']['CodeQL (rust)'], [])
@@ -899,8 +932,8 @@ class MainTests(unittest.TestCase):
         every = [{'name': n, 'status': 'completed', 'conclusion': 'success'} for n in trust()['required']]
         table['/actions/runs/90/jobs'] = (200, {'jobs': every})
         table['/actions/runs/91/jobs'] = (200, {'jobs': every})
-        shown = checkout_show({(S, '.github/workflows/ci.yml'): 'jobs:\n  a:\n    name: Core CI\n  b:\n'
-                                                              '    name: ' + FAST + '\n'})
+        table['/actions/runs/11/jobs'] = (200, {'jobs': every})
+        shown = checkout_show()
         with mock.patch.object(ra, 'git_head', return_value=MAIN), mock.patch.object(ra, 'git_show', shown), \
                 mock.patch.object(ra, 'Transport', lambda token: transport), \
                 mock.patch.object(ra, 'REPOSITORY', 'o/r'):
@@ -945,7 +978,7 @@ class MainTests(unittest.TestCase):
         self.assertEqual((plan['mode'], plan['version'], plan['sha']), ('dry-run', '0.70.0', MAIN))
         self.assertEqual(plan['next_action']['kind'], 'hold')
         self.assertIn('| rel | todo |', text)
-        self.assertIn(FAST, text)
+        self.assertNotIn(FAST, text)
         self.assertIn(APP_HOLD, text)
         self.assertIn('attestation producer', text)
 
