@@ -470,9 +470,9 @@ class rsig4_Candidate(Fixture):
                                         'install-linux', 'install-mac', 'install-windows', 'publish', 'sign'])
         self.assertIn('\npermissions: {}\n', WORKFLOW)
         self.assertNotIn('continue-on-error', WORKFLOW)
-        # The two publisher App secrets are named once each, in the publish job only (its own pin is below).
+        # The one publisher App secret, its key, is named once, in the publish job only (its own pin is below).
         self.assertEqual(re.findall(r'secrets\.[A-Z_]+', WORKFLOW),
-                         ['secrets.RDY_RELEASE_PUBLISHER_APP_ID', 'secrets.RDY_RELEASE_PUBLISHER_APP_PRIVATE_KEY'])
+                         ['secrets.RDY_RELEASE_PUBLISHER_APP_PRIVATE_KEY'])
         for job, block in jobs.items():
             self.assertEqual('secrets.' in block, job == 'publish', job)
         # Only the sign job holds an OIDC token, and it alone removes that token in an always() step.
@@ -609,12 +609,16 @@ class rsig4_Candidate(Fixture):
                       '          path: ${{ runner.temp }}/signature\n          merge-multiple: true\n'
                       '          digest-mismatch: error\n', publish)
         self.assertEqual(publish.count('digest-mismatch: error'), 2)
-        # the App token: minted by the pinned action, for contents: write, from the two environment secrets
+        # the App token: minted by the pinned action, for contents: write, from the environment's App id variable
+        # and its key secret
         self.assertIn('        id: token\n        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349'
                       ' # v2, checked 2026-10-31\n        with:\n'
-                      '          app-id: ${{ secrets.RDY_RELEASE_PUBLISHER_APP_ID }}\n'
+                      '          app-id: ${{ vars.RDY_RELEASE_PUBLISHER_APP_ID }}\n'
                       '          private-key: ${{ secrets.RDY_RELEASE_PUBLISHER_APP_PRIVATE_KEY }}\n'
                       '          permission-contents: write\n', publish)
+        # the App id variable is read once in the workflow, and only in the publish job
+        self.assertEqual(WORKFLOW.count('vars.RDY_RELEASE_PUBLISHER_APP_ID'), 1)
+        self.assertEqual(publish.count('vars.RDY_RELEASE_PUBLISHER_APP_ID'), 1)
         # the token reaches the script through env only
         self.assertEqual(publish.count('steps.token.outputs.token'), 1)
         self.assertIn('        env:\n          GH_TOKEN: ${{ steps.token.outputs.token }}\n        run: >-\n', publish)

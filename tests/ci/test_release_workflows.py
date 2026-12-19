@@ -300,7 +300,7 @@ class Boundaries(unittest.TestCase):
         # job builds nothing. No job has a repository write permission.
         candidate = code_of(text_of('release-candidate.yml'))
         self.assertEqual(re.findall(r'secrets\.[A-Z_]+', candidate),
-                         ['secrets.RDY_RELEASE_PUBLISHER_APP_ID', 'secrets.RDY_RELEASE_PUBLISHER_APP_PRIVATE_KEY'])
+                         ['secrets.RDY_RELEASE_PUBLISHER_APP_PRIVATE_KEY'])
         self.assertNotRegex(candidate, r'(?m)^\s+contents: write\b')
         candidate_jobs = jobs_of(text_of('release-candidate.yml'))
         for job, block in candidate_jobs.items():
