@@ -126,6 +126,7 @@ fn qly4_stdio_http_and_engine_rows_agree() {
         .unwrap();
     let got = query(&mut st, json!({"query":"type = claim | select id type"})).unwrap();
     assert_eq!(got, serde_json::to_value(expected).unwrap());
+    let engine = std::sync::Arc::downgrade(&st.engine);
     let http = HttpMcp::new(st.engine.clone(), NotifyHub::new());
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let post = |id: u64, tool: &str, args: Value| {
@@ -166,8 +167,15 @@ fn qly4_stdio_http_and_engine_rows_agree() {
     assert!(body.as_object_mut().unwrap().remove("reminder").is_some());
     assert_eq!(body, got);
     drop(http);
+    // A request's task can outlive its reply and holds the engine until the
+    // runtime ends it, so the runtime goes before the stdio server opens the store.
+    drop(runtime);
     // The process-backed stdio tool uses the same persisted state and session view.
     drop(st);
+    assert!(
+        engine.upgrade().is_none(),
+        "the in-process engine still holds the store, so the stdio server would see E_LOCKED"
+    );
     let mut c = McpClient::start(dir.path());
     c.call(
         "rdy_session",
