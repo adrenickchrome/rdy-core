@@ -311,6 +311,10 @@ class GateBuild(unittest.TestCase):
         self.assertEqual(warm.returncode, 0, warm.stdout + warm.stderr)
         self.assertIn('unusable --list:', warm.stdout)
         self.assertEqual([row['mode'] for row in launches(receipt)], ['warm-cold', 'warm-reuse'])
+        # The warm launch rewrote the record; tamper with that one, not the cold launch's. On macOS
+        # Cargo re-copies qa-gate on each run, so the cold record's artifact digest is stale there.
+        owner = json.loads(owner_path.read_text())
+        [unlisted] = [row for row in owner['test_inventory'] if row['key'].endswith('/test/unlisted')]
         unlisted['listing'] = 'changed custom executable output\n'
         owner['test_inventory_sha256'] = self.helper.inventory_digest(owner['test_inventory'])
         owner_path.write_text(json.dumps(owner))
@@ -361,7 +365,8 @@ class GateBuild(unittest.TestCase):
                     row = launches(receipt)[-1]
                     self.assertEqual(row['mode'], 'warm-clean-after-unready')
                     self.assertTrue(row['clean_after_unready'])
-                    self.assertEqual(row['target_dir'], str(target))
+                    # the helper records the resolved path (macOS temp dirs are under the /var link)
+                    self.assertEqual(row['target_dir'], os.path.realpath(target))
                     self.assertFalse((target / 'old-output').exists())
                     (target / 'old-output').write_text('must not survive')
                 probes = [json.loads(line) for line in probe.read_text().splitlines()]
@@ -372,7 +377,7 @@ class GateBuild(unittest.TestCase):
                                                   '--retry-failed', 'target/qa/report.json'],
                                      stand.env(**dict(job, GITHUB_RUN_ID='2')))
                 self.assertEqual(retried.returncode, 0, retried.stdout + retried.stderr)
-                self.assertEqual(stand.launched()[-1]['target'], str(target))
+                self.assertEqual(stand.launched()[-1]['target'], os.path.realpath(target))
 
     def test_r710g_unready_refuses_changed_inputs_and_failed_cleanup(self):
         stand = StandIn(self.tmp / 'stand')
@@ -807,16 +812,26 @@ class GateBuild(unittest.TestCase):
         cold = launch()
         self.assertEqual(cold.returncode, 0, cold.stdout + cold.stderr)
         exe = target / 'gate' / ('qa-gate' + EXE)
-        first = (exe.stat().st_ino, exe.stat().st_mtime_ns)
+
+        def built():
+            # The build-dir originals show whether a launch rebuilt the gate (the bin and its test
+            # harness). Cargo 1.99 copies the uplifted gate/qa-gate afresh on every macOS run, even
+            # a no-op one, so its file number changes there without a rebuild (rust-lang/cargo#17467).
+            found = sorted((p.name, p.stat().st_ino, p.stat().st_mtime_ns)
+                           for p in (target / 'gate' / 'deps').glob('qa_gate-*') if p.suffix in ('', '.exe'))
+            self.assertTrue(found)
+            return found
+
+        first = built()
         cold_list = subprocess.run([str(exe), '--list'], cwd=work, capture_output=True, text=True, check=True)
         warm_env = clean_env(PATH=path, **dict(job, GITHUB_RUN_ID='8'))
         warm = launch(warm_env)
         self.assertEqual(warm.returncode, 0, warm.stdout + warm.stderr)
-        self.assertEqual((exe.stat().st_ino, exe.stat().st_mtime_ns), first)
+        self.assertEqual(built(), first)
         changed_scratch = launch(warm_env, ['cargo', 'qa', '--tier', 'release', '--tmp-root', str(self.tmp / 'scratch'),
                                             '--budget-secs', '90', '--ceiling-secs', '120'])
         self.assertEqual(changed_scratch.returncode, 0, changed_scratch.stdout + changed_scratch.stderr)
-        self.assertEqual((exe.stat().st_ino, exe.stat().st_mtime_ns), first)
+        self.assertEqual(built(), first)
         warm_list = subprocess.run([str(exe), '--list'], cwd=work, capture_output=True, text=True, check=True)
         self.assertEqual(cold_list.stdout, warm_list.stdout)
         self.assertEqual([r['mode'] for r in launches(receipt)], ['warm-cold', 'warm-reuse', 'warm-reuse'])
