@@ -2260,8 +2260,14 @@ mod tests {
             text.contains("the server closed its output before the reply to request 7"),
             "{text}"
         );
-        // the exit is observed before the report, not raced with: the status is named
-        assert!(text.contains("had exited (exit status: 3)"), "{text}");
+        // the exit is observed before the report, not raced with: the status is named, in the
+        // words the platform's `ExitStatus` uses for it
+        let status = if cfg!(windows) {
+            "had exited (exit code: 3)"
+        } else {
+            "had exited (exit status: 3)"
+        };
+        assert!(text.contains(status), "{text}");
         assert!(!text.contains("no reply to request"), "{text}");
         assert!(SERVER_GONE.iter().any(|w| text.contains(w)));
     }

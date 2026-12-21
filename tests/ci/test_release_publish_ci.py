@@ -10,6 +10,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import unittest
 import urllib.parse
@@ -692,7 +693,39 @@ class Transport(unittest.TestCase):
         for line in source.splitlines():
             if line.startswith('import ') or line.startswith('from '):
                 module = line.split()[1].split('.')[0]
-                self.assertIn(module, sys.stdlib_module_names | {'candidate'}, line)
+                self.assertTrue(module == 'candidate' or stdlib_module(module), line)
+
+    def test_the_standard_library_check_refuses_a_third_party_module(self):
+        # yaml is the test-only PyYAML in site-packages; the path check runs on every version
+        for check in (stdlib_module, stdlib_module_by_path):
+            for name in ('json', 'sys', 'urllib', 'argparse'):
+                self.assertTrue(check(name), (check.__name__, name))
+            for name in ('yaml', 'candidate', 'no_such_module_fac1161'):
+                self.assertFalse(check(name), (check.__name__, name))
+
+
+def stdlib_module(name):
+    """Whether `name` is a standard library module. sys.stdlib_module_names is Python 3.10 and later."""
+    names = getattr(sys, 'stdlib_module_names', None)
+    return name in names if names is not None else stdlib_module_by_path(name)
+
+
+def stdlib_module_by_path(name):
+    """Python 3.9: a module is standard when it is built in or found in the standard library directory,
+    outside site-packages."""
+    if name in sys.builtin_module_names:
+        return True
+    spec = importlib.util.find_spec(name)
+    if spec is None or not spec.origin:
+        return False
+    if spec.origin == 'frozen':
+        return True
+    origin = os.path.realpath(spec.origin)
+    paths = sysconfig.get_paths()
+    stdlib = os.path.realpath(paths['stdlib'])
+    sites = {os.path.realpath(paths[key]) for key in ('purelib', 'platlib')}
+    return (origin.startswith(stdlib + os.sep)
+            and not any(origin.startswith(site + os.sep) for site in sites))
 
 
 if __name__ == '__main__':
