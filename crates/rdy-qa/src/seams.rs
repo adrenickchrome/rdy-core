@@ -108,7 +108,6 @@ pub const WINDOWS_SEAM_FILES: &[&str] = &[
     "crates/rdy-store/src/pio/windows_io.rs",
     "crates/rdy-store/src/pio/windows_security.rs",
     "crates/rdy-store/src/fileid/windows.rs",
-    "crates/rdy-daemon/src/sys/mod.rs",
     "crates/rdy-daemon/src/sys/site_socket.rs",
     "crates/rdy-daemon/src/sys/windows.rs",
     "crates/rdy-daemon/src/sys/windows/agent.rs",

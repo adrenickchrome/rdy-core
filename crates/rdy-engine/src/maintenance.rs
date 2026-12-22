@@ -263,6 +263,11 @@ fn apply_with(
     crate::handle::check_start(root, start)?;
     let dir = store_dir(root);
     rdy_store::follower::refuse_follower(&dir)?;
+    // D-BHHAH: an upgrade writes the store, so it takes the root lock like every writable open,
+    // for the apply and the reopen under it; another holder is E_LOCKED, with nothing written. The
+    // reopen below borrows both locks and takes neither again. (A daemon of the project holds the
+    // root lock until its drain ends, so a coordinator that retries E_LOCKED waits for it.)
+    let _root = crate::handle::take_root_lock(root)?;
     let lock = StoreLock::take(&dir)?;
     let plan = plan_with(root, registry)?;
     refuse_read_only(&plan)?;

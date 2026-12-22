@@ -79,6 +79,7 @@ use rdy_store::kinds;
 use rdy_store::layout::{
     LOADING_DIR, RUN_DIR, START_LOCK_FILE, STORE_DIR, TRANSITION_RECORD_FILE, install_loading_store,
 };
+use rdy_store::root_lock::RootLock;
 use rdy_store::segment::Location;
 use rdy_store::start_lock::StartGuard;
 use rdy_store::{StoreError, StoreLock};
@@ -507,12 +508,18 @@ pub(crate) fn place(
     })
 }
 
-/// Step 2 under the project's start lock (D-122E5): when the target's `.rdy` stands, the load
-/// takes the lock (`made` keeps it) before [`check_target`], and holds it through its placement.
-/// A daemon that drains an old store takes the same lock before its socket goes, so either it
-/// holds the lock and the load is `E_LOCKED`, or its socket still stands and the check finds it
-/// live. A `.rdy` the load makes is locked as it is made (step 3). A refused check gives the lock
-/// back and removes the run objects it made.
+/// Step 2 under the project's start lock (D-122E5) and root lock (D-BHHAH): when the target's
+/// `.rdy` stands, the load takes the start lock (`made` keeps it) before [`check_target`], and
+/// holds it through its placement. A daemon that drains an old store takes the same lock before
+/// its socket goes, so either it holds the lock and the load is `E_LOCKED`, or its socket still
+/// stands and the check finds it live. A `.rdy` the load makes is locked as it is made (step 3).
+///
+/// Beside it, whether or not the target's `.rdy` stands, the load try-takes the root lock, which
+/// lives outside `.rdy`, keyed by the canonical project root (`made` keeps it too), once the
+/// check has passed: a writer that lives while its `.rdy` was removed or replaced has no start
+/// lock or socket left to find, and still holds it, so the load is `E_LOCKED` and places
+/// nothing. The check's own refusals keep their order and their codes. A refused check gives the
+/// locks back and removes the run objects it made.
 pub(crate) fn check_target_locked(
     project: &Path,
     files: &[(String, Vec<u8>)],
@@ -523,7 +530,9 @@ pub(crate) fn check_target_locked(
         if std::fs::symlink_metadata(&dot).is_ok_and(|m| m.is_dir()) {
             made.take_start(&dot)?;
         }
-        check_target(project, files)
+        let absent = check_target(project, files)?;
+        made.take_root(project)?;
+        Ok(absent)
     })();
     if checked.is_err() {
         std::mem::take(made).release();
@@ -987,6 +996,9 @@ pub(crate) struct Made {
     /// The project's start lock, held from before `.rdy/store.loading` exists until the load ends:
     /// the undo runs under it.
     start: Option<StartGuard>,
+    /// The project's root lock (D-BHHAH), held from the target check until the load ends, after
+    /// the start lock goes: it lives outside `.rdy`, so it holds when `.rdy` does not stand.
+    root: Option<RootLock>,
     /// The run directory this load created. Run state that stood before stays.
     new_run: Option<PathBuf>,
     /// The start lock file this load created.
@@ -1012,6 +1024,33 @@ impl Made {
         self.dirs.extend(missing);
         create_dir_durable(dir).map_err(|e| io_at(dir, e))?;
         Ok(())
+    }
+
+    /// Try-takes the root lock of the project at `project`, keyed by its canonical root (the part
+    /// of the path that exists, resolved, then the rest as written). Another holder, a writer or
+    /// a daemon of the project that has not ended, is `E_LOCKED`: nothing is made, whatever
+    /// stands at `.rdy`. A lock file that keeps leaving its name counts as held.
+    fn take_root(&mut self, project: &Path) -> Result<(), RdyError> {
+        let (_, root) = resolve_target(project)?;
+        match RootLock::try_take(&root) {
+            Ok(Some(lock)) => {
+                self.root = Some(lock);
+                Ok(())
+            }
+            Ok(None) => {
+                let dir = project.display();
+                Err(RdyError::new(
+                    E_LOCKED,
+                    format!(
+                        "a daemon or a writer of {dir} still holds its root lock, so no store is placed there"
+                    ),
+                    format!(
+                        "wait until it ends, or run rdy serve --stop in {dir}, then load or clone again"
+                    ),
+                ))
+            }
+            Err(e) => Err(io_at(project, e)),
+        }
     }
 
     /// Takes the start lock of the project whose `.rdy` is `dot`, and remembers the run objects
@@ -1043,6 +1082,7 @@ impl Made {
             drop(self.lock.take());
             self.remove_run_objects();
             drop(self.start.take());
+            drop(self.root.take());
         } else {
             self.undo();
         }
@@ -1053,6 +1093,7 @@ impl Made {
     fn release(mut self) {
         self.remove_run_objects();
         drop(self.start.take());
+        drop(self.root.take());
     }
 
     /// Removes the run objects this load created. Its lock stays held by the open handle, and a
@@ -1102,6 +1143,7 @@ impl Made {
         let _ = place_point(PlaceStep::Undone);
         // only now may another process start here
         drop(self.start.take());
+        drop(self.root.take());
     }
 }
 

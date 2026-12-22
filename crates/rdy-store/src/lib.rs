@@ -51,6 +51,7 @@ pub mod redaction_import;
 pub mod redaction_io;
 mod retained;
 pub mod review;
+pub mod root_lock;
 pub mod segment;
 pub mod signature;
 pub mod snapshot;

@@ -847,7 +847,8 @@ async fn m4a2_host_runs_are_bounded_and_warn_only() {
     let project = std::fs::canonicalize(dir.path()).unwrap();
     let checkout = project.join("co");
     std::fs::create_dir_all(&checkout).unwrap();
-    let r = Rdy::init(&project, "rdy-standard").unwrap();
+    drop(Rdy::init(&project, "rdy-standard").unwrap());
+    let r = common::open_for_bind(&project);
     let mut yaml = std::fs::read_to_string(project.join(".rdy.yaml")).unwrap();
     yaml.push_str("code_repos: [app]\n");
     std::fs::write(project.join(".rdy.yaml"), yaml).unwrap();

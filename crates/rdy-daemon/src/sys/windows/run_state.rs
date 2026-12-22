@@ -16,7 +16,6 @@ pub use rdy_store::pio::{
 };
 use std::fs::{self, File, OpenOptions};
 use std::io;
-use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use windows_sys::Win32::Foundation::{ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED};
@@ -31,9 +30,10 @@ pub const MAX_ENDPOINT_RECORD: usize = MAX_PIPE_RECORD;
 pub const MAX_PID_RECORD: usize = PID_BOUND;
 
 /// The hash that names the project at the canonical path `root`, its pipe and its stop event: of
-/// the path's own UTF-16LE code units.
+/// the path's own UTF-16LE code units. It is the store's, the one hash that keys the project's
+/// root lock too (D-BHHAH), so the pipe and the lock name one project alike.
 pub fn project_hash(root: &Path) -> Hash {
-    records::hash_of_units(root.as_os_str().encode_wide())
+    rdy_store::root_lock::project_hash(root)
 }
 
 /// The pipe of the canonical project root `root`. It is never the short socket.

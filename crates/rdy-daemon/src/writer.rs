@@ -421,6 +421,29 @@ impl Writer {
             && catch_unwind(AssertUnwindSafe(|| published.tensions().is_ok())).unwrap_or(false)
     }
 
+    /// The writer guard's end for a daemon (D-BHHAH): a store whose project's `.rdy` or store was
+    /// removed, moved or replaced since it opened refuses every write (`Store::writer_lost`), and
+    /// its daemon stops: the project check finds the loss and stops it with `ProjectGone`. The
+    /// check may wait at the start lock, so it runs on a thread of its own, never on the writer.
+    fn stop_if_lost(&self, rdy: &Rdy) {
+        if !rdy.store().writer_lost() {
+            return;
+        }
+        let Some(http) = self.shared.upgrade().and_then(|sh| sh.http.get().cloned()) else {
+            return;
+        };
+        let spawned = std::thread::Builder::new()
+            .name("rdy-project-lost".into())
+            .spawn(move || {
+                http.check_project();
+            });
+        if let Err(e) = spawned {
+            log(&format!(
+                "could not start the check of a lost project ({e})"
+            ));
+        }
+    }
+
     fn idle_tick(&mut self, rdy: &mut Rdy) {
         match rdy.checkpoint_if_idle() {
             Err(e) if !self.checkpoint_failing => {
@@ -527,6 +550,7 @@ impl Writer {
                     // after the reply: the write's batches, one message each
                     self.forward();
                     self.log_transition_error(&rdy);
+                    self.stop_if_lost(&rdy);
                     published
                 }
                 Msg::Read(f, reply) => {

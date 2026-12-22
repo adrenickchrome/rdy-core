@@ -6,6 +6,7 @@ use rdy_engine::follower::{FollowerCore, seed};
 use rdy_engine::load::{PlaceStep, load, with_placement_hook_for_tests};
 use rdy_engine::{E_LOCKED, Rdy, RdyError, Session, WriteRequest};
 use rdy_model::{RepoId, Role};
+use rdy_store::root_lock::{RootLock, canonical_root};
 use rdy_store::start_lock::StartGuard;
 use serde_json::json;
 use std::cell::RefCell;
@@ -301,4 +302,59 @@ fn r6904_failed_entry_preserves_another_entrys_lock_and_record() {
         assert_eq!(run_state(&project), before, "{what}");
     }
     assert!(!start_held(&project), "a refused entry kept the lock");
+}
+
+/// Whether another taker is refused the root lock of the project at `root` (a handle holds it).
+fn root_held(root: &Path) -> bool {
+    RootLock::try_take(&canonical_root(root)).unwrap().is_none()
+}
+
+/// D-BHHAH: an init writes a store, so it takes the project's root lock as every writable open
+/// does. With another handle holding it, whatever stands at `.rdy`, the init is `E_LOCKED` and
+/// places nothing. With it free, the init works and its handle holds the lock for its life.
+#[test]
+fn bhhah_init_takes_the_root_lock_and_holds_it_for_the_handle() {
+    let base = tempfile::tempdir().unwrap();
+    let p = base.path().join("p");
+    std::fs::create_dir(&p).unwrap();
+    let held = RootLock::try_take(&canonical_root(&p)).unwrap().unwrap();
+    let e = refused("init", Rdy::init(&p, "rdy-standard"));
+    assert_eq!(e.code, E_LOCKED, "{e:?}");
+    assert_eq!(
+        std::fs::read_dir(&p).unwrap().count(),
+        0,
+        "the refused init placed nothing"
+    );
+    drop(held);
+
+    let r = Rdy::init(&p, "rdy-standard").unwrap();
+    assert!(root_held(&p), "the init's handle holds the root lock");
+    r.close().unwrap();
+    assert!(!root_held(&p), "the close frees it");
+    // a daemon's open of a project is the one writable open that takes none (its bind does)
+    let start = StartGuard::try_take(&p.join(".rdy")).unwrap().unwrap();
+    let r = Rdy::open_under_start(&p, &start).unwrap();
+    assert!(!root_held(&p), "a daemon's open takes none");
+    r.close().unwrap();
+    drop(start);
+    let r = Rdy::open(&p).unwrap();
+    assert!(root_held(&p), "every other writable open holds it");
+    drop(r);
+    assert!(!root_held(&p));
+}
+
+/// D-BHHAH: a writer whose `.rdy` was removed under it still holds the root lock, so an init of
+/// the same root is refused until that writer ends, and places nothing.
+#[test]
+fn bhhah_init_is_refused_while_a_writer_of_a_removed_rdy_lives() {
+    let base = tempfile::tempdir().unwrap();
+    let p = base.path().join("p");
+    let old = Rdy::init(&p, "rdy-standard").unwrap();
+    std::fs::remove_dir_all(&p).unwrap();
+    std::fs::create_dir(&p).unwrap();
+    let e = refused("init", Rdy::init(&p, "rdy-standard"));
+    assert_eq!(e.code, E_LOCKED, "{e:?}");
+    assert_eq!(std::fs::read_dir(&p).unwrap().count(), 0, "nothing placed");
+    // the old writer's `.rdy` is gone: it is not closed here (the path may hold another store)
+    std::mem::forget(old);
 }

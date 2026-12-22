@@ -51,6 +51,14 @@ impl FileId {
     }
 }
 
+/// The bytes of the canonical path `p` that a project hash takes (the pipe's, the site's ports and
+/// the root lock's, D-FPKPS, D-BHHAH). On Unix they are the path's own bytes. On Windows they are
+/// the path's UTF-16LE code units, so no native separator is converted and no unpaired surrogate
+/// is lost.
+pub fn path_hash_bytes(p: &Path) -> std::borrow::Cow<'_, [u8]> {
+    os::path_hash_bytes(p)
+}
+
 /// `could not read the file identity of {path}: {error}`, of the same kind as `e`.
 fn unidentified(path: &Path, e: io::Error) -> io::Error {
     io::Error::new(
@@ -183,8 +191,14 @@ mod os {
     use super::FileId;
     use std::fs::File;
     use std::io;
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
     use std::path::Path;
+
+    /// The path's own bytes.
+    pub(super) fn path_hash_bytes(p: &Path) -> std::borrow::Cow<'_, [u8]> {
+        std::borrow::Cow::Borrowed(p.as_os_str().as_bytes())
+    }
 
     fn id(meta: &std::fs::Metadata) -> FileId {
         FileId::Unix {
@@ -233,6 +247,10 @@ mod os {
 
     pub(super) fn id_at(path: &Path) -> io::Result<FileId> {
         id_of(&w::open_no_follow(path)?)
+    }
+
+    pub(super) fn path_hash_bytes(p: &Path) -> std::borrow::Cow<'_, [u8]> {
+        std::borrow::Cow::Owned(w::path_units_le(p))
     }
 
     pub(super) fn id_of(f: &File) -> io::Result<FileId> {

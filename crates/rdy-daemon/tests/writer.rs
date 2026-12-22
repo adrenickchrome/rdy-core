@@ -321,3 +321,68 @@ fn wrt1_the_writer_builds_the_tension_set_before_it_publishes_the_state() {
     assert!(st.tensions_built());
     shared.shutdown().unwrap();
 }
+
+/// The writer guard of a serving daemon (D-BHHAH, ISSUE-1551): a write that finds the project's
+/// `.rdy` removed is refused (`E_IO`, the store's refusal), and the daemon stops with
+/// `ProjectGone` by its project check: no later write lands in another store's segments, and
+/// the root lock the daemon took when it bound stays until the host's drain ends.
+#[cfg(unix)]
+#[test]
+fn a_refused_write_after_the_rdy_was_removed_stops_the_daemon_with_project_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = rdy_store::root_lock::canonical_root(dir.path());
+    Rdy::init(&root, "rdy-standard").unwrap().close().unwrap();
+    let run = rdy_daemon::start(rdy_daemon::ServeOptions {
+        project: root.clone(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        detach: false,
+        idle_timeout: None,
+        human_actor: None,
+        site_lan_override: None,
+    })
+    .expect("the daemon starts");
+    // a watchdog, for a failure message: with no stop of its own the wait below would never end
+    let handle = run.handle();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(120));
+        handle.stop();
+    });
+    let shared = std::sync::Arc::clone(run.shared());
+    // every write starts a segment, opened by the store's path
+    shared
+        .writer
+        .run(Box::new(|r| {
+            r.store_mut().set_segment_max(1);
+            Ok(serde_json::Value::Null)
+        }))
+        .expect("the writer");
+    assert!(
+        rdy_store::root_lock::RootLock::try_take(&root)
+            .unwrap()
+            .is_none(),
+        "the daemon holds the root lock from its bind"
+    );
+
+    std::fs::remove_dir_all(root.join(".rdy")).unwrap();
+    let late = shared.writer.run(Box::new(|r| {
+        r.store_mut().put_blob(b"a late write")?;
+        Ok(serde_json::Value::Null)
+    }));
+    let e = late.expect_err("the late write is refused");
+    assert_eq!(e.code, "E_IO", "{e}");
+    assert!(e.to_string().contains("removed, moved or replaced"), "{e}");
+    assert!(
+        !root.join(".rdy").exists(),
+        "the refused write made nothing at the path"
+    );
+
+    // the guard stops the daemon: no hello, no client, no check of the test's own
+    let reason = run.wait().expect("the daemon ends");
+    assert_eq!(reason, rdy_daemon::ExitReason::ProjectGone);
+    assert!(
+        rdy_store::root_lock::RootLock::try_take(&root)
+            .unwrap()
+            .is_some(),
+        "the host's drain freed the root lock"
+    );
+}

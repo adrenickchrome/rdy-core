@@ -15,6 +15,7 @@ use rdy_engine::{CompletionPhase, Rdy, with_completion_hook_for_tests};
 use rdy_store::StoreLock;
 use rdy_store::format::{FEATURES_FILE, StoreFeature, StoreFeatures, registered_features};
 use rdy_store::layout::RUN_DIR;
+use rdy_store::root_lock::{RootLock, canonical_root};
 use rdy_store::start_lock::{HandoffToken, RESERVATION_FILE, StartGuard};
 use rdy_store::upgrade::UpgradeStep;
 use serde_json::json;
@@ -512,6 +513,42 @@ fn wx8a_an_upgrade_refuses_another_projects_guard() {
     assert_eq!(format_text(&f), before, "nothing changed");
     let e = failed(Rdy::open_under_start(&f.root, &foreign), "refused");
     assert_eq!(e.code, rdy_engine::E_LOCKED);
+}
+
+/// D-BHHAH: an upgrade writes the store, so it takes the project's root lock like every writable
+/// open. While another holder has it the apply is `E_LOCKED` and writes nothing, and leaves the
+/// start lock it took free; once the holder is gone the same plan applies.
+#[test]
+fn bhhah_an_upgrade_is_refused_while_another_holds_the_root_lock() {
+    let f = Fixture::new();
+    let planned =
+        rdy_engine::maintenance::plan_with_registry_for_tests(&f.root, &registry()).unwrap();
+    let before = format_text(&f);
+    let held = RootLock::try_take(&canonical_root(&f.root))
+        .unwrap()
+        .expect("a free root lock");
+    let e = rdy_engine::maintenance::apply_planned_with_registry_for_tests(
+        &f.root,
+        &planned,
+        &registry(),
+    )
+    .expect_err("refused");
+    assert_eq!(e.code, rdy_engine::E_LOCKED, "{e:?}");
+    assert_eq!(format_text(&f), before, "nothing changed");
+    assert!(
+        StartGuard::try_take(&f.rdy_dir()).unwrap().is_some(),
+        "the refused apply let the start lock go"
+    );
+    drop(held);
+    rdy_engine::maintenance::apply_planned_with_registry_for_tests(&f.root, &planned, &registry())
+        .expect("the apply after the holder");
+    assert_ne!(format_text(&f), before, "applied");
+    assert!(
+        RootLock::try_take(&canonical_root(&f.root))
+            .unwrap()
+            .is_some(),
+        "the apply let the root lock go"
+    );
 }
 
 /// What the fake old daemon has seen: hellos it answered, and connections that sent nothing.

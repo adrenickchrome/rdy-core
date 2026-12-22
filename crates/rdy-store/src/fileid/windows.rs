@@ -52,6 +52,15 @@ fn info<T: Copy>(f: &File, class: FILE_INFO_BY_HANDLE_CLASS) -> io::Result<T> {
     Ok(unsafe { out.assume_init() })
 }
 
+/// The path's UTF-16LE code units as bytes: each unit counts as it is, with no case folding.
+pub(super) fn path_units_le(p: &Path) -> Vec<u8> {
+    use std::os::windows::ffi::OsStrExt;
+    p.as_os_str()
+        .encode_wide()
+        .flat_map(u16::to_le_bytes)
+        .collect()
+}
+
 /// The volume serial number and the 16 bytes of `FILE_ID_128.Identifier`, in index order.
 pub(super) fn id_of(f: &File) -> io::Result<(u64, [u8; 16])> {
     let i: FILE_ID_INFO = info(f, FileIdInfo)?;

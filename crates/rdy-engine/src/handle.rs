@@ -88,6 +88,19 @@ fn project_file_context(project: &Path) -> Result<Context, RdyError> {
     })
 }
 
+/// How an open takes the project's root lock (D-BHHAH).
+pub(crate) enum RootHold {
+    /// The open takes it and holds it for the life of its handle: every writable open but a
+    /// daemon's.
+    Take,
+    /// The open takes none: a daemon's open ([`Rdy::open_under_start`]), whose daemon takes the
+    /// lock itself when it binds and holds it until its drain ends. Nothing else is exempt.
+    Daemon,
+    /// The root lock the opener took first (an init, before it made anything): the handle holds
+    /// it for its life.
+    Held(rdy_store::root_lock::RootLock),
+}
+
 impl Rdy {
     pub fn init(project: &Path, pack: &str) -> Result<Rdy, RdyError> {
         crate::config_levels::refuse_follower(project)?;
@@ -115,6 +128,10 @@ impl Rdy {
                 "write .rdy.yaml with this project's settings (pack, name, decisions.home); rdy init does not adopt an existing store",
             ));
         }
+        // D-BHHAH: init writes a store, so it takes the root lock as every writable open does, before
+        // it makes anything: a project whose root lock another process holds (a writer whose
+        // `.rdy` was removed under it) is E_LOCKED and gets nothing. The first handle holds it.
+        let root_lock = take_root_lock(project)?;
         // dur1: .rdy and .rdy/packs are fsynced into their parents (the store adds .rdy/store)
         rdy_store::fsutil::create_dir_durable(&dot.join("packs")).map_err(io)?;
         load_pack(project, pack)?;
@@ -142,7 +159,13 @@ impl Rdy {
         })
         .expect("config yaml");
         rdy_store::fsutil::write_durable(&config, cfg.as_bytes()).map_err(io)?;
-        let mut r = Rdy::open_with(project, OpenPolicy::AutoUpgrade, None, entry.guard())?;
+        let mut r = Rdy::open_with(
+            project,
+            OpenPolicy::AutoUpgrade,
+            None,
+            entry.guard(),
+            RootHold::Held(root_lock),
+        )?;
         // plan M2e2: an empty store folds to no move and its state holds none, so the log is
         // reconciled here at no cost, and the first write logs only its own moves
         r.reconcile_transitions()?;
@@ -173,7 +196,13 @@ impl Rdy {
     /// borrow the guard and never take that lock again. A guard of another project is `E_LOCKED`.
     pub fn open_under_start(project: &Path, start: &StartGuard) -> Result<Rdy, RdyError> {
         check_start(project, start)?;
-        Rdy::open_with(project, OpenPolicy::AutoUpgrade, None, Some(start))
+        Rdy::open_with(
+            project,
+            OpenPolicy::AutoUpgrade,
+            None,
+            Some(start),
+            RootHold::Daemon,
+        )
     }
 
     /// Opens `project` as [`Rdy::open`] does, with upgrade policy `policy` (embedded callers):
@@ -181,7 +210,7 @@ impl Rdy {
     /// before the handle is returned; `RequireCurrent` refuses a store that needs either with
     /// E_STORE_FORMAT, before anything is written.
     pub fn open_with_policy(project: &Path, policy: OpenPolicy) -> Result<Rdy, RdyError> {
-        Rdy::open_with(project, policy, None, None)
+        Rdy::open_with(project, policy, None, None, RootHold::Take)
     }
 
     /// Test hook: opens the project or holder (`mode`) at `root` with policy `policy` and the
@@ -196,24 +225,41 @@ impl Rdy {
         registry: &[UpgradeStep],
     ) -> Result<Rdy, RdyError> {
         match mode {
-            StoreMode::Project => Rdy::open_with(root, policy, Some(registry), None),
-            StoreMode::Holder => Rdy::open_holder_with(root, policy, Some(registry), None),
+            StoreMode::Project => {
+                Rdy::open_with(root, policy, Some(registry), None, RootHold::Take)
+            }
+            StoreMode::Holder => {
+                Rdy::open_holder_with(root, policy, Some(registry), None, RootHold::Take)
+            }
         }
     }
 
     /// The store at `rdy_dir` (a `.rdy` directory), opened with `policy`: with this rdy's
     /// upgrade steps, or with `registry`'s (a test hook's).
+    ///
+    /// A writable open takes the project's root lock (D-BHHAH) and holds it for the life of the
+    /// handle, as `hold` says ([`RootHold`]): only a daemon's open (`RootHold::Daemon`) takes none,
+    /// because its daemon takes the root lock itself when it binds and holds it until its drain
+    /// ends. A project whose root lock another process holds is `E_LOCKED`, whatever `.rdy`
+    /// stands there now.
     pub(crate) fn open_store(
         rdy_dir: &Path,
         policy: OpenPolicy,
         registry: Option<&[UpgradeStep]>,
+        hold: RootHold,
     ) -> Result<Store, RdyError> {
-        Ok(match registry {
+        let mut store = match registry {
             None => layout::open_project_store_with_policy(rdy_dir, policy)?,
             Some(r) => {
                 Store::open_with_registry_for_tests(&rdy_dir.join(layout::STORE_DIR), policy, r)?
             }
-        })
+        };
+        match hold {
+            RootHold::Take => store.hold_root_lock()?,
+            RootHold::Daemon => {}
+            RootHold::Held(lock) => store.adopt_root_lock(lock),
+        }
+        Ok(store)
     }
 
     /// Opens `project` under `lock`, the store lock the caller took and keeps (a load, from
@@ -282,6 +328,7 @@ impl Rdy {
         policy: OpenPolicy,
         registry: Option<&[UpgradeStep]>,
         start: Option<&StartGuard>,
+        hold: RootHold,
     ) -> Result<Rdy, RdyError> {
         let context = project_context(project)?;
         // held across the open: start lock before store lock
@@ -289,7 +336,7 @@ impl Rdy {
             Some(_) => None,
             None => Some(enter(project)?),
         };
-        let store = Rdy::open_store(&project.join(".rdy"), policy, registry)?;
+        let store = Rdy::open_store(&project.join(".rdy"), policy, registry, hold)?;
         // a holder is never read as a project: it has no canon, config or pack (D-BPYN8)
         if store.mode()? == StoreMode::Holder {
             return Err(crate::holder::is_a_holder());
@@ -743,6 +790,17 @@ pub(crate) fn enter(project: &Path) -> Result<ProjectEntry, RdyError> {
                 Ok(ExistingLock::Absent) | Err(_) => Ok(entry),
             }
         }
+    }
+}
+
+/// The root lock (D-BHHAH) of the project at `project`, for a writer that does not open its store
+/// through [`Rdy::open_store`] (an init before it makes anything, an upgrade): another holder,
+/// whatever `.rdy` stands there, is `E_LOCKED`, and nothing is made.
+pub(crate) fn take_root_lock(project: &Path) -> Result<rdy_store::root_lock::RootLock, RdyError> {
+    match rdy_store::root_lock::RootLock::try_take(&rdy_store::root_lock::canonical_root(project)) {
+        Ok(Some(lock)) => Ok(lock),
+        Ok(None) => Err(StoreError::Locked(project.join(".rdy").join(layout::STORE_DIR)).into()),
+        Err(e) => Err(io(e)),
     }
 }
 

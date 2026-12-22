@@ -61,7 +61,12 @@ struct Busy {
 
 fn busy(dir: &Path, rename: Option<(&'static str, &'static str)>) -> Busy {
     let run = RunDir::of_project(dir);
-    let shared = Shared::new(Rdy::open(dir).unwrap());
+    // as a real daemon opens: under its start lock, which leaves the project's root lock to the
+    // daemon's bind (D-BHHAH)
+    let start = rdy_store::start_lock::StartGuard::try_take(run.rdy_dir())
+        .unwrap()
+        .expect("a free start lock");
+    let shared = Shared::new(Rdy::open_under_start(dir, &start).unwrap());
     shared.set_daemon_identity(VERSION, OTHER);
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -72,6 +77,7 @@ fn busy(dir: &Path, rename: Option<(&'static str, &'static str)>) -> Busy {
     config.build = OTHER.into();
     let mut d = Daemon::new(config, Arc::new(Renaming { inner, rename }));
     rt.block_on(d.bind()).unwrap();
+    drop(start);
     d.readiness().ready();
     let task = rt.spawn(d.run());
     let hello = Hello {

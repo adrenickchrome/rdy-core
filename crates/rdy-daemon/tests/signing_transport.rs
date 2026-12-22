@@ -702,7 +702,8 @@ async fn sig5_callbacks_are_invisible_to_mcp_and_ctl_clients() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sig5_waiting_for_an_agent_leaves_the_writer_available() {
     let dir = short_tempdir();
-    let shared = Shared::new(Rdy::init(dir.path(), "rdy-standard").unwrap());
+    drop(Rdy::init(dir.path(), "rdy-standard").unwrap());
+    let shared = Shared::new(common::open_for_bind(dir.path()));
     let signer = Signer {
         engine: Some(shared.engine()),
         ..Signer::default()
