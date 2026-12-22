@@ -35,13 +35,13 @@ use rdy_engine::instruction_coverage::{ToolInput, uncovered};
 use rdy_engine::kungfu_counts::Recorder;
 use rdy_engine::wc::state::{Place, WORKTREES_DIR, worktrees};
 use rdy_engine::{E_BAD_INPUT, E_IO, E_LIMIT, RdyError};
-use rdy_store::fileid::FileId;
 use rdy_store::pio::{self, EntryKind};
+use rdy_store::publish_unchanged::{self as unchanged, Entry, Moments, Published, Seen};
 use rdy_store::start_lock::FileLock;
 use serde_json::{Map, Value, json};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -529,7 +529,7 @@ impl LocalHooks {
         let existing = match pio::entry_kind_at(dir, name) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Step::io(path, e),
-            Ok(EntryKind::File) => match read_entry(dir, name, content.limit()) {
+            Ok(EntryKind::File) => match Seen::read(dir, name, content.limit() as u64) {
                 Ok(read) => Some(read),
                 Err(e) if pio::is_link_refusal(&e) => {
                     return Step::conflict(path, Conflict::UnsafePath);
@@ -552,7 +552,7 @@ impl LocalHooks {
         path: &Path,
         name: &OsStr,
         ours: &[u8],
-        existing: Option<Existing>,
+        existing: Option<Seen>,
         mode: Mode,
     ) -> Step {
         let Some(old) = existing else {
@@ -561,7 +561,7 @@ impl LocalHooks {
                 Mode::Remove => Step::done(FileResult::Kept),
             };
         };
-        let Some(bytes) = old.bytes.as_deref() else {
+        let Some(bytes) = old.bytes() else {
             return Step::conflict(path, Conflict::ExistingHook);
         };
         if bytes != ours {
@@ -590,7 +590,7 @@ impl LocalHooks {
         path: &Path,
         name: &OsStr,
         entries: &[(&'static str, Value)],
-        existing: Option<Existing>,
+        existing: Option<Seen>,
         mode: Mode,
     ) -> Step {
         let fresh = fresh_settings_of(entries);
@@ -601,7 +601,7 @@ impl LocalHooks {
                 (Mode::Remove, _) => Step::done(FileResult::Kept),
             };
         };
-        let Some(bytes) = old.bytes.as_deref() else {
+        let Some(bytes) = old.bytes() else {
             return Step::conflict(path, Conflict::InvalidSettings);
         };
         let Ok(Value::Object(mut settings)) = serde_json::from_slice::<Value>(bytes) else {
@@ -660,100 +660,83 @@ impl LocalHooks {
         }
     }
 
-    /// Creates the absent file `name` with `bytes`, exclusively and never through a link. A
-    /// file that appeared meanwhile is left as it is. A failed write removes what it made.
+    /// The entry `name` of the open folder `dir` of `path`, with its temp name.
+    fn entry<'a>(dir: &'a File, path: &'a Path, name: &'a OsStr, temp: &'a OsStr) -> Entry<'a> {
+        Entry {
+            dir,
+            dir_path: path.parent().unwrap_or(path),
+            name,
+            temp,
+        }
+    }
+
+    /// Creates the absent file `name` with `bytes`, never through a link and never over a file
+    /// that appeared meanwhile: a staged private file, then a move that refuses to replace. A
+    /// file that appeared is left as it is. A failed write removes what it made.
     fn create(&self, dir: &File, path: &Path, name: &OsStr, bytes: &[u8], exec: bool) -> Step {
-        self.publishing(path);
-        let f = match pio::create_private_at(dir, name) {
-            Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                return Step::conflict(path, Conflict::FileChanged);
+        let tmp = temp_name(name);
+        let entry = Self::entry(dir, path, name, &tmp);
+        let prepare = |dir: &File, at: &OsStr| {
+            if exec {
+                crate::sys::make_launcher_executable(dir, at)
+            } else {
+                Ok(())
             }
-            Err(e) => return Step::io(path, e),
         };
-        let made = FileId::of_file(&f);
-        let written = write_durable(&f, bytes)
-            .and_then(|()| {
-                if exec {
-                    crate::sys::make_launcher_executable(dir, name)
-                } else {
-                    Ok(())
-                }
-            })
-            .and_then(|()| pio::sync_open_dir(dir, path.parent().unwrap_or(path)))
-            .and_then(|()| self.injected());
-        // closed before any removal: Windows removes no file this handle keeps open
-        drop(f);
-        match written {
-            Ok(()) => Step::done(FileResult::Written),
-            Err(e) => {
-                // only the file made here, never a file put in its place
-                if let Ok(made) = made
-                    && FileId::lstat(path).is_ok_and(|now| now == made)
-                {
-                    let _ = pio::remove_file_at(dir, name);
-                }
-                Step::io(path, e)
-            }
+        let publishing = || self.publishing(path);
+        let injected = || self.injected();
+        let moments = Moments {
+            publishing: &publishing,
+            injected: &injected,
+        };
+        match unchanged::create_if_absent(&entry, bytes, &prepare, &moments) {
+            Ok(Published::Done) => Step::done(FileResult::Written),
+            Ok(Published::Changed) => Step::conflict(path, Conflict::FileChanged),
+            Err(e) => Step::io(path, e),
         }
     }
 
     /// Replaces the file `name`, read as `old`, with `bytes`: a private temporary file in the
-    /// same folder, then a rename over it once the file is still `old`, by identity and by
-    /// content. A file that changed is left as it is.
+    /// same folder, then a swap with the file once it is still `old`, by identity and by
+    /// content. A file that changed, before the swap or at the last moment, is left as it is.
     fn replace(
         &self,
         dir: &File,
         path: &Path,
         name: &OsStr,
-        old: &Existing,
+        old: &Seen,
         bytes: &[u8],
         done: FileResult,
     ) -> Step {
         let tmp = temp_name(name);
-        let f = match pio::create_private_at(dir, &tmp) {
-            Ok(f) => f,
-            Err(e) => return Step::io(path, e),
+        let entry = Self::entry(dir, path, name, &tmp);
+        let publishing = || self.publishing(path);
+        let injected = || self.injected();
+        let moments = Moments {
+            publishing: &publishing,
+            injected: &injected,
         };
-        let drop_tmp = || {
-            let _ = pio::remove_file_at(dir, &tmp);
-        };
-        let written = write_durable(&f, bytes).and_then(|()| self.injected());
-        // closed before the rename or the removal: Windows moves no file this handle keeps open
-        drop(f);
-        if let Err(e) = written {
-            drop_tmp();
-            return Step::io(path, e);
-        }
-        self.publishing(path);
-        if !old.still_at(dir, path, name) {
-            drop_tmp();
-            return Step::conflict(path, Conflict::FileChanged);
-        }
-        match pio::rename_at(dir, &tmp, name)
-            .and_then(|()| pio::sync_open_dir(dir, path.parent().unwrap_or(path)))
-        {
-            Ok(()) => Step::done(done),
-            Err(e) => {
-                drop_tmp();
-                Step::io(path, e)
-            }
+        match unchanged::replace_if_unchanged(&entry, old, bytes, &moments) {
+            Ok(Published::Done) => Step::done(done),
+            Ok(Published::Changed) => Step::conflict(path, Conflict::FileChanged),
+            Err(e) => Step::io(path, e),
         }
     }
 
-    /// Removes the file `name`, read as `old`, once it is still `old`.
-    fn remove(&self, dir: &File, path: &Path, name: &OsStr, old: &Existing) -> Step {
-        if let Err(e) = self.injected() {
-            return Step::io(path, e);
-        }
-        self.publishing(path);
-        if !old.still_at(dir, path, name) {
-            return Step::conflict(path, Conflict::FileChanged);
-        }
-        match pio::remove_file_at(dir, name)
-            .and_then(|()| pio::sync_open_dir(dir, path.parent().unwrap_or(path)))
-        {
-            Ok(()) => Step::done(FileResult::Removed),
+    /// Removes the file `name`, read as `old`, once it is still `old`: it is set aside, checked,
+    /// and put back when it is not `old`.
+    fn remove(&self, dir: &File, path: &Path, name: &OsStr, old: &Seen) -> Step {
+        let tmp = temp_name(name);
+        let entry = Self::entry(dir, path, name, &tmp);
+        let publishing = || self.publishing(path);
+        let injected = || self.injected();
+        let moments = Moments {
+            publishing: &publishing,
+            injected: &injected,
+        };
+        match unchanged::remove_if_unchanged(&entry, old, &moments) {
+            Ok(Published::Done) => Step::done(FileResult::Removed),
+            Ok(Published::Changed) => Step::conflict(path, Conflict::FileChanged),
             Err(e) => Step::io(path, e),
         }
     }
@@ -785,55 +768,6 @@ impl Content {
             Content::Settings(_) => MAX_HOOK_INPUT,
         }
     }
-}
-
-/// An existing file as read: its identity and its bytes, `None` when it is over the limit (not
-/// read in full).
-struct Existing {
-    id: FileId,
-    bytes: Option<Vec<u8>>,
-}
-
-impl Existing {
-    /// Whether the file `name` is still this one, by identity and by content.
-    fn still_at(&self, dir: &File, path: &Path, name: &OsStr) -> bool {
-        if !FileId::lstat(path).is_ok_and(|now| now == self.id) {
-            return false;
-        }
-        let limit = self.bytes.as_ref().map_or(0, Vec::len);
-        match read_entry(dir, name, limit) {
-            Ok(again) => again.id == self.id && again.bytes == self.bytes,
-            Err(_) => false,
-        }
-    }
-}
-
-/// Reads the regular file `name` of `dir`, never through a link, up to `limit` bytes; a larger
-/// file is not read in full.
-fn read_entry(dir: &File, name: &OsStr, limit: usize) -> io::Result<Existing> {
-    let f = pio::open_read_at(dir, name)?;
-    let meta = f.metadata()?;
-    if !meta.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "not a regular file",
-        ));
-    }
-    let id = FileId::of_file(&f)?;
-    if meta.len() > limit as u64 {
-        return Ok(Existing { id, bytes: None });
-    }
-    let mut bytes = Vec::new();
-    (&f).take(limit as u64 + 1).read_to_end(&mut bytes)?;
-    Ok(Existing {
-        id,
-        bytes: (bytes.len() <= limit).then_some(bytes),
-    })
-}
-
-fn write_durable(mut f: &File, bytes: &[u8]) -> io::Result<()> {
-    f.write_all(bytes)?;
-    f.sync_all()
 }
 
 /// A temporary name beside `name`, unique in this process.
