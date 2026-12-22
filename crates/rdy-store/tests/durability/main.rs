@@ -20,6 +20,7 @@ mod frame_recovery;
 mod import_seal;
 mod punch;
 mod read_only;
+mod root_lock;
 mod signing_atomic;
 mod snapshot_delta_upgrade;
 mod start_lock;

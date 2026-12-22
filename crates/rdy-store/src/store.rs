@@ -381,6 +381,14 @@ pub struct Store {
     /// Whether the last [`Store::roll_back`] cut the log back: `None` until one runs. Read by
     /// [`Store::seal_reporting`], which clears it first.
     last_rollback: Option<bool>,
+    /// The identity of the project's `.rdy` and `.rdy/store` at open, for a store in the project
+    /// layout (D-BHHAH writer guard): every append checks that both still stand as they were.
+    bound: Option<Bound>,
+    /// Set once the bound check failed: this writer stops, and every later write is refused.
+    lost: AtomicBool,
+    /// The project's root lock, held for the life of this writable handle when it was taken
+    /// ([`Store::hold_root_lock`]). Declared last: it goes after the store's own lock.
+    _root: Option<crate::root_lock::RootLock>,
 }
 
 /// What became of a held batch the store could not seal or was asked to abandon (plan M4bc): an
@@ -418,6 +426,50 @@ struct OpenBatch {
 /// held batch is open.
 pub(crate) fn batch_open(what: &str) -> StoreError {
     StoreError::Refused(format!("a held batch is open: seal it {what}"))
+}
+
+/// The `.rdy` and the `.rdy/store` a writer opened, by identity (D-BHHAH). A store outside the
+/// project layout (`<root>/.rdy/store`) binds nothing: it has no project to lose.
+struct Bound {
+    rdy: PathBuf,
+    rdy_id: FileId,
+    store: PathBuf,
+    store_id: FileId,
+}
+
+impl Bound {
+    /// The identities of the project whose store is at `dir`; `None` for a store that is not at
+    /// `<root>/.rdy/store`, and for one whose identities cannot be read.
+    fn of(dir: &Path) -> Option<Bound> {
+        let store = std::path::absolute(dir).ok()?;
+        let rdy = store.parent()?.to_path_buf();
+        if store.file_name()? != crate::layout::STORE_DIR || rdy.file_name()? != ".rdy" {
+            return None;
+        }
+        Some(Bound {
+            rdy_id: FileId::lstat(&rdy).ok()?,
+            store_id: FileId::lstat(&store).ok()?,
+            rdy,
+            store,
+        })
+    }
+
+    /// Whether both still stand as they did at open.
+    fn holds(&self) -> bool {
+        matches!(
+            (FileId::lstat(&self.rdy), FileId::lstat(&self.store)),
+            (Ok(rdy), Ok(store)) if rdy == self.rdy_id && store == self.store_id
+        )
+    }
+}
+
+/// The refusal of a write by a writer whose project's `.rdy` or store is no longer the one it
+/// opened (D-BHHAH): an I/O error, as every refusal of a store that cannot be written is.
+fn lost_error(dir: &Path) -> StoreError {
+    StoreError::Io(std::io::Error::other(format!(
+        "the project's .rdy or its store at {} was removed, moved or replaced since this writer opened it; the write is refused and this writer stops",
+        dir.display()
+    )))
 }
 
 /// The error of every write after a failed write that could not be rolled back.
@@ -2386,6 +2438,56 @@ impl Store {
         Ok(())
     }
 
+    /// The writer guard (D-BHHAH): before an append, which may open a new segment by its path, the
+    /// project's `.rdy` and `.rdy/store` must still be the ones this writer opened. When they are
+    /// not, the write is refused, and so is every later one: the writer stops, so a late write
+    /// never lands in another store's segments.
+    fn check_bound(&self) -> Result<(), StoreError> {
+        if self.lost.load(Ordering::Acquire) || self.bound.as_ref().is_some_and(|b| !b.holds()) {
+            self.lost.store(true, Ordering::Release);
+            return Err(lost_error(&self.dir));
+        }
+        Ok(())
+    }
+
+    /// Whether this writer found its project's `.rdy` or store removed, moved or replaced, and so
+    /// refuses every write ([`Store::check_bound`]).
+    pub fn writer_lost(&self) -> bool {
+        self.lost.load(Ordering::Acquire)
+            || self
+                .bound
+                .as_ref()
+                .is_some_and(|b| self.is_writable_handle() && !b.holds())
+    }
+
+    /// Whether this handle writes: a read-only store, a follower and a port's source do not.
+    fn is_writable_handle(&self) -> bool {
+        StoreReader::ensure_writable(self).is_ok()
+    }
+
+    /// Takes the project's root lock (D-BHHAH) and holds it until this handle drops. A store that
+    /// is not at `<root>/.rdy/store`, one this handle may not write and one that holds it already
+    /// take none. The lock is another process's (`Locked`) while a daemon or a writer of the
+    /// project that has not ended holds it, whatever `.rdy` stands now. The engine calls this
+    /// for each writable open of a project that is not a daemon's: a daemon takes the lock itself
+    /// when it binds and holds it until its drain ends.
+    pub fn hold_root_lock(&mut self) -> Result<(), StoreError> {
+        if self._root.is_some() || !self.is_writable_handle() {
+            return Ok(());
+        }
+        let Some(root) = self.bound.as_ref().and_then(|b| b.rdy.parent()) else {
+            return Ok(());
+        };
+        match crate::root_lock::RootLock::try_take(&crate::root_lock::canonical_root(root)) {
+            Ok(Some(lock)) => {
+                self._root = Some(lock);
+                Ok(())
+            }
+            Ok(None) => Err(StoreError::Locked(self.dir.clone())),
+            Err(e) => Err(StoreError::Io(e)),
+        }
+    }
+
     /// Whether a failed write or removal poisoned this store until a reopen.
     pub fn is_poisoned(&self) -> bool {
         self.poisoned
@@ -2793,6 +2895,9 @@ impl Store {
             completion_pending: false,
             synced_unindexed: false,
             last_rollback: None,
+            bound: Bound::of(dir),
+            lost: AtomicBool::new(false),
+            _root: None,
         };
         let (upto, end) = (store.index().indexed_upto()?, store.log.end());
         if upto > end {
@@ -2997,6 +3102,9 @@ impl Store {
             completion_pending: false,
             synced_unindexed: false,
             last_rollback: None,
+            bound: Bound::of(dir),
+            lost: AtomicBool::new(false),
+            _root: None,
         };
         // the log's features are the store's; FORMAT is judged as the writable open judges it,
         // and never repaired
@@ -3048,14 +3156,17 @@ impl Store {
 
     /// The one gate of every write (append, ref, seal, take, removal, reindex): a read-only
     /// store refuses with `ReadOnly` (E_STORE_READ_ONLY), a store whose upgrade completion is
-    /// pending with `UpgradeRequired`. It runs before a feature is activated, a held batch
-    /// changes or a file is created.
+    /// pending with `UpgradeRequired`, and a writer whose project's `.rdy` or store is not the one
+    /// it opened with an I/O error (the writer guard, D-BHHAH). It runs before a feature is
+    /// activated, a held batch changes or a file is created.
     pub fn ensure_writable(&self) -> Result<(), StoreError> {
         StoreReader::ensure_writable(self)?;
         if self.completion_pending {
             return Err(StoreError::UpgradeRequired);
         }
-        Ok(())
+        // D-BHHAH: a writer whose project's `.rdy` or store is not the one it opened refuses at
+        // the head of every write, before anything reads or opens a file by the store's path
+        self.check_bound()
     }
 
     /// Whether a sealed upgrade of this store waits for its completion: the engine's full
@@ -4106,6 +4217,7 @@ impl Store {
             self.last_batch_end = self.log.end();
             return Ok(());
         }
+        self.check_bound()?;
         let placed = self.log.append_batch(&prepared.frames)?;
         if placed != prepared.places {
             return Err(StoreError::Db(
@@ -4387,6 +4499,7 @@ impl Store {
             self.last_batch_end = self.log.end();
             return Ok(hashes);
         }
+        self.check_bound()?;
         let placed = self.log.append_batch(&batch)?;
         let entries = self.placed_entries(&batch, &placed)?;
         self.refuse_twin_deltas(&entries)?;
@@ -6600,6 +6713,7 @@ impl Store {
         for (kind, payload) in &batch {
             entries_for_frame(*kind, Hash::of(payload), ORIGIN, payload, &mut probe)?;
         }
+        self.check_bound()?;
         let before = self.log.end();
         let placed = match self.log.append_batch(&batch) {
             Ok(p) => p,
@@ -7426,6 +7540,8 @@ impl Store {
             .sum::<u64>()
             + HEADER
             + crate::segment::MARKER_MAX;
+        self.check_bound()
+            .map_err(crate::take_batch::TakeError::Store)?;
         self.log.roll_for_batch(size)?;
         let start = self.log.end();
         let mut frames: Vec<(u8, Hash)> = Vec::new();

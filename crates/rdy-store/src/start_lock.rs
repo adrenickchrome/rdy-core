@@ -99,11 +99,16 @@ impl FileLock {
 
     /// Whether the held file is the file at `path` now. A load that made a start lock removes it
     /// when it fails: a rival that opened the file before that holds a lock on nothing.
-    fn is_at(&self, path: &Path) -> bool {
+    pub(crate) fn is_at(&self, path: &Path) -> bool {
         matches!(
             (FileId::of_file(&self.0), FileId::lstat(path)),
             (Ok(held), Ok(named)) if held == named
         )
+    }
+
+    /// The held file, for its identity.
+    pub(crate) fn file(&self) -> &File {
+        &self.0
     }
 
     /// Test hook: a duplicate of the descriptor, as a spawned child holds one until exec.

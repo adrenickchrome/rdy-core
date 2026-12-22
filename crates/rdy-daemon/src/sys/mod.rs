@@ -83,21 +83,11 @@ compile_error!("rdy_daemon::sys has no implementation for this platform");
 /// D-DK03K). On Unix they are the path's own bytes, so the ports are as they were. On Windows
 /// they are the path's UTF-16LE code units, as the pipe name's hash takes them, so no native
 /// separator is converted and no unpaired surrogate is lost.
-#[cfg(unix)]
+///
+/// It is the store's ([`rdy_store::root_lock::path_hash_bytes`]): one function for the site's
+/// ports, the pipe name and the project's root lock (D-BHHAH).
 pub fn path_hash_bytes(p: &std::path::Path) -> std::borrow::Cow<'_, [u8]> {
-    std::borrow::Cow::Borrowed(path_bytes(p))
-}
-
-/// See the Unix form: the path's UTF-16LE code units.
-#[cfg(windows)]
-pub fn path_hash_bytes(p: &std::path::Path) -> std::borrow::Cow<'_, [u8]> {
-    use std::os::windows::ffi::OsStrExt;
-    std::borrow::Cow::Owned(
-        p.as_os_str()
-            .encode_wide()
-            .flat_map(u16::to_le_bytes)
-            .collect(),
-    )
+    rdy_store::root_lock::path_hash_bytes(p)
 }
 
 /// The first two lines of every `commit-msg` launcher rdy writes: what marks a hook file as

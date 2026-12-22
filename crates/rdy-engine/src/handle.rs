@@ -203,17 +203,27 @@ impl Rdy {
 
     /// The store at `rdy_dir` (a `.rdy` directory), opened with `policy`: with this rdy's
     /// upgrade steps, or with `registry`'s (a test hook's).
+    ///
+    /// A writable open takes the project's root lock (D-BHHAH) and holds it for the life of the
+    /// handle, unless `under_start`: a daemon's open, whose daemon takes the root lock itself
+    /// when it binds and holds it until its drain ends. A project whose root lock another
+    /// process holds is `E_LOCKED`, whatever `.rdy` stands there now.
     pub(crate) fn open_store(
         rdy_dir: &Path,
         policy: OpenPolicy,
         registry: Option<&[UpgradeStep]>,
+        under_start: bool,
     ) -> Result<Store, RdyError> {
-        Ok(match registry {
+        let mut store = match registry {
             None => layout::open_project_store_with_policy(rdy_dir, policy)?,
             Some(r) => {
                 Store::open_with_registry_for_tests(&rdy_dir.join(layout::STORE_DIR), policy, r)?
             }
-        })
+        };
+        if !under_start {
+            store.hold_root_lock()?;
+        }
+        Ok(store)
     }
 
     /// Opens `project` under `lock`, the store lock the caller took and keeps (a load, from
@@ -289,7 +299,7 @@ impl Rdy {
             Some(_) => None,
             None => Some(enter(project)?),
         };
-        let store = Rdy::open_store(&project.join(".rdy"), policy, registry)?;
+        let store = Rdy::open_store(&project.join(".rdy"), policy, registry, start.is_some())?;
         // a holder is never read as a project: it has no canon, config or pack (D-BPYN8)
         if store.mode()? == StoreMode::Holder {
             return Err(crate::holder::is_a_holder());

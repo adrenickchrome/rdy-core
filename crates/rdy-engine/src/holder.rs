@@ -153,7 +153,7 @@ impl Rdy {
             Some(_) => None,
             None => Some(enter(root)?),
         };
-        let store = Rdy::open_store(&root.join(".rdy"), policy, registry)?;
+        let store = Rdy::open_store(&root.join(".rdy"), policy, registry, start.is_some())?;
         if store.mode()? != StoreMode::Holder {
             return Err(is_a_project());
         }

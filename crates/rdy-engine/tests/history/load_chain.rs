@@ -21,6 +21,7 @@ use rdy_store::kinds;
 use rdy_store::layout::{RUN_DIR, START_LOCK_FILE};
 use rdy_store::pio::{Boundary, DurableStep, on_durable};
 use rdy_store::redaction_carried::{HOLDER_FIX, PROJECT_FIX};
+use rdy_store::root_lock::{RootLock, canonical_root};
 use rdy_store::segment::{Location, on_segment_write};
 use rdy_store::start_lock::StartGuard;
 use rdy_store::take_batch::UploadTarget;
@@ -1868,6 +1869,70 @@ fn wx8b_a_held_start_lock_refuses_the_load_before_it_writes() {
     drop(start);
     assert_eq!(tree(&to), before);
     chain_load(std::slice::from_ref(&t.f0), &to, None);
+}
+
+/// D-BHHAH (ISSUE-1551): the root lock lives outside `.rdy`, so a writer that outlives its `.rdy`
+/// still holds it. A load of a target with no `.rdy` and of one with a fresh, empty `.rdy` is
+/// `E_LOCKED` while another handle holds the lock, and places nothing: no `.rdy`, no run state.
+/// Once the holder is gone the same load goes ahead.
+#[test]
+fn bhhah_a_held_root_lock_refuses_a_load_whatever_stands_at_rdy() {
+    let _clock = pin_clock(1_000_000);
+    let t = three();
+    let d = t.dir.path();
+    for (name, rdy_stands) in [("no-rdy", false), ("replaced-rdy", true)] {
+        for by_chain in [true, false] {
+            let to = d.join(format!("{name}-{by_chain}"));
+            std::fs::create_dir_all(&to).unwrap();
+            if rdy_stands {
+                std::fs::create_dir(to.join(".rdy")).unwrap();
+            }
+            let before = tree(&to);
+            let held = RootLock::try_take(&canonical_root(&to))
+                .unwrap()
+                .expect("a free root lock");
+            let code = if by_chain {
+                chain_err(std::slice::from_ref(&t.f0), &to, None).code
+            } else {
+                load(&t.f0, &to).expect_err("the load is refused").code
+            };
+            assert_eq!(code, E_LOCKED, "{name}, chain {by_chain}");
+            assert_eq!(
+                tree(&to),
+                before,
+                "{name}, chain {by_chain}: it placed nothing"
+            );
+            drop(held);
+            // the lock held nothing back after its holder went
+            if by_chain {
+                chain_load(std::slice::from_ref(&t.f0), &to, None);
+            } else {
+                load(&t.f0, &to).expect("the load after the holder");
+            }
+            assert!(
+                RootLock::try_take(&canonical_root(&to)).unwrap().is_some(),
+                "{name}, chain {by_chain}: the load kept the root lock"
+            );
+        }
+    }
+}
+
+/// A load that the check refuses after it took the root lock gives it back.
+#[test]
+fn bhhah_a_refused_load_frees_the_root_lock() {
+    let _clock = pin_clock(1_000_000);
+    let t = three();
+    let first = t.dir.path().join("first");
+    load(&t.f0, &first).unwrap();
+    // a store stands: the check refuses it, after the root lock was taken
+    let e = load(&t.f0, &first).expect_err("a target with a store");
+    assert_eq!(e.code, E_ALREADY_EXISTS, "{e:?}");
+    assert!(
+        RootLock::try_take(&canonical_root(&first))
+            .unwrap()
+            .is_some(),
+        "the refused load kept the root lock"
+    );
 }
 
 #[test]

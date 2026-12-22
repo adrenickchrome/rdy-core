@@ -94,7 +94,14 @@ pub async fn daemon(version: &str, ready: bool, cfg: impl FnOnce(&mut DaemonConf
     if ready {
         readiness.ready();
     }
-    let task = tokio::spawn(d.run());
+    // the host's word that its last write has ended, once `run` returns: the project's root lock
+    // goes with it (D-BHHAH), and a successor of the project binds
+    let host = handle.clone();
+    let task = tokio::spawn(async move {
+        let ran = d.run().await;
+        host.drained();
+        ran
+    });
     TestDaemon {
         dir,
         run,
@@ -302,11 +309,15 @@ pub fn in_process_spawn(
             );
             d.bind().await.unwrap();
             let r = d.readiness();
+            let handle = d.handle();
             let t = tokio::spawn(d.run());
             r.progress("warming up");
             tokio::time::sleep(ready_after).await;
             r.ready();
             let _ = t.await;
+            // the host's word that its last write has ended: the project's root lock goes with it
+            // (D-BHHAH), and a successor of the project binds
+            handle.drained();
         });
         Ok(running())
     }

@@ -10,6 +10,7 @@ use crate::socket;
 use crate::sys;
 use rdy_store::fileid::FileId;
 use rdy_store::layout::STORE_DIR;
+use rdy_store::root_lock::RootLock;
 use rdy_store::start_lock::{ExistingLock, StartGuard};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -36,6 +37,23 @@ pub(crate) const DRAIN_AFTER_REPLY_BYTES: usize = 64 * 1024;
 
 /// The pause between two tries at the start lock of a project that is gone (D-122E5).
 const START_LOCK_RETRY: Duration = Duration::from_millis(2);
+
+/// How long a bind waits for the project's root lock (D-BHHAH) when another process holds it: a
+/// daemon of the project that is draining, or a writer that has not closed. The same bound as a
+/// start's wait at the start lock (`serve::LOCKED_RETRY`).
+const ROOT_LOCK_WAIT: Duration = Duration::from_secs(2);
+
+/// The pause between two tries at the root lock.
+const ROOT_LOCK_RETRY: Duration = Duration::from_millis(25);
+
+/// What the end of a daemon's drain hands back to its caller, which lets it go once its store is
+/// closed: the project's start lock, then the root lock (D-BHHAH). Dropping it frees both, the
+/// start lock first.
+#[must_use]
+pub struct DrainHold {
+    _start: Option<StartGuard>,
+    _root: Option<RootLock>,
+}
 
 /// One daemon log line on stderr: `<unix ms> rdy serve: <text>`. A failed write (a full disk
 /// under `daemon.log`, a closed stderr) loses the line, never the daemon.
@@ -470,6 +488,13 @@ impl HttpAdmission {
         })
     }
 
+    /// The project check of the daemon this admits into (see `DaemonHandle::check_project`):
+    /// True when its project is gone or replaced. The writer's guard runs it when a write found
+    /// the project's `.rdy` or store lost (D-BHHAH).
+    pub fn check_project(&self) -> bool {
+        self.keepers.check.check()
+    }
+
     /// The calls and listens admitted now.
     pub fn activity(&self) -> HttpActivity {
         // under the watch's lock: one consistent pair
@@ -628,19 +653,20 @@ impl DaemonHandle {
     /// last permit to end.
     pub fn drained(&self) {
         let mut files = self.files.lock();
-        let start = files.drained(&self.run);
+        let held = files.drained(&self.run);
         drop(files);
         // last: no load or successor acts before every file of this daemon is gone
-        drop(start);
+        drop(held);
     }
 
     /// A start that fails once its endpoint is bound and recorded, before `run`, while this
     /// process still holds the project's start lock (`start`). An ordinary stop would wait for
     /// that lock, which this process holds, and keep every file until a drain that never comes.
     /// This stop takes the held lock instead: the record and the endpoint go under it, then the
-    /// pid file. It hands the lock back, for the caller to let go once its store is closed.
+    /// pid file. It hands the locks back (the start lock and the root lock), for the caller to let
+    /// go once its store is closed.
     #[must_use]
-    pub fn stop_failed_start(&self, start: StartGuard) -> Option<StartGuard> {
+    pub fn stop_failed_start(&self, start: StartGuard) -> Option<DrainHold> {
         self.files.remove_endpoint_under(start, &self.run);
         self.stop();
         self.files.lock().drained(&self.run)
@@ -735,11 +761,42 @@ impl Daemon {
         }
     }
 
+    /// Takes the project's root lock (D-BHHAH), waiting up to [`ROOT_LOCK_WAIT`] for another
+    /// process that holds it. Held by another process after that, the bind fails and makes
+    /// nothing.
+    async fn take_root_lock(&self) -> io::Result<RootLock> {
+        let root = self.config.run.root();
+        let until = tokio::time::Instant::now() + ROOT_LOCK_WAIT;
+        loop {
+            match RootLock::try_take(&root) {
+                Ok(Some(lock)) => return Ok(lock),
+                Ok(None) if tokio::time::Instant::now() < until => {
+                    tokio::time::sleep(ROOT_LOCK_RETRY).await;
+                }
+                Ok(None) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AddrInUse,
+                        format!(
+                            "could not start the daemon: the root lock of {} is held by another process, a daemon or a writer of this project that has not ended",
+                            root.display()
+                        ),
+                    ));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     /// Binds the socket, writes the pid file and records the socket (`socket::bind`). Call only
     /// while holding the store lock.
     pub async fn bind(&mut self) -> io::Result<()> {
+        // D-BHHAH: the root lock first, so a project whose old writer lives (its `.rdy` removed
+        // or replaced, its drain not over) gets no new daemon, and nothing is made for it. It is
+        // held until the host's drain ends (`DaemonHandle::drained`).
+        let root = self.take_root_lock().await?;
         let (listener, path, project) = socket::bind(&self.config.run).await?;
         self.files.bound(path, project);
+        self.files.lock().root = Some(root);
         let _ = self.check.project.set(project);
         let _ = self
             .check
@@ -960,6 +1017,9 @@ struct Files {
     bound: Option<Bound>,
     /// The project's start lock, taken by the project check before the endpoint went.
     start: Option<StartGuard>,
+    /// The project's root lock (D-BHHAH), taken by the bind and held until the drain ends: it
+    /// lives outside `.rdy`, so it holds when `.rdy` was removed or replaced.
+    root: Option<RootLock>,
     /// The project check could not take the start lock: every file stays until the drain ends.
     kept: bool,
     /// The listener, open while `kept`.
@@ -1015,8 +1075,9 @@ impl Files {
     }
 
     /// The end of the drain: closes a kept listener, removes every file still to go, and hands
-    /// back the start lock for the caller to let go once this lock is released.
-    fn drained(&mut self, run: &RunDir) -> Option<StartGuard> {
+    /// back the start lock and the root lock for the caller to let go once this lock is
+    /// released.
+    fn drained(&mut self, run: &RunDir) -> Option<DrainHold> {
         if self.http_live > 0 {
             self.drain_pending = true;
             return None;
@@ -1026,12 +1087,16 @@ impl Files {
         self.kept = false;
         self.remove_endpoint(run);
         self.remove_pid(run);
-        self.start.take()
+        let (start, root) = (self.start.take(), self.root.take());
+        (start.is_some() || root.is_some()).then_some(DrainHold {
+            _start: start,
+            _root: root,
+        })
     }
 
     /// One HTTP permit ended. The last one finishes a drain or a pid file removal that came
-    /// meanwhile, and hands back the start lock as `drained` does.
-    fn http_ended(&mut self, run: &RunDir) -> Option<StartGuard> {
+    /// meanwhile, and hands back the locks as `drained` does.
+    fn http_ended(&mut self, run: &RunDir) -> Option<DrainHold> {
         self.http_live = self.http_live.saturating_sub(1);
         if self.http_live > 0 {
             return None;
@@ -1110,7 +1175,7 @@ impl RunFiles {
     }
 
     /// An HTTP permit ended (under the keepers' lock); see `Files::http_ended`.
-    fn http_ended(&self, run: &RunDir) -> Option<StartGuard> {
+    fn http_ended(&self, run: &RunDir) -> Option<DrainHold> {
         self.lock().http_ended(run)
     }
 
@@ -1916,6 +1981,9 @@ mod tests {
         }
         assert_eq!(serving.await.unwrap().unwrap(), ExitReason::ProjectGone);
         assert_eq!(sys::endpoint_liveness(&endpoint).await, sys::Liveness::Gone);
+        // D-BHHAH: the old daemon holds the project's root lock until its drain ends, so the new
+        // project's daemon binds only after it
+        handle.drained();
         assert_eq!(bound(&run).await.handle().socket(), run.socket());
     }
 
@@ -1965,6 +2033,8 @@ mod tests {
         // the other half of the rule: a daemon removes its own, on each of its ways out
         let _ = sys::remove_endpoint(&endpoint);
 
+        // D-BHHAH: the old daemon's drain ends before another binds
+        handle.drained();
         let alone = bound(&run).await;
         let handle = alone.handle();
         handle.stop();
@@ -1972,6 +2042,76 @@ mod tests {
         assert!(!run.pid_file().exists());
         drop(alone);
         assert_eq!(sys::endpoint_liveness(&endpoint).await, sys::Liveness::Gone);
+    }
+
+    /// D-BHHAH: a daemon takes the project's root lock when it binds and holds it through its stop
+    /// until the host's drain ends; a second daemon of the project is refused while it holds it,
+    /// and binds once the drain has ended.
+    #[tokio::test]
+    async fn bhhah_a_bind_holds_the_root_lock_until_the_drain_ends() {
+        let (_d, run) = project();
+        let root = run.root();
+        assert!(RootLock::try_take(&root).unwrap().is_some(), "free before");
+        let daemon = bound(&run).await;
+        let handle = daemon.handle();
+        assert!(
+            RootLock::try_take(&root).unwrap().is_none(),
+            "the bind holds it"
+        );
+        // a second daemon of the project is refused, and made nothing
+        let mut second = Daemon::new(
+            DaemonConfig::new(run.clone(), VERSION.to_string()),
+            Arc::new(Quiet),
+        );
+        let e = second.bind().await.unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::AddrInUse, "{e}");
+        drop(second);
+
+        daemon.readiness().ready();
+        let serving = tokio::spawn(daemon.run());
+        handle.stop();
+        assert_eq!(serving.await.unwrap().unwrap(), ExitReason::Stopped);
+        assert!(
+            RootLock::try_take(&root).unwrap().is_none(),
+            "a stopped daemon holds it until the drain ends"
+        );
+        handle.drained();
+        assert!(
+            RootLock::try_take(&root).unwrap().is_some(),
+            "the drain's end frees it"
+        );
+        drop(bound(&run).await);
+    }
+
+    /// D-BHHAH: with the whole `.rdy` removed under a live daemon, the root lock still holds. It
+    /// is what stays in the way of a load and of a successor, with the start lock and the socket
+    /// gone with `.rdy`. The project check ends the daemon (`ProjectGone`); its drain frees the
+    /// lock.
+    #[tokio::test]
+    async fn bhhah_the_root_lock_holds_when_the_rdy_is_removed() {
+        let (d, run) = project();
+        let root = run.root();
+        let daemon = bound(&run).await;
+        let handle = daemon.handle();
+        daemon.readiness().ready();
+        let serving = tokio::spawn(daemon.run());
+
+        fs::remove_dir_all(d.path().join(".rdy")).unwrap();
+        assert!(
+            RootLock::try_take(&root).unwrap().is_none(),
+            "after the loss"
+        );
+        assert!(
+            handle.check_project_async().await,
+            "the check sees the loss"
+        );
+        assert_eq!(serving.await.unwrap().unwrap(), ExitReason::ProjectGone);
+        assert!(
+            RootLock::try_take(&root).unwrap().is_none(),
+            "held until the drain ends, with no `.rdy` standing"
+        );
+        handle.drained();
+        assert!(RootLock::try_take(&root).unwrap().is_some());
     }
 
     /// Blocks each request in `ctl` until the test lets it go: a write in flight.
