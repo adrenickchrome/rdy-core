@@ -357,6 +357,69 @@ fn r5902_failed_map_sync_punches_nothing() {
     assert_eq!(raw_payload(&path, &c), raw);
 }
 
+/// ISSUE-6000 (FAC-1169): rows a failed map sync left in the file are not durable. A reopen
+/// admits them, and its compact appends nothing; no punch may come before a passing sync.
+#[test]
+fn r5902_reopened_unsynced_rows_authorize_no_punch_before_a_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s");
+    let (id, _) = one_big_change(&path);
+    let c = find(&framed_at(&path), kinds::CHANGE, id);
+    let raw = raw_payload(&path, &c);
+    // the first compact's map sync fails after its rows were written
+    let s = Store::open(&path).unwrap();
+    dedup::on_map_event(Some(Box::new(|e: &MapEvent| match e {
+        MapEvent::Sync => Err(std::io::Error::other("injected")),
+        _ => Ok(()),
+    })));
+    let r = s.compact(false);
+    clear_hooks();
+    assert!(r.is_err());
+    drop(s);
+    // reopen: the rows are admitted; with the sync still failing, nothing is punched
+    let s = Store::open(&path).unwrap();
+    let before = s.change(&id).unwrap();
+    let log = Rc::new(RefCell::new(Vec::<String>::new()));
+    let l = log.clone();
+    dedup::on_map_event(Some(Box::new(move |e: &MapEvent| match e {
+        MapEvent::Sync => {
+            l.borrow_mut().push("sync-failed".into());
+            Err(std::io::Error::other("injected"))
+        }
+        MapEvent::Punch(_) => {
+            l.borrow_mut().push("punch".into());
+            Ok(())
+        }
+        _ => Ok(()),
+    })));
+    let r = s.compact(false);
+    clear_hooks();
+    assert!(
+        r.is_ok(),
+        "a failed punch sync is counted, not an error: {r:?}"
+    );
+    assert!(
+        !log.borrow().iter().any(|e| e == "punch"),
+        "{:?}",
+        log.borrow()
+    );
+    assert!(log.borrow().iter().any(|e| e == "sync-failed"));
+    assert_eq!(raw_payload(&path, &c), raw);
+    drop(s);
+    // reopen once more with a passing sync: the sync comes before the first punch
+    let s = Store::open(&path).unwrap();
+    let log = record_events();
+    let r = s.compact(false);
+    clear_hooks();
+    assert!(r.is_ok(), "{r:?}");
+    let events = log.borrow().clone();
+    let first_punch = events.iter().position(|e| e == "punch");
+    let first_sync = events.iter().position(|e| e == "sync");
+    assert!(first_punch.is_some(), "{events:?}");
+    assert!(first_sync < first_punch, "{events:?}");
+    assert_eq!(s.change(&id).unwrap(), before);
+}
+
 #[test]
 fn r5902_threshold_below_the_limit_scans_nothing() {
     let dir = tempfile::tempdir().unwrap();

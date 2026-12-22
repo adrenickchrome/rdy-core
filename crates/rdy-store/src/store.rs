@@ -3596,6 +3596,7 @@ impl Store {
                 .map(|((k, _), (_, h))| (crate::codec::logical_kind(*k), *h)),
         );
         let placed_entries = self.placed_entries(&last, &placed)?;
+        self.refuse_twin_deltas(&placed_entries)?;
         self.log.crash_point(CrashPoint::BeforeMarker);
         let open = self.open.as_ref().expect("a batch is open");
         self.log
@@ -4076,6 +4077,7 @@ impl Store {
                 "the log placed a prepared batch elsewhere than it was prepared".into(),
             ));
         }
+        self.refuse_twin_deltas(&prepared.entries)?;
         self.log.crash_point(CrashPoint::BeforeSync);
         self.log.sync()?;
         self.synced_unindexed = true;
@@ -4305,6 +4307,34 @@ impl Store {
         Ok(hashes)
     }
 
+    /// Refuses a batch that would give a landing a second, different snapshot delta, before its
+    /// sync (ISSUE-2445): `Index::apply` refuses it too, but only after the batch is durable,
+    /// where a kill leaves a log whose replay fails. Compares each delta with the earlier ones of
+    /// `entries` and with the indexed row, and gives `Index::apply`'s error.
+    fn refuse_twin_deltas(&self, entries: &[IndexEntry]) -> Result<(), StoreError> {
+        let mut seen: HashMap<Hash, Hash> = HashMap::new();
+        for entry in entries {
+            let IndexEntry::SnapshotDelta { landing, delta, .. } = entry else {
+                continue;
+            };
+            let kept = match seen.get(landing) {
+                Some(k) => Some(*k),
+                None => self.index().snapshot_delta(landing)?.map(|(k, _)| k),
+            };
+            match kept {
+                Some(k) if k != *delta => {
+                    return Err(StoreError::Decode(format!(
+                        "landing {landing}: expected exactly one snapshot delta"
+                    )));
+                }
+                _ => {
+                    seen.insert(*landing, *delta);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn append_and_index(&mut self, items: Vec<(u8, Vec<u8>)>) -> Result<Vec<Hash>, StoreError> {
         // an apply seals only through `seal_apply_batch`, whose failures after the sync never
         // reach this path's rollback
@@ -4324,6 +4354,7 @@ impl Store {
         }
         let placed = self.log.append_batch(&batch)?;
         let entries = self.placed_entries(&batch, &placed)?;
+        self.refuse_twin_deltas(&entries)?;
         self.log.crash_point(CrashPoint::BeforeSync);
         self.log.sync()?;
         self.synced_unindexed = true;
