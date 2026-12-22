@@ -360,7 +360,7 @@ pub fn write_settings_durable(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 /// The open parent directory of `path`, and `path`'s file name.
-fn open_parent(path: &Path) -> io::Result<(File, &OsStr)> {
+pub(crate) fn open_parent(path: &Path) -> io::Result<(File, &OsStr)> {
     let name = path
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
@@ -469,7 +469,7 @@ pub fn write_durable_batch(
     result
 }
 
-fn parent_of(path: &Path) -> &Path {
+pub(crate) fn parent_of(path: &Path) -> &Path {
     match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
@@ -496,7 +496,7 @@ fn temp_beside(path: &Path) -> io::Result<PathBuf> {
 }
 
 /// `.<name>.tmp`: the temp name of a replacement of `name`.
-fn temp_name(name: &OsStr) -> OsString {
+pub(crate) fn temp_name(name: &OsStr) -> OsString {
     let mut tmp = OsString::from(".");
     tmp.push(name);
     tmp.push(".tmp");

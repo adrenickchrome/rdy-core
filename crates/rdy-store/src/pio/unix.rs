@@ -220,6 +220,18 @@ pub fn create_private_at(dir: &File, name: &OsStr) -> io::Result<File> {
     )
 }
 
+/// Creates the new file `name` in the open directory `dir`, for reading and writing, with mode
+/// 0o666 less the umask, as `OpenOptions::create_new` does. Anything at `name`, a link
+/// included, fails with `ErrorKind::AlreadyExists` and is never followed.
+pub fn create_at(dir: &File, name: &OsStr) -> io::Result<File> {
+    open_at(
+        dir,
+        name,
+        libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW,
+        0o666,
+    )
+}
+
 /// Creates the directory `name` in the open directory `dir`, with mode 0o700 less the umask
 /// ([`umask_keeps_0700_at`] tells beforehand whether that is 0o700). An existing `name` is
 /// `ErrorKind::AlreadyExists`. mkdir returns no handle: nothing proves that the directory a
@@ -361,6 +373,91 @@ pub fn rename_at(dir: &File, from: &OsStr, to: &OsStr) -> io::Result<()> {
         // SAFETY: as in `create_private_dir_at`: an open descriptor and two live C strings.
         cvt(unsafe { libc::renameat(fd, from.as_ptr(), fd, to.as_ptr()) }).map(|_| ())
     })
+}
+
+/// The flag of a rename that swaps two entries (`RENAME_EXCHANGE`; macOS `RENAME_SWAP`).
+#[cfg(target_os = "linux")]
+const SWAP_FLAG: u32 = libc::RENAME_EXCHANGE;
+#[cfg(target_os = "macos")]
+const SWAP_FLAG: u32 = libc::RENAME_SWAP;
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+const SWAP_FLAG: u32 = 2;
+
+/// The flag of a rename that never replaces (`RENAME_NOREPLACE`; macOS `RENAME_EXCL`).
+#[cfg(target_os = "linux")]
+const NOREPLACE_FLAG: u32 = libc::RENAME_NOREPLACE;
+#[cfg(target_os = "macos")]
+const NOREPLACE_FLAG: u32 = libc::RENAME_EXCL;
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+const NOREPLACE_FLAG: u32 = 1;
+
+/// Swaps the entries `a` and `b` of the open directory `dir` as one atomic step (Linux
+/// `renameat2(RENAME_EXCHANGE)`, macOS `renameatx_np(RENAME_SWAP)`): both names exist before and
+/// after, and neither file is replaced or freed. A missing entry is `NotFound`. A system or a
+/// file system that has no swap gives an error that [`is_unsupported`] accepts.
+pub fn exchange_at(dir: &File, a: &OsStr, b: &OsStr) -> io::Result<()> {
+    rename_flagged(dir, a, b, SWAP_FLAG)
+}
+
+/// Renames the entry `from` to the entry `to`, both in the open directory `dir`, only when `to`
+/// is free (Linux `renameat2(RENAME_NOREPLACE)`, macOS `renameatx_np(RENAME_EXCL)`): a file that
+/// stands at `to` is `ErrorKind::AlreadyExists` and stays. A system or a file system that has
+/// no such rename gives an error that [`is_unsupported`] accepts.
+pub fn rename_noreplace_at(dir: &File, from: &OsStr, to: &OsStr) -> io::Result<()> {
+    rename_flagged(dir, from, to, NOREPLACE_FLAG)
+}
+
+/// Whether `e`, from [`exchange_at`] or [`rename_noreplace_at`], means that the system or the
+/// file system has no such rename (`EINVAL`, `ENOSYS`, `ENOTSUP`, `EOPNOTSUPP`), not that this
+/// one failed.
+pub fn is_unsupported(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::Unsupported
+        || e.raw_os_error().is_some_and(|code| {
+            [libc::EINVAL, libc::ENOSYS, libc::ENOTSUP, libc::EOPNOTSUPP].contains(&code)
+        })
+}
+
+/// The flagged rename of the two entries, as the durable test backend sees it.
+fn rename_flagged(dir: &File, from: &OsStr, to: &OsStr, flags: u32) -> io::Result<()> {
+    let step = || DurableStep::Rename {
+        from: from.into(),
+        to: to.into(),
+        flags,
+    };
+    let (from, to) = (entry_name(from)?, entry_name(to)?);
+    let fd = dir.as_raw_fd();
+    durable(step, || renameat_flagged(fd, &from, &to, flags))
+}
+
+/// `renameat2` (Linux) or `renameatx_np` (macOS) with `flags`; no other system has one.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(unsafe_code)]
+fn renameat_flagged(
+    fd: libc::c_int,
+    from: &std::ffi::CStr,
+    to: &std::ffi::CStr,
+    flags: u32,
+) -> io::Result<()> {
+    // SAFETY: `fd` is an open descriptor for the whole call, and `from` and `to` are
+    // NUL-terminated strings that live until the call returns.
+    #[cfg(target_os = "linux")]
+    let r = unsafe { libc::renameat2(fd, from.as_ptr(), fd, to.as_ptr(), flags) };
+    // SAFETY: as above.
+    #[cfg(target_os = "macos")]
+    let r = unsafe { libc::renameatx_np(fd, from.as_ptr(), fd, to.as_ptr(), flags) };
+    cvt(r).map(|_| ())
+}
+
+/// Other Unix systems have no swap and no no-replace rename here.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn renameat_flagged(
+    fd: libc::c_int,
+    from: &std::ffi::CStr,
+    to: &std::ffi::CStr,
+    flags: u32,
+) -> io::Result<()> {
+    let _ = (fd, from, to, flags);
+    Err(io::Error::from(io::ErrorKind::Unsupported))
 }
 
 /// Whether the open directory `dir` holds no entry but `.` and `..`. It is listed in this

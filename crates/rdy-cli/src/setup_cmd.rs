@@ -27,7 +27,7 @@ use rdy_engine::hooks::{
 };
 use rdy_engine::instructions::{PersonPlace, place_person};
 use rdy_engine::instructions_config::{PersonPath, PersonSource, resolve_person_from_env};
-use rdy_engine::{E_BAD_INPUT, E_IO, E_LIMIT, E_NO_PROJECT, Rdy, RdyError};
+use rdy_engine::{E_BAD_INPUT, E_IO, E_LIMIT, E_NO_PROJECT, Published, Rdy, RdyError, Seen};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -95,10 +95,10 @@ enum Plan {
     Create,
     /// A regular file without the stub: the stub goes before its bytes, and the file keeps its
     /// permissions.
-    Prepend(Vec<u8>, std::fs::Permissions),
+    Prepend(Seen),
     /// A regular file that holds the old stub: the new stub takes its place, every other byte
-    /// stays, and the file keeps its permissions.
-    Replace(Vec<u8>, std::fs::Permissions),
+    /// stays, and the file keeps its permissions. It holds the new bytes and the file as read.
+    Replace(Vec<u8>, Seen),
     /// A regular file that holds the stub: left alone.
     Keep,
 }
@@ -111,7 +111,8 @@ fn io(path: &Path, e: std::io::Error) -> RdyError {
     )
 }
 
-/// What `path` needs, read without following a link.
+/// What `path` needs, read without following a link. The file is kept open, as read, for the
+/// publication.
 fn preflight(path: &Path) -> Result<Plan, RdyError> {
     let meta = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
@@ -125,7 +126,13 @@ fn preflight(path: &Path) -> Result<Plan, RdyError> {
             NOT_REGULAR_FIX,
         ));
     }
-    let bytes = std::fs::read(path).map_err(|e| io(path, e))?;
+    let seen = match Seen::read_path(path, u64::MAX) {
+        Ok(seen) => seen,
+        // removed since the look above: a file to create
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Plan::Create),
+        Err(e) => return Err(io(path, e)),
+    };
+    let bytes = seen.bytes().unwrap_or_default();
     let has = bytes.windows(STUB.len()).any(|w| w == STUB.as_bytes());
     if has {
         return Ok(Plan::Keep);
@@ -135,46 +142,78 @@ fn preflight(path: &Path) -> Result<Plan, RdyError> {
         let mut out = bytes[..at].to_vec();
         out.extend_from_slice(STUB.as_bytes());
         out.extend_from_slice(&bytes[at + old.len()..]);
-        return Ok(Plan::Replace(out, meta.permissions()));
+        return Ok(Plan::Replace(out, seen));
     }
-    Ok(Plan::Prepend(bytes, meta.permissions()))
+    Ok(Plan::Prepend(seen))
+}
+
+/// How many times a target is planned again and written again when it changed while it was
+/// written.
+const WRITE_TRIES: usize = 3;
+
+/// The fix of a target that kept changing.
+const RUN_AGAIN: &str = "run rdy setup again";
+
+/// Writes the stub into `path`: the file is read again right now, never from an earlier look, and
+/// published only while it is still what was read. A file that changed meanwhile (an editor's
+/// save) is kept as it is, and the target is planned again, [`WRITE_TRIES`] times at most.
+/// Returns whether the stub was written: false for a file that has it.
+fn write_stub(path: &Path) -> Result<bool, RdyError> {
+    for _ in 0..WRITE_TRIES {
+        let published = match preflight(path)? {
+            Plan::Keep => return Ok(false),
+            Plan::Create => rdy_engine::create_path_if_absent(path, STUB.as_bytes()),
+            Plan::Replace(bytes, seen) => {
+                rdy_engine::replace_path_if_unchanged(path, &seen, &bytes, Some(seen.permissions()))
+            }
+            Plan::Prepend(seen) => {
+                let bytes = [STUB.as_bytes(), seen.bytes().unwrap_or_default()].concat();
+                rdy_engine::replace_path_if_unchanged(path, &seen, &bytes, Some(seen.permissions()))
+            }
+        };
+        let published = published.map_err(|e| {
+            RdyError::new(
+                E_IO,
+                format!("{}: {e}", shown(path)),
+                "fix the cause, then run rdy setup again; it leaves a file that has the stub alone",
+            )
+        })?;
+        match published {
+            Published::Done => return Ok(true),
+            Published::Changed => {}
+        }
+    }
+    Err(RdyError::new(
+        E_IO,
+        format!("{} changed while rdy setup wrote it", shown(path)),
+        RUN_AGAIN,
+    ))
 }
 
 /// The stub files of `root`: both targets are checked first, then each that needs it is written
 /// durably. A failure after a write names what was written; a repeat completes the rest once.
 fn stubs(root: &Path) -> Result<(Vec<Value>, Vec<String>), ErrorReply> {
     let paths: Vec<PathBuf> = TARGETS.iter().map(|t| root.join(t)).collect();
-    let mut plans = Vec::with_capacity(paths.len());
     for p in &paths {
-        plans.push(preflight(p)?);
+        preflight(p)?;
     }
     let mut written: Vec<&Path> = vec![];
     let mut files = vec![];
     let mut text = vec![];
-    for (path, plan) in paths.iter().zip(plans) {
-        let (bytes, perms) = match plan {
-            Plan::Keep => {
+    for path in &paths {
+        match write_stub(path) {
+            Ok(false) => {
                 files.push(json!({"path": path.to_string_lossy(), "result": "kept"}));
                 text.push(format!("{} already has the stub", shown(path)));
                 continue;
             }
-            Plan::Create => (STUB.as_bytes().to_vec(), None),
-            Plan::Replace(bytes, perms) => (bytes, Some(perms)),
-            Plan::Prepend(old, perms) => ([STUB.as_bytes(), &old].concat(), Some(perms)),
-        };
-        let wrote = rdy_engine::write_durable(path, &bytes)
-            .and_then(|()| perms.map_or(Ok(()), |p| std::fs::set_permissions(path, p)));
-        if let Err(e) = wrote {
-            let done: Vec<String> = written
-                .iter()
-                .map(|p| format!("; {} was written", shown(p)))
-                .collect();
-            return Err(RdyError::new(
-                E_IO,
-                format!("{}: {e}{}", shown(path), done.concat()),
-                "fix the cause, then run rdy setup again; it leaves a file that has the stub alone",
-            )
-            .into());
+            Ok(true) => {}
+            Err(mut e) => {
+                for p in &written {
+                    e.message.push_str(&format!("; {} was written", shown(p)));
+                }
+                return Err(e.into());
+            }
         }
         written.push(path);
         files.push(json!({"path": path.to_string_lossy(), "result": "written"}));
