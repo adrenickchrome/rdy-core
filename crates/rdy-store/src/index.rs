@@ -672,8 +672,10 @@ pub struct CheckedIndex {
 /// What [`Index::open_checked_or_outdated`] found.
 pub(crate) enum Checked {
     Index(CheckedIndex),
-    /// A clean index an earlier rdy wrote that lacks a table this rdy reads; the text says which.
-    Outdated(&'static str),
+    /// A clean index an earlier rdy wrote that lacks a table this rdy reads; the text says which,
+    /// and its acknowledged boundary (`indexed_upto`, as [`Index::acknowledged`] gives it) that
+    /// the open keeps as the log's floor until the replacement.
+    Outdated(&'static str, Option<Location>),
 }
 
 /// Every table of an index by name, each with its rows in key order (a test hook:
@@ -1946,7 +1948,7 @@ impl Index {
     pub fn open_checked(path: &Path) -> Result<CheckedIndex, StoreError> {
         match Index::open_checked_or_outdated(path)? {
             Checked::Index(c) => Ok(c),
-            Checked::Outdated(why) => Err(StoreError::Db(why.into())),
+            Checked::Outdated(why, _) => Err(StoreError::Db(why.into())),
         }
     }
 
@@ -1969,10 +1971,18 @@ impl Index {
                 .map(|t| t.name().to_string())
                 .collect();
             let landed_rule = landed_rule_outdated(&r, &names)?;
-            drop(r);
             if let Some(why) = missing_table(&names).or(landed_rule) {
-                return Ok(Checked::Outdated(why));
+                // the boundary the replacement would otherwise lose, read in this transaction
+                let acked = if names.iter().any(|n| n == META.name()) {
+                    let meta = r.open_table(META).map_err(db)?;
+                    let at = meta.get("indexed_upto").map_err(db)?;
+                    at.map(|v| dec(v.value())).transpose()?
+                } else {
+                    None
+                };
+                return Ok(Checked::Outdated(why, acked));
             }
+            drop(r);
         }
         Ok(Checked::Index(CheckedIndex {
             index: Index::with_tables(database)?,
