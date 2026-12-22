@@ -303,6 +303,10 @@ pub struct SpanMap {
     full: bool,
     /// A threshold pass found the map full: no more threshold passes on this handle.
     threshold_off: bool,
+    /// A writable load admitted rows that no sync passed on this handle covers (ISSUE-6000): a
+    /// failed or killed map sync leaves complete rows in the file. Until a sync passes they
+    /// authorize no punch. A passing append or [`SpanMap::sync_prefix`] clears it.
+    prefix_unsynced: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for SpanMap {
@@ -572,6 +576,7 @@ impl SpanMap {
             }
         }
         if mode == MapOpen::Writable {
+            *map.prefix_unsynced.get_mut() = map.rows > 0;
             *map.file.get_mut().unwrap_or_else(|e| e.into_inner()) = Some(f);
         }
         Ok(map)
@@ -1000,6 +1005,25 @@ impl SpanMap {
         }
         self.digest = staged.digest;
         self.len = staged.len;
+        // the staged rows came from a passed `sync_all`, which covers the whole file
+        *self.prefix_unsynced.get_mut() = false;
+        Ok(())
+    }
+
+    /// Syncs the map file when rows a writable load admitted are not yet covered by a passing
+    /// sync on this handle (ISSUE-6000); a punch waits for it. Announces [`MapEvent::Sync`]
+    /// first, as an append does. A map with nothing to cover does nothing.
+    pub(crate) fn sync_prefix(&self) -> Result<(), StoreError> {
+        use std::sync::atomic::Ordering;
+        if !self.prefix_unsynced.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        event(MapEvent::Sync)?;
+        let guard = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(f) = guard.as_ref() {
+            crate::durable_count::sync_all(f)?;
+        }
+        self.prefix_unsynced.store(false, Ordering::Release);
         Ok(())
     }
 }

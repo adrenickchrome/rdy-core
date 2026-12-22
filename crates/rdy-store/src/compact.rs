@@ -781,6 +781,22 @@ impl Store {
             return summary;
         }
         let holes = &log.authorization().holes;
+        // rows a reopen admitted authorize a punch only after a sync passes on this handle
+        // (ISSUE-6000, D-1ER84). Taken before the write lock: a reader holds the lock's read side.
+        let synced = log
+            .spans()
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .sync_prefix()
+            .is_ok();
+        if !synced {
+            let map = log.spans().read().unwrap_or_else(|e| e.into_inner());
+            summary.failed = map
+                .mappings()
+                .filter(|m| !holes.contains_key(&m.target.place))
+                .count() as u64;
+            return summary;
+        }
         let map = log.spans().write().unwrap_or_else(|e| e.into_inner());
         let files = crate::segment::LogFiles(log.readers());
         let mut open: Option<(u32, Option<File>)> = None;
