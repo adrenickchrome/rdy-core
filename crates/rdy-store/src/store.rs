@@ -574,8 +574,12 @@ impl IncludedSets {
 /// How an index open went: the index, its acknowledged boundary (None if it has none yet), whether
 /// it was set aside and replaced by an empty one, and whether redb repaired it.
 struct OpenedIndex {
-    index: Index,
+    /// None while an outdated index's replacement is pending ([`replace_outdated_index`]).
+    index: Option<Index>,
     acked: Option<Location>,
+    /// The index is outdated: it is still in place, closed, and `acked` is its boundary. The open
+    /// replaces it once the log has opened against that boundary.
+    replace_pending: bool,
     rebuilt: bool,
     repaired: bool,
 }
@@ -588,7 +592,9 @@ struct OpenedIndex {
 ///   by an empty one, which the caller rebuilds from the log; the boundary is then unknown.
 /// - A clean file an earlier rdy wrote, which lacks a table this rdy reads, is no damage: it is
 ///   zeroed and removed ([`replace_outdated_index`]) and replaced by an empty one, which the
-///   caller rebuilds from the log. No quarantine file is left.
+///   caller rebuilds from the log. No quarantine file is left. The replacement is deferred
+///   (`replace_pending`): the file stays until the log has opened against its boundary, which
+///   is returned as `acked`.
 /// - Anything else is a rollback: a clean file, or any file after a kill, where redb discarding
 ///   its non-durable commits is expected. Its last durable commit never covers an unacknowledged
 ///   frame, so it is trusted and the caller catches it up from its `indexed_upto`.
@@ -609,22 +615,33 @@ fn open_index(dir: &Path, unclean: bool) -> Result<OpenedIndex, StoreError> {
         Index::open_checked_or_outdated(&path).and_then(|c| match c {
             Checked::Index(c) => {
                 let acked = c.index.acknowledged()?;
-                Ok(Some((c, acked)))
+                Ok(Err((c, acked)))
             }
-            Checked::Outdated(_) => Ok(None),
+            Checked::Outdated(_, acked) => Ok(Ok(acked)),
         })
     })
     .unwrap_or_else(|_| Err(StoreError::Db("index panicked while opening".into())));
     let opened = match opened {
-        Ok(Some(c)) => Ok(c),
-        Ok(None) => return replace_outdated_index(dir, &path),
+        Ok(Ok(acked)) => {
+            // the file is closed and stays in place: the open replaces it after the log opens
+            // against `acked`, so a refused open leaves it as the floor of the next one
+            return Ok(OpenedIndex {
+                index: None,
+                acked,
+                replace_pending: true,
+                rebuilt: true,
+                repaired: false,
+            });
+        }
+        Ok(Err(c)) => Ok(c),
         Err(e) => Err(e),
     };
     match opened {
         Ok((c, acked)) if c.clean || unclean => Ok(OpenedIndex {
             repaired: !c.clean || c.repaired_at_open,
-            index: c.index,
+            index: Some(c.index),
             acked,
+            replace_pending: false,
             rebuilt: false,
         }),
         Ok((c, _)) => {
@@ -670,26 +687,42 @@ fn read_only_floor(
 /// aside as damage and leaves no quarantine file: it takes the name of a replaced index kept for
 /// zeroing and is zeroed and removed as [`erase_leftovers`] does, since it may hold text a
 /// removal erased (D-6H0ZX). A kill in between leaves that name, which the next open zeroes.
-fn replace_outdated_index(dir: &Path, path: &Path) -> Result<OpenedIndex, StoreError> {
+///
+/// Residual kill window (FAC-1171): a kill after this replacement and before the rebuilt index's
+/// first durable commit leaves an empty index, so the next open has no acknowledged floor.
+fn replace_outdated_index(dir: &Path, path: &Path) -> Result<Index, StoreError> {
     // the open's `erase_leftovers` ran under this lock, so the first kept name is free
     std::fs::rename(
         path,
         path.with_file_name(format!("index.redb{}", crate::index::ERASE_SUFFIX)),
     )?;
     erase_leftovers(dir)?;
-    Ok(OpenedIndex {
-        index: Index::open(path)?,
-        acked: None,
-        rebuilt: true,
-        repaired: false,
-    })
+    Index::open(path)
+}
+
+/// seg1: the index acknowledged frames the log no longer holds. Rebuilding the index from this
+/// log would silently roll canon back (spec §5.10: nothing is deleted).
+fn missing_acked(segments: &Path, upto: Location, end: Location) -> StoreError {
+    let missing = if upto.segment > end.segment {
+        end.segment + 1
+    } else {
+        end.segment
+    };
+    StoreError::MissingFrames {
+        segment: seg_path(segments, missing),
+        detail: format!(
+            "the index acknowledges writes up to segment {} offset {}, but the log ends at segment {} offset {}",
+            upto.segment, upto.offset, end.segment, end.offset
+        ),
+    }
 }
 
 /// Sets the damaged index aside and opens an empty one.
 fn rebuild_index(path: &Path, repaired: bool) -> Result<OpenedIndex, StoreError> {
     set_aside(path)?;
     Ok(OpenedIndex {
-        index: Index::open(path)?,
+        index: Some(Index::open(path)?),
+        replace_pending: false,
         acked: None,
         rebuilt: true,
         repaired,
@@ -2647,6 +2680,7 @@ impl Store {
         let OpenedIndex {
             index,
             acked,
+            replace_pending,
             rebuilt: index_rebuilt,
             repaired: redb_repaired,
         } = open_index(dir, unclean)?;
@@ -2675,6 +2709,20 @@ impl Store {
             map.check_sealed(log.end())?;
             quarantined.extend(map.quarantined().map(Path::to_path_buf));
             map.torn()
+        };
+        // an outdated index is replaced only now that the log has opened against its boundary;
+        // the empty one starts with no boundary, so the check against the log's end is made here
+        let index = match index {
+            Some(index) => index,
+            None => {
+                debug_assert!(replace_pending);
+                if let Some(upto) = acked
+                    && upto > log.end()
+                {
+                    return Err(missing_acked(&segments, upto, log.end()));
+                }
+                replace_outdated_index(dir, &dir.join("index.redb"))?
+            }
         };
         // the mode comes from the log's first batch, before any other ref is judged
         let creation = read_creation(&log)?;
@@ -2748,20 +2796,7 @@ impl Store {
         };
         let (upto, end) = (store.index().indexed_upto()?, store.log.end());
         if upto > end {
-            // seg1: the index acknowledged frames the log no longer holds. Rebuilding the index
-            // from this log would silently roll canon back (spec §5.10: nothing is deleted).
-            let missing = if upto.segment > end.segment {
-                end.segment + 1
-            } else {
-                end.segment
-            };
-            return Err(StoreError::MissingFrames {
-                segment: seg_path(&segments, missing),
-                detail: format!(
-                    "the index acknowledges writes up to segment {} offset {}, but the log ends at segment {} offset {}",
-                    upto.segment, upto.offset, end.segment, end.offset
-                ),
-            });
+            return Err(missing_acked(&segments, upto, end));
         }
         // the log's features are the store's: one this rdy may not write, or one FORMAT does not
         // list, is refused before the index moves
