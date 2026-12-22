@@ -607,6 +607,69 @@ fn m4a2_installer_refuses_links_and_concurrent_replacement() {
     assert_eq!(read(&w.hook_file()), b"#!/bin/sh\nexit 0\n");
 }
 
+/// ISSUE-2164: an editor's save that lands after the installer's last check, in the moment it
+/// publishes, stays: a replace, a removal and a creation each report a conflict and leave the
+/// save and no temporary file. (The hook point sits on the Unix swap; Windows keeps its sequence.)
+#[cfg(unix)]
+#[test]
+fn m4a2_a_save_landing_after_the_last_check_is_never_lost() {
+    use rdy_store::publish_unchanged::before_swap_for_tests;
+    struct Off;
+    impl Drop for Off {
+        fn drop(&mut self) {
+            before_swap_for_tests(None);
+        }
+    }
+    let _off = Off;
+    let w = World::new();
+    let folder = w.project.join(SETTINGS_DIR);
+    std::fs::create_dir_all(&folder).unwrap();
+    // the editor saves by renaming a staged file over the settings
+    let saves = |bytes: &'static [u8]| {
+        let folder = folder.clone();
+        before_swap_for_tests(Some(Box::new(move |_| {
+            let staged = folder.join("editor-staged");
+            std::fs::write(&staged, bytes).unwrap();
+            std::fs::rename(&staged, folder.join(SETTINGS_FILE)).unwrap();
+        })));
+    };
+    // a replace
+    std::fs::write(w.settings(), b"{\"a\": 1}").unwrap();
+    saves(b"{\"a\": 2}");
+    conflict(&w.run(install_edit()), "file changed");
+    assert_eq!(read(&w.settings()), b"{\"a\": 2}");
+    assert_eq!(names(&folder), [SETTINGS_FILE]);
+    // a removal of what an install wrote fresh
+    std::fs::remove_file(w.settings()).unwrap();
+    before_swap_for_tests(None);
+    clean(&w.run(install_edit()), "written");
+    saves(b"{\"a\": 3}");
+    conflict(&w.run(remove_edit()), "file changed");
+    assert_eq!(read(&w.settings()), b"{\"a\": 3}");
+    assert_eq!(names(&folder), [SETTINGS_FILE]);
+    // a creation
+    std::fs::remove_file(w.settings()).unwrap();
+    saves(b"{\"a\": 4}");
+    conflict(&w.run(install_edit()), "file changed");
+    assert_eq!(read(&w.settings()), b"{\"a\": 4}");
+    assert_eq!(names(&folder), [SETTINGS_FILE]);
+    // a launcher removed at the same moment
+    before_swap_for_tests(None);
+    clean(&w.run(install_code()), "written");
+    let hooks = w.checkout.join(".git").join("hooks");
+    before_swap_for_tests(Some(Box::new({
+        let hooks = hooks.clone();
+        move |_| {
+            let staged = hooks.join("editor-staged");
+            std::fs::write(&staged, b"#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::rename(&staged, hooks.join("commit-msg")).unwrap();
+        }
+    })));
+    conflict(&w.run(remove_code()), "file changed");
+    assert_eq!(read(&w.hook_file()), b"#!/bin/sh\nexit 0\n");
+    assert!(!names(&hooks).iter().any(|n| n.ends_with(".tmp")));
+}
+
 #[test]
 fn m4a2_install_keeps_completed_steps() {
     let w = World::new();

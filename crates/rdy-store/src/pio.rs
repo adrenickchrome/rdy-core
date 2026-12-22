@@ -15,7 +15,8 @@
 //!   `rename_at`'s too, before and after its platform call, and can fail it;
 //! - calls in an open directory (`open_dir`, `open_dir_at`, `open_read_at`,
 //!   `create_private_at`, `create_private_dir_at`, `umask_keeps_0700_at`, `remove_file_at`,
-//!   `remove_dir_at`, `rename_at`, `is_link_refusal`, and on Unix only `set_mode_at`): each names
+//!   `remove_dir_at`, `rename_at`, `is_link_refusal`, and on Unix only `set_mode_at`,
+//!   `create_at`, `exchange_at`, `rename_noreplace_at` and `is_unsupported`): each names
 //!   one entry of a directory handle, so a path that is changed after the handle was opened
 //!   cannot redirect it, and none follows a link at that entry; `is_empty_dir` and
 //!   `for_each_entry` list a directory handle itself, and `entry_kind_at` reads an entry's kind
@@ -195,8 +196,9 @@ pub enum DurableStep {
     /// A flush of the directory at the path ([`sync_dir`], [`sync_open_dir`]).
     Flush(std::path::PathBuf),
     /// A rename of `from` to `to` ([`rename_durable`], [`rename_at`]), with the flags of its
-    /// platform call: MoveFileExW's on Windows, none (0) on Unix. In a [`rename_at`] on Unix, the
-    /// two paths are the entry names.
+    /// platform call: MoveFileExW's on Windows; on Unix none (0), or the `renameat2` flags of a
+    /// swap or a no-replace rename (`exchange_at`, `rename_noreplace_at`). In a [`rename_at`] on
+    /// Unix, the two paths are the entry names.
     Rename {
         from: std::path::PathBuf,
         to: std::path::PathBuf,

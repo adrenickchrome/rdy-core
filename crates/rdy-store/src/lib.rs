@@ -44,6 +44,7 @@ pub mod phase;
 pub mod pio;
 pub mod plan;
 pub mod plan_record;
+pub mod publish_unchanged;
 pub mod redaction;
 pub mod redaction_carried;
 pub mod redaction_import;
