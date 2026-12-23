@@ -4,6 +4,7 @@ use rdy_engine::*;
 use rdy_mcp::tools::*;
 use rdy_model::BlockId;
 use rdy_qa::fixtures::*;
+use rdy_qa::mcp::{McpClient, Reply};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -608,5 +609,199 @@ fn mdw1_compact_and_yaml_are_unchanged() {
             Vec::<&str>::new(),
             "{v}"
         );
+    }
+}
+
+/// The fix of a text that holds only part of a doc (rule 1).
+const READ_ONE_PAGE: &str = "read the whole doc in one page: call rdy_read with a larger max_tokens (the limit is 100000), then edit that text";
+
+/// The real server on a fresh project, with a writer session in its own view, after the import
+/// of `source` as the Markdown file `src/notes.md`, with the key of the imported doc.
+fn imported(source: &str) -> (tempfile::TempDir, McpClient, String) {
+    let (dir, r) = project();
+    drop(r);
+    std::fs::create_dir(dir.path().join("src")).unwrap();
+    std::fs::write(dir.path().join("src/notes.md"), source).unwrap();
+    let mut c = McpClient::start(dir.path());
+    c.call(
+        "rdy_session",
+        json!({"actor": "agent:mdw5", "run": "r1", "role": "writer"}),
+    )
+    .ok();
+    let v = c
+        .call(
+            "rdy_import",
+            json!({"dir": "src", "view": "r1", "md": true}),
+        )
+        .ok();
+    let key = v["files"][0]["doc_key"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{v}"))
+        .to_string();
+    (dir, c, key)
+}
+
+/// The imported doc's markdown read in one page.
+fn served_markdown(c: &mut McpClient, key: &str) -> String {
+    let v = c
+        .call(
+            "rdy_read",
+            json!({"id": key, "format": "markdown", "max_tokens": 100_000}),
+        )
+        .ok();
+    assert!(
+        v.get("next").is_none() && v.get("truncated").is_none(),
+        "{v}"
+    );
+    v["text"].as_str().unwrap().to_string()
+}
+
+/// The doc id of the title line of a markdown read.
+fn doc_of(text: &str) -> String {
+    let title = text.lines().next().unwrap();
+    let (_, id) = title
+        .rsplit_once("{#")
+        .expect("an anchor on the title line");
+    id.trim_end_matches('}').to_string()
+}
+
+/// The `markdown` write of `sent`, with a briefing of the doc.
+fn send_markdown(c: &mut McpClient, doc: &str, sent: &str) -> Reply {
+    let brief = c.call("rdy_brief", json!({"ids": [doc]})).ok();
+    c.call(
+        "rdy_write",
+        json!({
+            "ops": [{"op": "markdown", "id": doc, "markdown": sent}],
+            "brief": brief["base"]["token"],
+        }),
+    )
+}
+
+#[test]
+fn mdw5_read_edit_write_over_mcp() {
+    let (_d, mut c, key) = imported(
+        "First paragraph.\n\nSecond paragraph.\n\nThird paragraph.\n\nFourth paragraph.\n",
+    );
+    let text = served_markdown(&mut c, &key);
+    let doc = doc_of(&text);
+    // the line of the block with this text, and its id
+    let entry = |words: &str| {
+        let line = text.lines().find(|l| l.ends_with(words)).expect(words);
+        let id = line.split('`').nth(1).expect("an anchor").to_string();
+        (line.to_string(), id)
+    };
+    let (first, p1) = entry("First paragraph.");
+    let (second, _) = entry("Second paragraph.");
+    let (third, p3) = entry("Third paragraph.");
+    let (fourth, p4) = entry("Fourth paragraph.");
+    let edit = |text: &str, from: String, to: &str| {
+        assert_eq!(text.matches(&from).count(), 1, "{from:?} in\n{text}");
+        text.replacen(&from, to, 1)
+    };
+    // one deleted, one moved to the front, one changed and one new
+    let sent = edit(&text, format!("{third}\n\n"), "");
+    let sent = edit(&sent, format!("{fourth}\n\n"), "");
+    let changed = first.replace("First paragraph.", "First paragraph, changed.");
+    let sent = edit(
+        &sent,
+        first.clone(),
+        &format!("{fourth}\n\n{changed}\n\nAdded paragraph."),
+    );
+
+    let v = send_markdown(&mut c, &doc, &sent).ok();
+    let new = v["markdown"]["creates"][0]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{v}"))
+        .to_string();
+    assert_eq!(
+        v["markdown"],
+        json!({
+            "doc": doc,
+            "creates": [{"id": new, "type": "prose"}],
+            "updates": [p1],
+            "moves": [p4],
+            "deletes": [p3],
+            "unmapped": [],
+        }),
+        "{v}"
+    );
+
+    // the next read is the sent text, with the new block's anchor and a new doc end mark
+    let next = served_markdown(&mut c, &key);
+    let (body, hex) = split_doc_mark(&next, &doc);
+    let (sent_body, sent_hex) = split_doc_mark(&sent, &doc);
+    let added = "Added paragraph.";
+    assert_eq!(
+        body,
+        sent_body.replace(added, &format!("`{new}` {added}")),
+        "{next}"
+    );
+    assert!(body.contains(&format!("{changed}\n\n`{new}` {added}\n\n{second}")));
+    assert_ne!(hex, sent_hex);
+}
+
+/// Every page of a paged read of a doc of thirty paragraphs, with the whole read.
+fn paged() -> (tempfile::TempDir, McpClient, String, String, Vec<String>) {
+    let source: String = (0..30)
+        .map(|i| format!("Paragraph number {i} holds.\n\n"))
+        .collect();
+    let (dir, mut c, key) = imported(&source);
+    let whole = served_markdown(&mut c, &key);
+    let mut v = c
+        .call(
+            "rdy_read",
+            json!({"id": key, "format": "markdown", "max_tokens": 300}),
+        )
+        .ok();
+    let mut pages = vec![v["text"].as_str().unwrap().to_string()];
+    while let Some(next) = v["next"].as_str().map(String::from) {
+        v = c
+            .call("rdy_read", json!({"page": next, "max_tokens": 300}))
+            .ok();
+        pages.push(v["text"].as_str().unwrap().to_string());
+    }
+    assert!(pages.len() > 2, "{pages:?}");
+    (dir, c, key, whole, pages)
+}
+
+/// `sent` is refused as a partial read, and the store does not change.
+fn refused_as_partial(c: &mut McpClient, key: &str, doc: &str, sent: &str) {
+    let before = (served_markdown(c, key), c.call("rdy_log", json!({})).ok());
+    let reply = send_markdown(c, doc, sent);
+    let Reply::ToolError(e) = reply else {
+        panic!("written: {reply:?}\n{sent}")
+    };
+    assert_eq!(
+        (e["code"].as_str(), e["message"].as_str(), e["fix"].as_str()),
+        (
+            Some("E_BAD_INPUT"),
+            Some(format!("the Markdown text does not end with the end mark of doc {doc}").as_str()),
+            Some(READ_ONE_PAGE),
+        ),
+        "{e}\n{sent}"
+    );
+    assert_eq!(
+        (served_markdown(c, key), c.call("rdy_log", json!({})).ok()),
+        before
+    );
+}
+
+#[test]
+fn mdw5_joined_pages_are_refused() {
+    let (_d, mut c, key, whole, pages) = paged();
+    let doc = doc_of(&whole);
+    let joined = pages.join("\n\n");
+    // every block is there: only the doc end mark is missing
+    assert_eq!(joined, split_doc_mark(&whole, &doc).0);
+    let sent = joined.replace("number 3 holds", "number 3 stands");
+    refused_as_partial(&mut c, &key, &doc, &sent);
+}
+
+#[test]
+fn mdw5_one_page_alone_is_refused() {
+    let (_d, mut c, key, whole, pages) = paged();
+    let doc = doc_of(&whole);
+    for page in [&pages[0], &pages[pages.len() - 1]] {
+        refused_as_partial(&mut c, &key, &doc, page);
     }
 }

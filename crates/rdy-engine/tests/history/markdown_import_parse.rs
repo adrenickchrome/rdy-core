@@ -1162,7 +1162,10 @@ mod mdw2 {
             e.message,
             format!("{id} ({block_type}) is a supporting block, and its text changed")
         );
-        assert_eq!(e.fix, "keep its text as read; change it with an update op");
+        assert_eq!(
+            e.fix,
+            "keep its text as read; change it with an update op; if the block changed after your read, read the doc again"
+        );
     }
 
     #[test]

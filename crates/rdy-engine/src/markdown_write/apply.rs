@@ -127,7 +127,7 @@ pub(crate) fn expand(
     if plan.ops.is_empty() {
         return Err(refusal(
             format!("the markdown text changes nothing in doc {doc}"),
-            "send the read with your edit in it",
+            "send the read with your edit in it; this op never moves a decision, a question or another supporting block, so use a move op for that",
         ));
     }
     Ok((doc, plan))

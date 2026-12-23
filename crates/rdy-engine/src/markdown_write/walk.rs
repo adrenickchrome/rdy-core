@@ -440,7 +440,7 @@ impl<'a> Walk<'a> {
                             "{} ({}) is a supporting block, and its text changed",
                             b.id, b.block_type
                         ),
-                        "keep its text as read; change it with an update op",
+                        "keep its text as read; change it with an update op; if the block changed after your read, read the doc again",
                     ),
                 });
             }

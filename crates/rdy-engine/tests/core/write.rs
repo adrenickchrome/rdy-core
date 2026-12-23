@@ -1573,6 +1573,10 @@ mod mdw3 {
             let e = plan(&r, &edit(&read, from, to)).unwrap_err();
             assert_eq!(e.code, "E_BAD_INPUT");
             assert!(e.message.starts_with(id), "{e:?}");
+            assert_eq!(
+                e.fix,
+                "keep its text as read; change it with an update op; if the block changed after your read, read the doc again"
+            );
         }
         // a new block goes on the side of a supporting block where the text has it
         let sent = edit(&read, &decision, &format!("Before it.\n\n{decision}"));
@@ -1585,6 +1589,23 @@ mod mdw3 {
             ["c-00001", &new[0], "D-00001", &new[1], "c-00002", "s-00002"]
         );
         no_ops(&r);
+
+        // a decision moved ahead of a claim stays put, so a new block between the two in the
+        // text lands before the claim
+        let (_d, mut r) = supported();
+        let cut = edit(&text(&r), &decision, "");
+        let sent = edit(
+            &cut,
+            "`c-00001`",
+            &format!("{decision}Between.\n\n`c-00001`"),
+        );
+        let p = planned(&r, &sent);
+        let (_, res) = apply(&mut r, &sent);
+        let new = new_ids(&p, &res);
+        assert_eq!(
+            children(&r, "s-00001"),
+            [&new[0], "c-00001", "D-00001", "c-00002", "s-00002"]
+        );
     }
 
     #[test]
@@ -2085,6 +2106,10 @@ mod mdw4 {
                 e.message,
                 format!("the markdown text changes nothing in doc {DOC}")
             );
+            assert_eq!(
+                e.fix,
+                "send the read with your edit in it; this op never moves a decision, a question or another supporting block, so use a move op for that"
+            );
         }
     }
 
@@ -2516,6 +2541,26 @@ mod mdw4 {
             "Intro words.\n\n`/p-00001`\n\n- `c-00002` was here",
         );
         keeps(&mut r, &sent, "c-00002");
+    }
+
+    #[test]
+    fn mdw4_the_other_kinds_anchor_form_does_not_stop_a_delete() {
+        // a content block's id in a section's form
+        let (_d, mut r) = guide();
+        let sent = edit(&text(&r), "`c-00002` It also holds.\n\n", "");
+        let sent = edit(&sent, "Deep words.", "Deep words, see {#c-00002}.");
+        let w = sent_ok(&mut r, &sent);
+        assert_eq!(deleted(&w), json!(["c-00002"]));
+
+        // a section's id in a content block's form
+        let (_d, mut r) = guide();
+        let sent = edit(
+            &text(&r),
+            "### Details {#s-00002}\n\n`p-00002` Deep words.\n\n",
+            "- `s-00002` was here.\n\n",
+        );
+        let w = sent_ok(&mut r, &sent);
+        assert_eq!(deleted(&w), json!(["s-00002", "p-00002"]));
     }
 
     #[test]
