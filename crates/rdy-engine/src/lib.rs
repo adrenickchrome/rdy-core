@@ -99,6 +99,7 @@ pub mod load;
 pub mod load_chain;
 pub mod maintenance;
 pub mod markdown_import;
+pub mod markdown_write;
 mod materialize;
 pub mod mcp_tools;
 pub mod mention_review;

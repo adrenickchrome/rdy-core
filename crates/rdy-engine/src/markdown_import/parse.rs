@@ -51,6 +51,135 @@ fn count_blocks(text: &str) -> usize {
     count + gap(cursor, text.len())
 }
 
+/// What a top-level block is, for a reader that must tell the forms apart.
+#[derive(Debug)]
+pub(crate) enum BlockKind {
+    Heading {
+        level: usize,
+    },
+    /// Fenced or indented code.
+    Code,
+    OrderedList,
+    /// Anything else, the source between two blocks (a link reference definition) included.
+    Other,
+}
+
+/// The first top-level block of a text, as [`first_block`] gives it.
+#[derive(Debug)]
+pub(crate) struct FirstBlock {
+    pub end: usize,
+    pub kind: BlockKind,
+}
+
+/// How much of a text [`first_block`] parses before it widens its window.
+const FIRST_WINDOW: usize = 128;
+
+/// The first top-level block of `text` as the mapping reads it, or `None` when `text` is blank.
+/// Source before the first CommonMark block (a link reference definition) is a block of its
+/// own. It parses a window of whole lines and widens it until a second block shows that the
+/// first one has ended, so a walk that steps block by block stays linear in the text. Refuses
+/// a block nested past [`MAX_NESTING`].
+pub(crate) fn first_block(text: &str) -> Result<Option<FirstBlock>, RdyError> {
+    let Some(first) = text.find(|c: char| !c.is_whitespace()) else {
+        return Ok(None);
+    };
+    let mut window = FIRST_WINDOW;
+    loop {
+        let cut = text
+            .as_bytes()
+            .get(window..)
+            .and_then(|rest| rest.iter().position(|&b| b == b'\n'))
+            .map_or(text.len(), |i| window + i + 1);
+        let whole = cut == text.len();
+        let gap = |end: usize| FirstBlock {
+            end: text[..end].trim_end().len(),
+            kind: BlockKind::Other,
+        };
+        let mut events = Parser::new_ext(&text[..cut], options()).into_offset_iter();
+        match events.next() {
+            None if whole => return Ok(Some(gap(text.len()))),
+            None => {}
+            Some((ev, r)) => {
+                let kind = match &ev {
+                    Event::Start(Tag::Heading { level, .. }) => BlockKind::Heading {
+                        level: *level as usize,
+                    },
+                    Event::Start(Tag::CodeBlock(_)) => BlockKind::Code,
+                    Event::Start(Tag::List(Some(_))) => BlockKind::OrderedList,
+                    _ => BlockKind::Other,
+                };
+                let mut depth = usize::from(matches!(ev, Event::Start(_)));
+                while depth > 0 {
+                    let Some((ev, _)) = events.next() else {
+                        break;
+                    };
+                    match ev {
+                        Event::Start(_) => {
+                            depth += 1;
+                            if depth > MAX_NESTING {
+                                return Err(limit_error(NESTING));
+                            }
+                        }
+                        Event::End(_) => depth -= 1,
+                        _ => {}
+                    }
+                }
+                if whole || events.next().is_some() {
+                    let before = text.get(first..r.start).unwrap_or("");
+                    return Ok(Some(if before.trim().is_empty() {
+                        FirstBlock { end: r.end, kind }
+                    } else {
+                        gap(r.start)
+                    }));
+                }
+            }
+        }
+        window = window.saturating_mul(2);
+    }
+}
+
+/// The blocks the mapping builds from one run of new text, with references and links kept as
+/// written.
+pub(crate) struct Kept {
+    /// Each block in source order, with its heading level when it is a section.
+    pub blocks: Vec<(Option<usize>, PreparedContent)>,
+    /// The `(line, kind)` rows, `line` one-based in the run.
+    pub rows: Vec<(usize, UnmappedKind)>,
+}
+
+/// The import mapping of `text` under `rdy_write`'s text rules: nothing is escaped, no link is
+/// rewritten or made a reference, and there is no front matter. `count` carries the block bound
+/// across calls.
+pub(crate) fn kept_blocks(text: &str, count: &mut usize) -> Result<Kept, RdyError> {
+    let links = Links {
+        by_path: BTreeMap::new(),
+        paths: vec![""],
+        anchors: vec![Anchors::default()],
+    };
+    let src = Source {
+        path: "",
+        text,
+        front: FrontMatter::None,
+        body: 0,
+    };
+    let mut rows = Rows::default();
+    let built = build(&links, 0, &src, count, &mut rows, true)?;
+    let levels: BTreeMap<usize, usize> = built.sections.into_iter().zip(built.levels).collect();
+    Ok(Kept {
+        blocks: built
+            .blocks
+            .into_iter()
+            .enumerate()
+            .map(|(i, b)| (levels.get(&i).copied(), b.content))
+            .collect(),
+        rows: rows
+            .0
+            .into_iter()
+            .map(|(_, line, kind)| (line, kind))
+            .collect(),
+    })
+}
+
 /// Whether `text` maps to one block that ends where the text ends. A block still open there (an
 /// unclosed fence or HTML comment) would take in the text that follows it.
 pub(crate) fn maps_to_one_block(text: &str) -> bool {
@@ -784,7 +913,16 @@ impl TextBuild {
         true
     }
 
-    fn finish(mut self, text: &str, mode: Mode) -> Text {
+    /// The text built; `keep` leaves every `{{` as written.
+    fn finish(mut self, text: &str, mode: Mode, keep: bool) -> Text {
+        let stored = |lit: &str| if keep { lit.to_string() } else { escape(lit) };
+        // the parser starts a heading's or a cell's first event after a leading escape
+        if keep && self.start == Some(self.cursor) {
+            let before = &text[..self.cursor];
+            if (before.len() - before.trim_end_matches('\\').len()) % 2 == 1 {
+                self.cursor -= 1;
+            }
+        }
         if self.start.is_none() {
             return Text::default();
         }
@@ -823,7 +961,7 @@ impl TextBuild {
                 }
                 Piece::Ref(target, display) => {
                     if !lit.is_empty() {
-                        segments.push(Segment::Literal(escape(&lit)));
+                        segments.push(Segment::Literal(stored(&lit)));
                         lit.clear();
                     }
                     skip = 0;
@@ -832,7 +970,7 @@ impl TextBuild {
             }
         }
         if !lit.is_empty() {
-            segments.push(Segment::Literal(escape(&lit)));
+            segments.push(Segment::Literal(stored(&lit)));
         }
         Text { segments }
     }
@@ -1018,6 +1156,8 @@ struct Built {
     blocks: Vec<PreparedBlock>,
     first_title: Option<Text>,
     sections: Vec<usize>,
+    /// Each section's heading level, by ordinal.
+    levels: Vec<usize>,
 }
 
 struct DocWalk<'s, 'a> {
@@ -1030,7 +1170,10 @@ struct DocWalk<'s, 'a> {
     /// Open sections: heading level and block index.
     stack: Vec<(usize, usize)>,
     sections: Vec<usize>,
+    levels: Vec<usize>,
     first_title: Option<Text>,
+    /// Text is kept as written ([`kept_blocks`]).
+    keep: bool,
     defs: Vec<Range<usize>>,
     def_used: Vec<bool>,
     def_kept: Vec<bool>,
@@ -1076,7 +1219,10 @@ impl DocWalk<'_, '_> {
             },
             Tag::CodeBlock(kind) => Top::Code {
                 lang: match kind {
-                    CodeBlockKind::Fenced(info) => info.split_whitespace().next().map(escape),
+                    CodeBlockKind::Fenced(info) => info
+                        .split_whitespace()
+                        .next()
+                        .map(|l| if self.keep { l.to_string() } else { escape(l) }),
                     CodeBlockKind::Indented => None,
                 },
                 body: String::new(),
@@ -1115,9 +1261,9 @@ impl DocWalk<'_, '_> {
                 if title.start.is_none() {
                     // a heading with no text is no section: its marks stay as text
                     let (text, mode) = block_text(self.text, range);
-                    return self.prose(text.finish(self.text, mode));
+                    return self.prose(text.finish(self.text, mode, self.keep));
                 }
-                let title = title.finish(self.text, Mode::Inline);
+                let title = title.finish(self.text, Mode::Inline, self.keep);
                 while self.stack.last().is_some_and(|&(l, _)| l >= level) {
                     self.stack.pop();
                 }
@@ -1128,15 +1274,16 @@ impl DocWalk<'_, '_> {
                 let at = self.push(parent, PreparedContent::Section { title })?;
                 self.stack.push((level, at));
                 self.sections.push(at);
+                self.levels.push(level);
             }
-            Top::Prose { text, mode } => self.prose(text.finish(self.text, mode))?,
+            Top::Prose { text, mode } => self.prose(text.finish(self.text, mode, self.keep))?,
             Top::Code { lang, body, range } => {
                 let body = lf(&body);
                 let body = body.strip_suffix('\n').unwrap_or(&body);
                 if body.is_empty() {
                     // code requires a body: an empty fence stays as text
                     let (text, mode) = block_text(self.text, range);
-                    return self.prose(text.finish(self.text, mode));
+                    return self.prose(text.finish(self.text, mode, self.keep));
                 }
                 let parent = self.parent();
                 let body = body.to_string();
@@ -1145,7 +1292,7 @@ impl DocWalk<'_, '_> {
             Top::Table(t) => {
                 let t = *t;
                 if t.excess {
-                    return self.prose(t.text.finish(self.text, t.mode));
+                    return self.prose(t.text.finish(self.text, t.mode, self.keep));
                 }
                 let parent = self.parent();
                 let (columns, rows) = (t.columns, t.rows);
@@ -1185,7 +1332,8 @@ impl DocWalk<'_, '_> {
                         continue;
                     }
                     bump(self.count)?;
-                    let body = Text::literal(escape(&lines.join("\n")));
+                    let lines = lines.join("\n");
+                    let body = Text::literal(if self.keep { lines } else { escape(&lines) });
                     PreparedBlock {
                         parent,
                         content: PreparedContent::Prose { body },
@@ -1203,17 +1351,20 @@ impl DocWalk<'_, '_> {
             blocks,
             first_title: self.first_title,
             sections: self.sections.iter().map(|&s| index[s]).collect(),
+            levels: self.levels,
         })
     }
 }
 
 /// The second walk: builds one doc's blocks and rows. References name sections by ordinal.
+/// With `keep`, text stays as written: no escape, no rewritten link, no reference.
 fn build(
     links: &Links,
     doc: usize,
     src: &Source,
     count: &mut usize,
     rows: &mut Rows,
+    keep: bool,
 ) -> Result<Built, RdyError> {
     let text = src.text;
     let off = src.body;
@@ -1239,7 +1390,9 @@ fn build(
         drafts: vec![],
         stack: vec![],
         sections: vec![],
+        levels: vec![],
         first_title: None,
+        keep,
         def_used: vec![false; defs.len()],
         def_kept: vec![false; defs.len()],
         defs,
@@ -1291,7 +1444,7 @@ fn build(
                 // a thematic break, or any other event outside a block: kept as text
                 w.gap(cursor..r.start);
                 let (t, mode) = block_text(text, r.clone());
-                w.prose(t.finish(text, mode))?;
+                w.prose(t.finish(text, mode, keep))?;
                 cursor = r.end;
                 continue;
             }
@@ -1357,7 +1510,7 @@ fn build(
                 }
                 Event::End(TagEnd::TableCell) => {
                     if let Some(c) = t.cell.take() {
-                        t.row.push(c.finish(text, Mode::Inline));
+                        t.row.push(c.finish(text, Mode::Inline, keep));
                     }
                 }
                 _ => {
@@ -1371,11 +1524,12 @@ fn build(
         // an image rdy's text reads as a remote image (D-3DAX4): `![alt](https:…)` written
         // inline. Its `!` gets a backslash, so it stays literal text with its `image` row
         // (D-19BZD); rdy imports and fetches no image
-        if let Event::Start(Tag::Image {
-            link_type: LinkType::Inline,
-            dest_url,
-            ..
-        }) = &ev
+        if !keep
+            && let Event::Start(Tag::Image {
+                link_type: LinkType::Inline,
+                dest_url,
+                ..
+            }) = &ev
             && text[r.start..].starts_with("![")
             && dest_url
                 .get(..6)
@@ -1437,10 +1591,15 @@ fn build(
                 let display = l.inner.clone().map_or("", |i| &text[i]);
                 let mut converted = false;
                 let mut broken = false;
-                match links.resolve(doc, &l.dest) {
+                let resolved = match links.resolve(doc, &l.dest) {
+                    // a local link stays text when text is kept
+                    Resolved::Local(_) if keep => Resolved::Broken,
+                    other => other,
+                };
+                match resolved {
                     Resolved::External => {
                         // rdy reads `[text](target)` alone: every other form is rewritten to it
-                        if let Some(inline) = inline_link(&l, display) {
+                        if !keep && let Some(inline) = inline_link(&l, display) {
                             converted = true;
                             if text[l.range.clone()] != inline {
                                 let mut apply = |b: &mut TextBuild| {
@@ -1541,7 +1700,7 @@ pub(super) fn convert(
     let mut rows = Rows::default();
     let mut built = Vec::with_capacity(sources.len());
     for (i, src) in sources.iter().enumerate() {
-        let b = build(&links, i, src, &mut count, &mut rows)?;
+        let b = build(&links, i, src, &mut count, &mut rows, false)?;
         debug_assert_eq!(b.sections.len(), links.anchors[i].count);
         built.push(b);
     }

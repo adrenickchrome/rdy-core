@@ -24,26 +24,32 @@ pub fn doc_depth(m: &Materialized, b: &Block) -> Option<usize> {
     None
 }
 
-fn text(v: &FieldValue) -> String {
+/// A list item or cell as the read shows it.
+pub(crate) fn text(v: &FieldValue) -> String {
     match v {
         FieldValue::Str(s) => s.clone(),
         other => field_json(other).to_string(),
     }
 }
 
-fn list(b: &Block, name: &str) -> Vec<String> {
+pub(crate) fn list(b: &Block, name: &str) -> Vec<String> {
     match b.fields.get(name) {
         Some(FieldValue::List(items)) => items.iter().map(text).collect(),
         _ => vec![],
     }
 }
 
-fn cell(s: &str) -> String {
+pub(crate) fn cell(s: &str) -> String {
     s.replace('|', "\\|").replace('\n', " ")
 }
 
+/// One table line of `cells`, each already a [`cell`].
+pub(crate) fn row_line(cells: &[String]) -> String {
+    format!("| {} |", cells.join(" | "))
+}
+
 /// Figure alt text safe inside `![..]`: backslash, `[` and `]` escaped, line breaks as spaces.
-fn alt_text(s: &str) -> String {
+pub(crate) fn alt_text(s: &str) -> String {
     s.replace('\\', "\\\\")
         .replace('[', "\\[")
         .replace(']', "\\]")
@@ -57,15 +63,18 @@ fn fenced(lang: &str, body: &str) -> String {
         run = if c == '`' { run + 1 } else { 0 };
         longest = longest.max(run);
     }
-    // the info string: no backticks, ends at the first whitespace
-    let lang: String = lang
-        .chars()
+    let lang = shown_lang(lang);
+    let fence = "`".repeat((longest + 1).max(3));
+    format!("{fence}{lang}\n{body}\n{fence}")
+}
+
+/// The info string of a fence for `lang`: no backticks, ends at the first whitespace.
+pub(crate) fn shown_lang(lang: &str) -> String {
+    lang.chars()
         .filter(|c| *c != '`')
         .skip_while(|c| c.is_whitespace())
         .take_while(|c| !c.is_whitespace())
-        .collect();
-    let fence = "`".repeat((longest + 1).max(3));
-    format!("{fence}{lang}\n{body}\n{fence}")
+        .collect()
 }
 
 /// The heading level of a section `depth` below its doc.
@@ -233,10 +242,7 @@ pub fn block_markdown(
         "table" => {
             let cols = list(b, "columns");
             let mut out = vec![format!("`{id}`"), String::new()];
-            out.push(format!(
-                "| {} |",
-                cols.iter().map(|c| cell(c)).collect::<Vec<_>>().join(" | ")
-            ));
+            out.push(row_line(&cols.iter().map(|c| cell(c)).collect::<Vec<_>>()));
             out.push(format!("|{}", " --- |".repeat(cols.len().max(1))));
             if let Some(FieldValue::List(rows)) = b.fields.get("rows") {
                 for row in rows {
@@ -244,7 +250,7 @@ pub fn block_markdown(
                         FieldValue::List(cs) => cs.iter().map(|v| cell(&text(v))).collect(),
                         other => vec![cell(&text(other))],
                     };
-                    out.push(format!("| {} |", cells.join(" | ")));
+                    out.push(row_line(&cells));
                 }
             }
             out.join("\n")
