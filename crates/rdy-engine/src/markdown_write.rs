@@ -6,8 +6,13 @@
 //! and end marks that the markdown read writes. An anchored block is read by the inverse of the
 //! read's own form for its type; a block with no anchor is new, and the import mapping gives its
 //! type. No block is ever matched by its text.
+//!
+//! [`compute_ops`] then turns the tree into the write's creates, updates, moves and deletes.
 mod forms;
+mod ops;
 mod walk;
+
+pub use ops::{DocOps, compute_ops, doc_ops};
 
 use crate::error::{E_BAD_INPUT, E_LIMIT, RdyError};
 use crate::markdown_import::UnmappedKind;

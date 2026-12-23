@@ -1,12 +1,14 @@
 //! The read's forms ([`crate::tool_reads::markdown::block_markdown`]) and their inverses: how
 //! far an anchored block's text goes, and what it changes of the stored block. A field is
 //! compared as the read shows it, and written only when its shown text changed.
-use super::Changes;
 use super::walk::skip_blank;
+use super::{Changes, lf};
 use crate::error::RdyError;
 use crate::markdown_import::{BlockKind, first_block};
 use crate::tool_reads::markdown::{alt_text, cell, list, row_line, shown_lang, text};
 use rdy_model::{Block, FieldValue};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 /// The form the read gives a content block.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -122,14 +124,14 @@ pub(super) fn changes(b: &Block, rest: &str) -> Option<Changes> {
                 return None;
             }
             language(&mut out, b, &lang);
-            if code != b.body {
+            if code != lf(&b.body) {
                 out.body = Some(code);
             }
         }
         Form::Diagram => {
             let (alt, lang, source) = fence(sent)?;
             let alt = alt.trim();
-            if alt != b.field_str("alt").unwrap_or("").trim() {
+            if alt != lf(b.field_str("alt").unwrap_or("")).trim() {
                 if alt.is_empty() {
                     out.unset.push("alt".into());
                 } else {
@@ -137,7 +139,7 @@ pub(super) fn changes(b: &Block, rest: &str) -> Option<Changes> {
                 }
             }
             language(&mut out, b, &lang);
-            if source != b.body {
+            if source != lf(&b.body) {
                 out.body = Some(source);
             }
         }
@@ -146,16 +148,17 @@ pub(super) fn changes(b: &Block, rest: &str) -> Option<Changes> {
     Some(out)
 }
 
-/// Sets the string field `name` when `sent` differs from it.
+/// Sets the string field `name` when `sent` differs from it. A stored CR LF reads as LF, as the
+/// sent text does, so it stays as stored.
 fn field(out: &mut Changes, b: &Block, name: &str, sent: &str) {
-    if sent.trim() != b.field_str(name).unwrap_or("").trim() {
+    if sent.trim() != lf(b.field_str(name).unwrap_or("")).trim() {
         out.set
             .insert(name.into(), FieldValue::Str(sent.trim().into()));
     }
 }
 
 fn body(out: &mut Changes, b: &Block, sent: &str) {
-    if sent != trimmed_body(&b.body) {
+    if sent != trimmed_body(&lf(&b.body)) {
         out.body = Some(sent.to_string());
     }
 }
@@ -234,7 +237,7 @@ fn flow(out: &mut Changes, b: &Block, sent: &str) -> Option<()> {
     let same = |i: usize, s: &str| {
         stored
             .get(i)
-            .is_some_and(|v| text(v).trim_end() == s.trim_end())
+            .is_some_and(|v| lf(&text(v)).trim_end() == s.trim_end())
     };
     if steps.len() != stored.len() || !steps.iter().enumerate().all(|(i, s)| same(i, s)) {
         let steps = steps
@@ -350,20 +353,119 @@ fn cells(line: &str) -> Vec<String> {
     out
 }
 
-/// The cells of a sent line: a cell that shows what the stored cell in its place shows keeps
-/// the stored value.
-fn merged(line: &str, stored: &[FieldValue]) -> Vec<FieldValue> {
-    cells(line)
-        .iter()
+/// The stored cell `v` as the read shows it, apart from the escape of a pipe.
+fn shown_cell(v: &FieldValue) -> String {
+    text(v).replace('\n', " ").trim().to_string()
+}
+
+/// The sent cells: a cell that shows what its stored cell shows keeps the stored value.
+/// `from` gives the place in `stored` of each sent place.
+fn merged(
+    sent: &[String],
+    stored: &[FieldValue],
+    from: impl Fn(usize) -> Option<usize>,
+) -> Vec<FieldValue> {
+    sent.iter()
         .enumerate()
-        .map(|(i, sent)| match stored.get(i) {
-            Some(v) if text(v).replace('\n', " ").trim() == sent.trim() => v.clone(),
+        .map(|(i, sent)| match from(i).and_then(|at| stored.get(at)) {
+            Some(v) if shown_cell(v) == sent.trim() => v.clone(),
             _ => FieldValue::Str(sent.trim().to_string()),
         })
         .collect()
 }
 
-/// The header line, the delimiter line and one line for each row.
+/// The cell comparisons that [`align`] spends on items with no equal key; past them, what is
+/// left pairs in order.
+const ALIGN_WORK: usize = 1_000_000;
+
+/// The stored item that each sent item is compared with, each stored one at most once. Items with
+/// equal keys pair first, in their own place where they can; then those that `score` says share
+/// the most; and what is left pairs in order. `width` bounds the cost of one score.
+fn align(
+    sent: &[Vec<(usize, String)>],
+    stored: &[Vec<(usize, String)>],
+    width: usize,
+    score: impl Fn(usize, usize) -> usize,
+) -> Vec<Option<usize>> {
+    let mut out: Vec<Option<usize>> = vec![None; sent.len()];
+    let mut used = vec![false; stored.len()];
+    for (i, key) in sent.iter().enumerate() {
+        if stored.get(i) == Some(key) {
+            out[i] = Some(i);
+            used[i] = true;
+        }
+    }
+    let mut equal: HashMap<&[(usize, String)], VecDeque<usize>> = HashMap::new();
+    for (k, key) in stored.iter().enumerate().filter(|&(k, _)| !used[k]) {
+        equal.entry(key).or_default().push_back(k);
+    }
+    for (i, key) in sent.iter().enumerate() {
+        if out[i].is_none()
+            && let Some(k) = equal.get_mut(key.as_slice()).and_then(VecDeque::pop_front)
+        {
+            out[i] = Some(k);
+            used[k] = true;
+        }
+    }
+    let rest: Vec<usize> = (0..sent.len()).filter(|&i| out[i].is_none()).collect();
+    let free: Vec<usize> = (0..stored.len()).filter(|&k| !used[k]).collect();
+    let work = rest.len().saturating_mul(free.len());
+    if work.saturating_mul(width.max(1)) <= ALIGN_WORK {
+        let mut pairs = vec![];
+        for &i in &rest {
+            for &k in &free {
+                let shared = score(i, k);
+                if shared > 0 {
+                    pairs.push((Reverse(shared), i.abs_diff(k), i, k));
+                }
+            }
+        }
+        pairs.sort_unstable();
+        for (_, _, i, k) in pairs {
+            if out[i].is_none() && !used[k] {
+                out[i] = Some(k);
+                used[k] = true;
+            }
+        }
+    }
+    let mut free = (0..stored.len()).filter(|&k| !used[k]);
+    for o in out.iter_mut().filter(|o| o.is_none()) {
+        *o = free.next();
+    }
+    out
+}
+
+/// The stored column that each sent column is compared with: by the shown header, and for a new
+/// or renamed one by the cells it shares.
+fn columns(
+    header: &[String],
+    rows: &[Vec<String>],
+    stored: &[FieldValue],
+    stored_rows: &[Vec<FieldValue>],
+) -> Vec<Option<usize>> {
+    let key = |s: &str| vec![(0, s.trim().to_string())];
+    let sent: Vec<_> = header.iter().map(|c| key(c)).collect();
+    let shown: Vec<_> = stored.iter().map(|v| key(&shown_cell(v))).collect();
+    let named: HashSet<_> = sent.iter().collect();
+    // the cells of a stored column, read once
+    let mut cells: BTreeMap<usize, HashSet<String>> = BTreeMap::new();
+    for (k, h) in shown.iter().enumerate() {
+        if !named.contains(h) {
+            let column = stored_rows.iter().filter_map(|r| r.get(k));
+            cells.insert(k, column.map(shown_cell).collect());
+        }
+    }
+    align(&sent, &shown, rows.len(), |i, k| {
+        cells.get(&k).map_or(0, |column| {
+            let shared = rows.iter().filter_map(|r| r.get(i));
+            shared.filter(|c| column.contains(c.trim())).count()
+        })
+    })
+}
+
+/// The header line, the delimiter line and one line for each row. Columns are aligned by their
+/// shown header and rows by their shown line before cells are compared, so that a cell keeps its
+/// stored value when a row or a column comes or goes.
 fn table(out: &mut Changes, b: &Block, sent: &str) -> Option<()> {
     let lines: Vec<&str> = sent.split('\n').collect();
     let [header, delimiter, rows @ ..] = lines.as_slice() else {
@@ -381,17 +483,10 @@ fn table(out: &mut Changes, b: &Block, sent: &str) -> Option<()> {
     if rows.iter().any(|r| r.trim().is_empty()) {
         return None;
     }
-    let columns: Vec<String> = list(b, "columns").iter().map(|c| cell(c)).collect();
-    if header.trim() != row_line(&columns).trim() {
-        let stored = match b.fields.get("columns") {
-            Some(FieldValue::List(items)) => items.as_slice(),
-            _ => &[],
-        };
-        let new = merged(header, stored);
-        if new != stored {
-            out.set.insert("columns".into(), FieldValue::List(new));
-        }
-    }
+    let stored_columns = match b.fields.get("columns") {
+        Some(FieldValue::List(items)) => items.as_slice(),
+        _ => &[],
+    };
     let stored = match b.fields.get("rows") {
         Some(FieldValue::List(items)) => items.as_slice(),
         _ => &[],
@@ -400,41 +495,80 @@ fn table(out: &mut Changes, b: &Block, sent: &str) -> Option<()> {
         FieldValue::List(cs) => cs.clone(),
         other => vec![other.clone()],
     };
-    let shown: Vec<String> = stored
+    let stored_cells: Vec<Vec<FieldValue>> = stored.iter().map(row_cells).collect();
+    let shown: Vec<String> = stored_cells
+        .iter()
+        .map(|r| row_line(&r.iter().map(|v| cell(&text(v))).collect::<Vec<_>>()))
+        .collect();
+    let sent_cells: Vec<Vec<String>> = rows.iter().map(|r| cells(r)).collect();
+
+    let shown_columns: Vec<String> = list(b, "columns").iter().map(|c| cell(c)).collect();
+    let header_kept = header.trim() == row_line(&shown_columns).trim();
+    let header = cells(header);
+    let map = if header_kept {
+        (0..stored_columns.len()).map(Some).collect()
+    } else {
+        columns(&header, &sent_cells, stored_columns, &stored_cells)
+    };
+    if !header_kept {
+        let new = merged(&header, stored_columns, |i| map.get(i).copied().flatten());
+        if new != stored_columns {
+            out.set.insert("columns".into(), FieldValue::List(new));
+        }
+    }
+    let same_columns =
+        map.len() == stored_columns.len() && map.iter().enumerate().all(|(i, k)| *k == Some(i));
+    // the stored place of a sent cell; a row may hold more cells than the table has columns
+    let place = |i: usize| match map.get(i) {
+        Some(k) => *k,
+        None => (i + stored_columns.len()).checked_sub(map.len()),
+    };
+    let mapped: HashSet<usize> = map.iter().copied().flatten().collect();
+    // a row's key is what it shows in the columns that both tables have
+    let sent_keys: Vec<Vec<(usize, String)>> = sent_cells
         .iter()
         .map(|r| {
-            row_line(
-                &row_cells(r)
-                    .iter()
-                    .map(|v| cell(&text(v)))
-                    .collect::<Vec<_>>(),
-            )
+            let cells = r.iter().enumerate();
+            let mut key: Vec<(usize, String)> = cells
+                .filter_map(|(i, c)| Some((place(i)?, c.trim().to_string())))
+                .collect();
+            key.sort_unstable();
+            key
         })
         .collect();
-    let same = |sent: &str, i: usize| sent.trim() == shown[i].trim();
-    // the unchanged rows at the top and at the bottom keep their values when rows between
-    // them are added or removed; the rows between are compared place by place
-    let most = rows.len().min(stored.len());
-    let top = (0..most).take_while(|&i| same(rows[i], i)).count();
-    let bottom = (0..most - top)
-        .take_while(|&i| same(rows[rows.len() - 1 - i], stored.len() - 1 - i))
-        .count();
+    // each stored cell as shown, formatted once
+    let stored_shown: Vec<Vec<String>> = stored_cells
+        .iter()
+        .map(|r| r.iter().map(shown_cell).collect())
+        .collect();
+    let stored_keys: Vec<Vec<(usize, String)>> = stored_shown
+        .iter()
+        .map(|r| {
+            let cells = r.iter().enumerate();
+            cells
+                .filter(|(k, _)| mapped.contains(k) || *k >= stored_columns.len())
+                .map(|(k, c)| (k, c.clone()))
+                .collect()
+        })
+        .collect();
+    let width = sent_cells.iter().map(Vec::len).max().unwrap_or(0);
+    let pairs = align(&sent_keys, &stored_keys, width, |i, k| {
+        let cells = sent_cells[i].iter().enumerate();
+        cells
+            .filter(|(at, c)| {
+                let shown = place(*at).and_then(|at| stored_shown[k].get(at));
+                shown.is_some_and(|s| s == c.trim())
+            })
+            .count()
+    });
     let new: Vec<FieldValue> = rows
         .iter()
-        .enumerate()
-        .map(|(i, line)| {
-            if i < top {
-                stored[i].clone()
-            } else if i >= rows.len() - bottom {
-                stored[stored.len() - (rows.len() - i)].clone()
-            } else {
-                let old = stored[..stored.len() - bottom].get(i);
-                match old {
-                    Some(old) if same(line, i) => old.clone(),
-                    Some(old) => FieldValue::List(merged(line, &row_cells(old))),
-                    None => FieldValue::List(merged(line, &[])),
-                }
-            }
+        .zip(&sent_cells)
+        .zip(pairs)
+        .map(|((line, sent), pair)| match pair {
+            Some(k) if same_columns && line.trim() == shown[k].trim() => stored[k].clone(),
+            Some(k) => FieldValue::List(merged(sent, &stored_cells[k], place)),
+            None => FieldValue::List(merged(sent, &[], place)),
         })
         .collect();
     if new != stored {
