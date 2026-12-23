@@ -2618,6 +2618,8 @@ fn subjects<'a>(
     let mut out = vec![];
     for (i, op) in ops.iter().enumerate() {
         match op {
+            // `check` sees the ops computed from a markdown op, and its doc
+            OpInput::Markdown { .. } => {}
             OpInput::Reaffirm { .. } => {
                 for s in reaffirmed.of(i) {
                     let Some(b) = m.get(&s.id) else {
@@ -2801,7 +2803,9 @@ fn short_token(t: &str) -> String {
 /// `briefing.ids`, every block a fresh briefing must cover (`expand_error` computes it).
 /// `reaffirmed` is what the write's reaffirm ops selected on `m` (`reaffirm::select`). `graph`
 /// gives `m`'s graph, read only when a cited briefing is held: its governing state is checked
-/// against it (rf6).
+/// against it (rf6). `doc` is the doc of a `markdown` write (D-1JVRB): a current briefing that
+/// covers it is required whatever its lifecycle.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn check(
     pack: &Pack,
     reg: &BriefRegistry,
@@ -2810,6 +2814,7 @@ pub(crate) fn check(
     ops: &[OpInput],
     reaffirmed: &crate::reaffirm::Selection,
     brief: Option<&str>,
+    doc: Option<&BlockId>,
 ) -> Result<Vec<Issue>, RdyError> {
     let subjects = subjects(pack, m, ops, reaffirmed);
     let stable: BTreeSet<BlockId> = subjects
@@ -2817,7 +2822,9 @@ pub(crate) fn check(
         .filter(|s| s.stable)
         .map(|s| s.target.clone())
         .collect();
-    if stable.is_empty() {
+    let mut needed = stable.clone();
+    needed.extend(doc.cloned());
+    if needed.is_empty() {
         let Some(t) = brief else {
             return Ok(vec![]);
         };
@@ -2847,7 +2854,8 @@ pub(crate) fn check(
             .into_iter()
             .collect());
     }
-    let ids: BTreeSet<String> = subjects.iter().map(|s| s.target.to_string()).collect();
+    let mut ids: BTreeSet<String> = subjects.iter().map(|s| s.target.to_string()).collect();
+    ids.extend(doc.map(ToString::to_string));
     let refuse = |code: &'static str, message: String, issues: Vec<Issue>| {
         let mut e = RdyError::new(
             code,
@@ -2866,14 +2874,16 @@ pub(crate) fn check(
         fix: fix.into(),
     };
     let Some(t) = brief else {
-        return Err(refuse(
-            E_BRIEF_REQUIRED,
-            format!(
+        let message = match doc {
+            Some(d) if stable.is_empty() => format!(
+                "a markdown write of doc {d} needs a briefing that covers the doc, and cites none"
+            ),
+            _ => format!(
                 "this write touches stable content ({}) and cites no briefing",
                 joined(&stable)
             ),
-            vec![],
-        ));
+        };
+        return Err(refuse(E_BRIEF_REQUIRED, message, vec![]));
     };
     let Some(rec) = reg.get(t) else {
         return Err(refuse(
@@ -2885,8 +2895,10 @@ pub(crate) fn check(
             vec![],
         ));
     };
-    let missing: BTreeSet<BlockId> = stable.into_iter().filter(|id| !rec.covers(id)).collect();
+    let missing: BTreeSet<BlockId> = needed.into_iter().filter(|id| !rec.covers(id)).collect();
     if !missing.is_empty() {
+        // the doc of a markdown write that no op touches on stable content
+        let bare = doc.filter(|d| missing.contains(*d) && !stable.contains(*d));
         // the type of each target's first stable create, in op order: a create's parent needs
         // the briefing, so the refusal names it as one
         let mut created: HashMap<&BlockId, &str> = HashMap::new();
@@ -2898,7 +2910,13 @@ pub(crate) fn check(
         let mut entries = Vec::with_capacity(missing.len());
         let mut issues = Vec::with_capacity(missing.len());
         for id in &missing {
-            if let Some(t) = created.get(id) {
+            if Some(id) == bare {
+                issues.push(block_issue(
+                    id,
+                    "not covered by the cited briefing: the doc of a markdown write",
+                    "brief the doc",
+                ));
+            } else if let Some(t) = created.get(id) {
                 entries.push(format!("{id} (the parent of the new {t})"));
                 issues.push(block_issue(
                     id,
@@ -2914,14 +2932,18 @@ pub(crate) fn check(
                 ));
             }
         }
-        return Err(refuse(
-            E_BRIEF_REQUIRED,
-            format!(
-                "the cited briefing does not cover {}, which this write touches on stable content",
-                entries.join(", ")
-            ),
-            issues,
-        ));
+        let touched = format!(
+            "the cited briefing does not cover {}, which this write touches on stable content",
+            entries.join(", ")
+        );
+        let message = match bare {
+            None => touched,
+            Some(d) if entries.is_empty() => {
+                format!("the cited briefing does not cover {d}, the doc of this markdown write")
+            }
+            Some(d) => format!("{touched}, nor {d}, the doc of this markdown write"),
+        };
+        return Err(refuse(E_BRIEF_REQUIRED, message, issues));
     }
     let moved: BTreeSet<BlockId> = rec.stale(pack, m, &*graph()?).into_iter().collect();
     if !moved.is_empty() {

@@ -17,8 +17,7 @@ pub const W_DAEMON_BUILD: &str = "W_DAEMON_BUILD";
 /// A call lacks the current value from its tool's ruleset (D-Y18E1). The call still runs.
 pub const W_KUNGFU: &str = "W_KUNGFU";
 
-/// The most ops one `rdy_write` may carry.
-pub const MAX_OPS_PER_WRITE: usize = 5_000;
+pub use rdy_engine::MAX_OPS_PER_WRITE;
 
 /// The longest JSON-RPC request line rdy reads, on every transport: stdio, the proxy and the daemon's MCP socket.
 pub const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;

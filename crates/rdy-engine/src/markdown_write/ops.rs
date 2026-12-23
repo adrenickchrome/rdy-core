@@ -53,7 +53,8 @@ pub fn doc_ops(
 /// The ops that turn the stored doc `doc` into `tree`, which [`read_doc`] read for it. A doc
 /// that the markdown read does not give back unchanged is refused first.
 ///
-/// - A content block that the tree does not name is deleted.
+/// - A content block that the tree does not name is deleted, unless its anchor is still in the
+///   text ([`DocTree::still_anchored`]): then the text is refused.
 /// - A block with no anchor is created, under the `$md<n>` name of its place in the tree.
 /// - Among the children of one parent, the blocks that stay are the longest run already in
 ///   order; of two such runs, the one that keeps the earlier blocks of the text. Every other
@@ -82,6 +83,15 @@ pub fn compute_ops(
         .skip(1)
         .filter(|b| !supporting(b) && !kept.contains(&b.id))
         .collect();
+    if let Some(b) = deleted.iter().find(|b| tree.still_anchored.contains(&b.id)) {
+        return Err(refusal(
+            format!(
+                "the text would delete {}, but its anchor is still in the text",
+                b.id
+            ),
+            "to keep the block, put its anchor back at the start of its block, and look before it for an unclosed code fence or comment or a lost blank line; to delete it, take its anchor out too",
+        ));
+    }
     for b in &deleted {
         if let Some(held) = stored
             .children(Some(&b.id))

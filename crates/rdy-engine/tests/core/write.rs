@@ -888,17 +888,17 @@ mod mdw3 {
     use std::collections::{BTreeMap, BTreeSet};
     use std::path::Path;
 
-    const DOC: &str = "d-00001";
+    pub(super) const DOC: &str = "d-00001";
 
-    fn bid(id: &str) -> BlockId {
+    pub(super) fn bid(id: &str) -> BlockId {
         BlockId::parse(id).unwrap_or_else(|e| panic!("{id}: {e}"))
     }
 
-    fn scope() -> Scope {
+    pub(super) fn scope() -> Scope {
         Scope::View("work".into())
     }
 
-    fn write(r: &mut Rdy, ops: Vec<OpInput>) -> WriteResult {
+    pub(super) fn write(r: &mut Rdy, ops: Vec<OpInput>) -> WriteResult {
         r.write(
             &agent(),
             WriteRequest {
@@ -911,12 +911,12 @@ mod mdw3 {
         .unwrap_or_else(|e| panic!("{e:?}"))
     }
 
-    fn create(kind: &str, id: &str, parent: &str, fields: Value, body: &str) -> Value {
+    pub(super) fn create(kind: &str, id: &str, parent: &str, fields: Value, body: &str) -> Value {
         json!({"op": "create", "type": kind, "id": id, "parent": parent, "fields": fields, "body": body})
     }
 
     /// The doc `Guide` and the blocks of `ops`.
-    fn doc_of(ops: Vec<Value>) -> (tempfile::TempDir, Rdy) {
+    pub(super) fn doc_of(ops: Vec<Value>) -> (tempfile::TempDir, Rdy) {
         let (d, mut r) = project();
         let doc = json!({"op": "create", "type": "doc", "id": DOC, "fields": {"title": "Guide", "doc_type": "page"}});
         let ops = std::iter::once(doc).chain(ops).collect();
@@ -924,7 +924,7 @@ mod mdw3 {
         (d, r)
     }
 
-    fn guide_ops() -> Vec<Value> {
+    pub(super) fn guide_ops() -> Vec<Value> {
         let title = |t: &str| json!({"title": t});
         vec![
             create("prose", "p-00001", DOC, json!({}), "Intro words."),
@@ -951,11 +951,15 @@ mod mdw3 {
         ]
     }
 
-    fn guide() -> (tempfile::TempDir, Rdy) {
+    pub(super) fn guide() -> (tempfile::TempDir, Rdy) {
         doc_of(guide_ops())
     }
 
-    fn statuses(read: &ReadState, scope: &Scope, m: &Materialized) -> BTreeMap<BlockId, String> {
+    pub(super) fn statuses(
+        read: &ReadState,
+        scope: &Scope,
+        m: &Materialized,
+    ) -> BTreeMap<BlockId, String> {
         let graph = read.graph(scope).unwrap();
         m.ids()
             .filter_map(|id| {
@@ -966,7 +970,7 @@ mod mdw3 {
     }
 
     /// The whole doc as one page of the markdown read gives it.
-    fn text(r: &Rdy) -> String {
+    pub(super) fn text(r: &Rdy) -> String {
         let read = r.read();
         let m = read.materialized(&scope()).unwrap();
         let s = statuses(&read, &scope(), &m);
@@ -984,12 +988,12 @@ mod mdw3 {
         plan(r, sent).unwrap_or_else(|e| panic!("{e:?}\n{sent}"))
     }
 
-    fn block(r: &Rdy, id: &str) -> Block {
+    pub(super) fn block(r: &Rdy, id: &str) -> Block {
         r.read().block(&scope(), &bid(id)).unwrap()
     }
 
     /// The children of `parent`, in order.
-    fn children(r: &Rdy, parent: &str) -> Vec<String> {
+    pub(super) fn children(r: &Rdy, parent: &str) -> Vec<String> {
         let read = r.read();
         let m = read.materialized(&scope()).unwrap();
         m.children(Some(&bid(parent)))
@@ -1063,7 +1067,7 @@ mod mdw3 {
     }
 
     /// `text` with its one `from` as `to`.
-    fn edit(text: &str, from: &str, to: &str) -> String {
+    pub(super) fn edit(text: &str, from: &str, to: &str) -> String {
         assert_eq!(text.matches(from).count(), 1, "{from:?} in\n{text}");
         text.replacen(from, to, 1)
     }
@@ -1505,7 +1509,7 @@ mod mdw3 {
 
     /// The guide with a decision and its rationale among `Rules`' claims, and a question in
     /// `Data`.
-    fn supported() -> (tempfile::TempDir, Rdy) {
+    pub(super) fn supported() -> (tempfile::TempDir, Rdy) {
         let mut ops = guide_ops();
         ops.insert(
             3,
@@ -1532,7 +1536,7 @@ mod mdw3 {
     }
 
     /// The text of the block whose entry starts with `start`, with the blank line after it.
-    fn entry_of(text: &str, start: &str) -> String {
+    pub(super) fn entry_of(text: &str, start: &str) -> String {
         let from = text
             .find(start)
             .unwrap_or_else(|| panic!("{start} in\n{text}"));
@@ -1853,5 +1857,673 @@ mod mdw3 {
             }
             no_ops(&r);
         }
+    }
+}
+
+/// `rdy_write`'s `markdown` op in the write path (D-1JVRB).
+mod mdw4 {
+    use super::agent;
+    use super::mdw3::*;
+    use crate::common;
+    use rdy_engine::brief::expand_error;
+    use rdy_engine::markdown_write as mw;
+    use rdy_engine::tensions::TensionKind;
+    use rdy_engine::*;
+    use rdy_model::*;
+    use serde_json::{Value, json};
+
+    const KEPT_FIX: &str = "to keep the block, put its anchor back at the start of its block, and look before it for an unclosed code fence or comment or a lost blank line; to delete it, take its anchor out too";
+
+    fn founder() -> Session {
+        Session::human("human:founder".into(), Role::Approver).unwrap()
+    }
+
+    fn land(r: &mut Rdy, view: &str) {
+        let p = r
+            .propose(&agent(), view, view, Some(common::TEST_SUMMARY))
+            .unwrap();
+        common::confirm_exceptions(r, &founder(), &p);
+        r.land(&founder(), &p.id).unwrap();
+    }
+
+    fn md(id: &str, sent: &str) -> Value {
+        json!({"op": "markdown", "id": id, "markdown": sent})
+    }
+
+    fn put(r: &mut Rdy, ops: Vec<Value>) -> WriteResult {
+        write(r, parse_ops(ops).unwrap_or_else(|e| panic!("{e:?}")))
+    }
+
+    /// A write of `ops` to `view` that cites `brief`.
+    fn send_in(
+        r: &mut Rdy,
+        view: &str,
+        ops: Vec<Value>,
+        justification: Option<Justification>,
+        brief: Option<&str>,
+    ) -> Result<WriteResult, RdyError> {
+        let req = WriteRequest {
+            view: view.into(),
+            ops: parse_ops(ops)?,
+            justification,
+            message: "markdown".into(),
+        };
+        r.write_briefed(&agent(), req, brief.map(String::from))
+    }
+
+    fn send_with(r: &mut Rdy, sent: &str, brief: Option<&str>) -> Result<WriteResult, RdyError> {
+        send_in(r, "work", vec![md(DOC, sent)], None, brief)
+    }
+
+    /// A registered briefing of `ids` as they are in `work`.
+    fn briefing(r: &Rdy, ids: &[&str]) -> String {
+        let cov = Coverage {
+            ids: ids.iter().map(|i| i.to_string()).collect(),
+            path: None,
+        };
+        let b = r.read().brief(&scope(), &cov, None).expect("brief");
+        b.register(&r.briefs());
+        b.base.token
+    }
+
+    /// The Markdown write of `sent`, citing a briefing of the doc.
+    fn send(r: &mut Rdy, sent: &str) -> Result<WriteResult, RdyError> {
+        let token = briefing(r, &[DOC]);
+        send_with(r, sent, Some(&token))
+    }
+
+    fn sent_ok(r: &mut Rdy, sent: &str) -> WriteResult {
+        send(r, sent).unwrap_or_else(|e| panic!("{e:?}\n{sent}"))
+    }
+
+    /// The token a refusal gives, as the tools expand it.
+    fn refusal_token(r: &Rdy, e: RdyError) -> (RdyError, String) {
+        let e = expand_error(e, &r.read(), "work", &r.briefs(), None);
+        let token = e
+            .briefing
+            .as_ref()
+            .and_then(|b| b["base"]["token"].as_str());
+        let token = token
+            .unwrap_or_else(|| panic!("no token: {e:?}"))
+            .to_string();
+        (e, token)
+    }
+
+    /// The refusal of `sent`, which writes nothing.
+    fn refused(r: &mut Rdy, sent: &str) -> RdyError {
+        refused_ops(r, vec![md(DOC, sent)])
+    }
+
+    fn refused_ops(r: &mut Rdy, ops: Vec<Value>) -> RdyError {
+        let token = briefing(r, &[DOC]);
+        let (seq, before) = (r.read().seq(), text(r));
+        let e = match send_in(r, "work", ops.clone(), None, Some(&token)) {
+            Ok(w) => panic!("written: {w:?}\n{ops:?}"),
+            Err(e) => e,
+        };
+        assert_eq!(r.read().seq(), seq, "{e:?}");
+        assert_eq!(text(r), before, "{e:?}");
+        e
+    }
+
+    /// The text would delete `id`, whose anchor it still has.
+    fn keeps(r: &mut Rdy, sent: &str, id: &str) {
+        let e = refused(r, sent);
+        assert_eq!(e.code, "E_BAD_INPUT", "{e:?}\n{sent}");
+        assert_eq!(
+            e.message,
+            format!("the text would delete {id}, but its anchor is still in the text"),
+            "{sent}"
+        );
+        assert_eq!(e.fix, KEPT_FIX);
+    }
+
+    /// The ids the write reports as deleted.
+    fn deleted(w: &WriteResult) -> Value {
+        serde_json::to_value(w).unwrap()["markdown"]["deletes"].clone()
+    }
+
+    #[test]
+    fn mdw4_the_reply_lists_the_changes() {
+        let (_d, mut r) = guide();
+        let sent = edit(&text(&r), "`c-00002` It also holds.\n\n", "");
+        let sent = edit(
+            &sent,
+            "`c-00001` It holds.",
+            "New words, see [x](./other.md).",
+        );
+        let sent = edit(
+            &sent,
+            "Deep words.",
+            "Deep words.\n\n`c-00001` It still holds.",
+        );
+        let sent = edit(&sent, "Intro words.", "Intro, changed.");
+        let sent = edit(&sent, "`t-00001` **Ledger** — The record.\n\n", "");
+        let sent = edit(
+            &sent,
+            "`tb-00001`",
+            "`t-00001` **Ledger** — The record.\n\n`tb-00001`",
+        );
+        let line = 1 + sent[..sent.find("New words").unwrap()]
+            .matches('\n')
+            .count();
+        let w = sent_ok(&mut r, &sent);
+        let new = w.created.values().next().unwrap().clone();
+        let v = serde_json::to_value(&w).unwrap();
+        assert_eq!(
+            v["markdown"],
+            json!({
+                "doc": DOC,
+                "creates": [{"id": new, "type": "prose"}],
+                "updates": ["p-00001", "c-00001"],
+                "moves": ["c-00001", "tb-00001"],
+                "deletes": ["c-00002"],
+                "unmapped": [{"line": line, "kind": "link"}],
+            }),
+            "{sent}"
+        );
+        assert_eq!(children(&r, "s-00001"), [new.as_str(), "s-00002"]);
+        assert_eq!(children(&r, "s-00002"), ["p-00002", "c-00001"]);
+        assert_eq!(children(&r, "s-00003"), ["t-00001", "tb-00001"]);
+
+        // the doc by its path, and its title first among the updates
+        let sent = edit(&text(&r), "# Guide", "# Handbook");
+        let token = briefing(&r, &[DOC]);
+        let w = send_in(&mut r, "work", vec![md("guide", &sent)], None, Some(&token))
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        let v = serde_json::to_value(&w).unwrap();
+        assert_eq!(v["markdown"]["doc"], DOC, "{v}");
+        assert_eq!(v["markdown"]["updates"], json!([DOC]), "{v}");
+        assert_eq!(v["markdown"]["creates"], json!([]), "{v}");
+
+        // no other write has the field
+        let w = put(
+            &mut r,
+            vec![json!({"op": "update", "id": "p-00001", "body": "Plain."})],
+        );
+        let v = serde_json::to_value(&w).unwrap();
+        assert!(v.get("markdown").is_none(), "{v}");
+    }
+
+    #[test]
+    fn mdw4_the_op_stands_alone() {
+        let (_d, mut r) = guide();
+        let sent = edit(&text(&r), "Deep words.", "Deeper words.");
+        let other = json!({"op": "update", "id": "p-00001", "body": "Plain."});
+        for ops in [
+            vec![md(DOC, &sent), other.clone()],
+            vec![other.clone(), md(DOC, &sent)],
+            vec![md(DOC, &sent), md(DOC, &sent)],
+        ] {
+            let e = refused_ops(&mut r, ops);
+            assert_eq!(e.code, "E_BAD_INPUT", "{e:?}");
+            assert_eq!(e.message, "a markdown op is the only op of its write");
+        }
+        let e = parse_ops(vec![
+            json!({"op": "markdown", "id": DOC, "markdown": "x", "markdwn": "y"}),
+        ])
+        .unwrap_err();
+        assert_eq!(e.code, "E_BAD_INPUT");
+        assert_eq!(e.message, "op 0: unknown field \"markdwn\"");
+        assert!(e.fix.starts_with("did you mean \"markdown\"?"), "{e:?}");
+        // the id names a doc
+        for id in ["s-00001", "d-99999"] {
+            let e = refused_ops(&mut r, vec![md(id, &sent)]);
+            assert_eq!(e.code, "E_BAD_INPUT", "{e:?}");
+            assert_eq!(e.message, format!("{id} is not a doc"));
+        }
+    }
+
+    #[test]
+    fn mdw4_no_change_is_refused() {
+        let (_d, mut r) = guide();
+        let read = text(&r);
+        for sent in [read.clone(), read.replace('\n', "\r\n")] {
+            let e = refused(&mut r, &sent);
+            assert_eq!(e.code, "E_BAD_INPUT", "{e:?}");
+            assert_eq!(
+                e.message,
+                format!("the markdown text changes nothing in doc {DOC}")
+            );
+        }
+    }
+
+    #[test]
+    fn mdw4_the_briefing_covers_the_doc() {
+        // a draft doc: the op needs it all the same
+        let (_d, mut r) = guide();
+        let sent = edit(&text(&r), "Deep words.", "Deeper words.");
+        let e = send_with(&mut r, &sent, None).unwrap_err();
+        assert_eq!(e.code, "E_BRIEF_REQUIRED", "{e:?}");
+        assert_eq!(e.briefing.as_ref().unwrap()["ids"], json!([DOC, "p-00002"]));
+        let other = briefing(&r, &["p-00001"]);
+        let e = send_with(&mut r, &sent, Some(&other)).unwrap_err();
+        assert_eq!(e.code, "E_BRIEF_REQUIRED", "{e:?}");
+        assert!(e.message.contains(DOC), "{e:?}");
+        let e = send_with(&mut r, &sent, Some("0123456789abcdef")).unwrap_err();
+        assert_eq!(e.code, "E_BRIEF_STALE", "{e:?}");
+        // a doc that moved since its briefing
+        let old = briefing(&r, &[DOC]);
+        put(
+            &mut r,
+            vec![json!({"op": "update", "id": DOC, "fields": {"title": "Manual"}})],
+        );
+        let sent = edit(&text(&r), "Deep words.", "Deeper words.");
+        let e = send_with(&mut r, &sent, Some(&old)).unwrap_err();
+        assert_eq!(e.code, "E_BRIEF_STALE", "{e:?}");
+        let (_, token) = refusal_token(&r, e);
+        let w = send_with(&mut r, &sent, Some(&token)).unwrap_or_else(|e| panic!("{e:?}"));
+        let change = r.store().change(&w.change.parse().unwrap()).unwrap();
+        assert_eq!(change.links.briefing.unwrap().to_string(), token);
+
+        // on stable content the blocks the ops touch are covered too
+        let t = briefing(&r, &[DOC]);
+        let stable = json!({"op": "update", "id": DOC, "fields": {"lifecycle": "stable"}});
+        send_in(&mut r, "work", vec![stable], None, Some(&t)).unwrap();
+        let sent = edit(&text(&r), "It holds.", "It holds well.");
+        let doc_only = briefing(&r, &[DOC]);
+        let e = send_with(&mut r, &sent, Some(&doc_only)).unwrap_err();
+        assert_eq!(e.code, "E_BRIEF_REQUIRED", "{e:?}");
+        let (e, token) = refusal_token(&r, e);
+        assert!(e.message.contains("c-00001"), "{e:?}");
+        send_with(&mut r, &sent, Some(&token)).unwrap_or_else(|e| panic!("{e:?}"));
+        // and the doc, when the cited briefing covers only those blocks
+        let sent = edit(&text(&r), "It holds well.", "It holds.");
+        let block_only = briefing(&r, &["c-00001"]);
+        let e = send_with(&mut r, &sent, Some(&block_only)).unwrap_err();
+        assert_eq!(e.code, "E_BRIEF_REQUIRED", "{e:?}");
+        assert!(e.message.contains(DOC), "{e:?}");
+    }
+
+    /// The old text is refused, and refused again with the token its refusal gave.
+    fn stale(r: &mut Rdy, sent: &str) {
+        let before = text(r);
+        let e = send_with(r, sent, None).unwrap_err();
+        assert_eq!(e.code, "E_BRIEF_REQUIRED", "{e:?}");
+        let (_, token) = refusal_token(r, e);
+        let e = send_with(r, sent, Some(&token)).unwrap_err();
+        assert_eq!(e.code, "E_STALE_BASE", "{e:?}");
+        assert_eq!(
+            e.message,
+            format!("doc {DOC} is not as it was when this text was read")
+        );
+        assert_eq!(
+            e.fix,
+            "read the doc again with rdy_read in markdown format, and make the edit in that text"
+        );
+        assert_eq!(text(r), before);
+    }
+
+    #[test]
+    fn mdw4_a_block_added_after_the_read_is_not_deleted() {
+        let (_d, mut r) = guide();
+        let read = text(&r);
+        put(
+            &mut r,
+            vec![create("claim", "c-00009", "s-00001", json!({}), "Theirs.")],
+        );
+        stale(&mut r, &read);
+        stale(&mut r, &edit(&read, "Deep words.", "Deeper words."));
+        assert_eq!(block(&r, "c-00009").body, "Theirs.");
+    }
+
+    #[test]
+    fn mdw4_a_block_edited_after_the_read_is_not_overwritten() {
+        let (_d, mut r) = guide();
+        let read = text(&r);
+        put(
+            &mut r,
+            vec![json!({"op": "update", "id": "c-00001", "body": "Theirs."})],
+        );
+        stale(&mut r, &edit(&read, "It holds.", "Mine."));
+        assert_eq!(block(&r, "c-00001").body, "Theirs.");
+
+        // an anchor whose block another write deleted: the text is stale, not wrong
+        let read = text(&r);
+        put(&mut r, vec![json!({"op": "delete", "id": "c-00002"})]);
+        stale(&mut r, &read);
+    }
+
+    #[test]
+    fn mdw4_a_supporting_block_added_after_the_read_leaves_the_text_current() {
+        let (_d, mut r) = guide();
+        let sent = edit(&text(&r), "Deep words.", "Deeper words.");
+        put(
+            &mut r,
+            vec![create(
+                "question",
+                "Q-00009",
+                "s-00003",
+                json!({"prompt": "Why?"}),
+                "",
+            )],
+        );
+        let w = sent_ok(&mut r, &sent);
+        assert_eq!(deleted(&w), json!([]));
+        assert_eq!(block(&r, "Q-00009").block_type, "question");
+        assert_eq!(block(&r, "p-00002").body, "Deeper words.");
+    }
+
+    #[test]
+    fn mdw4_a_read_of_another_scope_is_refused() {
+        let (_d, mut r) = guide();
+        land(&mut r, "work");
+        let other = json!({"op": "update", "id": "c-00001", "body": "Theirs."});
+        send_in(&mut r, "side", vec![other], None, None).unwrap();
+        let side = {
+            let read = r.read();
+            let scope = Scope::View("side".into());
+            let m = read.materialized(&scope).unwrap();
+            let s = statuses(&read, &scope, &m);
+            mw::render_doc(read.pack(), &m, &bid(DOC), &s)
+        };
+        stale(&mut r, &edit(&side, "Deep words.", "Deeper words."));
+        // a view that holds the same content is the same read
+        let sent = edit(&text(&r), "Deep words.", "Deeper words.");
+        let token = briefing(&r, &[DOC]);
+        send_in(&mut r, "third", vec![md(DOC, &sent)], None, Some(&token))
+            .unwrap_or_else(|e| panic!("{e:?}"));
+    }
+
+    #[test]
+    fn mdw4_a_linked_doc_is_read_only() {
+        let (_d, mut r) = guide();
+        let sent = edit(&text(&r), "Deep words.", "Deeper words.");
+        put(
+            &mut r,
+            vec![
+                json!({"op": "create", "type": "doc", "id": "d-00002", "fields": {"title": "Links", "doc_type": "page"}}),
+                create(
+                    "repo_link",
+                    "rl-00001",
+                    "d-00002",
+                    json!({"alias": "core", "repo": "07".repeat(16), "profile": "pf-AGNT1"}),
+                    "",
+                ),
+            ],
+        );
+        for id in ["core:d-00001", "core:guide"] {
+            let e = refused_ops(&mut r, vec![md(id, &sent)]);
+            assert_eq!(e.code, "E_FOREIGN_READ_ONLY", "{e:?}");
+            assert!(e.message.starts_with(id), "{e:?}");
+        }
+    }
+
+    #[test]
+    fn mdw4_a_refusal_writes_nothing() {
+        let (_d, mut r) = supported();
+        let read = text(&r);
+        let mark = &read[read.rfind("\n\n`/d-00001@").unwrap()..];
+        // `refused` compares the log position and the read
+        for sent in [
+            edit(&read, mark, ""),
+            edit(&read, "`c-00001`", "`c-99999`"),
+            edit(&read, "We ship.", "We wait."),
+            edit(&read, "Deep words.", "Deep words.\n\n`/p-00099`"),
+            format!("{}{}", &read[..read.find("## Data").unwrap()], mark),
+        ] {
+            let e = refused(&mut r, &sent);
+            assert_eq!(e.code, "E_BAD_INPUT", "{e:?}\n{sent}");
+        }
+    }
+
+    #[test]
+    fn mdw4_computed_ops_past_the_limit_are_refused() {
+        assert_eq!(rdy_engine::MAX_OPS_PER_WRITE, 5_000);
+        let (_d, mut r) = doc_of(vec![create("prose", "p-00001", DOC, json!({}), "Start.")]);
+        let with = |r: &Rdy, n: usize| {
+            let new: Vec<String> = (0..n).map(|i| format!("New {i}.")).collect();
+            edit(
+                &text(r),
+                "Start.",
+                &format!("Start.\n\n{}", new.join("\n\n")),
+            )
+        };
+        let sent = with(&r, 5_001);
+        let e = refused(&mut r, &sent);
+        assert_eq!(e.code, "E_LIMIT", "{e:?}");
+        assert_eq!(e.message, "5001 ops in one write; the limit is 5000");
+        assert_eq!(
+            e.fix,
+            "change fewer blocks in one write, then read the doc again"
+        );
+        let sent = with(&r, 5_000);
+        let w = sent_ok(&mut r, &sent);
+        assert_eq!(w.created.len(), 5_000);
+    }
+
+    #[test]
+    fn mdw4_a_stable_doc_needs_a_justification_as_before() {
+        let (_d, mut r) = guide();
+        let stable = json!({"op": "update", "id": DOC, "fields": {"lifecycle": "stable"}});
+        let token = briefing(&r, &[DOC]);
+        land(&mut r, "work");
+        send_in(&mut r, "st", vec![stable], None, Some(&token)).unwrap();
+        land(&mut r, "st");
+
+        let unjustified = |r: &Rdy, view: &str| -> Vec<String> {
+            r.read()
+                .view_net_tensions(view)
+                .unwrap()
+                .iter()
+                .filter(|t| t.kind == TensionKind::UnjustifiedChange)
+                .map(|t| t.blocks()[0].to_string())
+                .collect()
+        };
+        // canon's text, briefed in canon, which each new view starts from
+        let read = {
+            let read = r.read();
+            let m = read.materialized(&Scope::Canon).unwrap();
+            let s = statuses(&read, &Scope::Canon, &m);
+            mw::render_doc(read.pack(), &m, &bid(DOC), &s)
+        };
+        let sent = edit(&read, "It holds.", "It holds well.");
+        let token = {
+            let cov = Coverage {
+                ids: vec![DOC.into(), "c-00001".into()],
+                path: None,
+            };
+            let b = r.read().brief(&Scope::Canon, &cov, None).unwrap();
+            b.register(&r.briefs());
+            b.base.token
+        };
+        send_in(&mut r, "bare", vec![md(DOC, &sent)], None, Some(&token))
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(unjustified(&r, "bare"), ["c-00001"]);
+        let editorial = Justification::Editorial {
+            class: editorial_class("typo").unwrap(),
+            reason: "spelling".into(),
+        };
+        let w = send_in(
+            &mut r,
+            "why",
+            vec![md(DOC, &sent)],
+            Some(editorial.clone()),
+            Some(&token),
+        )
+        .unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(unjustified(&r, "why"), Vec::<String>::new());
+        let change = r.store().change(&w.change.parse().unwrap()).unwrap();
+        assert_eq!(change.justification, Some(editorial));
+    }
+
+    #[test]
+    fn mdw4_the_log_holds_ordinary_ops() {
+        let (_d, mut r) = guide();
+        let sent = edit(&text(&r), "`c-00002` It also holds.\n\n", "");
+        let sent = edit(&sent, "Deep words.", "Deeper words.\n\nNew words.");
+        let w = sent_ok(&mut r, &sent);
+        let change = r.store().change(&w.change.parse().unwrap()).unwrap();
+        assert_eq!(
+            (change.view.as_str(), change.message.as_str()),
+            ("work", "markdown")
+        );
+        let ops: Vec<String> = change
+            .ops
+            .iter()
+            .map(|op| match op {
+                Op::Create { block } => format!("create {}", block.id),
+                Op::Update { block, .. } => format!("update {}", block.id),
+                Op::Delete { id, .. } => format!("delete {id}"),
+            })
+            .collect();
+        let new = w.created.values().next().unwrap();
+        assert_eq!(
+            ops,
+            [
+                "update p-00002".to_string(),
+                format!("create {new}"),
+                "delete c-00002".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn mdw4_an_unclosed_fence_deletes_nothing() {
+        let (_d, mut r) = guide();
+        let read = text(&r);
+        for fence in ["```\nSome code.", "~~~sh\nls"] {
+            let sent = edit(&read, "`c-00001`", &format!("{fence}\n\n`c-00001`"));
+            keeps(&mut r, &sent, "c-00001");
+        }
+    }
+
+    #[test]
+    fn mdw4_an_unclosed_comment_deletes_nothing() {
+        let (_d, mut r) = guide();
+        let sent = edit(&text(&r), "`c-00002`", "<!--\n\nA note.\n\n`c-00002`");
+        keeps(&mut r, &sent, "c-00002");
+    }
+
+    #[test]
+    fn mdw4_a_lost_blank_line_deletes_nothing() {
+        let (_d, mut r) = guide();
+        let read = text(&r);
+        // a lone CR ends a Markdown line too
+        for line_break in ["\n", "\r"] {
+            let sent = edit(
+                &read,
+                "`c-00002`",
+                &format!("New words.{line_break}`c-00002`"),
+            );
+            keeps(&mut r, &sent, "c-00002");
+        }
+    }
+
+    #[test]
+    fn mdw4_a_bullet_or_emphasis_before_an_anchor_deletes_nothing() {
+        let (_d, mut r) = guide();
+        let read = text(&r);
+        let line = "`c-00002` It also holds.";
+        for before in [
+            "- ",
+            "* ",
+            "+ ",
+            "-",
+            "1. ",
+            "10) ",
+            "- [ ] ",
+            "- [x] ",
+            "**",
+            "*",
+            "_",
+            "__",
+            "~~",
+            "> ",
+            "    ",
+            "\t",
+            " \t> - **",
+            "- 1. > ",
+        ] {
+            let sent = edit(&read, line, &format!("{before}{line}"));
+            keeps(&mut r, &sent, "c-00002");
+        }
+        for anchor in ["**``c-00002``**", "- ` c-00002 `", "- `c-00002`, so"] {
+            let sent = edit(&read, "`c-00002`", anchor);
+            keeps(&mut r, &sent, "c-00002");
+        }
+        // two lost anchors: the first in the doc is named
+        let sent = edit(&read, line, &format!("- {line}"));
+        let sent = edit(&sent, "`p-00001`", "- `p-00001`");
+        keeps(&mut r, &sent, "p-00001");
+    }
+
+    #[test]
+    fn mdw4_a_broken_section_heading_deletes_nothing() {
+        let (_d, mut r) = guide();
+        let read = text(&r);
+        for heading in [
+            "## Rules {#s-00001} now",
+            "##Rules {#s-00001}",
+            "Rules {#s-00001}",
+            "## {#s-00001} Rules",
+            "    ## Rules {#s-00001}",
+        ] {
+            let sent = edit(&read, "## Rules {#s-00001}", heading);
+            keeps(&mut r, &sent, "s-00001");
+        }
+    }
+
+    #[test]
+    fn mdw4_an_anchor_taken_out_with_its_block_deletes_it() {
+        let (_d, mut r) = guide();
+        let sent = edit(&text(&r), "`c-00002` It also holds.\n\n", "");
+        let sent = edit(
+            &sent,
+            "### Details {#s-00002}\n\n`p-00002` Deep words.\n\n",
+            "",
+        );
+        let w = sent_ok(&mut r, &sent);
+        assert_eq!(deleted(&w), json!(["c-00002", "s-00002", "p-00002"]));
+        assert_eq!(children(&r, "s-00001"), ["c-00001"]);
+    }
+
+    #[test]
+    fn mdw4_an_id_inside_a_marked_block_does_not_stop_a_delete() {
+        // a block whose end mark the read writes
+        let (_d, mut r) = guide();
+        put(
+            &mut r,
+            vec![json!({"op": "update", "id": "c-00001", "body": "It holds.\n\nStill."})],
+        );
+        let read = text(&r);
+        assert!(read.contains("`/c-00001`"), "{read}");
+        let sent = edit(&read, "`c-00002` It also holds.\n\n", "");
+        let sent = edit(
+            &sent,
+            "Still.",
+            "Still.\n\n- `c-00002` was here\n\n```\n`c-00002`\n```",
+        );
+        let w = sent_ok(&mut r, &sent);
+        assert_eq!(deleted(&w), json!(["c-00002"]));
+
+        // and one whose end mark the writer added
+        let (_d, mut r) = guide();
+        let sent = edit(&text(&r), "`c-00002` It also holds.\n\n", "");
+        let sent = edit(
+            &sent,
+            "Intro words.",
+            "Intro words.\n\n- `c-00002` was here\n\n`/p-00001`",
+        );
+        let w = sent_ok(&mut r, &sent);
+        assert_eq!(deleted(&w), json!(["c-00002"]));
+        // the same line outside the marks stops it
+        let (_d, mut r) = guide();
+        let sent = edit(&text(&r), "`c-00002` It also holds.\n\n", "");
+        let sent = edit(
+            &sent,
+            "Intro words.",
+            "Intro words.\n\n`/p-00001`\n\n- `c-00002` was here",
+        );
+        keeps(&mut r, &sent, "c-00002");
+    }
+
+    #[test]
+    fn mdw4_an_id_in_the_middle_of_a_line_does_not_stop_a_delete() {
+        let (_d, mut r) = guide();
+        let sent = edit(&text(&r), "`c-00002` It also holds.\n\n", "");
+        let sent = edit(&sent, "Deep words.", "Deep words, not `c-00002`.");
+        let w = sent_ok(&mut r, &sent);
+        assert_eq!(deleted(&w), json!(["c-00002"]));
     }
 }

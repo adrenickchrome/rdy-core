@@ -7,11 +7,15 @@
 //! read's own form for its type; a block with no anchor is new, and the import mapping gives its
 //! type. No block is ever matched by its text.
 //!
-//! [`compute_ops`] then turns the tree into the write's creates, updates, moves and deletes.
+//! [`compute_ops`] then turns the tree into the write's creates, updates, moves and deletes, and
+//! the write path runs those in place of the op.
+mod apply;
 mod forms;
 mod ops;
 mod walk;
 
+pub(crate) use apply::expand;
+pub use apply::{CreatedBlock, MarkdownReport};
 pub use ops::{DocOps, compute_ops, doc_ops};
 
 use crate::error::{E_BAD_INPUT, E_LIMIT, RdyError};
@@ -20,7 +24,7 @@ use crate::{Materialized, source_body};
 use rdy_model::{Block, BlockId, FieldValue, tree};
 use rdy_schema::Pack;
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::tool_reads::markdown;
 
@@ -35,6 +39,10 @@ pub struct DocTree {
     pub nodes: Vec<Node>,
     /// What the import mapping could not map in the new text, ordered by line and kind.
     pub unmapped: Vec<Row>,
+    /// The doc's blocks whose anchor is still on a line that no marked block holds, so the text
+    /// may not delete them: a content block's as the first thing on the line, a section's
+    /// anywhere on it.
+    pub still_anchored: BTreeSet<BlockId>,
 }
 
 /// One block of the text.
@@ -257,11 +265,12 @@ pub fn read_doc(
     let title =
         (title != doc_block.field_str("title").unwrap_or("").trim()).then(|| title.to_string());
     let walk = walk::Walk::new(pack, stored, statuses, doc_block, &order, body);
-    let (nodes, unmapped) = walk.run(title_line.len())?;
+    let (nodes, unmapped, still_anchored) = walk.run(title_line.len())?;
     Ok(DocTree {
         digest,
         title,
         nodes,
         unmapped,
+        still_anchored,
     })
 }

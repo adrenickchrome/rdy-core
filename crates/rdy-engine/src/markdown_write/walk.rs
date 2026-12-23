@@ -14,6 +14,10 @@ use rdy_model::{Block, BlockId, FieldValue, decision, tree};
 use rdy_schema::{Pack, TypeClass};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// What the walk gives: the nodes, the unmapped rows and the anchors that are still in the text
+/// ([`super::DocTree::still_anchored`]).
+type Walked = (Vec<Node>, Vec<Row>, BTreeSet<BlockId>);
+
 /// A section that is open at the walk's position.
 struct Section {
     level: usize,
@@ -50,6 +54,8 @@ pub(super) struct Walk<'a> {
     anchored: BTreeSet<&'a BlockId>,
     /// The sections that their end mark closed.
     closed: BTreeSet<BlockId>,
+    /// The marked blocks: each from its recognized anchor to the end of its own end mark line.
+    inside: Vec<(usize, usize)>,
     open: Option<Open<'a>>,
     /// The start of the run of new text.
     run: Option<usize>,
@@ -107,6 +113,35 @@ fn code_span_id(line: &str) -> Option<(BlockId, usize)> {
         .then(|| (id, line.len() - rest.len()))
 }
 
+/// The id of a code span that is the first thing on `line`, behind any blanks, quote marks,
+/// list markers and emphasis characters. It takes every line that [`code_span_id`] takes, and
+/// more: whatever follows the span.
+fn leading_anchor(line: &str) -> Option<BlockId> {
+    let mut rest = line;
+    loop {
+        rest = rest.trim_start();
+        if let Some(r) = rest.strip_prefix(['>', '-', '+', '*', '_', '~']) {
+            rest = r;
+            continue;
+        }
+        // the marker of an ordered list item, or of a task
+        let number = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+        let ordered = (number.len() < rest.len())
+            .then(|| number.strip_prefix(['.', ')']))
+            .flatten();
+        let task = ["[ ]", "[x]", "[X]"]
+            .iter()
+            .find_map(|m| rest.strip_prefix(m));
+        match ordered.or(task) {
+            Some(r) => rest = r,
+            None => break,
+        }
+    }
+    let span = rest.strip_prefix('`')?.trim_start_matches('`').trim_start();
+    let (id, _) = span.split_once('`')?;
+    BlockId::parse(id.trim_end()).ok()
+}
+
 impl<'a> Walk<'a> {
     pub(super) fn new(
         pack: &'a Pack,
@@ -138,6 +173,7 @@ impl<'a> Walk<'a> {
             sections: vec![],
             anchored: BTreeSet::from([&doc.id]),
             closed: BTreeSet::new(),
+            inside: vec![],
             open: None,
             run: None,
             unknown: None,
@@ -188,7 +224,7 @@ impl<'a> Walk<'a> {
     }
 
     /// Walks the text from `from`.
-    pub(super) fn run(mut self, from: usize) -> Result<(Vec<Node>, Vec<Row>), RdyError> {
+    pub(super) fn run(mut self, from: usize) -> Result<Walked, RdyError> {
         let text = self.text;
         let mut pos = from;
         loop {
@@ -199,7 +235,7 @@ impl<'a> Walk<'a> {
             let (line, next_line) = line_at(text, pos);
             let next = match Mark::of(line) {
                 Some(mark) => {
-                    self.mark(pos, mark)?;
+                    self.mark(pos, next_line, mark)?;
                     next_line
                 }
                 None => match self
@@ -229,16 +265,50 @@ impl<'a> Walk<'a> {
                 ),
             ));
         }
+        let still_anchored = self.still_anchored();
         let rows = self
             .rows
             .into_iter()
             .map(|(line, kind)| Row { line, kind })
             .collect();
-        Ok((self.nodes, rows))
+        Ok((self.nodes, rows, still_anchored))
     }
 
-    /// An end mark or a cut mark outside a block, at `pos`.
-    fn mark(&mut self, pos: usize, mark: Mark) -> Result<(), RdyError> {
+    /// The blocks of the doc whose anchor is on a line that no marked block holds: a content
+    /// block's [`leading_anchor`], a section's `{#<id>}` anywhere.
+    fn still_anchored(&mut self) -> BTreeSet<BlockId> {
+        self.inside.sort_unstable();
+        let mut inside = self.inside.iter().peekable();
+        let mut out = BTreeSet::new();
+        let mut at = 0;
+        // a lone CR ends a Markdown line too
+        for line in self.text.split_inclusive(['\n', '\r']) {
+            let start = at;
+            at += line.len();
+            while inside.next_if(|&&(_, end)| end <= start).is_some() {}
+            if inside.peek().is_some_and(|&&(from, _)| from <= start) {
+                continue;
+            }
+            let content = leading_anchor(line).map(|id| (id, false));
+            let sections = line.split("{#").skip(1).filter_map(|rest| {
+                let (id, _) = rest.split_once('}')?;
+                BlockId::parse(id).ok().map(|id| (id, true))
+            });
+            for (id, heading) in content.into_iter().chain(sections) {
+                if self
+                    .blocks
+                    .get(&id)
+                    .is_some_and(|b| (b.block_type == "section") == heading)
+                {
+                    out.insert(id);
+                }
+            }
+        }
+        out
+    }
+
+    /// An end mark or a cut mark outside a block, on the line at `pos`; `next` is the line after.
+    fn mark(&mut self, pos: usize, next: usize, mark: Mark) -> Result<(), RdyError> {
         let (id, digest) = match mark {
             Mark::Cut(id) => return Err(cut_refusal(&id)),
             Mark::End { id, digest } => (id, digest),
@@ -250,6 +320,7 @@ impl<'a> Walk<'a> {
                 self.unknown = None;
                 if let Some(o) = &mut self.open {
                     o.end = pos;
+                    self.inside.push((o.start, next));
                 }
                 return self.settle(pos);
             }
@@ -324,6 +395,7 @@ impl<'a> Walk<'a> {
                 )
             })?;
             self.read(node, b, pos, rest, end)?;
+            self.inside.push((pos, next));
             return Ok(next);
         }
         let end = if quote {

@@ -450,3 +450,46 @@ fn plb1_schema_explains_the_decision_parent() {
     .collect();
     assert_eq!(digests, base, "the parameter schemas are unchanged");
 }
+
+/// D-1JVRB: the `markdown` op through the daemon. Its refusal for no briefing carries one of
+/// the doc and the block it changes, whose token the retry cites.
+#[test]
+fn mdw4_a_markdown_write_over_mcp_takes_the_refusals_briefing() {
+    let s = Served::new();
+    let mut c = McpClient::start_proxy(&s);
+    session(&mut c, "agent:w");
+    let w = c
+        .call(
+            "rdy_write",
+            json!({"ops": [
+                {"op": "create", "type": "doc", "id": "$d",
+                 "fields": {"title": "Guide", "doc_type": "page"}},
+                {"op": "create", "type": "prose", "id": "$p", "parent": "$d", "body": "First words."},
+            ]}),
+        )
+        .ok();
+    let id = |name: &str| w["created"][name].as_str().unwrap().to_string();
+    let (doc, prose) = (id("$d"), id("$p"));
+    let read = c
+        .call("rdy_read", json!({"id": doc, "format": "markdown"}))
+        .ok();
+    let sent = read["text"]
+        .as_str()
+        .unwrap()
+        .replace("First words.", "Other words.");
+    let ops = json!([{"op": "markdown", "id": doc, "markdown": sent}]);
+    let e = tool_error(c.call("rdy_write", json!({"ops": ops.clone()})));
+    assert_eq!(e["code"], "E_BRIEF_REQUIRED", "{e}");
+    assert_eq!(e["briefing"]["covers"], 2, "{e}");
+    let token = e["briefing"]["base"]["token"].as_str().unwrap();
+    let w = c
+        .call("rdy_write", json!({"brief": token, "ops": ops}))
+        .ok();
+    assert_eq!(
+        w["markdown"],
+        json!({"doc": doc, "creates": [], "updates": [prose], "moves": [], "deletes": [],
+               "unmapped": []}),
+        "{w}"
+    );
+    assert!(w["consequences"].is_array(), "{w}");
+}
