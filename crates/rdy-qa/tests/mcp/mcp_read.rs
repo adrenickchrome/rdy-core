@@ -1,8 +1,11 @@
-//! rdy_read markdown (md1).
+//! rdy_read markdown (md1) and its end marks (mdw1).
+use rdy_engine::tool_reads::markdown::doc_digest;
 use rdy_engine::*;
 use rdy_mcp::tools::*;
+use rdy_model::BlockId;
 use rdy_qa::fixtures::*;
-use serde_json::json;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 /// Includes Review Focus 4: a table cell holding `|`, and a decision body of several lines.
 #[test]
@@ -105,5 +108,442 @@ fn md1_markdown_carries_every_blocks_content_and_id() {
         .collect();
     for b in ids {
         assert!(text.contains(&b), "block {b} has no id in:\n{text}");
+    }
+}
+
+type Ids = BTreeMap<String, String>;
+
+/// A project with `ops` written in view `work`, and a writer session in that view.
+fn st_with(ops: Value) -> (tempfile::TempDir, McpState, Ids) {
+    let (d, mut r) = project();
+    let ids = write(&mut r, "work", ops).unwrap().created.clone();
+    let mut st = McpState::new(std::sync::Arc::new(rdy_engine::engine::Local::new(r)));
+    rdy_session(
+        &mut st,
+        serde_json::from_value(json!({"actor": "agent:qa", "role": "writer", "view": "work"}))
+            .unwrap(),
+    )
+    .unwrap();
+    (d, st, ids)
+}
+
+fn read(st: &mut McpState, args: Value) -> Value {
+    rdy_read(st, serde_json::from_value(args).unwrap()).unwrap()
+}
+
+/// The whole markdown read of `id` in one page.
+fn markdown_of(st: &mut McpState, id: &str) -> String {
+    let v = read(
+        st,
+        json!({"id": id, "format": "markdown", "max_tokens": 100_000}),
+    );
+    assert!(
+        v.get("next").is_none() && v.get("truncated").is_none(),
+        "{v}"
+    );
+    v["text"].as_str().unwrap().to_string()
+}
+
+/// The text before the doc end mark of `doc`, and the mark's digest.
+fn split_doc_mark<'a>(text: &'a str, doc: &str) -> (&'a str, &'a str) {
+    let (body, mark) = text
+        .rsplit_once("\n\n")
+        .unwrap_or_else(|| panic!("no mark in:\n{text}"));
+    let hex = mark
+        .strip_prefix(&format!("`/{doc}@"))
+        .and_then(|m| m.strip_suffix('`'))
+        .unwrap_or_else(|| panic!("the read does not end with the doc end mark:\n{text}"));
+    assert!(
+        hex.len() == 12 && hex.bytes().all(|b| b"0123456789abcdef".contains(&b)),
+        "{hex}"
+    );
+    (body, hex)
+}
+
+/// Every end or cut mark line of `text`.
+fn marks(text: &str) -> Vec<&str> {
+    text.lines()
+        .filter(|l| l.starts_with("`/") || l.starts_with("`!"))
+        .collect()
+}
+
+/// A doc `Guide` with one section `Rules` that holds `blocks`, each an op less its parent.
+fn guide(blocks: &[Value]) -> Value {
+    let mut ops = vec![
+        json!({"op": "create", "type": "doc", "id": "$d", "fields": {"title": "Guide", "doc_type": "page"}}),
+        json!({"op": "create", "type": "section", "id": "$s", "parent": "$d", "fields": {"title": "Rules"}}),
+    ];
+    for b in blocks {
+        let mut op = b.clone();
+        op["op"] = json!("create");
+        op["parent"] = json!("$s");
+        ops.push(op);
+    }
+    Value::Array(ops)
+}
+
+#[test]
+fn mdw1_a_body_of_several_paragraphs_has_an_end_mark() {
+    let (_d, mut st, c) = st_with(guide(&[
+        json!({"type": "prose", "id": "$a", "body": "One.\n\nTwo."}),
+        json!({"type": "prose", "id": "$b", "body": "Three."}),
+    ]));
+    let (d, s, a, b) = (&c["$d"], &c["$s"], &c["$a"], &c["$b"]);
+    let text = markdown_of(&mut st, d);
+    let (body, _) = split_doc_mark(&text, d);
+    assert_eq!(
+        body,
+        format!(
+            "# Guide {{#{d}}}\n\n## Rules {{#{s}}}\n\n`{a}` One.\n\nTwo.\n\n`/{a}`\n\n`{b}` Three."
+        )
+    );
+
+    // every form that reads as several blocks, or as none, ends with its mark; so does a block
+    // whose one block is still open where its text ends
+    let (_d, mut st, c) = st_with(guide(&[
+        json!({"type": "term", "id": "$term", "fields": {"name": "Ledger"}, "body": "Balances.\n\nNet."}),
+        json!({"type": "flow", "id": "$flow", "fields": {"name": "Pay", "steps": ["Open", "Pay"]}}),
+        json!({"type": "diagram", "id": "$diagram", "fields": {"lang": "mermaid", "alt": "Flow"}, "body": "graph TD\n  A-->B"}),
+        json!({"type": "question", "id": "$question", "fields": {"prompt": "Who approves?"}, "body": "Two people asked."}),
+        json!({"type": "prose", "id": "$rule", "body": "Above.\n\n---"}),
+        json!({"type": "prose", "id": "$definition", "body": "See [x].\n\n[x]: https://example.com"}),
+        json!({"type": "prose", "id": "$fence", "body": "```\nnever closed"}),
+        json!({"type": "prose", "id": "$comment", "body": "<!-- never closed"}),
+    ]));
+    let text = markdown_of(&mut st, &c["$d"]);
+    let (body, _) = split_doc_mark(&text, &c["$d"]);
+    let want: Vec<String> = [
+        "$term",
+        "$flow",
+        "$diagram",
+        "$question",
+        "$rule",
+        "$definition",
+        "$fence",
+        "$comment",
+    ]
+    .iter()
+    .map(|k| format!("`/{}`", c[*k]))
+    .collect();
+    assert_eq!(marks(body), want, "{text}");
+    for mark in &want {
+        assert!(body.contains(&format!("\n\n{mark}")), "{mark}:\n{text}");
+    }
+}
+
+#[test]
+fn mdw1_a_line_then_a_list_has_an_end_mark() {
+    let (_d, mut st, c) = st_with(guide(&[
+        json!({"type": "prose", "id": "$a", "body": "Steps:\n- one\n- two"}),
+        json!({"type": "claim", "id": "$b", "body": "- one\n- two\nAfter a lazy line."}),
+    ]));
+    let (d, s, a, b) = (&c["$d"], &c["$s"], &c["$a"], &c["$b"]);
+    let text = markdown_of(&mut st, d);
+    let (body, _) = split_doc_mark(&text, d);
+    assert_eq!(
+        body,
+        format!(
+            "# Guide {{#{d}}}\n\n## Rules {{#{s}}}\n\n`{a}` Steps:\n- one\n- two\n\n`/{a}`\n\n`{b}` - one\n- two\nAfter a lazy line."
+        )
+    );
+}
+
+#[test]
+fn mdw1_one_paragraph_has_none() {
+    let (_d, mut st, c) = st_with(guide(&[
+        json!({"type": "prose", "body": "One line\nand its next line."}),
+        json!({"type": "prose", "body": "- a list\n  - nested\n\n- loose"}),
+        json!({"type": "prose", "body": "> quoted\n>\n> twice"}),
+        json!({"type": "prose", "body": "    indented code"}),
+        json!({"type": "claim", "body": "A claim with a trailing break.\n"}),
+        json!({"type": "term", "fields": {"name": "Ledger"}, "body": "Balances."}),
+        json!({"type": "question", "fields": {"prompt": "Who approves?"}}),
+        json!({"type": "code", "fields": {"lang": "rust"}, "body": "fn a() {}\n\nfn b() {}\n```"}),
+        json!({"type": "table", "fields": {"columns": ["Term", "Meaning"], "rows": [["a|b", "two\nlines"]]}}),
+        json!({"type": "decision", "fields": {"statement": "Keep a ledger.", "status": "proposed", "options": ["One", "Two"]}, "body": "Why.\n\nMore why."}),
+    ]));
+    let text = markdown_of(&mut st, &c["$d"]);
+    let (body, _) = split_doc_mark(&text, &c["$d"]);
+    assert_eq!(marks(body), Vec::<&str>::new(), "{text}");
+}
+
+#[test]
+fn mdw1_content_after_a_subsection_closes_it() {
+    let section = |id: &str, parent: &str| json!({"op": "create", "type": "section", "id": id, "parent": parent, "fields": {"title": &id[1..]}});
+    let prose = |id: &str, parent: &str, body: &str| json!({"op": "create", "type": "prose", "id": id, "parent": parent, "body": body});
+    let (_d, mut st, c) = st_with(json!([
+        {"op": "create", "type": "doc", "id": "$d", "fields": {"title": "Guide", "doc_type": "page"}},
+        section("$A", "$d"),
+        prose("$x", "$A", "In A."),
+        section("$B", "$A"),
+        prose("$y", "$B", "In B.\n\nTwice."),
+        // back in A after its subsection: B closes
+        prose("$z", "$A", "In A again."),
+        // a sibling section: its heading places it, so A needs no mark
+        section("$C", "$d"),
+        // a section with no content, then content of the doc: C closes
+        prose("$w", "$d", "In the doc."),
+        section("$E", "$d"),
+        section("$F", "$E"),
+        prose("$f", "$F", "In F."),
+        // both close, the inner one first
+        prose("$v", "$d", "In the doc again."),
+        // the last block of the doc closes nothing: the doc's mark follows
+        section("$G", "$d"),
+        prose("$g", "$G", "In G.")
+    ]));
+    let d = &c["$d"];
+    let text = markdown_of(&mut st, d);
+    let (body, _) = split_doc_mark(&text, d);
+    let h = |level: usize, k: &str| format!("{} {} {{#{}}}", "#".repeat(level), &k[1..], c[k]);
+    let p = |k: &str, text: &str| format!("`{}` {text}", c[k]);
+    let end = |k: &str| format!("`/{}`", c[k]);
+    let want = [
+        format!("# Guide {{#{d}}}"),
+        h(2, "$A"),
+        p("$x", "In A."),
+        h(3, "$B"),
+        p("$y", "In B.\n\nTwice."),
+        end("$y"),
+        end("$B"),
+        p("$z", "In A again."),
+        h(2, "$C"),
+        end("$C"),
+        p("$w", "In the doc."),
+        h(2, "$E"),
+        h(3, "$F"),
+        p("$f", "In F."),
+        end("$F"),
+        end("$E"),
+        p("$v", "In the doc again."),
+        h(2, "$G"),
+        p("$g", "In G."),
+    ]
+    .join("\n\n");
+    assert_eq!(body, want);
+
+    // a section read closes what closes inside it, never itself
+    let v = read(
+        &mut st,
+        json!({"id": c["$A"], "format": "markdown", "max_tokens": 100_000}),
+    );
+    let text = v["text"].as_str().unwrap();
+    assert_eq!(marks(text), [end("$y"), end("$B")], "{text}");
+}
+
+#[test]
+fn mdw1_only_a_whole_doc_read_has_the_doc_end_mark() {
+    let mut blocks: Vec<Value> = (0..30)
+        .map(|i| json!({"type": "claim", "id": format!("$c{i}"), "body": format!("Claim number {i} holds.")}))
+        .collect();
+    blocks.push(json!({"type": "prose", "id": "$p", "body": "One.\n\nTwo."}));
+    let mut ops = guide(&blocks).as_array().unwrap().clone();
+    ops.insert(
+        0,
+        json!({"op": "create", "type": "folder", "id": "$f", "fields": {"name": "area"}}),
+    );
+    ops[1]["parent"] = json!("$f");
+    let (_d, mut st, c) = st_with(Value::Array(ops));
+    let (d, s, p) = (c["$d"].clone(), c["$s"].clone(), c["$p"].clone());
+    let doc_mark = format!("`/{d}@");
+
+    // a whole doc in one page: by id, by path, and in a folder that one page holds
+    let whole = markdown_of(&mut st, &d);
+    let (body, hex) = split_doc_mark(&whole, &d);
+    assert!(!body.contains(&doc_mark), "{whole}");
+    assert_eq!(markdown_of(&mut st, "area/guide"), whole);
+    let folder = markdown_of(&mut st, "area");
+    assert!(folder.ends_with(&format!("`/{d}@{hex}`")), "{folder}");
+
+    // a pattern, a section, a section read by id and one block have none
+    for args in [
+        json!({"id": d, "format": "markdown", "pattern": "holds"}),
+        json!({"id": d, "format": "markdown", "pattern": "/./"}),
+        json!({"id": format!("{d}#rules"), "format": "markdown"}),
+        json!({"id": s, "format": "markdown"}),
+        json!({"id": p, "format": "markdown"}),
+    ] {
+        let mut args = args;
+        args["max_tokens"] = json!(100_000);
+        let v = read(&mut st, args);
+        assert!(v.get("next").is_none(), "{v}");
+        assert!(!v["text"].as_str().unwrap().contains(&doc_mark), "{v}");
+    }
+
+    // a content pin reads one stored block: its own end mark, never the doc's
+    let pin = |st: &McpState, id: &str| {
+        let read = st.engine.read();
+        let hash = read
+            .block(&Scope::View("work".into()), &BlockId::parse(id).unwrap())
+            .unwrap()
+            .content_hash_with(read.reader().tracking())
+            .to_string();
+        format!("{id}@{}", &hash[..16])
+    };
+    for (id, want) in [(&d, vec![]), (&p, vec![format!("`/{p}`")])] {
+        let id = pin(&st, id);
+        let v = read(
+            &mut st,
+            json!({"id": id, "format": "markdown", "max_tokens": 100_000}),
+        );
+        assert_eq!(marks(v["text"].as_str().unwrap()), want, "{v}");
+    }
+
+    // at every budget, a read either holds the whole doc in one page with its mark inside the
+    // budget, or is paged and no page of it has the mark
+    let (mut marked, mut paged, mut walked) = (0, 0, 0);
+    for max in 200..10_000 {
+        let mut v = read(
+            &mut st,
+            json!({"id": d, "format": "markdown", "max_tokens": max}),
+        );
+        let size = serde_json::to_string(&v).unwrap().len() / 4;
+        assert!(size <= max, "{max}: {v}");
+        if v.get("next").is_none() {
+            assert_eq!(v["text"].as_str().unwrap(), whole, "{max}");
+            marked += 1;
+            if marked == 40 {
+                break;
+            }
+            continue;
+        }
+        assert!(!v.to_string().contains(&doc_mark), "{max}: {v}");
+        paged += 1;
+        // follow some of the paged reads to their last page
+        if max % 97 != 0 {
+            continue;
+        }
+        while let Some(next) = v["next"].as_str().map(String::from) {
+            v = read(&mut st, json!({"page": next, "max_tokens": max}));
+            assert!(!v.to_string().contains(&doc_mark), "{max}: {v}");
+        }
+        walked += 1;
+    }
+    assert!(
+        marked == 40 && paged > 0 && walked > 0,
+        "{marked} {paged} {walked}"
+    );
+}
+
+#[test]
+fn mdw1_the_digest_follows_content_and_order_only() {
+    let (_d, mut st, c) = st_with(guide(&[
+        json!({"type": "claim", "id": "$a", "body": "First."}),
+        json!({"type": "claim", "id": "$b", "body": "Second."}),
+    ]));
+    let (d, s, a, b) = (
+        c["$d"].clone(),
+        c["$s"].clone(),
+        c["$a"].clone(),
+        c["$b"].clone(),
+    );
+    let digest = |st: &mut McpState| {
+        let text = markdown_of(st, &d);
+        let hex = split_doc_mark(&text, &d).1.to_string();
+        // the one function a write compares with
+        let m = st
+            .engine
+            .read()
+            .materialized(&Scope::View("work".into()))
+            .unwrap();
+        let doc = m.get(&BlockId::parse(&d).unwrap()).unwrap();
+        assert_eq!(doc_digest(&m, doc), hex);
+        hex
+    };
+    let edit = |st: &McpState, op: Value| {
+        st.engine
+            .write(Box::new(move |r| {
+                write(r, "work", json!([op]))?;
+                Ok(Value::Null)
+            }))
+            .unwrap();
+    };
+    let first = digest(&mut st);
+    assert_eq!(digest(&mut st), first);
+
+    // another doc changes nothing here
+    edit(
+        &st,
+        json!({"op": "create", "type": "doc", "fields": {"title": "Other", "doc_type": "page"}}),
+    );
+    assert_eq!(digest(&mut st), first);
+
+    // a block's text, and its text back
+    edit(
+        &st,
+        json!({"op": "update", "id": a, "body": "First, again."}),
+    );
+    let changed = digest(&mut st);
+    assert_ne!(changed, first);
+    edit(&st, json!({"op": "update", "id": a, "body": "First."}));
+    assert_eq!(digest(&mut st), first);
+
+    // order, a section's title, the doc's title and a new block
+    edit(
+        &st,
+        json!({"op": "move", "id": b, "parent": s, "before": a}),
+    );
+    let moved = digest(&mut st);
+    assert_ne!(moved, first);
+    edit(
+        &st,
+        json!({"op": "update", "id": s, "fields": {"title": "Terms"}}),
+    );
+    let renamed = digest(&mut st);
+    assert_ne!(renamed, moved);
+    edit(
+        &st,
+        json!({"op": "update", "id": d, "fields": {"title": "Manual"}}),
+    );
+    let retitled = digest(&mut st);
+    assert_ne!(retitled, renamed);
+    edit(
+        &st,
+        json!({"op": "create", "type": "claim", "parent": s, "body": "Third."}),
+    );
+    assert_ne!(digest(&mut st), retitled);
+}
+
+#[test]
+fn mdw1_compact_and_yaml_are_unchanged() {
+    let (_d, mut st, c) = st_with(guide(&[
+        json!({"type": "prose", "id": "$a", "body": "One.\n\nTwo."}),
+    ]));
+    let (d, s, a) = (&c["$d"], &c["$s"], &c["$a"]);
+    let read_as = |st: &mut McpState, format: &str, max: usize| {
+        read(st, json!({"id": d, "format": format, "max_tokens": max}))
+    };
+    let compact = read_as(&mut st, "compact", 100_000);
+    assert_eq!(
+        compact["text"],
+        format!("{d} doc: Guide\n  {s} section: Rules\n    {a} prose: One."),
+        "{compact}"
+    );
+    let yaml = read_as(&mut st, "yaml", 100_000);
+    let m = st
+        .engine
+        .read()
+        .materialized(&Scope::View("work".into()))
+        .unwrap();
+    let want: Vec<String> = [d, s, a]
+        .iter()
+        .map(|id| rdy_engine::block_to_yaml(m.get(&BlockId::parse(id).unwrap()).unwrap()))
+        .collect();
+    assert_eq!(yaml["text"], want.join("---\n"), "{yaml}");
+    // a cut block of these formats gains no cut mark
+    let (_d, mut st, c) = st_with(guide(&[
+        json!({"type": "code", "id": "$k", "fields": {"lang": "text"}, "body": "line\n".repeat(400)}),
+    ]));
+    for format in ["compact", "yaml"] {
+        let v = read(
+            &mut st,
+            json!({"id": c["$k"], "format": format, "max_tokens": 200}),
+        );
+        assert!(v.get("cut").is_some(), "{v}");
+        assert_eq!(
+            marks(v["text"].as_str().unwrap()),
+            Vec::<&str>::new(),
+            "{v}"
+        );
     }
 }

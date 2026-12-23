@@ -26,6 +26,37 @@ fn options() -> Options {
         | Options::ENABLE_GFM
 }
 
+/// The blocks the import mapping reads in `text`: its top-level CommonMark blocks, and the text
+/// between them (a link reference definition). It stops counting past two.
+fn count_blocks(text: &str) -> usize {
+    let gap = |from: usize, to: usize| {
+        usize::from(text.get(from..to).is_some_and(|t| !t.trim().is_empty()))
+    };
+    let (mut count, mut cursor, mut depth) = (0, 0, 0usize);
+    for (ev, r) in Parser::new_ext(text, options()).into_offset_iter() {
+        // a block starts, or an event stands alone (a thematic break)
+        if depth == 0 {
+            count += gap(cursor, r.start) + 1;
+            cursor = r.end;
+        }
+        match ev {
+            Event::Start(_) => depth += 1,
+            Event::End(_) => depth -= 1,
+            _ => {}
+        }
+        if count > 2 {
+            return count;
+        }
+    }
+    count + gap(cursor, text.len())
+}
+
+/// Whether `text` maps to one block that ends where the text ends. A block still open there (an
+/// unclosed fence or HTML comment) would take in the text that follows it.
+pub(crate) fn maps_to_one_block(text: &str) -> bool {
+    count_blocks(text) == 1 && count_blocks(&format!("{text}\n\nx")) == 2
+}
+
 pub(super) fn unsafe_path(path: &str) -> RdyError {
     RdyError::new(
         E_BAD_INPUT,

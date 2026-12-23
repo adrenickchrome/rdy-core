@@ -30,6 +30,7 @@ use std::path::Path;
 
 pub mod files;
 mod parse;
+pub(crate) use parse::maps_to_one_block;
 
 /// Source regular files, including reported non-Markdown files.
 pub const MAX_SOURCE_FILES: usize = 4_096;
