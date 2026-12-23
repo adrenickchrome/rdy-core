@@ -8,6 +8,18 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+/// The engine of the project at `dir` as a daemon opens it: under the project's start lock, which
+/// leaves the project's root lock to the daemon's bind (D-BHHAH). An engine of an init or an
+/// ordinary open holds the root lock itself, and the bind of a daemon of the same project in
+/// this process would find it held.
+pub fn open_for_bind(dir: &Path) -> rdy_engine::Rdy {
+    let run = RunDir::of_project(dir);
+    let start = rdy_store::start_lock::StartGuard::try_take(run.rdy_dir())
+        .unwrap()
+        .expect("a free start lock");
+    rdy_engine::Rdy::open_under_start(dir, &start).unwrap()
+}
+
 /// The stream of the daemon's endpoint: a Unix socket or a named pipe.
 pub type Conn = rdy_daemon::sys::Stream;
 
@@ -94,7 +106,14 @@ pub async fn daemon(version: &str, ready: bool, cfg: impl FnOnce(&mut DaemonConf
     if ready {
         readiness.ready();
     }
-    let task = tokio::spawn(d.run());
+    // the host's word that its last write has ended, once `run` returns: the project's root lock
+    // goes with it (D-BHHAH), and a successor of the project binds
+    let host = handle.clone();
+    let task = tokio::spawn(async move {
+        let ran = d.run().await;
+        host.drained();
+        ran
+    });
     TestDaemon {
         dir,
         run,
@@ -302,11 +321,15 @@ pub fn in_process_spawn(
             );
             d.bind().await.unwrap();
             let r = d.readiness();
+            let handle = d.handle();
             let t = tokio::spawn(d.run());
             r.progress("warming up");
             tokio::time::sleep(ready_after).await;
             r.ready();
             let _ = t.await;
+            // the host's word that its last write has ended: the project's root lock goes with it
+            // (D-BHHAH), and a successor of the project binds
+            handle.drained();
         });
         Ok(running())
     }

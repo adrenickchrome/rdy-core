@@ -5,6 +5,7 @@ use crate::layout::{NotPrivateDir, RUN_DIR, SHORT_SOCKET_ROOT, SOCKET_FILE, shor
 use crate::socket::MAX_SOCKET_PATH;
 use rdy_model::Hash;
 use rdy_store::fileid::FileId;
+use rdy_store::root_lock::PrivateDirError;
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
@@ -286,28 +287,13 @@ pub(crate) fn ensure_short_dir(dir: &Path) -> io::Result<()> {
 /// is. It never follows a symlink. A failed `mkdir`, `lstat` or `chmod` is a
 /// [`ShortDirError`](crate::layout::ShortDirError) that names `dir`.
 pub(crate) fn ensure_short_dir_as(dir: &Path, uid: u32) -> io::Result<()> {
-    let failed = |e| short_dir_error(dir, e);
-    let m = match fs::symlink_metadata(dir) {
-        Ok(m) => m,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            match create_private_dir(dir) {
-                Ok(()) => {}
-                // another process made it first: check what it made
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(failed(e)),
-            }
-            fs::symlink_metadata(dir).map_err(failed)?
-        }
-        Err(e) => return Err(failed(e)),
-    };
-    if !m.is_dir() || owner(&m) != uid {
-        return Err(io::Error::other(NotPrivateDir(dir.to_path_buf())));
+    // the check is the store's: the project's root lock lives in a directory of the same kind
+    // (D-BHHAH)
+    match rdy_store::root_lock::ensure_private_dir_as(dir, uid) {
+        Ok(()) => Ok(()),
+        Err(PrivateDirError::Io(e)) => Err(short_dir_error(dir, e)),
+        Err(PrivateDirError::NotPrivate) => Err(io::Error::other(NotPrivateDir(dir.to_path_buf()))),
     }
-    // the umask may have narrowed a new directory's mode, and an old one may be open to others
-    if !is_private_dir(&m) {
-        make_private_dir(dir).map_err(failed)?;
-    }
-    Ok(())
 }
 
 /// `e`, naming the socket `path`.

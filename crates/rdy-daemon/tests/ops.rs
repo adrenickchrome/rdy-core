@@ -1920,7 +1920,8 @@ impl rdy_daemon::Handler for OpsOverPipe {
 async fn wx21c_pipe_ops_keep_roles_errors_and_results() {
     use std::sync::Arc;
     let dir = common::short_tempdir();
-    let r = Rdy::init(dir.path(), "rdy-standard").unwrap();
+    drop(Rdy::init(dir.path(), "rdy-standard").unwrap());
+    let r = common::open_for_bind(dir.path());
     std::fs::write(dir.path().join("chart.png"), b"\x89PNG chart").unwrap();
     let handler = Arc::new(OpsOverPipe {
         engine: Local::new(r),

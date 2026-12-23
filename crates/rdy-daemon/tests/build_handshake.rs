@@ -74,7 +74,11 @@ fn spawn_echo(
             let mut d = Daemon::new(config, Arc::new(Echo::default()));
             d.bind().await.unwrap();
             d.readiness().ready();
+            let handle = d.handle();
             let _ = d.run().await;
+            // the host's word that its last write has ended: the project's root lock goes with it
+            // (D-BHHAH), and a successor of the project binds
+            handle.drained();
         });
         Ok(Spawned {
             exited: Box::new(|| None),
