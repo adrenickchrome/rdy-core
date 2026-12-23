@@ -642,8 +642,8 @@ fn kit() -> Kit {
     Kit { hub, home, proj }
 }
 
-/// `rdy --project <p> <args>` as the person of `home`, with `extra` variables and nothing else
-/// of this process.
+/// `rdy --project <p> <args>` as the person of `home`, with `extra` variables and only what
+/// Windows needs of this process.
 fn command(p: &Path, home: &Home, extra: &[(&str, &str)], args: &[&str]) -> Command {
     let mut cmd = rdy_qa::fixtures::rdy_command();
     cmd.env_clear()
@@ -654,6 +654,9 @@ fn command(p: &Path, home: &Home, extra: &[(&str, &str)], args: &[&str]) -> Comm
         // standard user cannot write, and publish makes its upload scratch file there
         .envs(std::env::var_os("TEMP").map(|dir| ("TEMP", dir)))
         .envs(std::env::var_os("TMP").map(|dir| ("TMP", dir)))
+        // Windows keeps the root lock below it (D-BHHAH), and this process opens the same stores:
+        // its own value, so that both use one lock file
+        .envs(std::env::var_os("LOCALAPPDATA").map(|dir| ("LOCALAPPDATA", dir)))
         .envs(home.env())
         .envs(extra.iter().copied())
         .arg("--project")

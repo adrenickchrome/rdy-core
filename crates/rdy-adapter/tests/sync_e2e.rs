@@ -228,13 +228,17 @@ impl Machine {
         ]
     }
 
-    /// `rdy <args>` as this machine's person, from `cwd`, with nothing else of this process.
+    /// `rdy <args>` as this machine's person, from `cwd`, with only what Windows needs of this
+    /// process.
     fn command(&self, cwd: &Path, args: &[&str]) -> Command {
         let mut cmd = Command::new(rdy_bin());
         cmd.env_clear()
             .envs(std::env::var_os("SystemRoot").map(|v| ("SystemRoot", v)))
             .envs(std::env::var_os("TEMP").map(|v| ("TEMP", v)))
             .envs(std::env::var_os("TMP").map(|v| ("TMP", v)))
+            // Windows keeps the root lock below it (D-BHHAH), and this process opens the same stores:
+            // its own value, so that both use one lock file
+            .envs(std::env::var_os("LOCALAPPDATA").map(|v| ("LOCALAPPDATA", v)))
             .envs(self.env())
             .args(args)
             .current_dir(cwd)

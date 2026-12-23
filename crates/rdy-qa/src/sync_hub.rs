@@ -1576,7 +1576,7 @@ pub fn kit(docs: &[&str]) -> Kit {
 }
 
 /// `rdy <args>` in the directory `dir`, outside every project, as the person of `home`, with
-/// nothing else of this process.
+/// only what Windows needs of this process.
 pub fn command_in(dir: &Path, home: &Home, args: &[&str]) -> Command {
     let mut cmd = crate::fixtures::rdy_command();
     cmd.env_clear()
@@ -1584,6 +1584,9 @@ pub fn command_in(dir: &Path, home: &Home, args: &[&str]) -> Command {
         .envs(std::env::var_os("SystemRoot").map(|root| ("SystemRoot", root)))
         .envs(std::env::var_os("TEMP").map(|dir| ("TEMP", dir)))
         .envs(std::env::var_os("TMP").map(|dir| ("TMP", dir)))
+        // Windows keeps the root lock below it (D-BHHAH), and this process opens the same stores:
+        // its own value, so that both use one lock file
+        .envs(std::env::var_os("LOCALAPPDATA").map(|dir| ("LOCALAPPDATA", dir)))
         .envs(home.env())
         .args(args)
         .current_dir(dir)
@@ -1591,7 +1594,8 @@ pub fn command_in(dir: &Path, home: &Home, args: &[&str]) -> Command {
     cmd
 }
 
-/// `rdy --project <p> <args>` as the person of `home`, with nothing else of this process.
+/// `rdy --project <p> <args>` as the person of `home`, with only what Windows needs of this
+/// process.
 pub fn command(p: &Path, home: &Home, args: &[&str]) -> Command {
     let mut cmd = crate::fixtures::rdy_command();
     cmd.env_clear()
@@ -1599,6 +1603,9 @@ pub fn command(p: &Path, home: &Home, args: &[&str]) -> Command {
         .envs(std::env::var_os("SystemRoot").map(|root| ("SystemRoot", root)))
         .envs(std::env::var_os("TEMP").map(|dir| ("TEMP", dir)))
         .envs(std::env::var_os("TMP").map(|dir| ("TMP", dir)))
+        // Windows keeps the root lock below it (D-BHHAH), and this process opens the same stores:
+        // its own value, so that both use one lock file
+        .envs(std::env::var_os("LOCALAPPDATA").map(|dir| ("LOCALAPPDATA", dir)))
         .envs(home.env())
         .arg("--project")
         .arg(p)
