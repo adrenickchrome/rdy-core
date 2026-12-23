@@ -1067,6 +1067,7 @@ fn scc7_predecessor_fixtures_keep_their_bytes() {
         .chain(LATER)
         .chain(["m5c-v1.json"])
         .chain(["ae3-v1.json"])
+        .chain(["rdy-0720-v1.json"])
         .collect();
     want.sort();
     assert_eq!(

@@ -350,6 +350,29 @@ fn r6202_old_descriptions_are_preserved() {
     );
 }
 
+/// D-1JVRB: full help names the `markdown` op and says how to use it.
+#[test]
+fn mdw5_the_schema_names_the_op() {
+    const ROW: &str = "{\"op\":\"markdown\",\"id\":<doc id or path>,\"markdown\":<the edited Markdown>} rewrites one whole doc from its edited Markdown read, and is the only op of its write. Read the whole doc in one page with rdy_read in markdown format, and keep the anchors and end marks. A block with no anchor is new. A missing anchor deletes that content block or section, and a supporting block is never changed or deleted. A delete is refused while the block's own anchor is still in the text. The write always needs a brief that covers the doc, a draft doc too.";
+    let (_dir, mut c) = session();
+    let schema = c.call("rdy_schema", json!({})).ok();
+    assert_eq!(schema["ops"]["markdown"], ROW, "{}", schema["ops"]);
+    let help = schema_help(&mut c, "rdy_write");
+    let ops = help["inputSchema"]["properties"]["ops"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(ops.contains(ROW), "{ops}");
+    let description = help["description"].as_str().unwrap();
+    assert!(
+        description.starts_with("Atomic batch write of ops (create, update, move, delete, rebalance, repin, reaffirm; rdy_schema lists them under \"ops\"). "),
+        "{description}"
+    );
+    assert!(
+        description.ends_with(" Use the markdown op, alone in its write, to send back the edited Markdown read of one whole doc."),
+        "{description}"
+    );
+}
+
 /// The two reads that default to 1000 tokens say so in full help; 4000 stays where it is true.
 #[test]
 fn r6202_read_default_budget_is_stated_in_full_help() {

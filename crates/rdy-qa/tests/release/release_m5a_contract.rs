@@ -177,6 +177,7 @@ fn vxs1_successor_starts_from_the_integrated_fixture() {
         .chain(["rdy-0680-v1.json"])
         .chain(["m5c-v1.json"])
         .chain(["ae3-v1.json"])
+        .chain(["rdy-0720-v1.json"])
         .collect();
     want.sort();
     assert_eq!(

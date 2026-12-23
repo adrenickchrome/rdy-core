@@ -1125,6 +1125,7 @@ pub fn port_brief(
         &inputs,
         &crate::reaffirm::Selection::default(),
         Some(&hex),
+        None,
     )?;
     Ok((Some(token), record))
 }

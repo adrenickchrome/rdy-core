@@ -462,3 +462,61 @@ fn msw17_a_regex_read_past_the_cap_is_refused_whatever_the_regex_matches() {
     let ok = read(&mut st, json!({"id": c["$d"], "pattern": "hit"})).unwrap();
     assert_eq!(ok["matched"], 5, "{ok}");
 }
+
+#[test]
+fn mdw1_a_cut_block_ends_with_the_cut_mark() {
+    let long = "A long line of the block.\n".repeat(200);
+    let (_d, mut st, c) = st_with(json!([
+        {"op": "create", "type": "doc", "id": "$d", "fields": {"title": "Big", "doc_type": "page"}},
+        {"op": "create", "type": "prose", "id": "$p", "parent": "$d", "body": long},
+        {"op": "create", "type": "prose", "id": "$q", "parent": "$d", "body": format!("First.\n\n{long}")}
+    ]));
+    let max = 200;
+    for id in ["$p", "$q"] {
+        let id = c[id].as_str();
+        let v = read(
+            &mut st,
+            json!({"id": id, "format": "markdown", "max_tokens": max}),
+        )
+        .unwrap();
+        assert!(serde_json::to_string(&v).unwrap().len() / 4 <= max, "{v}");
+        assert_eq!(v["truncated"], true, "{v}");
+        assert_eq!(v["cut"]["id"], id, "{v}");
+        let text = v["text"].as_str().unwrap();
+        assert!(text.ends_with(&format!("\n\n`!{id}`")), "{v}");
+        assert_eq!(text.matches("`!").count(), 1, "{v}");
+        assert!(!text.contains("`/"), "{v}");
+    }
+
+    // in a paged doc read, each cut block ends with its mark, and no page closes the doc
+    let mut v = read(
+        &mut st,
+        json!({"id": c["$d"], "format": "markdown", "max_tokens": max}),
+    )
+    .unwrap();
+    let mut cut = vec![];
+    loop {
+        let text = v["text"].as_str().unwrap().to_string();
+        assert!(serde_json::to_string(&v).unwrap().len() / 4 <= max, "{v}");
+        assert!(!text.contains(&format!("`/{}@", c["$d"])), "{v}");
+        if let Some(id) = v["cut"]["id"].as_str() {
+            assert!(text.ends_with(&format!("\n\n`!{id}`")), "{v}");
+            cut.push(id.to_string());
+        } else {
+            assert!(!text.contains("`!"), "{v}");
+        }
+        let Some(next) = v["next"].as_str().map(String::from) else {
+            break;
+        };
+        v = read(&mut st, json!({"page": next, "max_tokens": max})).unwrap();
+    }
+    assert_eq!(cut, [c["$p"].clone(), c["$q"].clone()]);
+
+    // a budget too small for any of the text still marks the cut
+    let v = read(
+        &mut st,
+        json!({"id": c["$p"], "format": "markdown", "max_tokens": 1}),
+    )
+    .unwrap();
+    assert_eq!(v["text"], format!("`!{}`", c["$p"]), "{v}");
+}

@@ -193,6 +193,10 @@ pub struct ReadEntries {
     pub as_built: Vec<Option<crate::as_built::AsBuilt>>,
     /// ab2: the as-built override warning of each entry's block, when it has one.
     pub as_built_warnings: Vec<Option<Value>>,
+    /// Some for a markdown read of this project's blocks, whose cut block ends with a cut mark.
+    /// It holds the doc end mark that follows an entry, by the entry's index; a page writes them
+    /// only when it holds the whole read.
+    pub marks: Option<std::collections::BTreeMap<usize, String>>,
 }
 
 impl ReadEntries {
@@ -256,7 +260,8 @@ fn page_end(
 }
 
 /// One page of a read, from entry `from`: the whole blocks that fit `max_tokens`. A cut read
-/// carries `next`; a host that pages registers the read behind it.
+/// carries `next`; a host that pages registers the read behind it. A doc end mark is written
+/// only when the first page holds the whole read, and it counts in `max_tokens`.
 pub fn read_page(read: &ReadEntries, token: &str, from: usize, max_tokens: Option<usize>) -> Value {
     let max = max_tokens.unwrap_or(4000);
     let mut out = json!({
@@ -289,14 +294,23 @@ pub fn read_page(read: &ReadEntries, token: &str, from: usize, max_tokens: Optio
     }
     let envelope_bytes = serde_json::to_string(&envelope).map_or(0, |e| e.len());
     let meta: Vec<usize> = (0..all).map(|i| read.meta_bytes(i)).collect();
-    let end = page_end(
-        &read.entries,
-        &meta,
-        from,
-        read.sep,
-        (max * 4).saturating_sub(envelope_bytes).max(1),
-    );
-    out["text"] = json!(read.entries[from..end].join(read.sep));
+    let room = (max * 4).saturating_sub(envelope_bytes).max(1);
+    let mut end = page_end(&read.entries, &meta, from, read.sep, room);
+    let mut closed = None;
+    if from == 0
+        && end == all
+        && let Some(ends) = read.marks.as_ref().filter(|ends| !ends.is_empty())
+    {
+        let mut entries = read.entries.clone();
+        for (&i, mark) in ends {
+            entries[i].push_str(mark);
+        }
+        // the marks count: when they no longer fit, this is the first page of a paged read
+        end = page_end(&entries, &meta, from, read.sep, room);
+        closed = (end == all).then_some(entries);
+    }
+    let shown = closed.as_ref().unwrap_or(&read.entries);
+    out["text"] = json!(shown[from..end].join(read.sep));
     // ab2: the as-built status of the content blocks this page shows, and their warnings
     let statuses: serde_json::Map<String, Value> = (from..end)
         .filter_map(|i| {
@@ -330,6 +344,12 @@ pub fn read_page(read: &ReadEntries, token: &str, from: usize, max_tokens: Optio
         let id = read.ids[from].to_string();
         cut_text(obj, "text", max, |o, n| {
             o.insert("cut".into(), json!({"id": id, "omitted_bytes": n}));
+            if read.marks.is_some() {
+                let text = o["text"].as_str().unwrap_or_default();
+                let gap = if text.is_empty() { "" } else { "\n\n" };
+                let text = format!("{text}{gap}{}", markdown::cut_mark(&id));
+                o.insert("text".into(), json!(text));
+            }
         });
     }
     out
@@ -483,7 +503,11 @@ fn entries_in(
     // matches nothing; the second pass matches.
     let is_regex = matches!(pattern, Some(Pattern::Regex(_)));
     let haystack = std::cell::Cell::new(0usize);
-    let walk = |counting: bool| -> (Vec<String>, Vec<BlockId>) {
+    let marked = format == "markdown";
+    // only an unfiltered read that holds a doc from its title closes it
+    let whole_docs =
+        slug.is_none() && pattern.is_none() && m.doc_of(&root.id).is_none_or(|d| d.id == root.id);
+    let walk = |counting: bool| {
         let keeps = |line: &str| {
             let Some(p) = pattern.as_ref() else {
                 return true;
@@ -495,6 +519,7 @@ fn entries_in(
             p.matches(line)
         };
         let (mut entries, mut ids) = (vec![], vec![]);
+        let mut doc_ends = std::collections::BTreeMap::new();
         let mut stack = vec![(root, 0usize)];
         while let Some((b, depth)) = stack.pop() {
             let status = g.status(&b.id).map(|s| {
@@ -565,15 +590,26 @@ fn entries_in(
                     })
                 }
             };
-            if let Some(e) = entry {
-                entries.push(e);
-                ids.push(b.id.clone());
-            }
             for c in m.children(Some(&b.id)).into_iter().rev() {
                 stack.push((c, depth + 1));
             }
+            if let Some(mut e) = entry {
+                if marked && !counting {
+                    // the block on top of the stack is the next one of the read
+                    let next = stack.last().map(|&(n, _)| n);
+                    if whole_docs
+                        && let Some(mark) = markdown::doc_end_mark(&m, st_.pack(), b, next)
+                    {
+                        doc_ends.insert(entries.len(), mark);
+                    }
+                    let marks = markdown::end_marks(&m, b, &e, next);
+                    e.push_str(&marks);
+                }
+                entries.push(e);
+                ids.push(b.id.clone());
+            }
         }
-        (entries, ids)
+        (entries, ids, doc_ends)
     };
     if is_regex {
         walk(true);
@@ -588,7 +624,7 @@ fn entries_in(
             ));
         }
     }
-    let (entries, ids) = walk(false);
+    let (entries, ids, doc_ends) = walk(false);
     // ab2: each entry's as-built status and its override warning, from the one warning function
     let statuses: std::collections::BTreeMap<BlockId, crate::as_built::AsBuilt> =
         st_.as_built(&scope, &ids)?.into_iter().collect();
@@ -624,6 +660,7 @@ fn entries_in(
         warnings,
         as_built,
         as_built_warnings,
+        marks: marked.then_some(doc_ends),
     })
 }
 
@@ -1989,7 +2026,13 @@ pub fn stored_content_entries(
             ));
         }
     }
-    let entries: Vec<String> = entry(false).into_iter().collect();
+    let mut entries: Vec<String> = entry(false).into_iter().collect();
+    // a block read alone marks its own end, and never a doc's
+    let marked = format == "markdown";
+    if marked && let Some(e) = entries.first_mut() {
+        let marks = markdown::end_marks(&one, b, e, None);
+        e.push_str(&marks);
+    }
     let ids = vec![b.id.clone(); entries.len()];
     let sep = match format {
         "yaml" => "---\n",
@@ -2007,6 +2050,7 @@ pub fn stored_content_entries(
         sep,
         conflict: None,
         warnings: vec![],
+        marks: marked.then(Default::default),
     })
 }
 
