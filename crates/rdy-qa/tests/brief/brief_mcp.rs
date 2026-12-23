@@ -427,10 +427,12 @@ fn plb1_schema_explains_the_decision_parent() {
     // rdy_decide's and rdy_supersede's are re-taken once more when rdy_decide's `statement` and
     // `reversibility` gained descriptions (the commit "docs(mcp): explain decision and review
     // choices"); rdy_supersede's `decision` is a DecideParams, so its digest moves with them.
+    // rdy_write's is re-taken when rdy_write gained the markdown op (D-1JVRB): only the
+    // description of its `ops` parameter changed, by the markdown row (mdw6 shows this).
     let base: Vec<(String, String)> = [
         (
             "rdy_write",
-            "0bf3a56e9c5e9a352b12f0697e912d5be11aa4fb25df70c5a9e8d6cf30be806f",
+            "3699c014eaf69a97af7cff2c5fde99019d90786e7fe7b28a8536660c6c61b0a9",
         ),
         (
             "rdy_decide",
