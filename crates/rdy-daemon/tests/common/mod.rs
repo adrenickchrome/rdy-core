@@ -305,6 +305,26 @@ pub fn running() -> Spawned {
     }
 }
 
+/// Binds `d`, and tries again while another end still holds the endpoint's name
+/// (`sys::name_is_held`), as the product's start does: a Windows pipe's name lives until the last
+/// end of every instance closes, client ends included, so a successor of an ending daemon can be
+/// refused for a moment. `refused` is called at each refusal that is tried again. The 30 s is a
+/// limit of failure, not a measure. Any other error, and the last one, panics with its text. On
+/// Unix no name is ever held, so this is one bind.
+pub async fn bind_outlasting_a_held_name(d: &mut Daemon, mut refused: impl FnMut()) {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        match d.bind().await {
+            Ok(()) => return,
+            Err(e) if rdy_daemon::sys::name_is_held(&e) && std::time::Instant::now() < end => {
+                refused();
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            Err(e) => panic!("could not bind: {e}"),
+        }
+    }
+}
+
 /// A spawn closure that starts an in-process echo daemon of `version` on the runtime (counting calls).
 pub fn in_process_spawn(
     version: &'static str,
@@ -319,7 +339,7 @@ pub fn in_process_spawn(
                 DaemonConfig::new(run, version.into()),
                 Arc::new(Echo::default()),
             );
-            d.bind().await.unwrap();
+            bind_outlasting_a_held_name(&mut d, || ()).await;
             let r = d.readiness();
             let handle = d.handle();
             let t = tokio::spawn(d.run());

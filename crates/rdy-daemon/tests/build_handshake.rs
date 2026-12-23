@@ -72,7 +72,7 @@ fn spawn_echo(
             let mut config = DaemonConfig::new(run, version.into());
             config.build = build.into();
             let mut d = Daemon::new(config, Arc::new(Echo::default()));
-            d.bind().await.unwrap();
+            bind_outlasting_a_held_name(&mut d, || ()).await;
             d.readiness().ready();
             let handle = d.handle();
             let _ = d.run().await;
