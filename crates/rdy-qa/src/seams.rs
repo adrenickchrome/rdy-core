@@ -64,6 +64,11 @@ pub const UNIT_TEST_USES: &[(&str, usize, &str)] = &[
         "a symlink at the temp name",
     ),
     (
+        "crates/rdy-store/src/publish_unchanged.rs",
+        4,
+        "a symlink, modes and a refused swap's error number",
+    ),
+    (
         "crates/rdy-engine/src/wc/files.rs",
         3,
         "a symlink in a checkout",
@@ -1396,12 +1401,14 @@ mod tests {
         }
         // The counts that the moving tasks explained, against the plan's ledger: fsutil.rs 1,
         // wc/files.rs 3, layout.rs 9, client.rs 1, site/addr.rs 1 and socket.rs 1. No task changed
-        // one; a change needs its own explanation.
+        // one; a change needs its own explanation. publish_unchanged.rs 4 (FAC-1169) is a file
+        // added since that ledger.
         let counts: Vec<(&str, usize)> = UNIT_TEST_USES.iter().map(|r| (r.0, r.1)).collect();
         assert_eq!(
             counts,
             vec![
                 ("crates/rdy-store/src/fsutil.rs", 1),
+                ("crates/rdy-store/src/publish_unchanged.rs", 4),
                 ("crates/rdy-engine/src/wc/files.rs", 3),
                 ("crates/rdy-daemon/src/layout.rs", 9),
                 ("crates/rdy-daemon/src/client.rs", 1),
