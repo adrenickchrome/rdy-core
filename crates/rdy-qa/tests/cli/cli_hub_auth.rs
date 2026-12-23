@@ -193,13 +193,17 @@ impl Home {
         self.write_creds(&file);
     }
 
-    /// `rdy <args>` in `cwd` with this home's environment only, and `extra` on top.
+    /// `rdy <args>` in `cwd` with this home's environment, what Windows needs of this process, and
+    /// `extra` on top.
     fn command(&self, cwd: &Path, extra: &[(&str, &str)], args: &[&str]) -> Command {
         let mut cmd = rdy_qa::fixtures::rdy_command();
         cmd.env_clear()
             .envs(rdy_qa::fixtures::coverage_env())
             // Windows sockets do not start in a process without it; no other platform has it
             .envs(std::env::var_os("SystemRoot").map(|root| ("SystemRoot", root)))
+            // Windows keeps the root lock below it (D-BHHAH), and this process opens the same stores:
+            // its own value, so that both use one lock file
+            .envs(std::env::var_os("LOCALAPPDATA").map(|dir| ("LOCALAPPDATA", dir)))
             .envs(self.env())
             .envs(extra.iter().copied())
             .args(args)

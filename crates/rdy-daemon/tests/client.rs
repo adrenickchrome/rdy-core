@@ -212,6 +212,39 @@ async fn start1_an_exiting_daemon_is_replaced_by_our_own() {
     c.ctl("stop", json!({})).await.unwrap();
 }
 
+/// A successor of an ending daemon can be refused while a client end still holds the pipe's name
+/// (issue 157). Here the client end of a listener that has gone holds it, and goes only at the
+/// first refusal, so no timing is involved.
+#[cfg(windows)]
+#[tokio::test]
+async fn start1_a_successor_outlasts_a_name_a_client_end_holds() {
+    let dir = short_tempdir();
+    let run = RunDir::of_project(dir.path());
+    run.ensure().unwrap();
+    let mut listener = rdy_daemon::sys::bind(&run.socket()).unwrap();
+    let client = rdy_daemon::sys::connect(&run.socket()).await.unwrap();
+    let server = listener.accept().await.unwrap();
+    drop((listener, server));
+    let mut d = Daemon::new(
+        DaemonConfig::new(run, "1".into()),
+        Arc::new(Echo::default()),
+    );
+    let mut held = Some(client);
+    let mut refusals = 0;
+    bind_outlasting_a_held_name(&mut d, || {
+        refusals += 1;
+        drop(held.take());
+    })
+    .await;
+    assert!(refusals > 0, "the client end did not hold the name");
+    let handle = d.handle();
+    let task = tokio::spawn(d.run());
+    handle.stop();
+    task.await.unwrap().unwrap();
+    handle.drained();
+    dir.close().expect("the fixture directory closes");
+}
+
 #[tokio::test]
 async fn start1_eof_during_the_hello_takes_the_start_path() {
     let dir = short_tempdir();

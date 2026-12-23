@@ -35,7 +35,7 @@
 use crate::fileid::FileId;
 use crate::pio;
 use std::cell::RefCell;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::fs::{File, Permissions};
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -442,7 +442,7 @@ fn cannot_clear(e: &Entry<'_>, err: &io::Error) -> io::Error {
 fn move_aside(e: &Entry<'_>) -> io::Result<()> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     for _ in 0..16 {
-        let mut aside = OsString::from(".");
+        let mut aside = std::ffi::OsString::from(".");
         aside.push(e.name);
         aside.push(format!(
             ".rdy-{}-a{}.tmp",

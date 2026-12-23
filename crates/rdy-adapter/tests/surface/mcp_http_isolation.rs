@@ -1,8 +1,10 @@
 //! mht9 (D-6M0AF): MCP over HTTP stays out of the adapter. An adapter holder and a captured
 //! snapshot are the in-process API of another program. Opening one and reading through it
-//! creates no bearer token, no run directory, no daemon file and no site listener, and looks up
-//! no person home. The adapter's dependency closure holds no daemon, no MCP crate, no server stack
-//! (`ureq`, the hub client's HTTP client, is not one), so its direction stays store-ward.
+//! creates no bearer token, no `.rdy/run` directory, no daemon file and no site listener, and
+//! looks up no person home; on Windows the one thing it makes there is the project's root lock
+//! below `%LOCALAPPDATA%` (D-BHHAH). The adapter's dependency closure holds no daemon, no MCP
+//! crate, no server stack (`ureq`, the hub client's HTTP client, is not one), so its direction
+//! stays store-ward.
 
 use rdy_adapter::{ReadRequest, SearchRequest, StoreHandle};
 use rdy_engine::{Rdy, Session, SessionKind, WriteRequest};
@@ -147,7 +149,10 @@ fn mht9_adapter_open_and_snapshot_create_no_http_state() {
     assert!(!dir.path().join(".rdy/run").exists(), "no run directory");
 
     // in a child whose every home variable names a place that does not exist: a lookup that
-    // creates or reads a person layer would make the place, or fail
+    // creates or reads a person layer would make the place, or fail. The one exception is
+    // LOCALAPPDATA on Windows: a writable open takes the project's root lock below it
+    // (D-BHHAH), and every Windows session has that folder, so it is made first. rdy makes
+    // `rdy` and `rdy\run` in it, not the folder itself.
     let nowhere = tempfile::tempdir().unwrap();
     let mut cmd = Command::new(std::env::current_exe().unwrap());
     cmd.args([
@@ -164,6 +169,10 @@ fn mht9_adapter_open_and_snapshot_create_no_http_state() {
         places.push(place);
     }
     cmd.env_remove("HOMEDRIVE").env_remove("RDY_ACTOR");
+    let local = nowhere.path().join("localappdata");
+    if cfg!(windows) {
+        std::fs::create_dir(&local).unwrap();
+    }
     let out = cmd.output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
@@ -173,12 +182,38 @@ fn mht9_adapter_open_and_snapshot_create_no_http_state() {
         String::from_utf8_lossy(&out.stderr)
     );
     for place in &places {
+        if cfg!(windows) && *place == local {
+            continue;
+        }
         assert!(!place.exists(), "the adapter made {}", place.display());
     }
-    assert!(
-        std::fs::read_dir(nowhere.path()).unwrap().next().is_none(),
+    let below: Vec<PathBuf> = std::fs::read_dir(nowhere.path())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    let given = if cfg!(windows) {
+        vec![local.clone()]
+    } else {
+        Vec::new()
+    };
+    assert_eq!(
+        below, given,
         "the adapter wrote below the home it was given"
     );
+    if cfg!(windows) {
+        let root = rdy_store::root_lock::canonical_root(dir.path());
+        let run = Path::new("rdy").join("run");
+        let lock = run.join(format!(
+            "{}.lock",
+            rdy_store::root_lock::project_hash(&root)
+        ));
+        assert_eq!(
+            tree(&local),
+            BTreeSet::from([PathBuf::from("rdy"), run, lock.clone()]),
+            "the adapter wrote more than the root lock below LOCALAPPDATA"
+        );
+        assert!(local.join(&lock).is_file(), "the root lock is a file");
+    }
     assert!(
         !dir.path().join(".rdy/run").exists(),
         "the child made no run directory"
