@@ -6,7 +6,8 @@
 //! the capture.
 //!
 //! The cut adds no command, flag or error, so `cli.tree` is the predecessor's. `release_contract.rs`
-//! selects the successor, because its capture is the one that moved. The command tree is walked
+//! selects the successor of this one (`release_0720_contract.rs`), because its capture is the one
+//! that moved. The command tree is walked
 //! by `rdy-cli`'s `contract` and the rule listing is read by `cli_rules`; both compare `cli.tree`
 //! and keep naming the M5c fixture, whose tree this one holds byte for byte (`ae34`). A successor
 //! that changes the tree moves them with it.
@@ -48,7 +49,7 @@ const AE3_ALLOWED_DELTA: &[&str] = &[
 /// The fixture that the selector in `file` (a path from the workspace root) names now.
 pub(crate) fn selected_by(file: &str) -> &'static str {
     if file.ends_with("tests/release/release_contract.rs") {
-        SUCCESSOR
+        crate::release_0720_contract::SUCCESSOR
     } else {
         PREDECESSOR
     }
@@ -71,7 +72,7 @@ fn sha(name: &str) -> String {
 
 /// The differing paths of two documents, as `added|changed|removed <path>`: objects are walked,
 /// anything else (a leaf, an array) is one value.
-fn diff(path: &str, old: &Value, new: &Value, out: &mut Vec<String>) {
+pub(crate) fn diff(path: &str, old: &Value, new: &Value, out: &mut Vec<String>) {
     match (old, new) {
         (Value::Object(a), Value::Object(b)) => {
             for key in a.keys().chain(b.keys()).collect::<BTreeSet<_>>() {
@@ -109,7 +110,11 @@ fn ae31_successor_starts_from_the_byte_copy_of_the_m5c_fixture() {
             "{selector} selects {selected}"
         );
         // no selector names any other fixture of this lineage
-        for other in [PREDECESSOR, SUCCESSOR] {
+        for other in [
+            PREDECESSOR,
+            SUCCESSOR,
+            crate::release_0720_contract::SUCCESSOR,
+        ] {
             if other != selected {
                 assert!(
                     !source.contains(&format!("fixtures/contracts/{other}\"")),
@@ -125,7 +130,7 @@ fn ae31_successor_starts_from_the_byte_copy_of_the_m5c_fixture() {
     }
     assert_eq!(
         selected_by("crates/rdy-qa/tests/release/release_contract.rs"),
-        SUCCESSOR
+        crate::release_0720_contract::SUCCESSOR
     );
 }
 
