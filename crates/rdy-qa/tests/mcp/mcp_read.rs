@@ -115,7 +115,12 @@ type Ids = BTreeMap<String, String>;
 
 /// A project with `ops` written in view `work`, and a writer session in that view.
 fn st_with(ops: Value) -> (tempfile::TempDir, McpState, Ids) {
-    let (d, mut r) = project();
+    let (d, r) = project();
+    st_on(d, r, ops)
+}
+
+/// [`st_with`] on the open project `r` in `d`.
+fn st_on(d: tempfile::TempDir, mut r: Rdy, ops: Value) -> (tempfile::TempDir, McpState, Ids) {
     let ids = write(&mut r, "work", ops).unwrap().created.clone();
     let mut st = McpState::new(std::sync::Arc::new(rdy_engine::engine::Local::new(r)));
     rdy_session(
@@ -425,12 +430,30 @@ fn mdw1_only_a_whole_doc_read_has_the_doc_end_mark() {
     );
 }
 
+/// A pack that puts `note`, a doc asset in `rdy-standard`, in the supporting class.
+const NOTE_PACK: &str = "\
+name: notes
+version: \"1\"
+extends: rdy-standard
+block_types:
+  note: { prefix: n, traits: [informative], body: required, class: supporting }
+";
+
 #[test]
 fn mdw1_the_digest_follows_content_and_order_only() {
-    let (_d, mut st, c) = st_with(guide(&[
-        json!({"type": "claim", "id": "$a", "body": "First."}),
-        json!({"type": "claim", "id": "$b", "body": "Second."}),
-    ]));
+    let (dir, r) = project();
+    drop(r);
+    std::fs::write(dir.path().join(".rdy/packs/notes.yaml"), NOTE_PACK).unwrap();
+    std::fs::write(dir.path().join(".rdy.yaml"), "pack: notes\n").unwrap();
+    let r = Rdy::open(dir.path()).unwrap();
+    let (_d, mut st, c) = st_on(
+        dir,
+        r,
+        guide(&[
+            json!({"type": "claim", "id": "$a", "body": "First."}),
+            json!({"type": "claim", "id": "$b", "body": "Second."}),
+        ]),
+    );
     let (d, s, a, b) = (
         c["$d"].clone(),
         c["$s"].clone(),
@@ -441,22 +464,19 @@ fn mdw1_the_digest_follows_content_and_order_only() {
         let text = markdown_of(st, &d);
         let hex = split_doc_mark(&text, &d).1.to_string();
         // the one function a write compares with
-        let m = st
-            .engine
-            .read()
-            .materialized(&Scope::View("work".into()))
-            .unwrap();
+        let read = st.engine.read();
+        let m = read.materialized(&Scope::View("work".into())).unwrap();
         let doc = m.get(&BlockId::parse(&d).unwrap()).unwrap();
-        assert_eq!(doc_digest(&m, doc), hex);
+        assert_eq!(doc_digest(&m, read.pack(), doc), hex);
         hex
     };
+    // the ids of the blocks that `op` created, by their placeholders
     let edit = |st: &McpState, op: Value| {
         st.engine
             .write(Box::new(move |r| {
-                write(r, "work", json!([op]))?;
-                Ok(Value::Null)
+                Ok(json!(write(r, "work", json!([op]))?.created))
             }))
-            .unwrap();
+            .unwrap()
     };
     let first = digest(&mut st);
     assert_eq!(digest(&mut st), first);
@@ -467,6 +487,45 @@ fn mdw1_the_digest_follows_content_and_order_only() {
         json!({"op": "create", "type": "doc", "fields": {"title": "Other", "doc_type": "page"}}),
     );
     assert_eq!(digest(&mut st), first);
+
+    // a supporting block is not in the digest, added, edited or moved: a question, a decision,
+    // a rationale under it, and a type that only the pack puts in that class
+    let made = edit(
+        &st,
+        json!({"op": "create", "type": "question", "id": "$q", "parent": s, "fields": {"prompt": "Who approves?"}}),
+    );
+    let q = made["$q"].as_str().unwrap().to_string();
+    assert_eq!(digest(&mut st), first, "a new question");
+    edit(
+        &st,
+        json!({"op": "update", "id": q, "fields": {"prompt": "Who signs?"}}),
+    );
+    assert_eq!(digest(&mut st), first, "an edited question");
+    edit(
+        &st,
+        json!({"op": "move", "id": q, "parent": s, "before": a}),
+    );
+    assert_eq!(digest(&mut st), first, "a moved question");
+    let made = edit(
+        &st,
+        json!({"op": "create", "type": "decision", "id": "$k", "parent": s, "fields": {"statement": "Keep a ledger.", "status": "proposed"}}),
+    );
+    assert_eq!(digest(&mut st), first, "a new decision");
+    edit(
+        &st,
+        json!({"op": "create", "type": "rationale", "parent": made["$k"], "body": "Because."}),
+    );
+    assert_eq!(digest(&mut st), first, "a new rationale");
+    let made = edit(
+        &st,
+        json!({"op": "create", "type": "note", "id": "$n", "parent": s, "body": "By the way."}),
+    );
+    assert_eq!(digest(&mut st), first, "a new note");
+    edit(
+        &st,
+        json!({"op": "update", "id": made["$n"], "body": "Also."}),
+    );
+    assert_eq!(digest(&mut st), first, "an edited note");
 
     // a block's text, and its text back
     edit(
@@ -501,7 +560,11 @@ fn mdw1_the_digest_follows_content_and_order_only() {
         &st,
         json!({"op": "create", "type": "claim", "parent": s, "body": "Third."}),
     );
-    assert_ne!(digest(&mut st), retitled);
+    let added = digest(&mut st);
+    assert_ne!(added, retitled);
+    // a content block that is gone
+    edit(&st, json!({"op": "delete", "id": b}));
+    assert_ne!(digest(&mut st), added);
 }
 
 #[test]

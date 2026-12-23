@@ -7,6 +7,7 @@
 use crate::markdown_import::maps_to_one_block;
 use crate::{Materialized, field_json};
 use rdy_model::{Block, BlockId, FieldValue, Hash, decision, tree};
+use rdy_schema::{Pack, TypeClass};
 
 /// How far below its doc `b` sits (the doc itself is 0), or None outside a doc.
 pub fn doc_depth(m: &Materialized, b: &Block) -> Option<usize> {
@@ -81,14 +82,17 @@ pub fn cut_mark(id: &str) -> String {
     format!("`!{id}`")
 }
 
-/// The digest in a doc end mark: the id and version of `doc` and of each block under it, in
-/// reading order.
-pub fn doc_digest(m: &Materialized, doc: &Block) -> String {
+/// The digest in a doc end mark: the id and version of `doc` and of each content block under it,
+/// in reading order. A block that `pack` classes as supporting is not content, so a decision or a
+/// question that is added, edited or moved leaves the digest as it is.
+pub fn doc_digest(m: &Materialized, pack: &Pack, doc: &Block) -> String {
     let mut bytes = b"rdy-doc-read-1\0".to_vec();
     let mut stack = vec![doc];
     while let Some(b) = stack.pop() {
-        let version = m.version_of(&b.id).unwrap_or_else(|| b.version_hash());
-        bytes.extend(format!("{} {version}\n", b.id).into_bytes());
+        if pack.class_of(&b.block_type) != TypeClass::Supporting {
+            let version = m.version_of(&b.id).unwrap_or_else(|| b.version_hash());
+            bytes.extend(format!("{} {version}\n", b.id).into_bytes());
+        }
         stack.extend(m.children(Some(&b.id)).into_iter().rev());
     }
     Hash::of(&bytes).to_string()[..12].to_string()
@@ -96,12 +100,17 @@ pub fn doc_digest(m: &Materialized, doc: &Block) -> String {
 
 /// The doc end mark that follows `b` when it is the last block of its doc: `next`, the block
 /// after it in the read, is none or outside that doc. The caller knows the read holds the doc.
-pub fn doc_end_mark(m: &Materialized, b: &Block, next: Option<&Block>) -> Option<String> {
+pub fn doc_end_mark(
+    m: &Materialized,
+    pack: &Pack,
+    b: &Block,
+    next: Option<&Block>,
+) -> Option<String> {
     let doc = m.doc_of(&b.id)?;
     let more = next
         .and_then(|n| m.doc_of(&n.id))
         .is_some_and(|d| d.id == doc.id);
-    (!more).then(|| end_mark(&format!("{}@{}", doc.id, doc_digest(m, doc))))
+    (!more).then(|| end_mark(&format!("{}@{}", doc.id, doc_digest(m, pack, doc))))
 }
 
 /// `md` without the anchor of block `id`: the block's shown text.

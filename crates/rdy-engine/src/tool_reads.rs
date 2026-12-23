@@ -597,7 +597,9 @@ fn entries_in(
                 if marked && !counting {
                     // the block on top of the stack is the next one of the read
                     let next = stack.last().map(|&(n, _)| n);
-                    if whole_docs && let Some(mark) = markdown::doc_end_mark(&m, b, next) {
+                    if whole_docs
+                        && let Some(mark) = markdown::doc_end_mark(&m, st_.pack(), b, next)
+                    {
                         doc_ends.insert(entries.len(), mark);
                     }
                     let marks = markdown::end_marks(&m, b, &e, next);
