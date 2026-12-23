@@ -457,7 +457,8 @@ impl Drop for Side {
     }
 }
 
-/// `rdy --json --project <p> <args>` as the person of `side`, with nothing else of this process.
+/// `rdy --json --project <p> <args>` as the person of `side`, with only what Windows needs of
+/// this process.
 fn cli(side: &Side, args: &[&str]) -> Value {
     let home = side.home.path().to_string_lossy().into_owned();
     let o: Output = rdy_qa::fixtures::rdy_command()
@@ -465,6 +466,9 @@ fn cli(side: &Side, args: &[&str]) -> Value {
         .envs(rdy_qa::fixtures::coverage_env())
         // Windows sockets do not start in a process without it; no other platform has it
         .envs(std::env::var_os("SystemRoot").map(|root| ("SystemRoot", root)))
+        // Windows keeps the root lock below it (D-BHHAH), and this process opens the same stores:
+        // its own value, so that both use one lock file
+        .envs(std::env::var_os("LOCALAPPDATA").map(|dir| ("LOCALAPPDATA", dir)))
         .env("XDG_CONFIG_HOME", &home)
         .env("HOME", &home)
         .env("USER", "qa")
