@@ -637,7 +637,8 @@ fn noreplace_publish(e: &Entry<'_>) -> io::Result<Published> {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
+#[cfg(unix)]
 mod tests {
     use super::*;
     use crate::pio::{Boundary, DurableStep, on_durable, open_dir};
