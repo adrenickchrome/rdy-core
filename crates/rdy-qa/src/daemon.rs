@@ -175,9 +175,26 @@ pub fn child_daemon_entry() {
         let mut config = DaemonConfig::new(run, version);
         config.idle_timeout = Some(idle);
         let mut d = Daemon::new(config, Arc::new(EchoHandler::default()));
-        if let Err(e) = d.bind().await {
-            eprintln!("race1 child: bind failed: {e}");
-            return 1;
+        // A pipe's name lives until the last server-side instance of it closes, so a successor
+        // can be refused while a leaving daemon still has one open. This waits as the product's
+        // start does. The 30 s is a limit of failure, not a measure. On Unix no name is ever held.
+        let end = std::time::Instant::now() + Duration::from_secs(30);
+        let mut refused = false;
+        loop {
+            match d.bind().await {
+                Ok(()) => break,
+                Err(e) if rdy_daemon::sys::name_is_held(&e) && std::time::Instant::now() < end => {
+                    if !refused {
+                        eprintln!("race1 child: the name is held, trying again: {e}");
+                        refused = true;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(e) => {
+                    eprintln!("race1 child: bind failed: {e}");
+                    return 1;
+                }
+            }
         }
         let readiness = d.readiness();
         let handle = d.handle();

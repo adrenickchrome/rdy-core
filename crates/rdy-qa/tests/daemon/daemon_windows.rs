@@ -18,8 +18,8 @@ use rdy_daemon::{
 };
 use rdy_engine::{CompletionPhase, Rdy, with_completion_hook_for_tests};
 use rdy_qa::daemon::{
-    Served, child_daemon_entry, client, endpoint_gone, endpoint_live, exited, human_command,
-    short_tempdir, spawn_child_daemon, wait_endpoint_gone,
+    Served, child_daemon_entry, client, connect_ready, endpoint_gone, endpoint_live, exited,
+    human_command, short_tempdir, spawn_child_daemon, wait_endpoint_gone,
 };
 use rdy_store::StoreLock;
 use rdy_store::format::{FEATURES_FILE, StoreFeature, StoreFeatures, registered_features};
@@ -112,6 +112,58 @@ fn wx25b_harness_starts_connects_and_stops_a_pipe_daemon() {
     assert_eq!(count.load(Ordering::SeqCst), 1);
     assert_ne!(pid, std::process::id());
     wait_for("the child's exit", || exited(pid));
+    wait_endpoint_gone(&run);
+}
+
+/// A pipe's name lives until the last server-side instance of it closes, so a successor can be
+/// refused while a leaving daemon still has one open. Here the test's own listener holds the name,
+/// and goes only once the child says it was refused, so no timing is involved.
+#[test]
+fn wx25b_a_child_daemon_outlasts_a_held_pipe_name() {
+    let dir = short_tempdir();
+    let run = RunDir::of_project(dir.path());
+    run.ensure().unwrap();
+    let rt = rt();
+    // never accepted on, so it has no pending connect and its drop closes the handle at once
+    let listener = rt.block_on(async { sys::bind(&run.socket()).unwrap() });
+    let (spawn, count) = spawn_child_daemon(&rdy_qa::test_name!("wx25b_child"), &run, "1", &[]);
+    let mut child = spawn.spawn(&run).unwrap();
+    let log = || String::from_utf8_lossy(&std::fs::read(run.log_file()).unwrap()).into_owned();
+    let mut running = || {
+        if let Some(code) = (child.exited)() {
+            panic!("the child exited with {code}:\n{}", log());
+        }
+    };
+    wait_for("the child's first refusal", || {
+        running();
+        log().contains("race1 child: the name is held")
+    });
+    drop(listener);
+    // Nothing connects until the record is there, which a daemon writes once it owns the name.
+    wait_for("the child's bind", || {
+        running();
+        run.socket_record().exists()
+    });
+    let hello = rdy_daemon::Hello {
+        mcp_tools: None,
+        rdy: PROTO_VERSION,
+        version: "1".into(),
+        build: rdy_daemon::BUILD.to_string(),
+        proto: Proto::Ctl,
+        cwd: dir.path().into(),
+        project: run.project_id().unwrap(),
+    };
+    let pid = rt.block_on(async {
+        let mut c = connect_ready(&run, &hello).await;
+        let pid = c.ctl("ping", json!({})).await.unwrap()["pid"]
+            .as_u64()
+            .unwrap() as u32;
+        c.ctl("stop", json!({})).await.unwrap();
+        pid
+    });
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    assert_ne!(pid, std::process::id());
+    wait_for("the child's exit", || (child.exited)().is_some());
     wait_endpoint_gone(&run);
 }
 
