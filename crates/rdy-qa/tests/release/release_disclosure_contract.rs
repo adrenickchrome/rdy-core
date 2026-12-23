@@ -427,6 +427,7 @@ fn drv6_predecessor_fixtures_keep_their_bytes() {
     want.push("rdy-0700-v1.json".to_string());
     want.push(CURRENT.to_string());
     want.push("ae3-v1.json".to_string());
+    want.push("rdy-0720-v1.json".to_string());
     want.sort();
     assert_eq!(
         names, want,

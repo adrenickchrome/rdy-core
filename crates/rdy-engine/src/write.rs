@@ -243,6 +243,10 @@ pub enum OpInput {
         #[serde(default)]
         reason: String,
     },
+    /// D-1JVRB: the whole doc `id` (an id or a path) as its edited Markdown read. It is the only
+    /// op of its write, which replaces it with the creates, updates, moves and deletes that
+    /// [`crate::markdown_write`] computes by anchor.
+    Markdown { id: String, markdown: String },
     /// Repo links (D-8VJAZ "Adopted upstream"): writes the store-only `adopted_as` field on the
     /// accepted decision `id`, and changes nothing else of it. Only the engine's supersede with
     /// `adopted_as` builds it ([`Rdy::supersede_adopted_as`], which checks the decision and the
@@ -252,6 +256,17 @@ pub enum OpInput {
         id: BlockId,
         adopted: rdy_model::engine_fields::AdoptedAs,
     },
+}
+
+/// The most ops one `rdy_write` may carry, the ops a `markdown` op computes included.
+pub const MAX_OPS_PER_WRITE: usize = 5_000;
+
+/// The refusal of a `markdown` op among other ops.
+fn markdown_alone() -> RdyError {
+    bad(
+        "a markdown op is the only op of its write",
+        "send it alone, and send the other ops in another write",
+    )
 }
 
 /// The fix for an op that does not parse (and names no unknown field).
@@ -440,6 +455,9 @@ pub struct WriteResult {
     /// nb9 (t-F3KR2): the briefing of the blocks this write created; absent when it created none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub briefing: Option<crate::brief::CreatedBriefing>,
+    /// D-1JVRB: what a `markdown` op did to its doc; absent on every other write.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub markdown: Option<crate::markdown_write::MarkdownReport>,
 }
 
 /// Why a JSON value is no field value.
@@ -2027,6 +2045,8 @@ fn build_ops(
 
     for (i, input) in inputs.into_iter().enumerate() {
         match input {
+            // `write_marked` replaced a markdown op with its computed ops
+            OpInput::Markdown { .. } => return Err(markdown_alone()),
             OpInput::Create {
                 block_type,
                 id,
@@ -3724,6 +3744,30 @@ impl Rdy {
         let conflicts = st.conflicts(&scope)?;
         let included = st.included(&req.view);
         let m = st.materialized(&scope)?;
+        // D-1JVRB: a markdown op becomes the ops computed from its text on this starting view,
+        // so every check below judges them as it judges any write's
+        let mut markdown = None;
+        if req
+            .ops
+            .iter()
+            .any(|o| matches!(o, OpInput::Markdown { .. }))
+        {
+            let [OpInput::Markdown { id, markdown: sent }] = req.ops.as_slice() else {
+                return Err(markdown_alone());
+            };
+            let (doc, mut plan) = crate::markdown_write::expand(
+                &self.pack,
+                &st,
+                &scope,
+                &m,
+                &self.briefs,
+                brief,
+                id,
+                sent,
+            )?;
+            req.ops = std::mem::take(&mut plan.ops);
+            markdown = Some((doc, plan));
+        }
         // repo links (D-8VJAZ): a cited block is read-only, refused before any op's ids resolve
         crate::foreign_guard::Guard::new(&st, &m).check_ops(&req.ops)?;
         check_implements(&st, &scope, &m, req.justification.as_ref())?;
@@ -3742,6 +3786,7 @@ impl Rdy {
             &req.ops,
             &selection,
             brief,
+            markdown.as_ref().map(|(doc, _)| doc),
         )?;
         // D-ME2HD (O4): the change records the briefing it cited, when the registry holds it
         // and the check did not find it stale; a draft write citing an unknown or stale one
@@ -3911,6 +3956,7 @@ impl Rdy {
             from,
             &self.root,
         ));
+        let markdown = markdown.map(|(doc, plan)| plan.report(&doc, &created));
         Ok(WriteResult {
             change: id.to_string(),
             created,
@@ -3924,6 +3970,7 @@ impl Rdy {
             code_recorded,
             justification: justification_info,
             briefing,
+            markdown,
         })
     }
 }

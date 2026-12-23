@@ -715,6 +715,8 @@ fn cited_entries(
         sep,
         conflict: None,
         warnings: vec![],
+        // a cited block is read-only: its read has no end or cut marks
+        marks: None,
     })
 }
 

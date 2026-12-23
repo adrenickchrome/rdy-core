@@ -150,6 +150,7 @@ impl<'a> Guard<'a> {
                 | OpInput::Delete { id, .. }
                 | OpInput::Repin { id, .. } => (Some(id), None),
                 OpInput::Reaffirm { id, .. } => (id.as_ref(), None),
+                OpInput::Markdown { id, .. } => (Some(id), None),
                 // the engine's own op: its caller checked the decision it writes
                 OpInput::Rebalance { .. } | OpInput::AdoptUpstream { .. } => (None, None),
             };

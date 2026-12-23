@@ -30,6 +30,7 @@ use std::path::Path;
 
 pub mod files;
 mod parse;
+pub(crate) use parse::{BlockKind, first_block, kept_blocks, maps_to_one_block};
 
 /// Source regular files, including reported non-Markdown files.
 pub const MAX_SOURCE_FILES: usize = 4_096;
@@ -684,40 +685,13 @@ fn content(
     for (parent, n) in siblings {
         keys.insert(parent, orders(None, n)?.into_iter());
     }
-    let cells = |row: &[Text]| {
-        FieldValue::List(
-            row.iter()
-                .map(|t| FieldValue::Str(t.render(id_of)))
-                .collect(),
-        )
-    };
     for (i, b) in d.blocks.iter().enumerate() {
         let order = keys
             .get_mut(&b.parent)
             .and_then(Iterator::next)
             .expect("one key per sibling");
         let parent = Some(b.parent.map_or_else(|| doc.clone(), |s| ids[s].clone()));
-        let mut fields = BTreeMap::new();
-        let mut body = String::new();
-        match &b.content {
-            PreparedContent::Section { title } => {
-                fields.insert("title".to_string(), FieldValue::Str(title.render(id_of)));
-            }
-            PreparedContent::Prose { body: text } => body = text.render(id_of),
-            PreparedContent::Code { lang, body: code } => {
-                if let Some(l) = lang {
-                    fields.insert("lang".to_string(), FieldValue::Str(l.clone()));
-                }
-                body = code.clone();
-            }
-            PreparedContent::Table { columns, rows } => {
-                fields.insert("columns".to_string(), cells(columns));
-                fields.insert(
-                    "rows".to_string(),
-                    FieldValue::List(rows.iter().map(|r| cells(r)).collect()),
-                );
-            }
-        }
+        let (fields, body) = content_fields(&b.content, id_of);
         out.push(block(
             ids[i].clone(),
             b.content.block_type(),
@@ -728,4 +702,41 @@ fn content(
         ));
     }
     Ok(())
+}
+
+/// The fields and body a prepared content block stores, each reference written with the id
+/// `id_of` gives its target.
+pub(crate) fn content_fields(
+    content: &PreparedContent,
+    id_of: &dyn Fn(&Target) -> String,
+) -> (BTreeMap<String, FieldValue>, String) {
+    let cells = |row: &[Text]| {
+        FieldValue::List(
+            row.iter()
+                .map(|t| FieldValue::Str(t.render(id_of)))
+                .collect(),
+        )
+    };
+    let mut fields = BTreeMap::new();
+    let mut body = String::new();
+    match content {
+        PreparedContent::Section { title } => {
+            fields.insert("title".to_string(), FieldValue::Str(title.render(id_of)));
+        }
+        PreparedContent::Prose { body: text } => body = text.render(id_of),
+        PreparedContent::Code { lang, body: code } => {
+            if let Some(l) = lang {
+                fields.insert("lang".to_string(), FieldValue::Str(l.clone()));
+            }
+            body = code.clone();
+        }
+        PreparedContent::Table { columns, rows } => {
+            fields.insert("columns".to_string(), cells(columns));
+            fields.insert(
+                "rows".to_string(),
+                FieldValue::List(rows.iter().map(|r| cells(r)).collect()),
+            );
+        }
+    }
+    (fields, body)
 }

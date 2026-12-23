@@ -309,6 +309,7 @@ fn r68011_contract_0680_names_its_predecessor() {
         .chain([SELECTED, SUCCESSOR])
         .chain(["m5c-v1.json"])
         .chain(["ae3-v1.json"])
+        .chain(["rdy-0720-v1.json"])
         .collect();
     want.sort();
     assert_eq!(

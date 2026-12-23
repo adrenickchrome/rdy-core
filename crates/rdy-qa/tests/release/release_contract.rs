@@ -1,7 +1,7 @@
 //! ok14: the Release 1 contract inventory (D-TXFHR: the contract surfaces; D-E30RA: Release 1
 //! ships after M3a; D-XTWM9; D-69AY3). One machine-readable fixture holds thirteen rows, one for
 //! each surface the decision lists. The released baseline, `fixtures/contracts/release-1.json`,
-//! is frozen at the Release 1 tag; the current fixture, `fixtures/contracts/ae3-v1.json`,
+//! is frozen at the Release 1 tag; the current fixture, `fixtures/contracts/rdy-0720-v1.json`,
 //! is that baseline with the additions since, and every live comparison and capture uses it. Every row is generated from the code that owns the surface (its registry, parser, schema
 //! or an existing fixture), and the tests compare the live generation with the fixture. The members
 //! that [`DESCRIPTIVE`] lists are the exception: they describe a layout or a rule in words for the
@@ -108,9 +108,11 @@ fn workspace_root() -> PathBuf {
 /// `release_m5a_contract.rs`. A later contract change is a successor fixture.
 ///
 /// `ae3-v1.json` is the successor of the frozen `m5c-v1.json`: the MCP cost cut's additions and
-/// no other change (`release_ae3_contract.rs`).
+/// no other change (`release_ae3_contract.rs`). `rdy-0720-v1.json` is the successor of the frozen
+/// `ae3-v1.json`: the `markdown` op and the write reply's `markdown` field
+/// (`release_0720_contract.rs`).
 fn fixture_path() -> PathBuf {
-    qa_root().join("fixtures/contracts/ae3-v1.json")
+    qa_root().join("fixtures/contracts/rdy-0720-v1.json")
 }
 
 fn capture_mode() -> bool {
@@ -5762,6 +5764,82 @@ fn cli_search_mode_probes(seen: &mut Seen, env: &[(String, String)]) {
     }
 }
 
+/// D-1JVRB: one `markdown` write that creates, updates, moves and deletes, with a local link in
+/// its new text for an `unmapped` row, in a project of its own. Its reply is the normal write
+/// reply and one field more, so only that field joins the `rdy_write` shape.
+fn mcp_markdown_write_probe(seen: &mut Seen) {
+    let (d, mut r) = project();
+    rdy_qa::fixtures::write(
+        &mut r,
+        "notes",
+        json!([
+            {"op": "create", "type": "doc", "id": "$d", "fields": {"name": "notes", "title": "Notes", "doc_type": "overview"}},
+            {"op": "create", "type": "prose", "parent": "$d", "body": "First paragraph."},
+            {"op": "create", "type": "prose", "parent": "$d", "body": "Second paragraph."},
+            {"op": "create", "type": "prose", "parent": "$d", "body": "Third paragraph."},
+            {"op": "create", "type": "prose", "parent": "$d", "body": "Fourth paragraph."}
+        ]),
+    )
+    .expect("write the notes");
+    rdy_qa::fixtures::land(&mut r, "notes").expect("land the notes");
+    r.close().expect("close");
+    let mut c = isolated_mcp(d.path());
+    let who = json!({"actor": "agent:markdown", "run": "markdown", "role": "writer"});
+    let session = c.call("rdy_session", who);
+    assert!(session.is_ok(), "the writer session opens");
+    let read = ok_of(&c.call(
+        "rdy_read",
+        json!({"id": "notes", "format": "markdown", "max_tokens": 100_000}),
+    ));
+    let text = read["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the notes: {read}"));
+    let doc = text
+        .lines()
+        .next()
+        .and_then(|l| l.rsplit_once("{#"))
+        .map(|(_, id)| id.trim_end_matches('}'))
+        .expect("the title line's anchor");
+    let block = |words: &str| {
+        let line = text.lines().find(|l| l.ends_with(words));
+        format!("{}\n\n", line.unwrap_or_else(|| panic!("{words}: {text}")))
+    };
+    let (first, third, fourth) = (
+        block("First paragraph."),
+        block("Third paragraph."),
+        block("Fourth paragraph."),
+    );
+    // one deleted, one moved to the front, one changed and one new
+    let changed = first.replace("First paragraph.", "First paragraph, changed.");
+    let sent = text.replace(&third, "").replace(&fourth, "").replace(
+        &first,
+        &format!("{fourth}{changed}See [x](./other.md).\n\n"),
+    );
+    let brief = ok_of(&c.call("rdy_brief", json!({"ids": [doc]})));
+    let reply = ok_of(&c.call(
+        "rdy_write",
+        json!({
+            "ops": [{"op": "markdown", "id": doc, "markdown": sent}],
+            "brief": brief["base"]["token"],
+        }),
+    ));
+    let report = &reply["markdown"];
+    for list in ["creates", "updates", "moves", "deletes", "unmapped"] {
+        assert!(
+            report[list].as_array().is_some_and(|a| !a.is_empty()),
+            "{list}: {reply}"
+        );
+    }
+    let ok = &mut seen.0.get_mut("rdy_write").expect("the write probes")["ok"];
+    for key in reply.as_object().expect("the write reply").keys() {
+        assert!(
+            key == "markdown" || !ok[key].is_null() || !ok[format!("{key}?")].is_null(),
+            "`{key}` is in no other write reply: {reply}"
+        );
+    }
+    ok["markdown?"] = shape(report);
+}
+
 fn mcp_row() -> Value {
     use rdy_qa::mcp::Reply;
     let rich = rich_project();
@@ -5775,6 +5853,7 @@ fn mcp_row() -> Value {
     mcp_clone_probes(&mut seen);
     mcp_port_probes(&mut seen);
     mcp_vector_probes(&mut seen);
+    mcp_markdown_write_probe(&mut seen);
     let (d, r) = rdy_qa::fixtures::project();
     drop(r);
     let mut c = isolated_mcp(d.path());

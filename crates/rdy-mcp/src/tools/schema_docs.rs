@@ -32,6 +32,10 @@ pub const WRITE_OPS: &[(&str, &str)] = &[
         "reaffirm",
         r#"{"op":"reaffirm","id":<decision id>?,"because":<id or path>?,"base":<version>?,"targets":[<id or path>]?,"reason":<1 to 2000 characters>} Give id or because, not both: id re-affirms one suspect accepted decision, and because re-affirms every decision in the view that is suspect on that block. reason is required. targets limits the op to the suspects on those blocks (default: every current suspect). base goes with id only: it is the version of the decision you read, and the op is refused if the decision has moved. The decision keeps its ruling, body and links."#,
     ),
+    (
+        "markdown",
+        r#"{"op":"markdown","id":<doc id or path>,"markdown":<the edited Markdown>} rewrites one whole doc from its edited Markdown read, and is the only op of its write. Read the whole doc in one page with rdy_read in markdown format, and keep the anchors and end marks. A block with no anchor is new. A missing anchor deletes that content block or section, and a supporting block is never changed or deleted. A delete is refused while the block's own anchor is still in the text. The write always needs a brief that covers the doc, a draft doc too."#,
+    ),
 ];
 
 /// rf8 (D-4WC6R, D-XC9B9): how a write is justified, in rdy_write's description and its

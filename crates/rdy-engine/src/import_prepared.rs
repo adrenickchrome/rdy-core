@@ -120,6 +120,7 @@ impl Rdy {
             .map(|(i, op)| (format!("op{i}"), op.block_id().to_string()))
             .collect();
         Ok(WriteResult {
+            markdown: None,
             change: ids.last().cloned().unwrap_or_default(),
             changes: ids,
             created,

@@ -387,8 +387,9 @@ async fn rdx12_source_reads_of_a_stub_name_its_redaction() {
         .await;
     assert!(!err, "{md}");
     let text = md["text"].as_str().unwrap();
+    // mdw1: the stub and its redaction line are two paragraphs, so the block has an end mark
     assert!(
-        text.ends_with(&format!("Content removed.\n\n{line}")),
+        text.ends_with(&format!("Content removed.\n\n{line}\n\n`/{}`", a.secret)),
         "markdown: {text}"
     );
     let (err, compact) = c
