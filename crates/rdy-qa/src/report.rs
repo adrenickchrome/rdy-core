@@ -21,8 +21,10 @@ pub struct TestRun {
     /// The names of the tests that completed `ok`, in libtest's order.
     pub completed: Vec<String>,
     pub failures: Vec<String>,
-    /// Each failing test's first panic: its `thread '...' panicked at ...:` header line and the
-    /// lines after it, cut to `PANIC_LINES` lines and `PANIC_BYTES` bytes.
+    /// The panic that failed each failing test: its `thread '...' panicked at ...:` header line
+    /// and the lines after it. When another panic of the test printed before it, `FIRST_PANIC`
+    /// and that first panic follow. Cut to `PANIC_LINES` lines and `PANIC_BYTES` bytes in all
+    /// (`parse_cargo_test`).
     pub panics: BTreeMap<String, String>,
 }
 
@@ -63,22 +65,44 @@ fn same_test(skip: &str, done: &str) -> bool {
             .is_some_and(|head| head.ends_with("::"))
 }
 
-/// The most lines of a panic the report keeps, the truncation marker included.
+/// The most lines of panic text the report keeps for one test, the marker lines included.
 const PANIC_LINES: usize = 40;
-/// The most bytes of a panic the report keeps, the truncation marker included.
+/// The most bytes of panic text the report keeps for one test, the marker lines included.
 const PANIC_BYTES: usize = 16384;
-/// The last line of a panic cut to the two limits above.
+/// The last line of a panic cut to its limits.
 const PANIC_CUT: &str = "[panic text truncated]";
+/// The line between the panic that failed a test and the first panic of that test.
+const FIRST_PANIC: &str = "[first panic of this test]";
 
 /// One panic being read, bounded as it grows: no line is copied whole before it is checked.
-#[derive(Default)]
 struct Excerpt {
     text: String,
     lines: usize,
     cut: bool,
+    max_lines: usize,
+    max_bytes: usize,
 }
 
 impl Excerpt {
+    fn new(max_lines: usize, max_bytes: usize) -> Excerpt {
+        Excerpt {
+            text: String::new(),
+            lines: 0,
+            cut: false,
+            max_lines,
+            max_bytes,
+        }
+    }
+
+    /// `text` again, inside limits of its own.
+    fn fit(text: &str, max_lines: usize, max_bytes: usize) -> String {
+        let mut e = Excerpt::new(max_lines, max_bytes);
+        for line in text.split('\n') {
+            e.push(line);
+        }
+        e.text
+    }
+
     /// Appends `line`. The first line that would pass either limit cuts the excerpt: it keeps
     /// room for one marker line, drops what does not fit before it, and ignores all later lines.
     fn push(&mut self, line: &str) {
@@ -86,15 +110,15 @@ impl Excerpt {
             return;
         }
         let sep = usize::from(self.lines > 0);
-        if self.lines < PANIC_LINES && self.text.len() + sep + line.len() <= PANIC_BYTES {
+        if self.lines < self.max_lines && self.text.len() + sep + line.len() <= self.max_bytes {
             self.text.push_str(&"\n"[..sep]);
             self.text.push_str(line);
             self.lines += 1;
             return;
         }
         self.cut = true;
-        let keep_lines = PANIC_LINES - 1;
-        let keep_bytes = PANIC_BYTES - 1 - PANIC_CUT.len();
+        let keep_lines = self.max_lines - 1;
+        let keep_bytes = self.max_bytes - 1 - PANIC_CUT.len();
         // the part of this line that still fits before the marker
         if self.lines < keep_lines {
             let room = keep_bytes.saturating_sub(self.text.len() + sep);
@@ -118,14 +142,85 @@ impl Excerpt {
     }
 }
 
-/// Where the current `---- <name> stdout ----` block stands in reading its first panic.
-enum Panic {
-    /// No panic header yet.
-    Waiting,
-    /// Reading the first panic's lines.
-    Reading(Excerpt),
-    /// The first panic is read, or the test already has one: the rest of the block is ignored.
-    Done,
+/// Which panic of a `BlockPanics` takes the lines being read.
+enum Reading {
+    /// No panic header yet, or the panic being read cannot be kept.
+    Nothing,
+    First,
+    Failing,
+}
+
+/// The panics of one `---- <name> stdout ----` block. The failing panic is the last one on the
+/// thread named `name`, or with none there the last one of the block. Only the first panic and
+/// the failing one so far are held, each inside the limits of the whole text.
+struct BlockPanics {
+    name: String,
+    first: Option<Excerpt>,
+    /// The failing panic so far, when it is not the first.
+    failing: Option<Excerpt>,
+    /// Whether the failing panic so far is on the test's thread.
+    on_test_thread: bool,
+    reading: Reading,
+}
+
+impl BlockPanics {
+    fn new(name: &str) -> BlockPanics {
+        BlockPanics {
+            name: name.to_string(),
+            first: None,
+            failing: None,
+            on_test_thread: false,
+            reading: Reading::Nothing,
+        }
+    }
+
+    /// Takes one line of the block.
+    fn line(&mut self, line: &str) {
+        if let Some(thread) = panic_thread(line) {
+            let own = thread == self.name;
+            self.reading = if self.first.is_none() {
+                self.first = Some(Excerpt::new(PANIC_LINES, PANIC_BYTES));
+                self.on_test_thread = own;
+                Reading::First
+            } else if own || !self.on_test_thread {
+                self.failing = Some(Excerpt::new(PANIC_LINES, PANIC_BYTES));
+                self.on_test_thread = own;
+                Reading::Failing
+            } else {
+                Reading::Nothing
+            };
+        }
+        let excerpt = match self.reading {
+            Reading::Nothing => None,
+            Reading::First => self.first.as_mut(),
+            Reading::Failing => self.failing.as_mut(),
+        };
+        if let Some(e) = excerpt {
+            e.push(line);
+        }
+    }
+
+    /// The text the report keeps; `None` for a block with no panic. With two panics each is sure
+    /// of half of the room that the marker leaves, and either takes what the other leaves free.
+    fn kept(self) -> Option<String> {
+        let first = self.first?.text;
+        let Some(failing) = self.failing.map(|e| e.text) else {
+            return Some(first);
+        };
+        let lines = PANIC_LINES - 1;
+        let bytes = PANIC_BYTES - FIRST_PANIC.len() - 2;
+        let count = |text: &str| text.split('\n').count();
+        let sure = |used: usize, room: usize| room.saturating_sub(used).max(room - room / 2);
+        let cut = Excerpt::fit(
+            &failing,
+            sure(count(&first), lines),
+            sure(first.len(), bytes),
+        );
+        let first = Excerpt::fit(&first, lines - count(&cut), bytes - cut.len());
+        // a cut by one limit can leave room under the other
+        let failing = Excerpt::fit(&failing, lines - count(&first), bytes - first.len());
+        Some(format!("{failing}\n{FIRST_PANIC}\n{first}"))
+    }
 }
 
 /// One harness whose `running <n> test(s)` header has been read and whose `test result:` line has
@@ -155,12 +250,16 @@ fn running_header(line: &str) -> Option<Option<usize>> {
     matches!(words.next(), Some("test" | "tests")).then_some(Some(n))
 }
 
-/// Sums every `test result:` line, collects the skip lines (`skip::SKIP_MARK`), collects the names of `test <name> ... FAILED` lines, and
-/// keeps each failing test's first panic: in a `---- <name> stdout ----` block, the lines from the
-/// first `thread '<thread>' panicked at <location>:` header (`panic_location`), the header
-/// included, up to the next output header, panic header, `failures:` or `test result:` line. A
-/// panic is kept only for a test named as failing. Skips and failed names are read from
-/// every line, whether or not a panic is being read.
+/// Sums every `test result:` line, collects the skip lines (`skip::SKIP_MARK`), collects the
+/// names of `test <name> ... FAILED` lines, and keeps the panic that failed each failing test.
+/// In a `---- <name> stdout ----` block a panic is the lines from a
+/// `thread '<thread>' panicked at <location>:` header (`panic_thread`), the header included, up
+/// to the next output header, panic header, `failures:` or `test result:` line. The failing
+/// panic is the last one on the thread named `<name>`, or with none there the last one of the
+/// block. When it is not the first panic of the block, the text is the failing panic, the
+/// `FIRST_PANIC` line and the first panic (`BlockPanics`). A panic is kept only for a test named
+/// as failing. Skips and failed names are read from every line, whether or not a panic is being
+/// read.
 ///
 /// A counter is read only from the `test result:` line of the harness that owns it. A
 /// `running <n> tests` header opens a harness; a header while another harness is open (in a
@@ -173,18 +272,19 @@ fn running_header(line: &str) -> Option<Option<usize>> {
 /// row is kept wherever it is read. Output with no header at all is one harness.
 pub fn parse_cargo_test(output: &str) -> TestRun {
     let mut run = TestRun::default();
-    // the test whose captured output is being read, and how far its first panic is read
-    let mut block: Option<String> = None;
-    let mut panic = Panic::Done;
+    // the panics of the block being read; none outside a block, or when its test has a text
+    let mut block: Option<BlockPanics> = None;
     let mut found: BTreeMap<String, String> = BTreeMap::new();
     let mut skip_seen: BTreeSet<String> = BTreeSet::new();
     let mut frames: Vec<Frame> = Vec::new();
-    // stores the panic being read, once the block or the input ends
-    fn flush(found: &mut BTreeMap<String, String>, block: &Option<String>, panic: &mut Panic) {
-        if let (Some(name), Panic::Reading(e)) = (block, &*panic) {
-            found.entry(name.clone()).or_insert_with(|| e.text.clone());
+    // stores the block's text, once the block or the input ends
+    fn flush(found: &mut BTreeMap<String, String>, block: &mut Option<BlockPanics>) {
+        if let Some(b) = block.take() {
+            let name = b.name.clone();
+            if let Some(text) = b.kept() {
+                found.entry(name).or_insert(text);
+            }
         }
-        *panic = Panic::Done;
     }
     for line in output.lines() {
         if let Some(i) = line.find(crate::skip::SKIP_MARK) {
@@ -215,27 +315,12 @@ pub fn parse_cargo_test(output: &str) -> TestRun {
             });
         }
         if let Some(name) = header {
-            flush(&mut found, &block, &mut panic);
-            panic = if found.contains_key(name) {
-                Panic::Done
-            } else {
-                Panic::Waiting
-            };
-            block = Some(name.to_string());
-        } else if let Panic::Reading(e) = &mut panic {
-            if stop || panic_location(line).is_some() {
-                flush(&mut found, &block, &mut panic);
-            } else {
-                e.push(line);
-            }
-        } else if matches!(panic, Panic::Waiting) && panic_location(line).is_some() {
-            let mut e = Excerpt::default();
-            e.push(line);
-            panic = Panic::Reading(e);
-        }
-        if stop {
-            flush(&mut found, &block, &mut panic);
-            block = None;
+            flush(&mut found, &mut block);
+            block = (!found.contains_key(name)).then(|| BlockPanics::new(name));
+        } else if stop {
+            flush(&mut found, &mut block);
+        } else if let Some(b) = &mut block {
+            b.line(line);
         }
         let line = line.trim();
         if let Some(rest) = line.strip_prefix("test result:") {
@@ -285,7 +370,7 @@ pub fn parse_cargo_test(output: &str) -> TestRun {
             run.completed.push(result_name(name).to_string());
         }
     }
-    flush(&mut found, &block, &mut panic);
+    flush(&mut found, &mut block);
     found.retain(|name, _| run.failures.contains(name));
     run.panics = found;
     run
@@ -419,12 +504,12 @@ pub fn workspace_test_detail(ok: bool, run: &TestRun, output: &str) -> String {
     detail
 }
 
-/// `<location>` of a `thread '<thread>' panicked at <location>:` line. Newer toolchains print the
+/// `<thread>` of a `thread '<thread>' panicked at <location>:` line. Newer toolchains print the
 /// thread id too (`thread '<thread>' (<id>) panicked at`). A panic on a thread the test spawned
 /// counts: it is often the cause of the test's own panic.
-fn panic_location(line: &str) -> Option<&str> {
+fn panic_thread(line: &str) -> Option<&str> {
     let rest = line.strip_prefix("thread '")?;
-    let (_, rest) = rest.split_once("' ")?;
+    let (thread, rest) = rest.split_once("' ")?;
     let rest = match rest.strip_prefix('(') {
         Some(r) => {
             let (id, r) = r.split_once(") ")?;
@@ -432,7 +517,8 @@ fn panic_location(line: &str) -> Option<&str> {
         }
         None => rest,
     };
-    rest.strip_prefix("panicked at ")?.strip_suffix(':')
+    rest.strip_prefix("panicked at ")?.strip_suffix(':')?;
+    Some(thread)
 }
 
 /// The pinned-defect ids (`ord1`, `blob1`, ...) of `cargo test -- --list` output, per area.
@@ -797,7 +883,7 @@ pub struct Area {
     /// (a compile error, a crash).
     pub ok: bool,
     pub failures: Vec<String>,
-    /// Each failing test's first panic (`TestRun::panics`).
+    /// The panic that failed each failing test (`TestRun::panics`).
     pub panics: BTreeMap<String, String>,
 }
 
@@ -1896,12 +1982,15 @@ mod tests {
 
     #[test]
     fn msw6_a_panic_line_with_a_thread_id_reaches_the_report() {
-        // rustc 1.99 prints the thread id; a spawned worker's panic comes first and is kept
+        // rustc 1.99 prints the thread id; a spawned worker's panic comes first and follows the
+        // test's own
         let out = "test kill2_x ... FAILED\n\nfailures:\n\n---- kill2_x stdout ----\nthread '<unnamed>' (4242) panicked at crates/w.rs:9:1:\nworker failed\nthread 'kill2_x' (4241) panicked at crates/t.rs:2:2:\njoin failed\n\nfailures:\n    kill2_x\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\n";
         let run = parse_cargo_test(out);
         assert_eq!(
             run.panics.get("kill2_x").map(String::as_str),
-            Some("thread '<unnamed>' (4242) panicked at crates/w.rs:9:1:\nworker failed")
+            Some(
+                "thread 'kill2_x' (4241) panicked at crates/t.rs:2:2:\njoin failed\n\n[first panic of this test]\nthread '<unnamed>' (4242) panicked at crates/w.rs:9:1:\nworker failed"
+            )
         );
         let long = format!(
             "test a ... FAILED\n---- a stdout ----\nthread 'a' panicked at x.rs:1:1:\n{}\n",
@@ -1934,7 +2023,7 @@ mod tests {
         };
         assert!(
             markdown(&r).contains(
-                "- `kill2_x`\n\n        thread '<unnamed>' (4242) panicked at crates/w.rs:9:1:\n        worker failed\n\n"
+                "- `kill2_x`\n\n        thread 'kill2_x' (4241) panicked at crates/t.rs:2:2:\n        join failed\n        \n        [first panic of this test]\n        thread '<unnamed>' (4242) panicked at crates/w.rs:9:1:\n        worker failed\n\n"
             ),
             "{}",
             markdown(&r)
@@ -2054,7 +2143,7 @@ mod tests {
             "test result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out"
                 .to_string(),
         ];
-        let first = "thread '<unnamed>' (11) panicked at crates/w.rs:9:1:\nassertion `left == right` failed: worker\n  left: 1\n right: 2";
+        let first = "thread 'a::first' (10) panicked at crates/t.rs:2:2:\ncalled `Result::unwrap()` on an `Err` value\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n[first panic of this test]\nthread '<unnamed>' (11) panicked at crates/w.rs:9:1:\nassertion `left == right` failed: worker\n  left: 1\n right: 2";
         let second = "thread 'c::second' panicked at crates/u.rs:5:5:\nassertion `left == right` failed: second\n  left: \"x\"\n right: \"y\"\n";
         // CRLF line ends, the last line without any end
         let crlf = out.join("\r\n");
@@ -2102,16 +2191,24 @@ mod tests {
             assert_eq!(*p, format!("{PANIC_HEAD}\n{}", lines(n)));
             assert_eq!(counts(&run), want_counts);
         }
-        // 41 lines: 39 kept, then the marker as the 40th line; nothing after the marker
+        // 41 lines: 39 kept, then the marker as the 40th line; nothing after the marker. A later
+        // panic on the test's thread is the failing one: it leads, and the long first panic
+        // takes the rest of the 40 lines
         let run = parse_cargo_test(&one_failure(&format!(
             "{}\nthread 't' panicked at y.rs:2:2:\nSECOND PANIC",
             lines(60)
         )));
         let p = &run.panics["t"];
         assert_eq!(p.split('\n').count(), PANIC_LINES, "{p}");
+        let later = "thread 't' panicked at y.rs:2:2:";
+        assert_eq!(
+            *p,
+            format!(
+                "{later}\nSECOND PANIC\n[first panic of this test]\n{PANIC_HEAD}\n{}\n{TRUNCATED}",
+                lines(36)
+            )
+        );
         let want = format!("{PANIC_HEAD}\n{}\n{TRUNCATED}", lines(39));
-        assert_eq!(*p, want);
-        assert!(!p.contains("SECOND PANIC"), "{p}");
         assert_eq!(counts(&run), want_counts);
         let run = parse_cargo_test(&one_failure(&lines(41)));
         assert_eq!(run.panics["t"], want);
@@ -2147,7 +2244,7 @@ mod tests {
             assert_eq!(counts(&run), want_counts);
         }
 
-        // one line of 1 MiB: bounded, with the marker, and the next panic is not read
+        // one line of 1 MiB: bounded, with the marker, and it leaves the later panic its room
         let huge = format!(
             "{}\nthread 't' panicked at y.rs:2:2:\nSECOND",
             "z".repeat(1 << 20)
@@ -2155,8 +2252,10 @@ mod tests {
         let run = parse_cargo_test(&one_failure(&huge));
         let p = &run.panics["t"];
         assert!(p.len() <= PANIC_BYTES, "{}", p.len());
-        assert!(p.ends_with(&format!("\n{TRUNCATED}")) && !p.contains("SECOND"));
-        assert_eq!(p.matches("panicked at").count(), 1);
+        let head = format!("{later}\nSECOND\n[first panic of this test]\n{PANIC_HEAD}\n");
+        let z = PANIC_BYTES - head.len() - 1 - TRUNCATED.len();
+        assert_eq!(*p, format!("{head}{}\n{TRUNCATED}", "z".repeat(z)));
+        assert_eq!(p.matches("panicked at").count(), 2);
         assert_eq!(counts(&run), want_counts);
     }
 
@@ -3006,6 +3105,168 @@ error: 2 targets failed:
     fn two_failures() -> String {
         "running 3 tests\ntest w::ok ... ok\ntest w::first ... FAILED\ntest w::second ... FAILED\n\nfailures:\n\n---- w::first stdout ----\nthread 'w::first' (7) panicked at crates/w.rs:4:9:\nfirst panic text\n\n---- w::second stdout ----\nthread 'w::second' (8) panicked at crates/w.rs:9:1:\nsecond panic text\n\nfailures:\n    w::first\n    w::second\n\ntest result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out\n"
             .to_string()
+    }
+
+    const FIRST_MARK: &str = "[first panic of this test]";
+
+    /// Cargo output of one failing test `name` whose captured block is `block`.
+    fn one_block(name: &str, block: &str) -> String {
+        format!(
+            "running 1 test\ntest {name} ... FAILED\n\nfailures:\n\n---- {name} stdout ----\n{block}\nfailures:\n    {name}\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\n"
+        )
+    }
+
+    /// A panic on `thread`: its header, then `body`.
+    fn panic_on(thread: &str, body: &str) -> String {
+        format!("thread '{thread}' (7) panicked at x.rs:1:1:\n{body}")
+    }
+
+    #[test]
+    fn r7821_the_report_shows_the_panic_that_failed_the_test() {
+        // a test that kills its server: two caught panics on worker threads, then its own
+        let name = "swarm_sim::nb10_kill_and_reconnect";
+        let caught = |id: u32| {
+            format!(
+                "thread '<unnamed>' ({id}) panicked at crates/rdy-qa/src/mcp.rs:1947:9:\nthe server closed its input ({id})\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace"
+            )
+        };
+        let head = format!("thread '{name}' (3) panicked at crates/rdy-qa/tests/swarm.rs:4460:17:");
+        let detail: String = (1..60).map(|i| format!("\n  entry {i}")).collect();
+        let block = format!(
+            "\n{}\n\n{}\n\n{head}\nthe entry of agent 2 never landed{detail}",
+            caught(1),
+            caught(2)
+        );
+        let run = parse_cargo_test(&one_block(name, &block));
+        let kept = run.panics[name].clone();
+        assert!(kept.starts_with(&format!("{head}\n")), "{kept}");
+        assert!(kept.contains("never landed"), "{kept}");
+        // the caught panic that printed first follows the marker; the middle one is dropped
+        let (own, first) = kept
+            .split_once(&format!("\n{FIRST_MARK}\n"))
+            .expect("the marker line");
+        assert_eq!(first, format!("{}\n", caught(1)));
+        assert!(!kept.contains("(2)"), "{kept}");
+        // the own panic has all the room that the short first panic leaves
+        assert!(own.ends_with(&format!("\n{TRUNCATED}")), "{own}");
+        assert_eq!(kept.split('\n').count(), PANIC_LINES, "{kept}");
+        assert!(kept.len() <= PANIC_BYTES);
+
+        let failures = binary_failures("rdy-qa/test/swarm", &run, "");
+        assert_eq!(failures[0].panic.as_deref(), Some(kept.as_str()));
+        let mut want = format!("- `{name}`\n\n");
+        for l in kept.split('\n') {
+            want += &format!("        {l}\n");
+        }
+        let sections = binary_failure_sections(&failures, "");
+        assert!(sections.contains(&want), "{sections}");
+        let mut areas = vec![];
+        add_run(&mut areas, "swarm", false, run);
+        let r = report_of(areas);
+        let md = markdown(&r);
+        assert!(md.contains(&want), "{md}");
+        let v: serde_json::Value = serde_json::from_str(&json(&r)).unwrap();
+        assert_eq!(v["areas"][0]["panics"][name].as_str(), Some(kept.as_str()));
+    }
+
+    #[test]
+    fn r7821_the_failing_panic_is_chosen_and_both_panics_fit() {
+        let kept = |block: &[String]| {
+            parse_cargo_test(&one_block("t", &block.join("\n"))).panics["t"].clone()
+        };
+        let both = |failing: &str, first: &str| format!("{failing}\n{FIRST_MARK}\n{first}");
+        let own = panic_on("t", "own");
+        let early = panic_on("<unnamed>", "early");
+        let late = panic_on("<unnamed>", "late");
+        // a caught panic after the test's own panic does not win
+        assert_eq!(kept(&[own.clone(), late.clone()]), own);
+        assert_eq!(
+            kept(&[early.clone(), own.clone(), late.clone()]),
+            both(&own, &early)
+        );
+        // the last panic on the test's thread wins
+        let again = panic_on("t", "again");
+        assert_eq!(
+            kept(&[own.clone(), late.clone(), again.clone(), late.clone()]),
+            both(&again, &own)
+        );
+        // no panic on the test's thread: the last one wins
+        let main = panic_on("main", "main");
+        assert_eq!(
+            kept(&[early.clone(), late.clone(), main.clone()]),
+            both(&main, &early)
+        );
+        // a thread whose name only starts with the test's is another thread
+        let other = panic_on("t2", "other");
+        assert_eq!(kept(&[own.clone(), other]), own);
+
+        // two long panics: each keeps about half of the room, by lines and by bytes
+        let tall = |thread: &str| {
+            let body: Vec<String> = (1..100).map(|i| format!("{thread} {i}")).collect();
+            panic_on(thread, &body.join("\n"))
+        };
+        let wide = |thread: &str, pad: &str| {
+            panic_on(thread, &format!("{pad}{}", "é".repeat(PANIC_BYTES)))
+        };
+        let check = |text: &str| {
+            assert!(text.len() <= PANIC_BYTES, "{}", text.len());
+            assert!(text.split('\n').count() <= PANIC_LINES, "{text}");
+            let (failing, first) = text
+                .split_once(&format!("\n{FIRST_MARK}\n"))
+                .expect("the marker line");
+            assert!(failing.starts_with("thread 't' "), "{failing}");
+            assert!(first.starts_with("thread '<unnamed>' "), "{first}");
+            (failing.to_string(), first.to_string())
+        };
+        let cut = format!("\n{TRUNCATED}");
+
+        let text = kept(&[tall("<unnamed>"), tall("t")]);
+        let (failing, first) = check(&text);
+        assert!(failing.ends_with(&cut) && first.ends_with(&cut), "{text}");
+        assert_eq!(text.split('\n').count(), PANIC_LINES);
+        assert_eq!(failing.split('\n').count(), 20);
+        assert_eq!(first.split('\n').count(), 19);
+
+        for pad in ["", "a"] {
+            let text = kept(&[wide("<unnamed>", pad), wide("t", pad)]);
+            let (failing, first) = check(&text);
+            assert!(failing.ends_with(&cut) && first.ends_with(&cut));
+            for part in [&failing, &first] {
+                assert!(part.len() > PANIC_BYTES / 2 - 64, "{}", part.len());
+                assert!(part.contains('é'));
+            }
+            // a cut on a char boundary may leave a byte or two over
+            assert!(text.len() > PANIC_BYTES - 8, "{}", text.len());
+        }
+
+        // a short panic stays whole, and the long one takes the rest
+        let short_first = panic_on("<unnamed>", "early");
+        for long in [tall("t"), wide("t", "")] {
+            let (failing, first) = check(&kept(&[short_first.clone(), long]));
+            assert_eq!(first, short_first);
+            assert!(failing.ends_with(&cut));
+        }
+        for long in [tall("<unnamed>"), wide("<unnamed>", "")] {
+            let text = kept(&[long, own.clone()]);
+            let (failing, first) = check(&text);
+            assert_eq!(failing, own);
+            assert!(first.ends_with(&cut));
+            assert!(
+                text.split('\n').count() == PANIC_LINES || text.len() > PANIC_BYTES - 8,
+                "{text}"
+            );
+        }
+
+        // bytes that the first panic, cut by lines, leaves free go back to the failing panic
+        let tiny_then_wide = format!(
+            "{}{}\n{}",
+            panic_on("<unnamed>", "r"),
+            "\nr".repeat(37),
+            "w".repeat(PANIC_BYTES)
+        );
+        let text = kept(&[tiny_then_wide, wide("t", "")]);
+        check(&text);
+        assert!(text.len() > PANIC_BYTES - 8, "{}", text.len());
     }
 
     #[test]
