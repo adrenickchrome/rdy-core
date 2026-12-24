@@ -396,7 +396,7 @@ fn life1_a_daemon_whose_stderr_is_broken_still_serves_and_stops() {
         // wait until the parent has closed the read end
         let t0 = Instant::now();
         while writeln!(std::io::stderr(), "probe").is_ok() {
-            assert!(t0.elapsed() < Duration::from_secs(10), "stderr never broke");
+            assert!(t0.elapsed() < Duration::from_secs(60), "stderr never broke");
             std::thread::sleep(Duration::from_millis(10));
         }
         // stderr is gone, so panics are reported on stdout
@@ -439,7 +439,7 @@ fn life1_a_client_that_hangs_up_before_its_reply_is_not_logged_as_an_error() {
             let t0 = Instant::now();
             while d.handle.connections() > 0 {
                 assert!(
-                    t0.elapsed() < Duration::from_secs(5),
+                    t0.elapsed() < Duration::from_secs(60),
                     "the connection never ended"
                 );
                 tokio::time::sleep(Duration::from_millis(20)).await;

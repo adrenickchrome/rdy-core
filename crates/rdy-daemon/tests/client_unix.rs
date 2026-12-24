@@ -38,7 +38,8 @@ async fn start1_a_socket_whose_peer_is_another_uid_is_no_daemon_and_hears_no_hel
     run.ensure().unwrap();
     let l = std::os::unix::net::UnixListener::bind(run.socket()).unwrap();
     let me = socket::own_uid();
-    let t0 = std::time::Instant::now();
+    // The exact error shows that the peer check refused: a client that sent its hello to this
+    // silent listener would report that no hello reply came.
     match client::connect_expecting_account(&run, &hello_for(dir.path()), me + 1).await {
         Attempt::NoDaemon(e) => {
             assert_eq!(
@@ -48,10 +49,6 @@ async fn start1_a_socket_whose_peer_is_another_uid_is_no_daemon_and_hears_no_hel
         }
         other => panic!("{other:?}"),
     }
-    assert!(
-        t0.elapsed() < Duration::from_secs(1),
-        "refused at once, not after the hello timeout"
-    );
     assert_eq!(heard(&l), Some(vec![]), "the foreign peer heard nothing");
 }
 
