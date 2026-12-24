@@ -2080,9 +2080,9 @@ pub(crate) enum ApiOutcome {
 /// The hub's API error codes the client recognizes, each with one HTTP status it is sent with:
 /// the one hub-code table. A code may have more than one row (`E_HUB_BAD_INPUT`). The first 17
 /// rows are HA2a's; then the publication upload's (hub tb-1V67R, tb-NZXSA, tb-WDA9Q,
-/// tb-K416A, tb-4FYKZ, tb-CVS65 and tb-SVP3W); the last three are the sync exchange's move codes
-/// (D-0SC9C).
-const API_ERRORS: [(&str, u16, ApiOutcome); 55] = [
+/// tb-K416A, tb-4FYKZ, tb-CVS65 and tb-SVP3W); then the sync exchange's three move codes
+/// (D-0SC9C); the last five are the refusals of a push by a hub's rule sets (tb-K416A).
+const API_ERRORS: [(&str, u16, ApiOutcome); 60] = [
     ("E_HUB_ACTOR_CLAIM", 403, ApiOutcome::ActorClaim),
     ("E_HUB_NO_CREDENTIAL", 401, ApiOutcome::AuthRequired),
     ("E_HUB_CREDENTIAL_UNKNOWN", 401, ApiOutcome::AuthRequired),
@@ -2146,6 +2146,12 @@ const API_ERRORS: [(&str, u16, ApiOutcome); 55] = [
     ("E_HUB_CHAIN_INVALID", 422, ApiOutcome::Refused),
     ("E_HUB_BEHIND", 409, ApiOutcome::Refused),
     ("E_HUB_VIEW_EXISTS", 409, ApiOutcome::Refused),
+    // tb-K416A: the rule sets' refusals of a push
+    ("E_HUB_FORCE_BLOCKED", 403, ApiOutcome::Refused),
+    ("E_HUB_PUSH_RESTRICTED", 403, ApiOutcome::Refused),
+    ("E_HUB_APPROVAL_NEEDED", 403, ApiOutcome::Refused),
+    ("E_HUB_APPROVAL_UNVERIFIED", 403, ApiOutcome::Refused),
+    ("E_HUB_REQUEST_AMBIGUOUS", 409, ApiOutcome::Refused),
 ];
 
 /// The [`API_ERRORS`] row of `code`: its static spelling and classification. With

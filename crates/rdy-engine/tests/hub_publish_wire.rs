@@ -972,8 +972,9 @@ fn hpb7_missing_replies_are_sorted_unique_subsets() {
 /// another status, an unknown code, a malformed object or a token echo shows no hub text.
 #[test]
 fn hpb7_hub_errors_keep_codes_fixes_and_hide_unknown_bodies() {
-    /// Every API_ERRORS row: HA2a's 17 and the upload's 35.
-    const ROWS: [(&str, u16); 52] = [
+    /// Every API_ERRORS row: HA2a's 17, the upload's 35, the sync exchange's three move codes
+    /// and the rule sets' five refusals of a push.
+    const ROWS: [(&str, u16); 60] = [
         ("E_HUB_ACTOR_CLAIM", 403),
         ("E_HUB_NO_CREDENTIAL", 401),
         ("E_HUB_CREDENTIAL_UNKNOWN", 401),
@@ -1026,6 +1027,14 @@ fn hpb7_hub_errors_keep_codes_fixes_and_hide_unknown_bodies() {
         ("E_HUB_REMOVAL_UNCOVERED", 409),
         ("E_HUB_SITE_AUDIENCE", 409),
         ("E_HUB_PUBLIC_SITES_OFF", 403),
+        ("E_HUB_CHAIN_INVALID", 422),
+        ("E_HUB_BEHIND", 409),
+        ("E_HUB_VIEW_EXISTS", 409),
+        ("E_HUB_FORCE_BLOCKED", 403),
+        ("E_HUB_PUSH_RESTRICTED", 403),
+        ("E_HUB_APPROVAL_NEEDED", 403),
+        ("E_HUB_APPROVAL_UNVERIFIED", 403),
+        ("E_HUB_REQUEST_AMBIGUOUS", 409),
     ];
     const RETRY: [&str; 4] = [
         "E_HUB_OVER_BUDGET",
@@ -1235,13 +1244,6 @@ fn hpb7_hub_errors_keep_codes_fixes_and_hide_unknown_bodies() {
             "E_HUB_VALIDATION",
             "m",
             "f",
-            r#"[{"severity":"error","code":"E_HUB_VALIDATION","message":"m","fix":"f"}]"#,
-            "",
-        ),
-        error_body(
-            "E_HUB_VALIDATION",
-            "m",
-            "f",
             "[]",
             r#","code":"E_HUB_BUSY""#,
         ),
@@ -1305,6 +1307,73 @@ fn hpb7_hub_errors_keep_codes_fixes_and_hide_unknown_bodies() {
         error_body("E_HUB_VALIDATION", "x", "f", "[]", "").replace(r#""x""#, r#""\u0072dyh_a""#);
     protocol(state(&mut s, 422, &escaped));
     assert_eq!(s.finish(), 0);
+}
+
+/// ISSUE-7858 (hub tb-68J50): the hub's error contract gives an issue only `code`, `message`
+/// and `fix`. An issue with no `severity` is an error and one with no `block` names none; a
+/// member that is there is still held to its grammar.
+#[test]
+fn r7858_an_issue_needs_only_code_message_and_fix() {
+    use rdy_schema::Severity::{Error, Warning};
+    let mut s = Server::start();
+    let hub = Hub::new(&s, &[], &[]);
+    let cx = hub.cx();
+    let mut reply = |issue: Value| {
+        let body = error_body("E_HUB_VALIDATION", "m", "f", &format!("[{issue}]"), "");
+        served(&mut s, Reply::json(422, &body), || {
+            hub.wire.state(&cx, &state_request())
+        })
+        .0
+    };
+    let bare = json!({"code": "E_HUB_VALIDATION", "message": "issue message", "fix": "issue fix"});
+    let with = |name: &str, value: Value| {
+        let mut v = bare.clone();
+        v[name] = value;
+        v
+    };
+
+    for (issue, severity, at) in [
+        (bare.clone(), Error, None),
+        (with("severity", json!("warning")), Warning, None),
+        (with("severity", json!("error")), Error, None),
+        (with("block", json!("D-0A000")), Error, Some("D-0A000")),
+        (with("block", Value::Null), Error, None),
+    ] {
+        let e = err(reply(issue.clone()));
+        assert_eq!(e.code, "E_HUB_VALIDATION", "{issue}");
+        let i = &e.issues[0];
+        assert_eq!(
+            (i.code, i.message.as_str(), i.fix.as_str()),
+            ("E_HUB_VALIDATION", "issue message", "issue fix"),
+            "{issue}"
+        );
+        assert_eq!(
+            (i.severity, i.block.clone()),
+            (severity, at.map(block)),
+            "{issue}"
+        );
+    }
+
+    let without = |name: &str| {
+        let mut v = bare.clone();
+        v.as_object_mut().unwrap().remove(name);
+        v
+    };
+    for issue in [
+        with("severity", json!("fatal")),
+        with("severity", Value::Null),
+        with("block", json!("not-a-block")),
+        with("block", json!(7)),
+        without("code"),
+        without("message"),
+        without("fix"),
+    ] {
+        let r = reply(issue.clone());
+        assert!(
+            matches!(&r, Err(e) if e.code == E_UPSTREAM_PROTOCOL),
+            "{issue}: {r:?}"
+        );
+    }
 }
 
 /// Every `E_*` declared in error.rs and brief.rs maps to its own static spelling, and the hub's

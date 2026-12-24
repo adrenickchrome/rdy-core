@@ -903,12 +903,21 @@ enum SeverityDto {
     Warning,
 }
 
-/// One entry of a hub error's `issues`: an Issue's shape.
+/// The severity of an issue that gives none.
+fn error_severity() -> SeverityDto {
+    SeverityDto::Error
+}
+
+/// One entry of a hub error's `issues`. The hub's error contract (hub tb-68J50) gives an issue
+/// only a `code`, a `message` and a `fix`. So `severity` and `block` are optional: an issue with
+/// no `severity` is an error, and one with no `block` names none. A `severity` that is there must
+/// be `error` or `warning`, and a `block` that is there must be a block id or null.
 #[derive(Deserialize)]
 struct IssueDto {
+    #[serde(default = "error_severity")]
     severity: SeverityDto,
     code: String,
-    #[serde(deserialize_with = "nullable")]
+    #[serde(default)]
     block: Option<BlockId>,
     message: String,
     fix: String,

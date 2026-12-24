@@ -3364,6 +3364,8 @@ struct ZstdRelay<'a> {
     fake: &'a sync_env::Hub,
     http: Hub,
     server: std::sync::Mutex<Server>,
+    /// When there, the one write goes over HTTP and gets this answer.
+    write_answer: std::sync::Mutex<Option<Reply>>,
 }
 
 impl SyncWire for ZstdRelay<'_> {
@@ -3432,7 +3434,13 @@ impl SyncWire for ZstdRelay<'_> {
         cx: &UploadContext,
         request: &SyncWrite,
     ) -> Result<rdy_engine::hub_sync_wire::WriteReply, WriteFailure> {
-        self.fake.write(cx, request)
+        let Some(reply) = self.write_answer.lock().unwrap().take() else {
+            return self.fake.write(cx, request);
+        };
+        let mut s = self.server.lock().unwrap();
+        s.reply(reply);
+        s.accept_n(1);
+        self.http.wire.write(&self.http.cx(), request)
     }
 
     fn outcome(
@@ -3471,6 +3479,7 @@ fn pull_through_zstd(
         fake,
         http: Hub::new(&server, &[], &[]),
         server: std::sync::Mutex::new(server),
+        write_answer: Default::default(),
     };
     let sync = sync_env::Sync::new(e, fake);
     let service = rdy_engine::hub_sync::SyncService::new(
@@ -4156,4 +4165,149 @@ fn r6805_wire_cursor_contract() {
     // the repeat's request was refused before the hub read it; the first carried the cursor
     assert_eq!(fake.sent_cursors(), [Some(kept)]);
     assert_eq!(kept_cursor(&e), None, "the refused cursor is dropped");
+}
+
+const FORCE_MESSAGE: &str =
+    "A rule set blocks force pushes, with Block force pushes or with Require a landing request.";
+const FORCE_FIX: &str = "Pull hub canon, or ask an owner.";
+
+/// The body of a push that a rule set refuses, as hub v0.44.1 sends it (rdyhub-gate
+/// `lead_refusal`): its issue has no `severity` and no `block`.
+fn rule_refusal(code: &str) -> Reply {
+    let body = json!({
+        "code": code,
+        "key": "publish-force-blocked",
+        "args": {},
+        "message": FORCE_MESSAGE,
+        "fix": FORCE_FIX,
+        "issues": [{
+            "code": code,
+            "key": "publish-force-blocked",
+            "args": {},
+            "message": FORCE_MESSAGE,
+            "fix": FORCE_FIX,
+            "rule_set": "rset_00000000000000000000000001",
+            "name": "Protect canon",
+            "rule": "block_force_pushes",
+        }],
+        "request_id": "req_0042",
+    });
+    Reply::json(403, &body.to_string())
+}
+
+/// The refusal of [`rule_refusal`] with the code `E_HUB_FORCE_BLOCKED`, as the caller gets it.
+#[track_caller]
+fn assert_force_blocked(e: &RdyError) {
+    assert_eq!(
+        (e.code, e.message.as_str(), e.fix.as_str()),
+        ("E_HUB_FORCE_BLOCKED", FORCE_MESSAGE, FORCE_FIX)
+    );
+    assert_eq!(e.issues.len(), 2, "{e:?}");
+    let i = &e.issues[0];
+    assert_eq!(
+        (i.code, i.message.as_str(), i.fix.as_str()),
+        ("E_HUB_FORCE_BLOCKED", FORCE_MESSAGE, FORCE_FIX)
+    );
+    assert_eq!(
+        (i.severity, i.block.clone()),
+        (rdy_schema::Severity::Error, None)
+    );
+    assert_eq!(e.issues[1].message, "hub request req_0042");
+}
+
+/// A force push that the wire sends and the answer that it gets.
+fn force_write(reply: Reply) -> RdyError {
+    let mut s = Server::start();
+    let hub = Hub::new(&s, &[], &[]);
+    let cx = hub.cx();
+    let write = SyncWrite {
+        kind: WriteKind::Force,
+        ..a_write()
+    };
+    let (r, req) = served(&mut s, reply, || hub.wire.write(&cx, &write));
+    let sent: Value = serde_json::from_slice(&req.body).unwrap();
+    assert_eq!(sent["kind"], "force");
+    assert_eq!(s.finish(), 0);
+    refused(r)
+}
+
+/// ISSUE-7858: a rule set's refusal of a force push is a refusal, not an uncertain write.
+#[test]
+fn r7858_a_rule_sets_refusal_of_a_force_push_is_a_refusal() {
+    assert_force_blocked(&force_write(rule_refusal("E_HUB_FORCE_BLOCKED")));
+}
+
+/// ISSUE-7858: the same body with a code in no table is core's refusal, with none of the hub's
+/// text.
+#[test]
+fn r7858_an_unknown_rule_code_shows_no_hub_text() {
+    let e = force_write(rule_refusal("E_HUB_SOMETHING_NEW"));
+    assert_eq!(
+        (e.code, e.message.as_str(), e.fix.as_str()),
+        (
+            E_UPSTREAM_REFUSED,
+            UPSTREAM_REFUSED_MESSAGE,
+            UPSTREAM_REFUSED_FIX
+        )
+    );
+    assert_eq!(e.issues[0].code, E_UPSTREAM_REFUSED);
+    assert_eq!(e.issues[0].message, UPSTREAM_REFUSED_MESSAGE);
+    let shown = format!("{e:?}");
+    for text in [
+        FORCE_MESSAGE,
+        FORCE_FIX,
+        "SOMETHING_NEW",
+        "Protect canon",
+        "rset_",
+        "block_force_pushes",
+        "publish-force-blocked",
+    ] {
+        assert!(!shown.contains(text), "{text}: {shown}");
+    }
+}
+
+/// ISSUE-7858: a whole forced push whose write gets that answer ends refused and leaves no
+/// pending write.
+#[test]
+fn r7858_a_refused_force_push_leaves_no_pending_write() {
+    use rdy_engine::hub_sync::{PushRequest, WriteEnd};
+    let e = fake_env(2);
+    let (_dir, hub_store) = sync_env::copy_project(&e);
+    let theirs = sync_env::land_in(&hub_store, "theirs");
+    let fake = sync_env::Hub::new().with_state(|st| st.canon = Some(theirs));
+    let server = Server::start();
+    let relay = ZstdRelay {
+        fake: &fake,
+        http: Hub::new(&server, &[], &[]),
+        server: std::sync::Mutex::new(server),
+        write_answer: std::sync::Mutex::new(Some(rule_refusal("E_HUB_FORCE_BLOCKED"))),
+    };
+    let sync = sync_env::Sync::new(&e, &fake);
+    let service = rdy_engine::hub_sync::SyncService::new(
+        &e.project,
+        &e.user_file,
+        &sync.api,
+        &sync.clock,
+        &relay,
+        &sync.renderer,
+    );
+    let request = PushRequest {
+        force: true,
+        ..PushRequest::default()
+    };
+    let out = service
+        .push(&e.engine, &sync_env::agent(), request)
+        .unwrap();
+    let WriteEnd::Refused { error, .. } = &out.canon else {
+        panic!("{out:?}")
+    };
+    assert_force_blocked(error);
+    assert_eq!(sync_env::pending_of(&e, "shared"), None);
+    assert_eq!(sync_env::upload_of(&e, "shared"), None);
+    let server = relay.server.into_inner().unwrap();
+    let seen = server.requests();
+    assert_eq!(seen.len(), 1);
+    let sent: Value = serde_json::from_slice(&seen[0].body).unwrap();
+    assert_eq!(sent["kind"], "force");
+    assert_eq!(server.finish(), 0);
 }
