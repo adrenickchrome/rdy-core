@@ -3403,6 +3403,7 @@ impl Rdy {
                     hash: plan_hash,
                     computed: plan.computed.take(),
                 },
+                acceptance: None,
             };
             // a read error never fails the reply (as `tensions_error`): the version is stored,
             // not ready, with the error as its one issue. Repo links (D-Y49PX): the record

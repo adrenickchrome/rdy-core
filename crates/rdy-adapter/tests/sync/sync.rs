@@ -280,6 +280,10 @@ pub(crate) const SCENARIOS: &[(&str, fn())] = &[
         scc6_plain_push_after_a_take_names_no_retained_tag,
     ),
     (
+        "r7855_check_landing_passes_a_stable_decision_and_its_replay",
+        r7855_check_landing_passes_a_stable_decision_and_its_replay,
+    ),
+    (
         "pql_pushed_reads_equal_the_stored_reads_after_the_move",
         pql_pushed_reads_equal_the_stored_reads_after_the_move,
     ),
@@ -966,6 +970,183 @@ fn checked() -> Checked {
         blocking,
         dir,
     }
+}
+
+/// Confirms every exception card the approver sees.
+fn confirm_exceptions(r: &mut Rdy) {
+    use rdy_engine::answer::AnswerRequest;
+    use rdy_engine::answer::relay::RelayInput;
+    use rdy_engine::pending::{CARD_MAX_TOKENS, ItemKind, PendingQuery};
+    let approver = session(Role::Approver);
+    let queue = r
+        .read()
+        .pending(&PendingQuery {
+            person: approver.actor.clone(),
+            session_ref: None,
+            max_tokens: CARD_MAX_TOKENS,
+        })
+        .unwrap();
+    for item in queue.items.iter().filter(|i| i.kind == ItemKind::Confirm) {
+        r.answer(
+            &approver,
+            &approver.actor,
+            AnswerRequest {
+                r#ref: item.r#ref.clone(),
+                option: "confirm".into(),
+                card_hash: None,
+                note: None,
+                relay: RelayInput::default(),
+                brief: None,
+            },
+        )
+        .unwrap();
+    }
+}
+
+/// FAC-1231: the acceptance change rdy writes for a decision in a stable doc records no
+/// briefing. The landing that made it passes the check, and so does its replay by a pull, in the
+/// project and as a push that a holder checks.
+#[test]
+fn r7855_check_landing_passes_a_stable_decision_and_its_replay() {
+    use rdy_engine::sync_fetch::{self, HubState};
+    use rdy_engine::sync_replay::{self, PULLED, PullRequest};
+    use rdy_store::sync_state::{SyncCanon, SyncStep};
+    use rdy_store::take_batch::FetchTarget;
+    let _clock = rdy_engine::pin_clock(AT);
+    let dir = tempfile::tempdir().unwrap();
+    let (pd, ld) = (dir.path().join("p"), dir.path().join("l"));
+    let at = |name: &str| dir.path().join(name);
+    let canon = StreamPurpose::CanonHistory;
+    let mut p = project(&pd);
+    let repo = repo_of(&p);
+    let w = write_j(
+        &mut p,
+        "seed",
+        json!([
+            {"op": "create", "type": "doc", "id": "$d", "fields": {"name": "spec", "title": "Spec", "doc_type": "overview", "lifecycle": "stable"}},
+            {"op": "create", "type": "section", "id": "$s", "parent": "$d", "fields": {"title": "Rules"}}
+        ]),
+    );
+    let section = w.created["$s"].clone();
+    land_stable(&mut p, "seed");
+    write_j(
+        &mut p,
+        "a",
+        json!([{"op": "create", "type": "claim", "parent": section, "body": "C holds."}]),
+    );
+    let base = land_stable(&mut p, "a");
+    p.close().unwrap();
+    copy_dir(&pd, &ld);
+
+    let mut p = Rdy::open(&pd).unwrap();
+    doc(&mut p, "other", "Other", "The hub moved.");
+    let tip = land(&mut p, "other");
+    p.close().unwrap();
+
+    let mut l = Rdy::open(&ld).unwrap();
+    l.store_mut()
+        .write_sync(
+            "origin",
+            vec![SyncStep::Canon(SyncCanon {
+                repo_id: repo,
+                url: HUB_URL.into(),
+                fetched: Some(base),
+                applied: Some(base),
+                held: None,
+            })],
+        )
+        .unwrap();
+    write_j(
+        &mut l,
+        "dec",
+        json!([{"op": "create", "type": "decision", "parent": section,
+            "fields": {"statement": "Finance approves refunds", "status": "proposed"}}]),
+    );
+    answer_items(&mut l, "dec");
+    let proposed = l
+        .propose(&session(Role::Writer), "dec", "dec", Some("test summary"))
+        .unwrap();
+    confirm_exceptions(&mut l);
+    let source: Hash = l
+        .land(&session(Role::Approver), &proposed.id)
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    // the decision landing, while canon holds it
+    l.close().unwrap();
+    let inputs = inputs_of(&ld);
+    let h = StoreHandle::open(&ld).unwrap();
+    let local = h
+        .snapshot()
+        .unwrap()
+        .check_landing(source, &inputs)
+        .unwrap();
+    assert!(local.pass, "{local:#?}");
+    h.close().unwrap();
+    let mut l = Rdy::open(&ld).unwrap();
+
+    export(&pd, canon, tip, Some(base), &at("fetch"));
+    let target = FetchTarget {
+        remote: "origin".into(),
+        url: HUB_URL.into(),
+        purpose: canon,
+        root: tip,
+        view: None,
+    };
+    sync_fetch::fetch(&mut l, &files(&[&at("fetch")]), &target).unwrap();
+    let puller = Session {
+        actor: "human:puller".into(),
+        run: None,
+        role: Role::Writer,
+        kind: SessionKind::Human,
+    };
+    let out = sync_replay::pull(
+        &mut l,
+        &puller,
+        &PullRequest {
+            remote: "origin".into(),
+            hub: HubState {
+                repo_id: Some(repo),
+                canon: Some(tip),
+            },
+            take: false,
+            strict: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(out.status, PULLED, "{out:?}");
+    let replay = l.store().reader().canon_head().unwrap().unwrap();
+    l.close().unwrap();
+    export(&ld, canon, replay, Some(tip), &at("push"));
+
+    let h = StoreHandle::open(&ld).unwrap();
+    let local = h
+        .snapshot()
+        .unwrap()
+        .check_landing(replay, &inputs)
+        .unwrap();
+    assert!(local.pass, "{local:#?}");
+    h.close().unwrap();
+
+    export(&pd, canon, tip, None, &at("hub"));
+    let hub = StoreHandle::create_holder(&at("holder"), repo).unwrap();
+    let s0 = hub.snapshot().unwrap();
+    let seed = check(&s0, &[&at("hub")]).unwrap();
+    assert_eq!(
+        hub.move_canon(&seed, CanonMove::Seed, None).unwrap(),
+        moved(tip)
+    );
+    let s1 = hub.snapshot().unwrap();
+    let q = check(&s1, &[&at("push")]).unwrap();
+    let pushed = pushed_check(&s1, &q, replay, &inputs).unwrap();
+    assert!(pushed.pass, "{pushed:#?}");
+    assert_eq!(
+        hub.move_canon(&q, CanonMove::Extend, Some(tip)).unwrap(),
+        moved(replay)
+    );
+    let held = hub.snapshot().unwrap();
+    assert!(held.check_landing(replay, &inputs).unwrap().pass);
 }
 
 /// What the engine's own evaluator gives for landing `l` on the published state of `r`.

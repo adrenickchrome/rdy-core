@@ -417,7 +417,7 @@ pub(crate) fn check_tags_in(
 /// leaves a tag on its landing (D-KE83X): a clean replay keeps the replayed sources reachable
 /// through `rebased_from`, and a take, a stop or a hub force keeps the old chain under
 /// `replaced/`. A walk skips a landing that the store does not hold.
-fn retained_landings(
+pub(crate) fn retained_landings(
     reader: &rdy_store::StoreReader,
     chain: &[Hash],
 ) -> Result<BTreeSet<Hash>, RdyError> {

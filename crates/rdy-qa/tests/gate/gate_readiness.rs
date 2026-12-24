@@ -367,6 +367,7 @@ fn rg8_readiness_on_an_in_hand_plan_equals_readiness_on_the_stored_one() {
                 hash: h,
                 computed: None,
             },
+            acceptance: None,
         };
         let (calls, builds) = (readiness_calls_for_tests(), candidate_builds_for_tests());
         let a = readiness(&st, &stored).unwrap();
@@ -675,6 +676,7 @@ fn rg8_readiness_follows_an_in_hand_plan_the_store_does_not_bind() {
             hash: head,
             computed: None,
         },
+        acceptance: None,
     };
     assert_eq!(readiness(&st, &stored).unwrap().issues, vec![plan_open(1)]);
     let r = readiness(&st, &in_hand).unwrap();
