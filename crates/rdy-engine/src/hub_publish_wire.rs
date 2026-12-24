@@ -19,9 +19,11 @@
 //!   dot segments before the parser could remove them. Fixed routes are appended as path segments and the push id and hash
 //!   as query pairs; no supplied text is concatenated into a URL. A redirect is never followed.
 //! - **Refusals.** A hub error object keeps a recognized hub or core code with its bounded
-//!   message and fix, its valid issues and a request-id issue. Any other code is the generic
-//!   refusal. A body that echoes the bearer or a token prefix, or that breaks the object's
-//!   bounds, is discarded.
+//!   message and fix, its valid issues and a request-id issue. Any other code, at the top or in
+//!   an issue, is `E_UPSTREAM_REFUSED`, whose message names the code and quotes the hub's
+//!   message, with the hub's fix (D-VYRZC). One file of an upload has a code alone, so an
+//!   unknown one there keeps core's own text. A body that echoes the bearer or a token prefix,
+//!   or that breaks the object's bounds, is discarded.
 //! - **Secrets in replies.** Every reply, success or refusal, is scanned whole for the bearer
 //!   and the token prefixes: its raw body, and every key and string at any depth, ignored
 //!   members included, as given and percent-decoded (D-N8PR2). A reply that holds one is
@@ -37,8 +39,8 @@
 //!   The batch limits, the upload bounds and the replies' counts are of the bytes before
 //!   compression.
 use crate::error::{
-    E_BAD_INPUT, E_LIMIT, E_UPSTREAM_REFUSED, RdyError, actor_unbound, core_error_code,
-    upstream_protocol, upstream_refused, upstream_transport, upstream_uncertain,
+    E_BAD_INPUT, E_LIMIT, E_UPSTREAM_REFUSED, RdyError, UPSTREAM_REFUSED_MESSAGE, actor_unbound,
+    core_error_code, upstream_protocol, upstream_refused, upstream_transport, upstream_uncertain,
 };
 use crate::formats::formats;
 use crate::hub_http::{
@@ -1417,6 +1419,17 @@ fn entry_refusal(code: &str, file: &FileIdentity) -> RdyError {
     }
 }
 
+/// The hub's refusal with a `code` that neither the hub code table nor core knows:
+/// `E_UPSTREAM_REFUSED`, whose message names the code and quotes the hub's, with the hub's fix
+/// (D-VYRZC). The caller has checked all three against the reply's bounds and token scan.
+fn unknown_code_refusal(code: &str, message: &str, fix: String) -> RdyError {
+    RdyError::new(
+        E_UPSTREAM_REFUSED,
+        format!("{UPSTREAM_REFUSED_MESSAGE} with {code}: {message}"),
+        fix,
+    )
+}
+
 fn issue(dto: IssueDto) -> Issue {
     let severity = match dto.severity {
         SeverityDto::Error => Severity::Error,
@@ -1431,13 +1444,13 @@ fn issue(dto: IssueDto) -> Issue {
             fix: dto.fix,
         },
         None => {
-            let generic = upstream_refused();
+            let unknown = unknown_code_refusal(&dto.code, &dto.message, dto.fix);
             Issue {
                 severity,
-                code: generic.code,
+                code: unknown.code,
                 block: dto.block,
-                message: generic.message,
-                fix: generic.fix,
+                message: unknown.message,
+                fix: unknown.fix,
             }
         }
     }
@@ -1504,7 +1517,7 @@ fn refusal(status: u16, body: &[u8], cap: usize, bearer: &Secret) -> Option<RdyE
     }
     let mut e = match code {
         Some(code) => RdyError::new(code, dto.message, dto.fix),
-        None => upstream_refused(),
+        None => unknown_code_refusal(&dto.code, &dto.message, dto.fix),
     };
     e.hub_get_cap = get_cap_marker(&dto.code, dto.args.as_ref());
     e.issues = dto.issues.into_iter().map(issue).collect();

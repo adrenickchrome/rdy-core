@@ -30,8 +30,7 @@ use rdy_engine::hub_types::{Origin, OriginFence, RequestClaim, Secret};
 use rdy_engine::render_inputs::RenderInputs;
 use rdy_engine::{
     E_BAD_INPUT, E_BAD_RECORD, E_LIMIT, E_STORE_FORMAT, E_UPSTREAM_ORIGIN, E_UPSTREAM_PROTOCOL,
-    E_UPSTREAM_REFUSED, E_UPSTREAM_UNCERTAIN, RdyError, Session, SessionKind, UPSTREAM_REFUSED_FIX,
-    UPSTREAM_REFUSED_MESSAGE,
+    E_UPSTREAM_REFUSED, E_UPSTREAM_UNCERTAIN, RdyError, Session, SessionKind,
 };
 use rdy_model::{Hash, Role};
 use rdy_store::kinds;
@@ -322,8 +321,8 @@ fn fake_env(landings: usize) -> sync_env::Env {
 /// Fixture v2 (8a2): every step the client sends, its request against the fixture's (headers
 /// as a subset, the token normalized; the client sends stream format 4 alone), and every reply
 /// the client decodes. The hub's refusals map as publish maps them, and `E_HUB_SHARE_OFF`, in
-/// no table, is `E_UPSTREAM_REFUSED` with core's text (Q3). The settings steps are a URL clone's
-/// settings read.
+/// no table, is `E_UPSTREAM_REFUSED` with the code and the hub's message and fix (D-VYRZC). The
+/// settings steps are a URL clone's settings read.
 fn fixture_v2_steps() {
     assert_eq!(sha256(FIXTURE_V2), FIXTURE_V2_SHA256);
     let f = fixture_v2();
@@ -687,7 +686,7 @@ fn fixture_v2_steps() {
     matches_refusal(&e, w);
     assert_eq!(e.code, "E_HUB_TAG_TAKEN");
 
-    // 34: E_HUB_SHARE_OFF is in no table: core's text
+    // 34: E_HUB_SHARE_OFF is in no table: core's code with the hub's code and words
     let e = refused(
         served(&mut s, reply_of(&st[34]), || {
             hub.wire.write(&cx, &a_write())
@@ -698,8 +697,9 @@ fn fixture_v2_steps() {
         (e.code, e.message.as_str(), e.fix.as_str()),
         (
             E_UPSTREAM_REFUSED,
-            UPSTREAM_REFUSED_MESSAGE,
-            UPSTREAM_REFUSED_FIX
+            "the hub refused the request with E_HUB_SHARE_OFF: \
+             this install does not offer Share yet",
+            "wait until this install offers Share"
         )
     );
 
@@ -4237,32 +4237,97 @@ fn r7858_a_rule_sets_refusal_of_a_force_push_is_a_refusal() {
     assert_force_blocked(&force_write(rule_refusal("E_HUB_FORCE_BLOCKED")));
 }
 
-/// ISSUE-7858: the same body with a code in no table is core's refusal, with none of the hub's
-/// text.
+/// ISSUE-7858, D-VYRZC: the same body with a code in no table is core's code with the hub's
+/// code and words, in the lead and in the issue. The members that the client does not read stay
+/// unshown.
 #[test]
-fn r7858_an_unknown_rule_code_shows_no_hub_text() {
+fn r7858_an_unknown_rule_code_shows_the_read_members_only() {
     let e = force_write(rule_refusal("E_HUB_SOMETHING_NEW"));
+    let message = format!("the hub refused the request with E_HUB_SOMETHING_NEW: {FORCE_MESSAGE}");
     assert_eq!(
         (e.code, e.message.as_str(), e.fix.as_str()),
-        (
-            E_UPSTREAM_REFUSED,
-            UPSTREAM_REFUSED_MESSAGE,
-            UPSTREAM_REFUSED_FIX
-        )
+        (E_UPSTREAM_REFUSED, &*message, FORCE_FIX)
     );
-    assert_eq!(e.issues[0].code, E_UPSTREAM_REFUSED);
-    assert_eq!(e.issues[0].message, UPSTREAM_REFUSED_MESSAGE);
+    let i = &e.issues[0];
+    assert_eq!(
+        (i.code, i.message.as_str(), i.fix.as_str()),
+        (E_UPSTREAM_REFUSED, &*message, FORCE_FIX)
+    );
     let shown = format!("{e:?}");
     for text in [
-        FORCE_MESSAGE,
-        FORCE_FIX,
-        "SOMETHING_NEW",
         "Protect canon",
         "rset_",
         "block_force_pushes",
         "publish-force-blocked",
     ] {
         assert!(!shown.contains(text), "{text}: {shown}");
+    }
+}
+
+/// D-VYRZC: a clone by URL whose hub refuses with a code in no table shows the code and the
+/// hub's message and fix, over the real wire, and leaves an absent or empty target as it was.
+#[test]
+fn r1263_a_url_clone_shows_an_unknown_refusal_and_leaves_the_target() {
+    let f = fixture_v2();
+    let st = f["steps"].as_array().unwrap();
+    for empty_dir in [false, true] {
+        let mut s = Server::start();
+        let dir = tempfile::tempdir().unwrap();
+        let ca = dir.path().join("ca.pem");
+        std::fs::write(&ca, s.ca_pem()).unwrap();
+        let config = format!(
+            "hub:\n  installs:\n    {}:\n      ca_file: {}\n",
+            s.origin(),
+            ca.display()
+        );
+        let e = sync_env::env_with(s.origin(), &config, None, 1);
+        let parent = tempfile::tempdir().unwrap();
+        let dest = parent.path().join("clone");
+        if empty_dir {
+            std::fs::create_dir(&dest).unwrap();
+        }
+        // discovery answers, then the state step is refused
+        s.reply(reply_of(&st[0]));
+        s.reply(reply_of(&st[34]));
+        s.accept_n(2);
+        let origin = Origin::parse(s.origin()).unwrap();
+        let fence = OriginFence::new(origin, vec![]).unwrap();
+        let wire = HttpSyncWire::new(HttpHubTransport::new(fence).unwrap());
+        let api = sync_env::NoApi::default();
+        let clock = sync_env::Clock::at(sync_env::T0);
+        let x = rdy_engine::clone::clone_url_via(
+            &sync_env::writer(),
+            &e.url,
+            &dest,
+            &e.user_file,
+            &api,
+            &clock,
+            &wire,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(
+            (x.code, x.message.as_str(), x.fix.as_str()),
+            (
+                E_UPSTREAM_REFUSED,
+                "the hub refused the request with E_HUB_SHARE_OFF: \
+                 this install does not offer Share yet",
+                "wait until this install offers Share"
+            ),
+            "{x:?}"
+        );
+        assert_eq!(s.requests().len(), 2);
+        assert_eq!(s.finish(), 0);
+        let left: Vec<_> = std::fs::read_dir(parent.path())
+            .unwrap()
+            .map(|d| d.unwrap().file_name())
+            .collect();
+        if empty_dir {
+            assert_eq!(left, ["clone"]);
+            assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 0);
+        } else {
+            assert!(left.is_empty(), "{left:?}");
+        }
     }
 }
 

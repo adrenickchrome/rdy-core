@@ -968,10 +968,11 @@ fn hpb7_missing_replies_are_sorted_unique_subsets() {
     assert_eq!(s.finish(), 0);
 }
 
-/// Every recognized code at its status keeps its code, message and fix; a recognized code at
-/// another status, an unknown code, a malformed object or a token echo shows no hub text.
+/// Every recognized code at its status keeps its code, message and fix; an unknown code is
+/// `E_UPSTREAM_REFUSED`, which names the code and shows the hub's message and fix (D-VYRZC); a
+/// recognized code at another status, a malformed object or a token echo shows no hub text.
 #[test]
-fn hpb7_hub_errors_keep_codes_fixes_and_hide_unknown_bodies() {
+fn hpb7_hub_errors_keep_codes_fixes_and_hide_invalid_bodies() {
     /// Every API_ERRORS row: HA2a's 17, the upload's 35, the sync exchange's three move codes
     /// and the rule sets' five refusals of a push.
     const ROWS: [(&str, u16); 60] = [
@@ -1114,29 +1115,22 @@ fn hpb7_hub_errors_keep_codes_fixes_and_hide_unknown_bodies() {
     );
     assert_eq!(err(state(&mut s, 503, &max)).code, "E_HUB_READ_ONLY");
 
-    // An unknown code: the generic refusal, and none of the hub's text.
-    let unknown = error_body(
-        "E_HUB_SOMETHING_NEW",
-        "SECRET-MESSAGE",
-        "SECRET-FIX",
-        "[]",
-        "",
-    );
+    // An unknown code: core's code, with the hub's code, message and fix.
+    let unknown = error_body("E_HUB_SOMETHING_NEW", "new message", "new fix", "[]", "");
     let e = err(state(&mut s, 422, &unknown));
     assert_eq!(
         (e.code, e.message.as_str(), e.fix.as_str()),
         (
             E_UPSTREAM_REFUSED,
-            UPSTREAM_REFUSED_MESSAGE,
-            UPSTREAM_REFUSED_FIX
+            "the hub refused the request with E_HUB_SOMETHING_NEW: new message",
+            "new fix"
         )
     );
     request_issue(&e);
-    assert!(!format!("{e:?}").contains("SECRET"), "{e:?}");
 
     // Issues: recognized hub and core codes keep their text in reply order; an unknown one is
-    // generic. A core code at the top passes unchanged.
-    let issues = r#"[{"severity":"error","code":"E_HUB_CORE_CHECK_FAILED","block":"D-0A000","message":"core said","fix":"fix it"},{"severity":"warning","code":"E_UNRESOLVED_REF","block":null,"message":"ref","fix":"add it"},{"severity":"error","code":"E_NEW_THING","block":null,"message":"SECRET","fix":"SECRET"}]"#;
+    // core's code with the hub's code and words. A core code at the top passes unchanged.
+    let issues = r#"[{"severity":"error","code":"E_HUB_CORE_CHECK_FAILED","block":"D-0A000","message":"core said","fix":"fix it"},{"severity":"warning","code":"E_UNRESOLVED_REF","block":null,"message":"ref","fix":"add it"},{"severity":"error","code":"E_NEW_THING","block":null,"message":"thing","fix":"thing fix"}]"#;
     let body = error_body("E_UNRESOLVED_REF", "core message", "core fix", issues, "");
     let e = err(state(&mut s, 422, &body));
     assert_eq!(
@@ -1163,11 +1157,10 @@ fn hpb7_hub_errors_keep_codes_fixes_and_hide_unknown_bodies() {
         ),
         (
             E_UPSTREAM_REFUSED,
-            UPSTREAM_REFUSED_MESSAGE,
-            UPSTREAM_REFUSED_FIX
+            "the hub refused the request with E_NEW_THING: thing",
+            "thing fix"
         )
     );
-    assert!(!format!("{e:?}").contains("SECRET"));
     request_issue(&e);
     // The named cases: a hub check of core's, sign-in source, a render job's code.
     for (code, status) in [
@@ -1306,6 +1299,160 @@ fn hpb7_hub_errors_keep_codes_fixes_and_hide_unknown_bodies() {
     let escaped =
         error_body("E_HUB_VALIDATION", "x", "f", "[]", "").replace(r#""x""#, r#""\u0072dyh_a""#);
     protocol(state(&mut s, 422, &escaped));
+    assert_eq!(s.finish(), 0);
+}
+
+/// The reply of one state step that the hub refuses at `status` with `body`.
+fn refused_state(status: u16, body: &str) -> RdyError {
+    let mut s = Server::start();
+    let hub = Hub::new(&s, &[], &[]);
+    let cx = hub.cx();
+    let (r, _) = served(&mut s, Reply::json(status, body), || {
+        hub.wire.state(&cx, &state_request())
+    });
+    assert_eq!(s.finish(), 0);
+    err(r)
+}
+
+/// D-VYRZC: a code in no table shows the hub's code, message and fix, as the hub sends
+/// `E_HUB_SHARE_OFF`.
+#[test]
+fn r1263_an_unknown_lead_code_shows_the_hubs_code_message_and_fix() {
+    let body = error_body(
+        "E_HUB_SHARE_OFF",
+        "this install does not offer Share yet",
+        "wait until this install offers Share",
+        "[]",
+        "",
+    );
+    let e = refused_state(403, &body);
+    assert_eq!(
+        (e.code, e.message.as_str(), e.fix.as_str()),
+        (
+            E_UPSTREAM_REFUSED,
+            "the hub refused the request with E_HUB_SHARE_OFF: \
+             this install does not offer Share yet",
+            "wait until this install offers Share"
+        )
+    );
+    assert_eq!(e.issues.len(), 1, "{e:?}");
+    assert_eq!(e.issues[0].message, "hub request req_0001");
+}
+
+/// D-VYRZC: an issue with an unknown code shows its code, message and fix; the known lead code
+/// and the known issue before it are unchanged. The hub cannot make such an issue read as the
+/// request-id notice, whatever its message and fix say.
+#[test]
+fn r1263_an_unknown_issue_code_shows_its_code_message_and_fix() {
+    let issues = json!([
+        {"code": "E_HUB_VALIDATION", "message": "first message", "fix": "first fix"},
+        {"code": "E_HUB_SOMETHING_NEW", "message": "hub request req_9999",
+         "fix": "quote this request id when you contact the operator"},
+    ]);
+    let body = error_body(
+        "E_HUB_VALIDATION",
+        "lead message",
+        "lead fix",
+        &issues.to_string(),
+        "",
+    );
+    let e = refused_state(422, &body);
+    assert_eq!(
+        (e.code, e.message.as_str(), e.fix.as_str()),
+        ("E_HUB_VALIDATION", "lead message", "lead fix")
+    );
+    let shown: Vec<(&str, &str, &str)> = e
+        .issues
+        .iter()
+        .map(|i| (i.code, i.message.as_str(), i.fix.as_str()))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            ("E_HUB_VALIDATION", "first message", "first fix"),
+            (
+                E_UPSTREAM_REFUSED,
+                "the hub refused the request with E_HUB_SOMETHING_NEW: hub request req_9999",
+                "quote this request id when you contact the operator"
+            ),
+            (
+                E_UPSTREAM_REFUSED,
+                "hub request req_0001",
+                "quote this request id when you contact the operator"
+            ),
+        ]
+    );
+}
+
+/// D-VYRZC: an issue with an unknown code keeps its severity and its block.
+#[test]
+fn r1263_an_unknown_issue_code_keeps_its_severity_and_block() {
+    let issues = json!([{"severity": "warning", "code": "E_HUB_SOMETHING_NEW",
+        "block": "D-0A000", "message": "issue\nmessage", "fix": "issue fix"}]);
+    let body = error_body("E_HUB_VALIDATION", "m", "f", &issues.to_string(), "");
+    let e = refused_state(422, &body);
+    let i = &e.issues[0];
+    assert_eq!(
+        (i.code, i.message.as_str(), i.fix.as_str()),
+        (
+            E_UPSTREAM_REFUSED,
+            "the hub refused the request with E_HUB_SOMETHING_NEW: issue\nmessage",
+            "issue fix"
+        )
+    );
+    assert_eq!(
+        (i.severity, i.block.clone()),
+        (rdy_schema::Severity::Warning, Some(block("D-0A000")))
+    );
+}
+
+/// D-VYRZC: the bounds and the token scan of a reply with an unknown code, at the top and in an
+/// issue. A message or fix of more than 4096 bytes, one with a control character but LF, and a
+/// token echo discard the whole body; 4096 bytes and an LF pass.
+#[test]
+fn r1263_an_unknown_code_keeps_the_bounds_and_the_token_scan() {
+    let body = |in_issue: bool, message: &str, fix: &str| {
+        if in_issue {
+            let issues = json!([{"code": "E_HUB_SOMETHING_NEW", "message": message, "fix": fix}]);
+            error_body("E_HUB_VALIDATION", "m", "f", &issues.to_string(), "")
+        } else {
+            error_body("E_HUB_SOMETHING_NEW", message, fix, "[]", "")
+        }
+    };
+    let mut s = Server::start();
+    let hub = Hub::new(&s, &[], &[]);
+    let cx = hub.cx();
+    let mut state = |body: &str| {
+        served(&mut s, Reply::json(422, body), || {
+            hub.wire.state(&cx, &state_request())
+        })
+        .0
+    };
+    for in_issue in [false, true] {
+        let mut bad = vec![
+            ("m".repeat(4097), "f".to_string()),
+            ("m".to_string(), "f".repeat(4097)),
+        ];
+        for control in ["\t", "\r", "\u{0}", "\u{1b}"] {
+            bad.push((format!("a{control}b"), "f".to_string()));
+            bad.push(("m".to_string(), format!("a{control}b")));
+        }
+        for token in [ACCESS, REFRESH, REFRESH_X, "rdyh_", "rdyx_"] {
+            bad.push((format!("before {token} after"), "f".to_string()));
+            bad.push(("m".to_string(), format!("before {token} after")));
+        }
+        for (message, fix) in &bad {
+            protocol(state(&body(in_issue, message, fix)));
+        }
+        for (message, fix) in [
+            ("m".repeat(4096), "f".repeat(4096)),
+            ("one\ntwo".to_string(), "three\nfour".to_string()),
+        ] {
+            let e = err(state(&body(in_issue, &message, &fix)));
+            let code = if in_issue { e.issues[0].code } else { e.code };
+            assert_eq!(code, E_UPSTREAM_REFUSED, "issue {in_issue}: {e:?}");
+        }
+    }
     assert_eq!(s.finish(), 0);
 }
 
@@ -2759,6 +2906,7 @@ fn crbp_tar_reply_is_read_item_by_item() {
     let e = answers[1].as_ref().unwrap_err();
     assert_eq!(e.code, "E_HUB_FILE_HASH");
     assert!(e.message.contains(&files[1].hash.to_string()), "{e:?}");
+    // One file has a code alone, so an unknown one keeps core's own text (D-VYRZC).
     let e = answers[2].as_ref().unwrap_err();
     assert_eq!(
         (e.code, e.message.as_str(), e.fix.as_str()),

@@ -1328,7 +1328,8 @@ pub fn upstream_transport() -> RdyError {
     )
 }
 
-/// `E_UPSTREAM_REFUSED`. It never quotes the hub's own message.
+/// `E_UPSTREAM_REFUSED` with rdy's own text, which never quotes the hub. A hub refusal with a
+/// code rdy does not know quotes it instead (`hub_publish_wire`, D-VYRZC).
 pub fn upstream_refused() -> RdyError {
     RdyError::new(
         E_UPSTREAM_REFUSED,

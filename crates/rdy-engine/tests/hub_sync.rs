@@ -496,7 +496,8 @@ fn scc8_sync_serializes_each_remote_and_keeps_pending_ownership() {
 
 /// D-47HVF, D-0SC9C: hub refusals keep publish's mapping on every step. The hub's codes pass on
 /// the hub's message and fix with its request id; one at another status is a protocol failure;
-/// an unknown code, `E_HUB_SHARE_OFF` among them, is `E_UPSTREAM_REFUSED` with core's text.
+/// an unknown code, `E_HUB_SHARE_OFF` among them, is `E_UPSTREAM_REFUSED` with the code and the
+/// hub's message and fix (D-VYRZC).
 #[test]
 fn scc8_hub_refusals_use_publish_mapping() {
     let mut s = Server::start();
@@ -610,17 +611,27 @@ fn scc8_hub_refusals_use_publish_mapping() {
     );
     let x = served(Reply::json(409, &body("E_HUB_CHAIN_INVALID", "")), "put");
     assert_eq!(x.code, E_UPSTREAM_UNCERTAIN);
-    // a code in neither table: core's text, on a read and on the write
-    let core_text = (
-        E_UPSTREAM_REFUSED,
-        UPSTREAM_REFUSED_MESSAGE,
-        UPSTREAM_REFUSED_FIX,
-    );
+    // a code in neither table: the code and the hub's words, on a read and on the write
     let x = served(Reply::json(409, &body("E_HUB_SOMETHING_NEW", "")), "known");
-    assert_eq!((x.code, x.message.as_str(), x.fix.as_str()), core_text);
+    assert_eq!(
+        (x.code, x.message.as_str(), x.fix.as_str()),
+        (
+            E_UPSTREAM_REFUSED,
+            "the hub refused the request with E_HUB_SOMETHING_NEW: the hub's words",
+            "the hub's fix"
+        )
+    );
     let share_off = r#"{"code":"E_HUB_SHARE_OFF","message":"this install does not offer Share yet","fix":"wait until this install offers Share","issues":[],"request_id":"req_0043"}"#;
     let x = served(Reply::json(403, share_off), "write");
-    assert_eq!((x.code, x.message.as_str(), x.fix.as_str()), core_text);
+    assert_eq!(
+        (x.code, x.message.as_str(), x.fix.as_str()),
+        (
+            E_UPSTREAM_REFUSED,
+            "the hub refused the request with E_HUB_SHARE_OFF: \
+             this install does not offer Share yet",
+            "wait until this install offers Share"
+        )
+    );
     // the requests carried the sync media type
     let log = s.requests();
     assert!(
@@ -4398,6 +4409,33 @@ fn r59016_busy_held_and_refused_are_terminal() {
     assert_eq!(x.issues[1].code, "E_HUB_NOT_FOUND");
     assert_eq!((asks(&hub).len(), poll.seconds()), (2, vec![1]));
     assert_eq!(hub.writes().len(), 1);
+}
+
+/// D-VYRZC: the outcome lookup gives a code and no words, so a refused write with an unknown
+/// code keeps rdy's own text.
+#[test]
+fn r1263_a_looked_up_refusal_with_an_unknown_code_keeps_rdys_text() {
+    let (hub, _poll, _scratch, out) = lost_restore(|hub, _| {
+        answer_last_write(hub, Last::Refused("E_HUB_SOMETHING_NEW"));
+    });
+    let out = out.unwrap();
+    let push = hub.writes()[0].push.clone();
+    let Some(WriteEnd::Refused {
+        push: Some(p),
+        error,
+    }) = &out.canon
+    else {
+        panic!("{:?}", out.canon)
+    };
+    assert_eq!(*p, push);
+    assert_eq!(
+        (error.code, error.message.as_str(), error.fix.as_str()),
+        (
+            E_UPSTREAM_REFUSED,
+            UPSTREAM_REFUSED_MESSAGE,
+            UPSTREAM_REFUSED_FIX
+        )
+    );
 }
 
 // ---- URL clone: the tip ready first, then the checked history (D-GGTYA, D-4PV25, O16, O17) ----
