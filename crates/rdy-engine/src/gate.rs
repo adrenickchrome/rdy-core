@@ -4090,7 +4090,8 @@ impl Rdy {
         // 2. the landing projection (D-JQD5X, review I1): the acceptance's deterministic updates,
         // from the one function readiness read. A proposed decision, a re-keyed block or a placed
         // block that changed in the view after the proposal refuses here (E_STALE_BASE).
-        let projection = match crate::check::landing_projection(&st, &pref, &p, &prospective) {
+        let projection = match crate::check::landing_projection(&st, &pref, &p, &prospective, None)
+        {
             Ok(projection) => Some(projection),
             Err(e) if e.code == E_ALT_DECISION => None,
             Err(e) => return Err(e),

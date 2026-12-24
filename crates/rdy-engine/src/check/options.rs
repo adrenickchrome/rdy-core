@@ -11,9 +11,11 @@ use crate::alt::alt_label;
 use crate::error::{E_ALT_DECISION, E_STALE_BASE, RdyError};
 use crate::gate::{ProposalRef, applied_ops, changes_of, rekeyable_in};
 use crate::materialize::Materialized;
+use crate::readiness::check::replay_exempt;
 use crate::{ReadState, Scope};
-use rdy_model::{BlockId, Change};
+use rdy_model::{AltSet, BlockId, Change};
 use rdy_model::{FieldValue, Hash, Op, Proposal, decision};
+use rdy_store::StoreError;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The card fact that lists the keys the landing assigns that the version's own changes do not
@@ -122,6 +124,10 @@ fn written_decisions(changes: &[Change]) -> BTreeSet<BlockId> {
 /// decision is never a target. Two answers, no created decision, or several without one answer
 /// is `E_ALT_DECISION`. Each entry reads `<label> (<set label>/<view>, not chosen)`, for each
 /// unchosen member in the set's member order, after the target's authored options.
+///
+/// A store that no `alt/` ref of the set is in (a hub's holder) reads the set's held first
+/// version: its question is the one every later version keeps, and its members are those the
+/// set was created with.
 pub fn considered_options(
     st: &ReadState,
     pref: &ProposalRef,
@@ -131,7 +137,10 @@ pub fn considered_options(
     let Some(choice) = &p.alternative else {
         return Ok(None);
     };
-    let (stable, version, set) = st.resolve_alt(&choice.set.to_string())?;
+    let (stable, version, set) = match held_first_version(st, &choice.set)? {
+        Some(set) => (choice.set, choice.set, set),
+        None => st.resolve_alt(&choice.set.to_string())?,
+    };
     let label = alt_label(&stable);
     let changes = changes_of(st, &p.changes)?;
     let mut created = BTreeSet::new();
@@ -197,16 +206,55 @@ pub fn considered_options(
     }))
 }
 
+/// The first version of set `set`, held by a store whose `alt/` refs do not name the set. None
+/// when a ref names it, when the store does not hold it, and for any later version.
+fn held_first_version(st: &ReadState, set: &Hash) -> Result<Option<AltSet>, RdyError> {
+    if st.coord_heads.alt_sets.contains_key(set) {
+        return Ok(None);
+    }
+    match st.reader().alt_set(set) {
+        Ok(v) => Ok((v.stable.is_none() && v.prev.is_none()).then_some(v)),
+        Err(StoreError::NotFound(_)) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// The canon the considered options' target is looked for in, when the version is judged for a
+/// landing with the acceptance change `acceptance`: `canon` with the version's changes in
+/// landing order, without the one that is that change or a replay of it. That change has
+/// already accepted the target, so only the canon before it shows the target as proposed
+/// (D-0WWYR: as a fresh propose would). None when no change of the version is one.
+fn before_acceptance(
+    st: &ReadState,
+    canon: &Materialized,
+    changes: &[Change],
+    applied: &[usize],
+    acceptance: Option<Hash>,
+) -> Result<Option<Materialized>, RdyError> {
+    let mut others = vec![];
+    for &i in applied {
+        if !replay_exempt(st, &changes[i], acceptance, |_| Ok(false))? {
+            others.push(i);
+        }
+    }
+    Ok((others.len() < applied.len()).then(|| canon.with(&applied_ops(changes, &others))))
+}
+
 /// The landing projection of version `pref` (record `p`), whose authored prospective canon is
 /// `authored` (canon with its changes, in landing order). The refusals keep the landing's order:
 /// a proposed decision, then a re-keyed block, that changed in the view after the proposal
 /// (`E_STALE_BASE`, the first of them); a kept or re-keyed placement's own refusal; then the
 /// considered options' `E_ALT_DECISION`.
+///
+/// `acceptance` is [`crate::readiness::Candidate::acceptance`]: the acceptance change of the
+/// landing the version is judged for, if any. That change has written the considered options
+/// already, so the projection does not write them again.
 pub fn landing_projection(
     st: &ReadState,
     pref: &ProposalRef,
     p: &Proposal,
     authored: &Materialized,
+    acceptance: Option<Hash>,
 ) -> Result<LandingProjection, RdyError> {
     let changes = changes_of(st, &p.changes)?;
     let applied = st.landing_order(&changes);
@@ -329,8 +377,14 @@ pub fn landing_projection(
         }
     }
     // D-8GR43: the considered options join the target decision's acceptance update
-    let considered = considered_options(st, pref, p, authored)?;
-    if let Some(c) = &considered {
+    let before = match &p.alternative {
+        Some(_) => before_acceptance(st, &canon, &changes, &applied, acceptance)?,
+        None => None,
+    };
+    let considered = considered_options(st, pref, p, before.as_ref().unwrap_or(authored))?;
+    if let Some(c) = &considered
+        && before.is_none()
+    {
         let list = FieldValue::List(c.entries.iter().cloned().map(FieldValue::Str).collect());
         match find(&mut updates, &c.decision) {
             Some(block) => {

@@ -1450,7 +1450,7 @@ pub(crate) fn rule_inputs_of(
 ) -> Result<crate::readiness::RuleInputs, RdyError> {
     let v = Version::read_for(st, c, Removal::Skip)?;
     let handle = st.compiled_rules()?;
-    let projection = crate::check::landing_projection(st, &v.pref, &v.p, &v.next)?;
+    let projection = crate::check::landing_projection(st, &v.pref, &v.p, &v.next, v.acceptance)?;
     let built = v.built.after(&projection.updates, st.pack());
     let graph = Arc::clone(built.graph.get_or_init(|| {
         Arc::new(Graph::build_with(
@@ -1673,8 +1673,13 @@ impl Version {
                 ..Checks::none()
             });
         }
-        let projection = match crate::check::landing_projection(st, &self.pref, &self.p, &self.next)
-        {
+        let projection = match crate::check::landing_projection(
+            st,
+            &self.pref,
+            &self.p,
+            &self.next,
+            self.acceptance,
+        ) {
             Ok(p) => p,
             Err(e) => {
                 return Ok(Checks {

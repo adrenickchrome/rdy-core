@@ -10,6 +10,7 @@
 use crate::StoreReader;
 use crate::coord::{ALT_REF, INTENT_REF, key_hash};
 use crate::error::StoreError;
+use crate::hub_canon::{REPLACED_REF, Replaced, ReplacedKind};
 use crate::kinds;
 use crate::redaction::StoredFrame;
 use crate::review::{DISMISS_REF, MENTION_REF, PAIR_REF, SEMANTIC_REF, mention_key};
@@ -709,11 +710,16 @@ impl StoreReader {
     }
 
     /// The latest version of each set names member views that exist, and a chosen set names a
-    /// landing of canon that records the choice; every landing of canon that records a choice
-    /// names a set whose latest version is chosen by that landing. A landing that chooses from a
-    /// set no `alt/` ref names needs only the set's held first version: a pull or a URL clone
-    /// takes the landing's object edges and no ref, and the set's later versions and member views
-    /// stay with the store that wrote them (D-KE83X, D-D5J18).
+    /// landing that records the choice; every landing of canon that records a choice names a
+    /// set whose latest version is chosen. A landing that chooses from a set no `alt/` ref
+    /// names needs only the set's held first version: a pull or a URL clone takes the landing's
+    /// object edges and no ref, and the set's later versions and member views stay with the
+    /// store that wrote them (D-KE83X, D-D5J18).
+    ///
+    /// A pull changes no set. So the landing a set names is one of canon, or one that left it:
+    /// a canon landing reaches it through `rebased_from` (a replay), or a `replaced/` mark
+    /// reaches it. A canon landing that records a choice is the one its set names, or reaches
+    /// that one through `rebased_from`.
     fn check_alt_sets(
         &self,
         sets: &[(Hash, AltSet)],
@@ -723,6 +729,8 @@ impl StoreReader {
     ) -> Result<(), StoreError> {
         let names: HashSet<&str> = views.iter().map(|(n, _, _)| n.as_str()).collect();
         let canon: HashMap<&Hash, &LandingRecord> = landings.iter().map(|(h, r)| (h, r)).collect();
+        // the landings that left canon and a set may still name, read only when one is named
+        let mut left: Option<HashSet<Hash>> = None;
         for (key, set) in sets {
             for m in &set.members {
                 if !names.contains(m.view.as_str()) {
@@ -737,18 +745,26 @@ impl StoreReader {
                     set: *key,
                     member: member.clone(),
                 };
-                match canon.get(landing) {
+                let read;
+                let rec = match canon.get(landing) {
+                    Some(rec) => *rec,
                     None => {
-                        return Err(bad(format!(
-                            "alternative set {key}: chosen by landing {landing}, which is not in canon's chain"
-                        )));
+                        if left.is_none() {
+                            left = Some(self.landings_off_canon(landings)?);
+                        }
+                        if !left.as_ref().is_some_and(|l| l.contains(landing)) {
+                            return Err(bad(format!(
+                                "alternative set {key}: chosen by landing {landing}, which is not in canon's chain"
+                            )));
+                        }
+                        read = self.landing(landing)?;
+                        &read
                     }
-                    Some(rec) if rec.chosen.as_ref() != Some(&want) => {
-                        return Err(bad(format!(
-                            "alternative set {key}: landing {landing} does not record choosing {member}"
-                        )));
-                    }
-                    Some(_) => {}
+                };
+                if rec.chosen.as_ref() != Some(&want) {
+                    return Err(bad(format!(
+                        "alternative set {key}: landing {landing} does not record choosing {member}"
+                    )));
                 }
             }
         }
@@ -764,6 +780,11 @@ impl StoreReader {
                     )));
                 }
                 Some(AltStatus::Chosen { landing, .. }) if landing == l => {}
+                Some(AltStatus::Chosen { member, landing })
+                    if *member == c.member
+                        && self
+                            .landings_reached(rec.rebased_from.clone(), false)?
+                            .contains(landing) => {}
                 Some(_) => {
                     return Err(bad(format!(
                         "landing {l}: alternative set {} does not record this landing as its choice",
@@ -773,6 +794,44 @@ impl StoreReader {
             }
         }
         Ok(())
+    }
+
+    /// The landings that canon (`landings`) replays, through `rebased_from` to any depth, and
+    /// those that a `replaced/` mark reaches through `prev` and `rebased_from`.
+    fn landings_off_canon(
+        &self,
+        landings: &[(Hash, LandingRecord)],
+    ) -> Result<HashSet<Hash>, StoreError> {
+        let replayed = landings.iter().flat_map(|(_, r)| r.rebased_from.clone());
+        let mut out = self.landings_reached(replayed.collect(), false)?;
+        let mut marked = vec![];
+        for (name, value) in self.refs_with_prefix(REPLACED_REF)? {
+            if Replaced::decode(&value).is_ok_and(|m| m.kind == ReplacedKind::Landing) {
+                marked.extend(name[REPLACED_REF.len()..].parse::<Hash>().ok());
+            }
+        }
+        out.extend(self.landings_reached(marked, true)?);
+        Ok(out)
+    }
+
+    /// The held landings among `from` and those they reach through `rebased_from`, and through
+    /// `prev` too when `prev` is set.
+    fn landings_reached(
+        &self,
+        mut from: Vec<Hash>,
+        prev: bool,
+    ) -> Result<HashSet<Hash>, StoreError> {
+        let mut seen = HashSet::new();
+        while let Some(l) = from.pop() {
+            if seen.contains(&l) || !self.has_kind(kinds::LANDING, &l)? {
+                continue;
+            }
+            seen.insert(l);
+            let rec = self.landing(&l)?;
+            from.extend(rec.prev.filter(|_| prev));
+            from.extend(rec.rebased_from);
+        }
+        Ok(seen)
     }
 
     /// The relay and evidence rules of one landing, and its references to other objects
