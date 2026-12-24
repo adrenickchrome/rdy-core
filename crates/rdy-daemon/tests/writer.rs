@@ -7,7 +7,7 @@ use rdy_engine::{E_INTERNAL, Rdy, Scope, Session, WriteRequest};
 use rdy_model::{BlockId, Role};
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Barrier, mpsc};
 use std::time::{Duration, Instant};
 
 fn assert_send_sync<T: Send + Sync>() {}
@@ -164,26 +164,37 @@ fn wrt1_reads_do_not_wait_for_a_slow_write() {
     let started = Arc::new(Barrier::new(2));
     let s2 = Arc::clone(&started);
     let e2 = Arc::clone(&e);
+    let (release, held) = mpsc::channel::<()>();
+    // the write stays open until the test releases it, after the reads
     let slow = std::thread::spawn(move || {
         e2.write(Box::new(move |r| {
             s2.wait();
-            std::thread::sleep(Duration::from_millis(400));
+            let _ = held.recv();
             doc(r, "work", "slow").map(|_| serde_json::Value::Null)
         }))
         .unwrap();
     });
     started.wait();
-    let t = Instant::now();
-    for _ in 0..50 {
-        let st = e.read();
-        st.tree(&Scope::Canon, None, None).unwrap();
-    }
-    assert!(
-        t.elapsed() < Duration::from_millis(200),
-        "reads waited behind the write: {:?}",
-        t.elapsed()
-    );
+    let (done, result) = mpsc::channel();
+    let e3 = Arc::clone(&e);
+    let reader = std::thread::spawn(move || {
+        let seen: Vec<usize> = (0..50)
+            .map(|_| {
+                let st = e3.read();
+                st.tree(&Scope::Canon, None, None).unwrap();
+                st.included("work").len()
+            })
+            .collect();
+        done.send(seen).unwrap();
+    });
+    // a hang guard: a read that waits behind the write never returns
+    let seen = result.recv_timeout(Duration::from_secs(60));
+    // release the write before the check, so a failed test ends too
+    release.send(()).unwrap();
     slow.join().unwrap();
+    reader.join().unwrap();
+    let seen = seen.expect("the reads waited behind the open write");
+    assert_eq!(seen, [0; 50], "each read saw the state before the write");
     assert_eq!(e.read().included("work").len(), 1);
     shared.shutdown().unwrap();
 }
