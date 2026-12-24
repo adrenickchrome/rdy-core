@@ -98,7 +98,8 @@ pub struct Candidate {
     pub p: Proposal,
     pub plan: PlanSource,
     /// The acceptance change of the landing the version is judged for, as the landing record
-    /// names it (check 1's exemption (e), see [`check`]); none with no landing in hand.
+    /// names it (check 1's exemption (e), see [`check`]); none with no landing in hand. The
+    /// considered options' target is looked for without it ([`crate::check::landing_projection`]).
     pub acceptance: Option<Hash>,
 }
 

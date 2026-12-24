@@ -6,10 +6,12 @@
 use crate::common;
 
 use ed25519_dalek::Signer as _;
-use rdy_engine::landing_check::{CheckInputs, check_landing};
+use rdy_engine::alt::{AltMemberInput, AltPick};
+use rdy_engine::landing_check::{CheckInputs, LandingCheck, check_landing};
 use rdy_engine::plan::api::{ItemState, PlanAnswerInput, PlanRow};
 use rdy_engine::plan::compute::allowed_acts;
 use rdy_engine::redaction::RedactInput;
+use rdy_engine::replay_test::{ReplayStopCause, replay_test};
 use rdy_engine::signature_check::{SignatureCheck, signature_checks};
 use rdy_engine::signing_read::signature_line;
 use rdy_engine::stream_export;
@@ -2071,4 +2073,377 @@ fn r7855_a_forged_acceptance_that_edits_more_is_refused() {
         );
     });
     assert!(clock.record_refuses(Some(clock.v)));
+}
+
+// ---- r7869 (FAC-1245): a landing that chose an alternative replays ----
+
+/// A landing of local that chose member `first` of a set on a question, and records `x`, the
+/// decision that answers it, under `parent`.
+struct Chose {
+    x: String,
+    set: String,
+    l: Hash,
+}
+
+/// Lands a question under `parent` in local, then makes a set of the views `x` and `y` on it,
+/// each with a claim of its own; returns the question and the set. `cited` is the briefing of
+/// the writes (none in a draft doc).
+fn choice_views(t: &mut Stable, parent: &str, cited: &[&str]) -> (String, String) {
+    let r = &mut t.w.local;
+    let q = write_cited(
+        r,
+        "q",
+        cited,
+        json!([{"op": "create", "type": "question", "id": "$q", "parent": parent,
+            "fields": {"prompt": "Who approves refunds?"}}]),
+    )
+    .created["$q"]
+        .clone();
+    land_stable(r, "q");
+    for view in ["x", "y"] {
+        write_cited(
+            r,
+            view,
+            cited,
+            json!([{"op": "create", "type": "claim", "parent": parent, "body": format!("alt {view}")}]),
+        );
+    }
+    let members = [("first", "x"), ("second", "y")].map(|(label, view)| AltMemberInput {
+        label: label.into(),
+        view: view.into(),
+    });
+    let set = r
+        .alt_create(&session(Role::Writer), "Approver", Some(&q), &members)
+        .unwrap()
+        .id;
+    (q, set)
+}
+
+/// Writes a proposed decision under `parent` into `x`, answering `answers`; returns its id.
+fn decide_in_x(t: &mut Stable, parent: &str, cited: &[&str], answers: &[&str]) -> String {
+    write_cited(
+        &mut t.w.local,
+        "x",
+        cited,
+        json!([{"op": "create", "type": "decision", "id": "$x", "parent": parent,
+            "fields": {"statement": "Finance approves refunds", "status": "proposed",
+                "options": ["Support approves"], "needs_content": false},
+            "links": {"answers": answers}}]),
+    )
+    .created["$x"]
+        .clone()
+}
+
+/// Answers `x`'s change plan and proposes it, choosing member `first` of `set`.
+fn propose_choice(t: &mut Stable, set: &str) -> ProposalInfo {
+    let r = &mut t.w.local;
+    answer_items(r, "x");
+    let pick = AltPick {
+        set: set.into(),
+        chosen: "first".into(),
+    };
+    r.propose_with(
+        &session(Role::Writer),
+        "x",
+        "x",
+        None,
+        Some(common::TEST_SUMMARY),
+        Some(&pick),
+    )
+    .unwrap()
+}
+
+/// [`choice_views`], the decision that answers the question in `x`, and the landing of `x`.
+fn local_choice(t: &mut Stable, parent: &str, cited: &[&str]) -> Chose {
+    let (q, set) = choice_views(t, parent, cited);
+    let x = decide_in_x(t, parent, cited, &[&q]);
+    let p = propose_choice(t, &set);
+    assert!(p.ready, "{:#?}", p.issues);
+    let r = &mut t.w.local;
+    common::confirm_exceptions(r, &session(Role::Approver), &p);
+    let l = r
+        .land_with(&session(Role::Approver), &p.id, LandOptions::default())
+        .unwrap_or_else(|e| panic!("land x: {e:#?}"))
+        .landing
+        .parse()
+        .unwrap();
+    Chose { x, set, l }
+}
+
+fn stable_choice(t: &mut Stable) -> Chose {
+    let s = t.s.clone();
+    local_choice(t, &s, &[&s])
+}
+
+/// The check of the stored landing `l` on its own `prev`.
+fn check_of(r: &Rdy, l: Hash) -> LandingCheck {
+    let st = r.read();
+    let record = st.reader().landing(&l).unwrap();
+    check_landing(&st, &record, &CheckInputs::of_state(&st)).unwrap()
+}
+
+fn assert_fsck(r: &Rdy) {
+    r.fsck().unwrap_or_else(|e| panic!("fsck: {e}"));
+}
+
+fn options_of(r: &Rdy, id: &str) -> Vec<String> {
+    let block = r
+        .read()
+        .block(&Scope::Canon, &BlockId::parse(id).unwrap())
+        .unwrap();
+    let Some(FieldValue::List(items)) = block.fields.get("options") else {
+        panic!("no options: {block:?}");
+    };
+    items
+        .iter()
+        .map(|i| match i {
+            FieldValue::Str(s) => s.clone(),
+            other => panic!("an option that is not text: {other:?}"),
+        })
+        .collect()
+}
+
+/// Pulls twice after the choosing landing `c.l`: each pull replays it and the question's
+/// landing, the decision stays accepted with the options `c.l` wrote, and fsck passes.
+fn replays_twice(t: &mut Stable, c: &Chose) {
+    let written = options_of(&t.w.local, &c.x);
+    assert_eq!(
+        written,
+        [
+            "Support approves".to_string(),
+            format!("second ({}/y, not chosen)", c.set)
+        ]
+    );
+    let mut source = c.l;
+    for doc in ["hub-doc", "hub-doc-2"] {
+        assert_eq!(pull_clean(&mut t.w, doc).replayed.len(), 2);
+        let replay = t.w.canon().unwrap();
+        assert_eq!(t.w.landing(&replay).rebased_from, [source]);
+        assert_eq!(status_of(&t.w.local, &c.x), "accepted");
+        assert_eq!(options_of(&t.w.local, &c.x), written);
+        assert_fsck(&t.w.local);
+        for l in [source, replay] {
+            let check = check_of(&t.w.local, l);
+            assert!(check.pass, "{check:#?}");
+        }
+        source = replay;
+    }
+}
+
+#[test]
+fn r7869_a_choosing_landing_replays_and_replays_again() {
+    let mut t = stable_world();
+    let c = stable_choice(&mut t);
+    assert_fsck(&t.w.local);
+    replays_twice(&mut t, &c);
+}
+
+#[test]
+fn r7869_check_landing_passes_a_choosing_landing() {
+    let mut t = stable_world();
+    let c = stable_choice(&mut t);
+    let check = check_of(&t.w.local, c.l);
+    assert!(check.pass, "{check:#?}");
+}
+
+#[test]
+fn r7869_a_choice_in_a_draft_doc_replays() {
+    let mut t = stable_world();
+    let notes = t.notes.clone();
+    let c = local_choice(&mut t, &notes, &[]);
+    replays_twice(&mut t, &c);
+}
+
+#[test]
+fn r7869_fsck_passes_after_a_parked_pull() {
+    let mut t = stable_world();
+    stable_choice(&mut t);
+    assert_fsck(&t.w.local);
+    land_doc(&mut t.w.hub, "hub-doc");
+    let out = t.w.pull_with(false, true).unwrap();
+    assert_eq!(out.view.as_deref(), Some("pull-1"), "{out:?}");
+    assert_fsck(&t.w.local);
+}
+
+/// Commits an authored change to `x`, with no write funnel, that accepts `decisions`.
+fn accept_by_hand(t: &mut Stable, decisions: &[&str]) {
+    let ops = decisions
+        .iter()
+        .map(|id| {
+            let old =
+                t.w.local
+                    .read()
+                    .block(&Scope::View("x".into()), &BlockId::parse(id).unwrap())
+                    .unwrap();
+            let mut block = old.clone();
+            accept(&mut block);
+            Op::Update {
+                base: old.version_hash(),
+                block,
+            }
+        })
+        .collect();
+    t.w.local
+        .store_mut()
+        .commit_to_view(
+            "x",
+            Change {
+                view: "x".into(),
+                ops,
+                deps: vec![],
+                provenance: session(Role::Writer).provenance(),
+                justification: None,
+                message: "accept decisions in x".into(),
+                links: ChangeLinks::default(),
+                read_identity: None,
+            },
+        )
+        .unwrap();
+    t.w.local.invalidate();
+}
+
+/// A landing record that the hub did not write, of version `version` with the approved version
+/// `approved`, on canon now.
+fn forged_record(t: &Stable, set: &str, version: Hash, approved: Option<Hash>) -> LandingRecord {
+    let st = t.w.local.read();
+    let head = st.reader().landing(&st.canon_head().unwrap()).unwrap();
+    let mut record = st.reader().landing(&t.w.base).unwrap();
+    record.read_identity = None;
+    record.prev = st.canon_head();
+    record.state = head.state;
+    record.proposal = version;
+    record.approved_version = approved;
+    record.changes = st.reader().proposal(&version).unwrap().changes;
+    record.chosen = Some(AltChoice {
+        set: st.resolve_alt(set).unwrap().0,
+        member: "x".into(),
+    });
+    record
+}
+
+/// The check of `record` on its base, and its replay onto the same base by the pull's judge
+/// (through `replay_test`), both refuse the choice.
+fn assert_record_names_no_decision(t: &mut Stable, record: &LandingRecord) {
+    let l = t.w.local.store_mut().put_landing_for_tests(record).unwrap();
+    t.w.local.invalidate();
+    let st = t.w.local.read();
+    let inputs = CheckInputs::of_state(&st);
+    let check = check_landing(&st, record, &inputs).unwrap();
+    assert!(
+        check.rows.iter().any(|i| i.code == E_ALT_DECISION),
+        "{check:#?}"
+    );
+    let replay = replay_test(&st, &[l], st.canon_head(), &inputs).unwrap();
+    let stop = replay.stop.expect("the replay stops");
+    assert_eq!(stop.cause, ReplayStopCause::Gate, "{stop:#?}");
+    let check = stop.check.unwrap();
+    assert!(
+        check.rows.iter().any(|i| i.code == E_ALT_DECISION),
+        "{check:#?}"
+    );
+}
+
+#[test]
+fn r7869_a_record_that_names_no_decision_is_refused() {
+    let mut t = stable_world();
+    let s = t.s.clone();
+    let (_, set) = choice_views(&mut t, &s, &[&s]);
+    let v = h(&propose_choice(&mut t, &set).id);
+    let record = forged_record(&t, &set, v, Some(v));
+    assert_record_names_no_decision(&mut t, &record);
+}
+
+#[test]
+fn r7869_an_acceptance_of_two_decisions_that_answer_nothing_is_refused() {
+    let mut t = stable_world();
+    let s = t.s.clone();
+    let (_, set) = choice_views(&mut t, &s, &[&s]);
+    let one = decide_in_x(&mut t, &s, &[&s], &[]);
+    let two = decide_in_x(&mut t, &s, &[&s], &[]);
+    let v = h(&propose_choice(&mut t, &set).id);
+    accept_by_hand(&mut t, &[&one, &two]);
+    let v2 = h(&propose_choice(&mut t, &set).id);
+    // the record names V2's last change as its acceptance, so the target is looked for in V
+    let record = forged_record(&t, &set, v2, Some(v));
+    assert_record_names_no_decision(&mut t, &record);
+}
+
+#[test]
+fn r7869_an_authors_version_that_names_no_decision_is_refused() {
+    let refused = |p: &ProposalInfo| {
+        assert!(!p.ready, "{p:#?}");
+        assert!(
+            p.issues.iter().any(|i| i.code == E_ALT_DECISION),
+            "{:#?}",
+            p.issues
+        );
+    };
+    let mut t = stable_world();
+    let s = t.s.clone();
+    let (q, set) = choice_views(&mut t, &s, &[&s]);
+    refused(&propose_choice(&mut t, &set));
+    let x = decide_in_x(&mut t, &s, &[&s], &[&q]);
+    let ready = propose_choice(&mut t, &set);
+    assert!(ready.ready, "{:#?}", ready.issues);
+    // V2 = V and an authored change shaped as the acceptance of the decision
+    accept_by_hand(&mut t, &[&x]);
+    let v2 = propose_choice(&mut t, &set);
+    refused(&v2);
+    let e =
+        t.w.local
+            .land(&session(Role::Approver), &v2.id)
+            .unwrap_err();
+    assert!(e.issues.iter().any(|i| i.code == E_ALT_DECISION), "{e:#?}");
+}
+
+/// Writes a version of set `set` that says landing `landing` chose it, and moves its ref there.
+fn name_landing(r: &mut Rdy, set: &str, landing: Hash) {
+    let (stable, version, mut next) = r.read().resolve_alt(set).unwrap();
+    next.stable = Some(stable);
+    next.prev = Some(version);
+    next.status = AltStatus::Chosen {
+        member: "x".into(),
+        landing,
+    };
+    r.store_mut().put_alt_set(&next).unwrap();
+    r.invalidate();
+}
+
+fn assert_fsck_says(r: &Rdy, what: &str) {
+    let e = r.fsck().unwrap_err();
+    assert!(e.message.contains(what), "{e}");
+}
+
+#[test]
+fn r7869_fsck_refuses_a_set_that_names_another_landing() {
+    let mut t = stable_world();
+    let c = stable_choice(&mut t);
+    // the same choice on a landing that no canon landing and no mark reaches
+    let mut record = t.w.landing(&c.l);
+    record.read_identity = None;
+    record.rebased_from = vec![c.l];
+    let other =
+        t.w.local
+            .store_mut()
+            .put_landing_for_tests(&record)
+            .unwrap();
+    name_landing(&mut t.w.local, &c.set, other);
+    assert_fsck_says(&t.w.local, "which is not in canon's chain");
+    // a mark reaches it: canon's choosing landing still does not reach it
+    let by = t.w.canon().unwrap();
+    let mark = Replaced {
+        kind: rdy_store::hub_canon::ReplacedKind::Landing,
+        by,
+        at_ms: 1_000,
+    };
+    t.w.local
+        .store_mut()
+        .set_refs_unchecked_for_tests(vec![(replaced_ref(&other), mark.encode())])
+        .unwrap();
+    t.w.local.invalidate();
+    assert_fsck_says(&t.w.local, "does not record this landing as its choice");
+    // a landing of canon that records no choice
+    let base = t.w.base;
+    name_landing(&mut t.w.local, &c.set, base);
+    assert_fsck_says(&t.w.local, "does not record choosing x");
 }

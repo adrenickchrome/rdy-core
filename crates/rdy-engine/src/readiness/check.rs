@@ -101,7 +101,8 @@ pub(crate) fn briefing_issues(
 /// Exemptions (d) and (e) with the record in hand: whether `c` is `acceptance`, or a replay
 /// whose chain of sources reaches, within [`MAX_REPLAY_STEPS`] steps, `acceptance` or a change
 /// `exempt` exempts by (b) or (c). A missing source or a cycle ends the chain: not exempt.
-fn replay_exempt(
+/// With an `exempt` that exempts nothing, it tells whether `c` is `acceptance` or a replay of it.
+pub(crate) fn replay_exempt(
     st: &ReadState,
     c: &Change,
     acceptance: Option<Hash>,
