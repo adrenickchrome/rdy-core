@@ -3363,22 +3363,28 @@ not json
         assert_eq!(ours.allowance("linux", "no/such/binary"), 0.0);
     }
 
-    /// The binaries of the 0.67.0 Windows gate (its first report) that took more than 26 s,
-    /// slowest first, with their seconds.
-    const WINDOWS_0670_SLOW: [(&str, f64); 13] = [
-        ("rdy-qa/test/io", 270.4420),
-        ("rdy-store/test/durability", 256.0280),
-        ("rdy-qa/test/cli", 216.1603),
-        ("rdy-daemon/test/windows_lifecycle", 126.3822),
-        ("rdy-store/test/format", 98.4424),
-        ("rdy-qa/test/release", 92.1601),
-        ("rdy-store/test/sync", 82.6306),
-        ("rdy-store/test/redaction", 79.9036),
-        ("rdy-qa/test/mcp", 74.0485),
-        ("rdy-store/test/landing", 71.7934),
-        ("rdy-qa/test/wc", 56.2842),
-        ("rdy-qa/test/store", 46.6728),
-        ("rdy-qa/test/daemon", 45.6092),
+    /// The Windows binaries whose allowances are their times in the 0.72.0 gate, slowest first,
+    /// with their seconds. `mcp` and `format` are the exception: both round up to 166, and the
+    /// pool breaks that tie by key, so `mcp` comes first.
+    const WINDOWS_0720_TIMES: [(&str, f64); 18] = [
+        ("rdy-store/test/durability", 363.2879),
+        ("rdy-qa/test/io", 303.1862),
+        ("rdy-qa/test/cli_more", 243.8317),
+        ("rdy-qa/test/release", 204.0012),
+        ("rdy-qa/test/io_more", 193.9486),
+        ("rdy-qa/test/mcp", 165.4112),
+        ("rdy-store/test/format", 165.5594),
+        ("rdy-daemon/test/windows_lifecycle", 149.5303),
+        ("rdy-qa/test/wc", 98.8031),
+        ("rdy-store/lib/rdy_store", 76.7595),
+        ("rdy-qa/test/store", 71.5178),
+        ("rdy-store/test/redaction", 71.4066),
+        ("rdy-store/test/sync", 67.0928),
+        ("rdy-qa/test/daemon", 65.5317),
+        ("rdy-store/test/landing", 54.0851),
+        ("rdy-qa/test/cli_extra", 46.7339),
+        ("rdy-qa/test/cli", 45.5610),
+        ("rdy-daemon/lib/rdy_daemon", 29.0600),
     ];
 
     #[test]
@@ -3394,35 +3400,21 @@ not json
             .map(|(k, _)| k.clone())
             .expect("a windows list");
         assert_eq!(keys[order[0]], largest);
-        // each slow binary's allowance is its 0.67.0 Windows time times 1.25, rounded up; the
-        // split `cli` and `io` areas hold that allowance between their two binaries
-        for (key, secs) in WINDOWS_0670_SLOW {
-            let held: f64 = std::iter::once(key)
-                .chain(
-                    SPLIT_HALVES
-                        .iter()
-                        .filter(|(k, _)| *k == key)
-                        .map(|(_, h)| *h),
-                )
-                .map(|k| windows[k])
-                .sum();
-            assert_eq!(held, (secs * 1.25).ceil(), "{key}");
+        // each measured binary's allowance is its 0.72.0 Windows time, rounded up
+        for (key, secs) in WINDOWS_0720_TIMES {
+            assert_eq!(windows[key], secs.ceil(), "{key}");
         }
-        // the pool starts in the allowances' order; the measured binaries that were not split
-        // keep their order among themselves
+        // the pool starts in the allowances' order; the measured binaries keep their order
+        // among themselves
         let secs: Vec<f64> = order.iter().map(|&i| windows[&keys[i]]).collect();
         assert!(secs.windows(2).all(|w| w[0] >= w[1]), "{secs:?}");
-        let unsplit: Vec<&str> = WINDOWS_0670_SLOW
-            .iter()
-            .map(|(k, _)| *k)
-            .filter(|k| SPLIT_HALVES.iter().all(|(whole, _)| whole != k))
-            .collect();
+        let measured: Vec<&str> = WINDOWS_0720_TIMES.iter().map(|(k, _)| *k).collect();
         let lead: Vec<&str> = order
             .iter()
             .map(|&i| keys[i].as_str())
-            .filter(|k| unsplit.contains(k))
+            .filter(|k| measured.contains(k))
             .collect();
-        assert_eq!(lead, unsplit);
+        assert_eq!(lead, measured);
         // the heavy binaries share the WINDOWS_HEAVY_JOBS lanes: each starts in the lane that
         // ends first, in the pool's order. Ten heavy binaries: the eight areas, two of them in
         // two halves. The lanes' planned sums differ by less than the smallest heavy allowance.
