@@ -2031,6 +2031,26 @@ class CiSplit(unittest.TestCase):
             self.assertNotIn(word, text)
         self.assertEqual(doc['permissions'], {})
 
+    def test_a_pull_request_runs_the_test_hygiene_check(self):
+        doc, _ = workflow_on('ci.yml')
+        steps = doc['jobs']['policy-tests']['steps']
+        names = [step.get('name') for step in steps]
+        step = step_named(doc, 'Test hygiene')
+        self.assertEqual(step['if'], "github.event_name == 'pull_request'")
+        # directly after the checkout, so before the control tests
+        index = names.index('Test hygiene')
+        self.assertEqual(index, 1)
+        self.assertLess(index, names.index('CI control tests'))
+        checkout = steps[index - 1]
+        self.assertTrue(checkout['uses'].startswith('actions/checkout@'))
+        # the first parent of the merge commit of a pull request is its base
+        self.assertEqual(checkout['with']['fetch-depth'], 2)
+        self.assertEqual(step['env'], {'RDY_TEST_HYGIENE_BASE': 'HEAD^1'})
+        self.assertEqual(command_lines(step), [
+            'rustup toolchain install 1.99.0 --profile minimal',
+            'rustc --edition 2024 -o "$RUNNER_TEMP/test-hygiene" scripts/ci/test_hygiene.rs',
+            '"$RUNNER_TEMP/test-hygiene"'])
+
     def test_the_evidence_reads_the_gate_linux_job_by_its_name(self):
         spec = importlib.util.spec_from_file_location('eligibility', ROOT / 'scripts/release/eligibility.py')
         sys.path.insert(0, str(ROOT / 'scripts/release'))
@@ -2047,6 +2067,86 @@ class CiSplit(unittest.TestCase):
             if not name.startswith('CodeQL ('):
                 names = [job.get('name') for job in workflow(Path(path).name)['jobs'].values()]
                 self.assertIn(name, names)
+
+
+class TestHygieneProgram(unittest.TestCase):
+    """scripts/ci/test_hygiene.rs, built by rustc and run on a small temporary repository."""
+    TEST_FILE = 'crates/x/tests/t.rs'
+    BEFORE = 'fn t() {\n}\n'
+    SLEEP = '    std::thread::sleep(d);\n'
+
+    @classmethod
+    def setUpClass(cls):
+        rustc = shutil.which('rustc')
+        if rustc is None:
+            if os.environ.get('GITHUB_ACTIONS') == 'true':
+                raise AssertionError('rustc is not on PATH')
+            raise unittest.SkipTest('rustc is not on PATH')
+        temp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(temp.cleanup)
+        cls.program = Path(temp.name) / 'test-hygiene'
+        # from the repository root, so that rust-toolchain.toml picks the compiler
+        built = subprocess.run(
+            [rustc, '--edition', '2024', '-o', str(cls.program), 'scripts/ci/test_hygiene.rs'],
+            cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        assert built.returncode == 0, built.stderr
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.repo = Path(temp.name)
+        # no identity, setting or variable of the caller's git reaches the temporary repository
+        self.env = {key: value for key, value in os.environ.items()
+                    if not key.startswith('GIT_') and key != 'RDY_TEST_HYGIENE_BASE'}
+        self.env.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull,
+                        GIT_AUTHOR_NAME='test', GIT_AUTHOR_EMAIL='test@example.invalid',
+                        GIT_COMMITTER_NAME='test', GIT_COMMITTER_EMAIL='test@example.invalid')
+        self.git('init', '-q')
+
+    def git(self, *args):
+        subprocess.run(['git', *args], cwd=self.repo, env=self.env, check=True, stdout=subprocess.PIPE,
+                       stderr=subprocess.PIPE, text=True)
+
+    def commit(self, text):
+        path = self.repo / self.TEST_FILE
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        self.git('add', '-A')
+        self.git('commit', '-q', '-m', 'a commit')
+
+    def check(self, before, after, base='HEAD^1'):
+        self.commit(before)
+        self.commit(after)
+        return subprocess.run([str(self.program)], cwd=self.repo, env=dict(self.env, RDY_TEST_HYGIENE_BASE=base),
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    def test_an_added_sleep_is_refused_with_its_file_and_line(self):
+        done = self.check(self.BEFORE, 'fn t() {\n' + self.SLEEP + '}\n')
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn(f'test hygiene: {self.TEST_FILE}:2: wait: ', done.stdout)
+
+    def test_an_allow_comment_with_a_reason_passes(self):
+        allow = '    // test-hygiene: allow wait the child cannot be observed\n'
+        done = self.check(self.BEFORE, 'fn t() {\n' + allow + self.SLEEP + '}\n')
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn(f'{self.TEST_FILE}:3: allowed wait', done.stderr)
+
+    def test_an_added_chosen_port_is_refused(self):
+        done = self.check(self.BEFORE, 'fn t() {\n    let a = "127.0.0.1:8080";\n}\n')
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn(f'test hygiene: {self.TEST_FILE}:2: port: ', done.stdout)
+
+    def test_a_sleep_from_before_the_change_passes(self):
+        before = 'fn t() {\n' + self.SLEEP + '}\n'
+        done = self.check(before, before + 'fn u() {}\n')
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn('test hygiene: passed (1 changed test files', done.stdout)
+
+    def test_a_base_that_does_not_exist_is_not_a_pass(self):
+        done = self.check(self.BEFORE, self.BEFORE + 'fn u() {}\n', base='no-such-base')
+        self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+        self.assertIn('could not read the changes', done.stderr)
+        self.assertNotIn('passed', done.stdout)
 
 
 NIGHTLY_JOBS = {

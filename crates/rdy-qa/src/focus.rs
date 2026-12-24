@@ -2,7 +2,9 @@
 //! the builds they need. No fmt, no clippy, no workspace tests, no perf and no report file. A
 //! run that matches no test fails, and the last line is the command that replays the run. Before
 //! any build, the test hygiene check (`crate::test_hygiene`) reads the lines the branch adds to
-//! test code, and a new fixed wait or chosen port fails the run.
+//! test code, and a new fixed wait or chosen port fails the run. A copy of the tree with no
+//! `.git` entry has no history to read: the run says that the check did not run and goes on,
+//! and the pull request check reads the change.
 use crate::gate_steps::{ChildOutput, cargo};
 use crate::report::{self, TestRun};
 use std::path::Path;
@@ -275,6 +277,15 @@ pub fn workspace_crates(root: &Path) -> Vec<String> {
     v
 }
 
+/// Whether `root` has no `.git` entry at all, so it is a copy of the tree with no history. A
+/// worktree has a `.git` file, which counts as present.
+fn no_git_history(root: &Path) -> bool {
+    matches!(
+        std::fs::symlink_metadata(root.join(".git")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
 /// `cargo qa --focus <arg>` from the workspace `root`: parses, runs each step with its output on
 /// stderr as it runs, prints the outcome to stdout and returns the exit code (2: a bad focus).
 pub fn main(
@@ -301,20 +312,27 @@ pub fn main(
     };
     // first, and with no build: a new fixed wait or chosen port in changed test code fails the
     // run (crate::test_hygiene says why)
-    match crate::test_hygiene::run(root) {
-        Ok(true) => {}
-        Ok(false) => {
-            println!("FAIL");
-            println!("replay: {}", replay_command(&f));
-            return 1;
-        }
-        Err(e) => {
-            println!(
-                "test hygiene: could not read the changes ({e}); set {} to a base commit",
-                crate::test_hygiene::BASE_VAR
-            );
-            println!("FAIL");
-            return 1;
+    if no_git_history(root) {
+        println!(
+            "test hygiene: did not run: this copy has no git history; the pull request check \
+             reads the change"
+        );
+    } else {
+        match crate::test_hygiene::run(root) {
+            Ok(true) => {}
+            Ok(false) => {
+                println!("FAIL");
+                println!("replay: {}", replay_command(&f));
+                return 1;
+            }
+            Err(e) => {
+                println!(
+                    "test hygiene: could not read the changes ({e}); set {} to a base commit",
+                    crate::test_hygiene::BASE_VAR
+                );
+                println!("FAIL");
+                return 1;
+            }
         }
     }
     let out = run(&f, |label, mut c| {
@@ -331,4 +349,62 @@ pub fn main(
         println!("{l}");
     }
     out.exit_code()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A workspace with the one crate `x`.
+    fn workspace() -> tempfile::TempDir {
+        let root = tempfile::tempdir().expect("tempdir");
+        let x = root.path().join("crates/x");
+        std::fs::create_dir_all(&x).expect("crate dir");
+        std::fs::write(x.join("Cargo.toml"), "").expect("manifest");
+        root
+    }
+
+    /// `--focus x` in `root` with a test step that passes one test: the exit code and the
+    /// number of steps run.
+    fn focus_x(root: &Path) -> (i32, usize) {
+        let mut steps = 0;
+        let code = main("x", root, &[], |_| {
+            steps += 1;
+            ChildOutput {
+                ok: true,
+                code: Some(0),
+                stdout: "running 1 test\ntest result: ok. 1 passed; 0 failed; 0 ignored\n".into(),
+                ..ChildOutput::default()
+            }
+        });
+        (code, steps)
+    }
+
+    #[test]
+    fn focus_only_a_missing_git_entry_is_no_history() {
+        let root = workspace();
+        assert!(no_git_history(root.path()));
+        let git = root.path().join(".git");
+        // a worktree
+        std::fs::write(&git, "gitdir: gone\n").expect(".git file");
+        assert!(!no_git_history(root.path()));
+        std::fs::remove_file(&git).expect("remove the .git file");
+        // a clone
+        std::fs::create_dir(&git).expect(".git folder");
+        assert!(!no_git_history(root.path()));
+    }
+
+    #[test]
+    fn focus_goes_on_in_a_copy_with_no_git_history() {
+        let root = workspace();
+        assert_eq!(focus_x(root.path()), (0, 1));
+    }
+
+    #[test]
+    fn focus_fails_when_the_changes_cannot_be_read() {
+        let root = workspace();
+        // a worktree has a `.git` file; this one names a repository that is not there
+        std::fs::write(root.path().join(".git"), "gitdir: gone\n").expect(".git file");
+        assert_eq!(focus_x(root.path()), (1, 0));
+    }
 }
