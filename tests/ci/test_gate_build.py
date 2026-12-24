@@ -264,24 +264,34 @@ class GateBuild(unittest.TestCase):
             self.assertNotEqual(self.helper.list_inventory(str(self.tmp), [altered], str(self.tmp), {}),
                                 [altered])
 
-    def test_r710g_windows_custom_harness_output_is_not_a_libtest_count(self):
-        # Windows windows_lifecycle.rs has its own main: --list runs its named tests and
-        # ends with `test result: N passed; 0 failed`, not `N tests, 0 benchmarks`.
-        # The Windows runner must verify the actual output; this pins its source shape.
+    def test_gr73_windows_lifecycle_lists_without_a_run(self):
+        # Windows windows_lifecycle.rs has its own main: it answers --list in libtest's shape and
+        # exits before any test. The Windows runner must verify the actual output; this pins its
+        # source shape.
         binary = self.tmp / 'windows_lifecycle.exe'
         binary.write_bytes(b'fixture')
         source = (ROOT / 'crates/rdy-daemon/tests/windows_lifecycle.rs').read_text()
-        self.assertIn('let filter = args.iter().find(|a| !a.starts_with(\'-\'));', source)
-        self.assertIn('println!("test result: {} passed; {failures} failed", ran - failures);', source)
-        names = re.findall(r'"(wx17_native_[a-z_]+)"', source.split('const TESTS:')[1].split('];')[0])
+        names = re.findall(r'"(wx17_native_[a-z_]+)",', source.split('const TESTS:')[1].split('];')[0])
         self.assertTrue(names)
-        raw = ''.join('test %s ... ok\n' % name for name in names)
-        raw += 'test result: %d passed; 0 failed\n' % len(names)
+        main = source.split('pub fn main() {')[1]
+        serve = main.index('a == "serve"')
+        answer = main.index('a == "--list"')
+        loop = main.index('for (name, test) in TESTS')
+        self.assertLess(serve, answer)
+        self.assertLess(answer, loop)
+        listed = main[answer:loop]
+        for line in ('a == "--ignored"', 'println!("{name}: test");', 'println!();',
+                     'println!("{listed} tests, 0 benchmarks");', 'std::process::exit(0);'):
+            self.assertIn(line, listed)
+        listing = ''.join('%s: test\n' % name for name in names)
+        listing += '\n%d tests, 0 benchmarks\n' % len(names)
+        ignored = '0 tests, 0 benchmarks\n'
         row = {'key': 'rdy-daemon/test/windows_lifecycle', 'path': binary.name,
-               'listing': raw, 'count': None, 'ignored_listing': raw, 'ignored_count': None}
-        with patch.object(self.helper, 'output', return_value=raw):
+               'listing': listing, 'count': len(names), 'ignored_listing': ignored, 'ignored_count': 0}
+        with patch.object(self.helper, 'output',
+                          side_effect=lambda args, *_: ignored if '--ignored' in args else listing):
             self.assertEqual(self.helper.list_inventory(str(self.tmp), [row], str(self.tmp), {}), [row])
-            changed = dict(row, listing='different\n')
+            changed = dict(row, listing=listing.replace(names[0], names[0] + '_changed'))
             self.assertNotEqual(self.helper.list_inventory(str(self.tmp), [changed], str(self.tmp), {}),
                                 [changed])
         with self.assertRaisesRegex(self.helper.Refusal, 'mismatched --list count'):

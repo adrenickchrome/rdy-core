@@ -525,13 +525,30 @@ mod native {
         ),
     ];
 
-    /// Runs every test whose name holds the first plain argument, in order.
+    /// Runs every test whose name holds the first plain argument, in order. With `--list` it
+    /// names those tests as libtest does and runs none.
     pub fn main() {
         let args: Vec<String> = std::env::args().skip(1).collect();
         if args.first().is_some_and(|a| a == "serve") {
             daemon();
         }
         let filter = args.iter().find(|a| !a.starts_with('-'));
+        if args.iter().any(|a| a == "--list") {
+            let mut listed = 0;
+            // no test here is ignored
+            if !args.iter().any(|a| a == "--ignored") {
+                for (name, _) in TESTS {
+                    if filter.is_some_and(|f| !name.contains(f.as_str())) {
+                        continue;
+                    }
+                    println!("{name}: test");
+                    listed += 1;
+                }
+                println!();
+            }
+            println!("{listed} tests, 0 benchmarks");
+            std::process::exit(0);
+        }
         keep_first_panics();
         let mut failed: Vec<(&str, String)> = vec![];
         let mut ran = 0;
