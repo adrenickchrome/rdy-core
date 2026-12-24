@@ -27,6 +27,7 @@ use crate::ReadState;
 use crate::config::{CoverageGate, ProposeCadence};
 use crate::error::{E_BAD_INPUT, RdyError};
 use crate::readiness::assessment::{GateConfig, config_digest, pack_digest};
+use crate::readiness::check::landing_acceptance;
 use crate::readiness::{Candidate, assess};
 use rdy_model::assessment::AssessedPolicy;
 use rdy_model::{BlockId, Change, Hash, LandingRecord, Op, Proposal, StateSnapshot};
@@ -327,7 +328,10 @@ pub fn check_landing_over(
     };
     let cst = st.candidate_state_over(prev, &candidate.view, &landing.changes, inputs)?;
     let gate = inputs.gate_config();
-    let c = Candidate::stored(&cst, pref, candidate)?;
+    let c = Candidate {
+        acceptance: landing_acceptance(st.reader(), landing)?,
+        ..Candidate::stored(&cst, pref, candidate)?
+    };
     let readiness = assess(&cst, &c, &gate)?.readiness;
     let assessment_matches = match stored_assessment(st, landing, &version)? {
         Some(a) => {
