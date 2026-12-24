@@ -6,6 +6,9 @@
 use crate::common;
 
 use ed25519_dalek::Signer as _;
+use rdy_engine::landing_check::{CheckInputs, check_landing};
+use rdy_engine::plan::api::{ItemState, PlanAnswerInput, PlanRow};
+use rdy_engine::plan::compute::allowed_acts;
 use rdy_engine::redaction::RedactInput;
 use rdy_engine::signature_check::{SignatureCheck, signature_checks};
 use rdy_engine::signing_read::signature_line;
@@ -26,7 +29,7 @@ use serde_json::{Value, json};
 use ssh_encoding::Encode;
 use ssh_key::public::{Ed25519PublicKey, KeyData};
 use ssh_key::{Algorithm, HashAlg, SshSig};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
@@ -136,6 +139,12 @@ struct World {
 }
 
 fn world() -> World {
+    world_after(|_, base| base)
+}
+
+/// [`world`], where `more` lands on the hub before the local project is copied from it and
+/// returns the shared base.
+fn world_after(more: impl FnOnce(&mut Rdy, Hash) -> Hash) -> World {
     let dir = tempfile::tempdir().unwrap();
     let a = dir.path().join("hub");
     let mut hub = Rdy::init(&a, "rdy-standard").unwrap();
@@ -149,6 +158,7 @@ fn world() -> World {
         "seed",
     );
     let base = land_view(&mut hub, "work", "seed", LandOptions::default());
+    let base = more(&mut hub, base);
     drop(hub);
     let b = dir.path().join("local");
     copy_dir(&a, &b);
@@ -1608,4 +1618,457 @@ fn hfp3_replay_keeps_replaced_histories() {
     rdy_engine::load::load(&file, &to).unwrap();
     let mut loaded = Rdy::open(&to).unwrap();
     check(&mut loaded, 3);
+}
+
+// ---- r7855 (FAC-1231): rdy's own acceptance change needs no stored briefing ----
+
+/// [`world`] with stable content: the shared canon holds a stable doc (section `s`, claim `c`), a
+/// draft doc (section `notes`), two folders with long names, and one change that records a
+/// briefing, so the briefing check is on.
+struct Stable {
+    w: World,
+    s: String,
+    c: String,
+    notes: String,
+    folders: [String; 2],
+}
+
+/// Writes `ops` into `view` with an editorial justification, citing a briefing of `briefed` in
+/// canon when it names any block.
+fn write_cited(r: &mut Rdy, view: &str, briefed: &[&str], ops: Value) -> WriteResult {
+    let token = (!briefed.is_empty()).then(|| {
+        let b = r
+            .read()
+            .brief(
+                &Scope::Canon,
+                &Coverage {
+                    ids: briefed.iter().map(|s| s.to_string()).collect(),
+                    path: None,
+                },
+                None,
+            )
+            .unwrap();
+        b.register(&r.briefs());
+        b.base.token.clone()
+    });
+    r.write_briefed(
+        &session(Role::Writer),
+        WriteRequest {
+            view: view.into(),
+            ops: parse_ops(serde_json::from_value(ops).unwrap()).unwrap(),
+            justification: Some(Justification::Editorial {
+                class: EditorialClass::Clarify,
+                reason: "r7855".into(),
+            }),
+            message: view.into(),
+        },
+        token,
+    )
+    .unwrap()
+}
+
+fn stable_world() -> Stable {
+    let mut ids = BTreeMap::new();
+    let mut w = world_after(|hub, _| {
+        ids = write_cited(
+            hub,
+            "seed2",
+            &[],
+            json!([
+                {"op": "create", "type": "doc", "id": "$d", "fields": {"name": "spec", "title": "Spec", "doc_type": "overview", "lifecycle": "stable"}},
+                {"op": "create", "type": "section", "id": "$s", "parent": "$d", "fields": {"title": "Refunds"}},
+                {"op": "create", "type": "claim", "id": "$c", "parent": "$s", "body": "Refunds take five days."},
+                {"op": "create", "type": "doc", "id": "$n", "fields": {"name": "notes", "title": "Notes", "doc_type": "overview"}},
+                {"op": "create", "type": "section", "id": "$ns", "parent": "$n", "fields": {"title": "Loose"}},
+                {"op": "create", "type": "folder", "id": "$f1", "fields": {"name": "handbook-for-every-team-in-the-company", "title": "Handbook"}},
+                {"op": "create", "type": "folder", "id": "$f2", "fields": {"name": "guidance-for-every-team-in-the-company", "title": "Guidance"}}
+            ]),
+        )
+        .created
+        .into_iter()
+        .collect();
+        land_view(hub, "seed2", "seed2", LandOptions::default());
+        // the first change that records a briefing: the check is on from here
+        let claim: &String = &ids["$c"];
+        write_cited(
+            hub,
+            "edit",
+            &[claim],
+            json!([{"op": "update", "id": claim, "body": "Refunds take four days."}]),
+        );
+        land_view(hub, "edit", "edit", LandOptions::default())
+    });
+    let base = w.base;
+    w.applied(base);
+    let id = |k: &str| ids[k].clone();
+    Stable {
+        s: id("$s"),
+        c: id("$c"),
+        notes: id("$ns"),
+        folders: [id("$f1"), id("$f2")],
+        w,
+    }
+}
+
+/// Answers each open change-plan item of `view` that readiness gates.
+fn answer_items(r: &mut Rdy, view: &str) {
+    let Ok(reply) = r.read().view_plan(view) else {
+        return;
+    };
+    let inputs: Vec<PlanAnswerInput> = reply
+        .items
+        .iter()
+        .filter_map(|row| {
+            let PlanRow::Live(i) = row else { return None };
+            if i.state != ItemState::Open || i.kind == PlanKind::UpdateImplementation || !i.stable {
+                return None;
+            }
+            Some(PlanAnswerInput {
+                item: i.id.clone(),
+                act: *allowed_acts(i.kind).first()?,
+                reason: Some("r7855: checked".into()),
+            })
+        })
+        .collect();
+    if !inputs.is_empty() {
+        r.answer_plan(&session(Role::Writer), view, &inputs)
+            .unwrap();
+    }
+}
+
+/// Answers `view`'s change plan, then proposes and lands it.
+fn land_stable(r: &mut Rdy, view: &str) -> Hash {
+    answer_items(r, view);
+    land_view(r, view, view, LandOptions::default())
+}
+
+/// Writes a proposed decision under section `parent` into `view`; returns its id.
+fn write_decision(r: &mut Rdy, view: &str, briefed: &[&str], parent: &str) -> String {
+    write_cited(
+        r,
+        view,
+        briefed,
+        json!([{"op": "create", "type": "decision", "id": "$x", "parent": parent,
+            "fields": {"statement": "Finance approves refunds", "status": "proposed"}}]),
+    )
+    .created["$x"]
+        .clone()
+}
+
+/// Lands a decision under the stable section in local; returns its id and landing.
+fn local_stable_decision(t: &mut Stable) -> (String, Hash) {
+    let s = t.s.clone();
+    let x = write_decision(&mut t.w.local, "dec", &[&s], &s);
+    let l = land_stable(&mut t.w.local, "dec");
+    (x, l)
+}
+
+/// The hub lands another doc, then local pulls: every local landing replays.
+fn pull_clean(w: &mut World, hub_doc: &str) -> PullOutcome {
+    land_doc(&mut w.hub, hub_doc);
+    let out = w.pull();
+    assert_eq!(
+        (out.status.as_str(), &out.not_replayed, &out.view),
+        (PULLED, &vec![], &None),
+        "{out:?}"
+    );
+    out
+}
+
+fn status_of(r: &Rdy, id: &str) -> String {
+    let block = r
+        .read()
+        .block(&Scope::Canon, &BlockId::parse(id).unwrap())
+        .unwrap();
+    block.field_str("status").unwrap().to_string()
+}
+
+#[test]
+fn r7855_a_paragraph_in_a_stable_doc_replays() {
+    let mut t = stable_world();
+    let s = t.s.clone();
+    write_cited(
+        &mut t.w.local,
+        "para",
+        &[&s],
+        json!([{"op": "create", "type": "prose", "parent": s, "body": "Ask Finance."}]),
+    );
+    land_stable(&mut t.w.local, "para");
+    assert_eq!(pull_clean(&mut t.w, "hub-doc").replayed.len(), 1);
+}
+
+#[test]
+fn r7855_a_decision_in_a_draft_doc_replays() {
+    let mut t = stable_world();
+    let notes = t.notes.clone();
+    let x = write_decision(&mut t.w.local, "dec", &[], &notes);
+    land_view(&mut t.w.local, "dec", "dec", LandOptions::default());
+    assert_eq!(pull_clean(&mut t.w, "hub-doc").replayed.len(), 1);
+    assert_eq!(status_of(&t.w.local, &x), "accepted");
+}
+
+#[test]
+fn r7855_a_decision_in_a_stable_doc_replays() {
+    let mut t = stable_world();
+    local_stable_decision(&mut t);
+    assert_eq!(pull_clean(&mut t.w, "hub-doc").replayed.len(), 1);
+}
+
+#[test]
+fn r7855_a_replayed_decision_landing_replays_again() {
+    let mut t = stable_world();
+    let (x, l) = local_stable_decision(&mut t);
+    let sources = t.w.landing(&l).changes;
+    assert_eq!(sources.len(), 2, "the author's change and the acceptance");
+
+    pull_clean(&mut t.w, "hub-doc");
+    let l1 = t.w.canon().unwrap();
+    let first = t.w.landing(&l1);
+    assert_eq!(first.rebased_from, [l]);
+    assert_eq!(first.changes.len(), 2);
+    for (source, replay) in sources.iter().zip(&first.changes) {
+        let (source_change, replayed) = (t.w.change(source), t.w.change(replay));
+        assert_eq!(replayed.links.replayed_from, Some(*source));
+        assert_eq!(replayed.provenance, source_change.provenance);
+        assert_eq!(replayed.links.briefing, source_change.links.briefing);
+    }
+    assert!(t.w.change(&sources[0]).links.briefing.is_some());
+    assert_eq!(t.w.change(&sources[1]).links.briefing, None);
+    assert_eq!(status_of(&t.w.local, &x), "accepted");
+
+    pull_clean(&mut t.w, "hub-doc-2");
+    let l2 = t.w.canon().unwrap();
+    let second = t.w.landing(&l2);
+    assert_eq!(second.rebased_from, [l1]);
+    assert_eq!(
+        t.w.change(&second.changes[1]).links.replayed_from,
+        Some(first.changes[1])
+    );
+    assert_eq!(status_of(&t.w.local, &x), "accepted");
+    // the evaluator passes each landing on its own base
+    let st = t.w.local.read();
+    for h in [l, l1, l2] {
+        let record = st.reader().landing(&h).unwrap();
+        let check = check_landing(&st, &record, &CheckInputs::of_state(&st)).unwrap();
+        assert!(check.pass, "{check:#?}");
+    }
+}
+
+/// Checks that landing `l` holds the author's change and an acceptance change that says
+/// `message`, with no briefing; then both local landings replay.
+fn replays_with_acceptance(t: &mut Stable, l: Hash, message: &str) {
+    let changes = t.w.landing(&l).changes;
+    let acceptance = t.w.change(changes.last().unwrap());
+    assert_eq!(
+        (changes.len(), acceptance.message.as_str()),
+        (2, message),
+        "{acceptance:?}"
+    );
+    assert_eq!(acceptance.links.briefing, None);
+    assert_eq!(pull_clean(&mut t.w, "hub-doc").replayed.len(), 2);
+}
+
+#[test]
+fn r7855_a_new_key_in_a_stable_doc_replays() {
+    let mut t = stable_world();
+    // both docs derive the key `guide`: their long paths keep only the leaf
+    let guide = |folder: &str| {
+        json!([{"op": "create", "type": "doc", "parent": folder, "fields": {
+            "name": "guide", "title": "Guide", "doc_type": "overview", "lifecycle": "stable"}}])
+    };
+    let [f1, f2] = t.folders.clone();
+    write_cited(&mut t.w.local, "a", &[], guide(&f1));
+    write_cited(&mut t.w.local, "b", &[], guide(&f2));
+    // `b` is proposed before `a` lands, so its key clashes only at its landing
+    answer_items(&mut t.w.local, "b");
+    let pb =
+        t.w.local
+            .propose(&session(Role::Writer), "b", "b", Some(common::TEST_SUMMARY))
+            .unwrap();
+    land_stable(&mut t.w.local, "a");
+    let approver = session(Role::Approver);
+    let moved = t.w.local.land(&approver, &pb.id).unwrap_err();
+    assert_eq!(moved.code, E_PROPOSAL_MOVED, "{moved:#?}");
+    let l = h(&t.w.local.land(&approver, &pb.id).unwrap());
+    replays_with_acceptance(&mut t, l, "give new keys in b");
+}
+
+#[test]
+fn r7855_a_new_order_key_in_a_stable_doc_replays() {
+    let mut t = stable_world();
+    let s = t.s.clone();
+    // both append under the section from one canon, so they take one order key
+    for (view, body) in [("a", "From a."), ("b", "From b.")] {
+        write_cited(
+            &mut t.w.local,
+            view,
+            &[&s],
+            json!([{"op": "create", "type": "prose", "parent": s, "body": body}]),
+        );
+    }
+    land_stable(&mut t.w.local, "a");
+    let l = land_stable(&mut t.w.local, "b");
+    replays_with_acceptance(&mut t, l, "give new order keys in b");
+}
+
+#[test]
+fn r7855_a_parked_decision_view_proposes_and_lands() {
+    let mut t = stable_world();
+    let (x, _) = local_stable_decision(&mut t);
+    land_doc(&mut t.w.hub, "hub-doc");
+    let out = t.w.pull_with(false, true).unwrap();
+    assert_eq!(out.view.as_deref(), Some("pull-1"), "{out:?}");
+    assert_eq!(out.not_replayed[0].reason, StopReason::Strict);
+    let st = t.w.local.read();
+    let scope = Scope::View("pull-1".into());
+    let id = BlockId::parse(&x).unwrap();
+    assert!(st.conflict_info(&scope, &id).unwrap().is_none());
+    drop(st);
+
+    let p =
+        t.w.local
+            .propose(&puller(), "pull-1", "pull", Some(common::TEST_SUMMARY))
+            .unwrap();
+    common::confirm_exceptions(&mut t.w.local, &session(Role::Approver), &p);
+    let l: Hash =
+        t.w.local
+            .land_with(&session(Role::Approver), &p.id, LandOptions::default())
+            .unwrap_or_else(|e| panic!("land pull-1: {e:#?}"))
+            .landing
+            .parse()
+            .unwrap();
+    assert_eq!(status_of(&t.w.local, &x), "accepted");
+    let st = t.w.local.read();
+    let record = st.reader().landing(&l).unwrap();
+    let check = check_landing(&st, &record, &CheckInputs::of_state(&st)).unwrap();
+    assert!(check.pass, "{check:#?}");
+    drop(st);
+    // the view's landing has no acceptance of its own; it replays on the next pull
+    assert_eq!(pull_clean(&mut t.w, "hub-doc-2").replayed.len(), 1);
+}
+
+/// A proposed version V of a briefed decision under the stable section, and V2 = V plus one
+/// change committed with no briefing and no write funnel, whose block `edit` changes from the
+/// view's version of the decision (or of the claim).
+struct Forged {
+    t: Stable,
+    v: Hash,
+    v2: ProposalInfo,
+}
+
+fn forged(edit_claim: bool, edit: impl FnOnce(&mut Block)) -> Forged {
+    let mut t = stable_world();
+    let s = t.s.clone();
+    let x = write_decision(&mut t.w.local, "g", &[&s], &s);
+    let propose = |r: &mut Rdy| {
+        r.propose(&session(Role::Writer), "g", "g", Some(common::TEST_SUMMARY))
+            .unwrap()
+    };
+    let v = h(&propose(&mut t.w.local).id);
+    let target = if edit_claim { &t.c } else { &x };
+    let old =
+        t.w.local
+            .read()
+            .block(&Scope::View("g".into()), &BlockId::parse(target).unwrap())
+            .unwrap();
+    let mut block = old.clone();
+    edit(&mut block);
+    t.w.local
+        .store_mut()
+        .commit_to_view(
+            "g",
+            Change {
+                view: "g".into(),
+                ops: vec![Op::Update {
+                    base: old.version_hash(),
+                    block,
+                }],
+                deps: vec![],
+                provenance: session(Role::Writer).provenance(),
+                justification: None,
+                message: "accept decisions in g".into(),
+                links: ChangeLinks::default(),
+                read_identity: None,
+            },
+        )
+        .unwrap();
+    t.w.local.invalidate();
+    let v2 = propose(&mut t.w.local);
+    assert_ne!(h(&v2.id), v);
+    Forged { t, v, v2 }
+}
+
+/// An acceptance's own fields.
+fn accept(b: &mut Block) {
+    b.fields
+        .insert("status".into(), FieldValue::Str("accepted".into()));
+    b.fields.insert(
+        "decided_at".into(),
+        FieldValue::Str("2026-01-02T03:04:05Z".into()),
+    );
+}
+
+impl Forged {
+    /// The check of a landing record, which the store does not hold, of V2 with the approved
+    /// version `approved`; whether it refuses the unbriefed change.
+    fn record_refuses(&self, approved: Option<Hash>) -> bool {
+        let st = self.t.w.local.read();
+        let version = h(&self.v2.id);
+        let mut record = st.reader().landing(&self.t.w.base).unwrap();
+        record.read_identity = None;
+        record.prev = st.canon_head();
+        record.proposal = version;
+        record.approved_version = approved;
+        record.changes = st.reader().proposal(&version).unwrap().changes;
+        let check = check_landing(&st, &record, &CheckInputs::of_state(&st)).unwrap();
+        check.rows.iter().any(|i| i.code == E_BRIEF_REQUIRED)
+    }
+}
+
+#[test]
+fn r7855_an_authors_change_shaped_as_an_acceptance_is_refused() {
+    let mut f = forged(false, accept);
+    let e =
+        f.t.w
+            .local
+            .land(&session(Role::Approver), &f.v2.id)
+            .unwrap_err();
+    assert!(
+        e.issues.iter().any(|i| i.code == E_BRIEF_REQUIRED),
+        "{e:#?}"
+    );
+    // a landing record that names no separate approved version
+    assert!(f.record_refuses(None));
+    assert!(f.record_refuses(Some(h(&f.v2.id))));
+}
+
+#[test]
+fn r7855_a_forged_acceptance_that_edits_more_is_refused() {
+    // the control: only the shape of an acceptance, named by the record, is exempt
+    let f = forged(false, accept);
+    assert!(!f.record_refuses(Some(f.v)));
+
+    let body = forged(true, |b| b.body = "Refunds take one day.".into());
+    assert!(body.record_refuses(Some(body.v)));
+    let statement = forged(false, |b| {
+        accept(b);
+        b.fields.insert(
+            "statement".into(),
+            FieldValue::Str("Anyone approves".into()),
+        );
+    });
+    assert!(statement.record_refuses(Some(statement.v)));
+    let text = forged(false, |b| {
+        accept(b);
+        b.body = "Anyone approves.".into();
+    });
+    assert!(text.record_refuses(Some(text.v)));
+    // decided_at with no acceptance of the status
+    let clock = forged(false, |b| {
+        b.fields.insert(
+            "decided_at".into(),
+            FieldValue::Str("2026-01-02T03:04:05Z".into()),
+        );
+    });
+    assert!(clock.record_refuses(Some(clock.v)));
 }

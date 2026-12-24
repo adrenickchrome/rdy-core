@@ -1407,6 +1407,8 @@ struct Version {
     pref: ProposalRef,
     p: Proposal,
     changes: Vec<Change>,
+    /// [`Candidate::acceptance`].
+    acceptance: Option<Hash>,
     /// The blocks the version's changes write.
     touched: BTreeSet<BlockId>,
     /// The canon that landing the version would give: its build, and its materialization.
@@ -1607,6 +1609,7 @@ impl Version {
             pref,
             p,
             changes,
+            acceptance: c.acceptance,
             touched,
             built,
             next,
@@ -1819,6 +1822,7 @@ impl Version {
             pref: &self.pref,
             p: &self.p,
             changes: &self.changes,
+            acceptance: self.acceptance,
             plan_bound: self.plan_bound,
             plan: summary,
             plan_blocks,

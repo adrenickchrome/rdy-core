@@ -58,6 +58,7 @@ use crate::landing_check::{CheckInputs, LandingCheck, PrevState, check_landing_o
 use crate::read_state::ReadState;
 use crate::readiness::Candidate;
 use crate::readiness::assessment::assess_wire;
+use crate::readiness::check::landing_acceptance;
 use crate::sync_fetch::HubState;
 use crate::views::{Eligibility, owner_of};
 use crate::{Rdy, Scope, Session};
@@ -512,7 +513,10 @@ pub(crate) fn judge<C>(
     } else {
         None
     };
-    let c = Candidate::stored(&cst, pref, proposal)?;
+    let c = Candidate {
+        acceptance: landing_acceptance(reader, l)?,
+        ..Candidate::stored(&cst, pref, proposal)?
+    };
     let (_, wire) = assess_wire(&cst, &c, &inputs.gate_config())?;
     let Some(mut assessment) = wire else {
         return Ok(Judged::Gate(check));

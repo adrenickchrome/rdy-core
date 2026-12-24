@@ -13,20 +13,30 @@
 //! records a briefing (none yet: every change is before it); (d) it is a replay
 //! (`links.replayed_from`) whose chain of sources, followed for at most [`MAX_REPLAY_STEPS`]
 //! steps, reaches a change that (b) or (c) exempts (ruling task-8 F3; a longer chain, a missing
-//! source or a cycle is not exempt). Every other change with no briefing is one
-//! `E_BRIEF_REQUIRED` issue, on its first stable subject. It stays in the version until it is
-//! excluded, so the fix says so ([`BRIEFING_FIX`]).
+//! source or a cycle is not exempt); (e) it is rdy's own acceptance change, or a replay whose
+//! chain of sources, followed as for (d), reaches one. Every other change with no briefing is
+//! one `E_BRIEF_REQUIRED` issue, on its first stable subject. It stays in the version until it
+//! is excluded, so the fix says so ([`BRIEFING_FIX`]).
 //!
-//! rdy's own writers record their briefing: the propose's key change and a resolve to the landed
-//! side brief themselves, as a repin does, and a replay copies its source's.
+//! rdy's own writers record their briefing, except the acceptance change a landing writes: the
+//! propose's key change and a resolve to the landed side brief themselves, as a repin does, and
+//! a replay copies its source's.
+//!
+//! What makes a change an acceptance change for (e) is a landing record, which a write or a
+//! propose cannot make ([`landing_acceptance`]): the record approved version V and names a final
+//! version that follows V and holds V's changes and one more. That one change must also have the
+//! shape of an acceptance ([`accepts_only`]). A landing's check and a pull's replay judge with
+//! the record in hand ([`crate::readiness::Candidate::acceptance`]). A version in a view has no
+//! record in hand, so the check looks among the landings that canon's chain and the `replaced/`
+//! marks reach. It looks only for a change that would be refused and has the shape.
 
 use crate::brief::{E_BRIEF_REQUIRED, stable_subjects};
 use crate::error::RdyError;
 use crate::write::{MoveTo, OpInput};
 use crate::{Location, Materialized, ReadState};
-use rdy_model::{Block, Change, FieldValue, Hash, Op, Proposal};
+use rdy_model::{Block, Change, FieldValue, Hash, LandingRecord, Op, Proposal, decision};
 use rdy_schema::{Issue, Severity};
-use rdy_store::StoreError;
+use rdy_store::{StoreError, StoreReader};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The fix of a stable change with no briefing (O3, ruling task-8 F2): the change stays in the
@@ -38,10 +48,13 @@ pub const BRIEFING_FIX: &str =
 pub const MAX_REPLAY_STEPS: usize = 64;
 
 /// The check 1 issues of version `p`, whose changes are `changes` (see the module docs).
+/// `acceptance` is the acceptance change of the landing the version is judged for, if it has one
+/// in hand.
 pub(crate) fn briefing_issues(
     st: &ReadState,
     p: &Proposal,
     changes: &[Change],
+    acceptance: Option<Hash>,
 ) -> Result<Vec<Issue>, RdyError> {
     let reader = st.reader();
     // (c): no change records a briefing yet, so every change is before the first one
@@ -53,9 +66,10 @@ pub(crate) fn briefing_issues(
     };
     let mut canons = CanonChain::new(p.canon_at);
     let mut written: Option<Written> = None;
+    let mut recorded: Option<BTreeSet<Hash>> = None;
     let mut issues = vec![];
     for (i, c) in changes.iter().enumerate() {
-        if c.links.briefing.is_some() || exempt(c)? || replay_exempt(st, c, &exempt)? {
+        if c.links.briefing.is_some() || exempt(c)? || replay_exempt(st, c, acceptance, &exempt)? {
             continue;
         }
         let canon = canons.before(st, reader.change_location(&c.id())?)?;
@@ -65,6 +79,9 @@ pub(crate) fn briefing_issues(
         let Some(first) = stable.first() else {
             continue;
         };
+        if recorded_acceptance(st, c, &mut recorded)? {
+            continue;
+        }
         let ids: Vec<String> = stable.iter().map(ToString::to_string).collect();
         issues.push(Issue {
             severity: Severity::Error,
@@ -81,14 +98,18 @@ pub(crate) fn briefing_issues(
     Ok(issues)
 }
 
-/// Exemption (d): whether `c` is a replay whose chain of sources reaches, within
-/// [`MAX_REPLAY_STEPS`] steps, a change `exempt` exempts by (b) or (c). A missing source or a
-/// cycle ends the chain: not exempt.
+/// Exemptions (d) and (e) with the record in hand: whether `c` is `acceptance`, or a replay
+/// whose chain of sources reaches, within [`MAX_REPLAY_STEPS`] steps, `acceptance` or a change
+/// `exempt` exempts by (b) or (c). A missing source or a cycle ends the chain: not exempt.
 fn replay_exempt(
     st: &ReadState,
     c: &Change,
-    exempt: &impl Fn(&Change) -> Result<bool, RdyError>,
+    acceptance: Option<Hash>,
+    mut exempt: impl FnMut(&Change) -> Result<bool, RdyError>,
 ) -> Result<bool, RdyError> {
+    if acceptance == Some(c.id()) {
+        return Ok(true);
+    }
     let reader = st.reader();
     let mut seen: BTreeSet<Hash> = BTreeSet::new();
     let mut next = c.links.replayed_from;
@@ -98,6 +119,9 @@ fn replay_exempt(
         };
         if !seen.insert(src) {
             return Ok(false);
+        }
+        if acceptance == Some(src) {
+            return Ok(true);
         }
         let source = match reader.change(&src) {
             Ok(s) => s,
@@ -110,6 +134,115 @@ fn replay_exempt(
         next = source.links.replayed_from;
     }
     Ok(false)
+}
+
+/// Exemption (e) with no record in hand: whether `c`, or a source its chain reaches, is the
+/// acceptance change of a landing that canon's chain or a `replaced/` mark reaches. `recorded`
+/// holds those changes once they are read; they are read only when a change of `c`'s chain has
+/// the shape of an acceptance.
+fn recorded_acceptance(
+    st: &ReadState,
+    c: &Change,
+    recorded: &mut Option<BTreeSet<Hash>>,
+) -> Result<bool, RdyError> {
+    let reader = st.reader();
+    let mut shaped = vec![];
+    let mut note = |c: &Change| -> Result<bool, RdyError> {
+        if accepts_only(reader, c)? {
+            shaped.push(c.id());
+        }
+        Ok(false)
+    };
+    note(c)?;
+    replay_exempt(st, c, None, note)?;
+    if shaped.is_empty() {
+        return Ok(false);
+    }
+    if recorded.is_none() {
+        let head: Vec<Hash> = st.canon_head().into_iter().collect();
+        let mut named = BTreeSet::new();
+        for l in crate::version::retained_landings(reader, &head)? {
+            named.extend(landing_acceptance(reader, &reader.landing(&l)?)?);
+        }
+        *recorded = Some(named);
+    }
+    let named = recorded.as_ref().expect("set above");
+    Ok(shaped.iter().any(|h| named.contains(h)))
+}
+
+/// The acceptance change that landing record `l` names (exemption (e)): `l` approved version V,
+/// its own version F follows V, F's changes are V's and then one more, and that one has the
+/// shape of an acceptance. None for every other record, and when `reader` does not hold V, F or
+/// the change.
+pub(crate) fn landing_acceptance(
+    reader: &StoreReader,
+    l: &LandingRecord,
+) -> Result<Option<Hash>, RdyError> {
+    let Some(v) = l.approved_version.filter(|v| *v != l.proposal) else {
+        return Ok(None);
+    };
+    let (Some(approved), Some(fin)) = (
+        held(reader.proposal(&v))?,
+        held(reader.proposal(&l.proposal))?,
+    ) else {
+        return Ok(None);
+    };
+    let Some((last, rest)) = fin.changes.split_last() else {
+        return Ok(None);
+    };
+    if fin.prev != Some(v) || rest != approved.changes {
+        return Ok(None);
+    }
+    let Some(change) = held(reader.change(last))? else {
+        return Ok(None);
+    };
+    Ok(accepts_only(reader, &change)?.then_some(*last))
+}
+
+/// A record the reader may not hold: none when it does not, and none when a removal erased its
+/// content and no residue reads for it (`Redacted`), so that the walk over the retained
+/// landings never fails the check of an unrelated version.
+fn held<T>(read: Result<T, StoreError>) -> Result<Option<T>, RdyError> {
+    match read {
+        Ok(v) => Ok(Some(v)),
+        Err(StoreError::NotFound(_) | StoreError::Redacted { .. }) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Whether `c` has the shape of an acceptance change: each op updates a block and changes, from
+/// its base version, only what the landing projection and the landing's clock write
+/// (`check/options.rs`, `gate.rs`): a proposed decision's `status` to accepted, with
+/// `decided_at` and `options`; the `key`; the order key. A base that cannot be read has no
+/// shape to match.
+fn accepts_only(reader: &StoreReader, c: &Change) -> Result<bool, RdyError> {
+    for op in &c.ops {
+        let Op::Update { base, block } = op else {
+            return Ok(false);
+        };
+        let Some(old) = held(reader.get_block(base))? else {
+            return Ok(false);
+        };
+        let accepted = old.block_type == decision::DECISION
+            && decision::status(&old) == Some(decision::DecisionStatus::Proposed)
+            && decision::status(block) == Some(decision::DecisionStatus::Accepted);
+        let may: &[&str] = if accepted {
+            &["key", "status", "decided_at", "options"]
+        } else {
+            &["key"]
+        };
+        let mut want = old;
+        want.order.clone_from(&block.order);
+        for name in may {
+            if let Some(v) = block.fields.get(*name) {
+                want.fields.insert((*name).to_string(), v.clone());
+            }
+        }
+        if want != *block {
+            return Ok(false);
+        }
+    }
+    Ok(!c.ops.is_empty())
 }
 
 /// Canon's landings from a version's `canon_at` back, read as far as a check needs them.

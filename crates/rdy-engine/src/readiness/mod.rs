@@ -97,6 +97,9 @@ pub struct Candidate {
     pub pref: ProposalRef,
     pub p: Proposal,
     pub plan: PlanSource,
+    /// The acceptance change of the landing the version is judged for, as the landing record
+    /// names it (check 1's exemption (e), see [`check`]); none with no landing in hand.
+    pub acceptance: Option<Hash>,
 }
 
 impl Candidate {
@@ -107,6 +110,7 @@ impl Candidate {
             pref,
             p,
             plan: PlanSource::Bound(bound),
+            acceptance: None,
         })
     }
 }
@@ -241,6 +245,8 @@ pub(crate) struct Read<'a> {
     pub(crate) pref: &'a ProposalRef,
     pub(crate) p: &'a Proposal,
     pub(crate) changes: &'a [Change],
+    /// [`Candidate::acceptance`].
+    pub(crate) acceptance: Option<Hash>,
     /// The version's bound plan: none for a version with no bound plan (O19).
     pub(crate) plan_bound: Option<Hash>,
     /// Its change plan, or the error of reading it.
@@ -285,7 +291,7 @@ pub(crate) fn issues(
     // 1. the landing's checks
     let (mut issues, conflicted) = crate::gate::landing_readiness(st, r.pref, r.p, r.changes)?;
     // 2. check 1: a stable change records a briefing (O3)
-    issues.extend(check::briefing_issues(st, r.p, r.changes)?);
+    issues.extend(check::briefing_issues(st, r.p, r.changes, r.acceptance)?);
     // 3. the summary
     let summary = r.p.summary.as_deref().map(str::trim);
     if summary.is_none_or(str::is_empty) {
