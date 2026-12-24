@@ -332,9 +332,9 @@ def listed_test_count(text):
     summary = re.fullmatch(r'(\d+) tests?, (\d+) benchmarks?', lines[-1])
     entries = [line for line in lines[:-1] if line.endswith((': test', ': benchmark'))]
     if summary is None and not entries:
-        # A non-libtest executable may ignore --list and print its own test results
-        # (windows_lifecycle on Windows). Its raw output, not a claimed zero count,
-        # becomes the inventory value; a changed output or artifact refuses reuse.
+        # A non-libtest executable may ignore --list and print its own test results.
+        # Its raw output, not a claimed zero count, becomes the inventory value; a
+        # changed output or artifact refuses reuse.
         return None
     if summary is None or len(entries) != int(summary[1]) + int(summary[2]):
         raise Refusal('the warm test inventory has a mismatched --list count')
