@@ -1237,15 +1237,19 @@ fn scc10_restore_and_tag_collision_are_atomic() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     // B is a copy: it holds the remote and the base
     let b = copy_of("b", &a, &hub1);
-    // a refused restore exits non-zero and moves nothing (a hub code in no table is core's own
-    // text), and a retry takes
+    // a refused restore exits non-zero and moves nothing (a hub code in no table is core's code
+    // with the hub's code and words, D-VYRZC), and a retry takes
     hub1.script(&[Verdict::Refuse(422, "E_HUB_REFUSED".into())]);
     let v = a.cli_refused(&["push", "--restore", "p.rdydump"]);
     assert_eq!(v["canon"]["status"], "refused", "{v}");
     assert_eq!(v["canon"]["error"]["code"], "E_UPSTREAM_REFUSED", "{v}");
     assert_eq!(
         v["canon"]["error"]["message"],
-        "the hub refused the request"
+        "the hub refused the request with E_HUB_REFUSED: the hub's gate refused the write"
+    );
+    assert_eq!(
+        v["canon"]["error"]["fix"],
+        "change the work, then push again"
     );
     assert_eq!(hub1.canon(), None, "a refused restore moves nothing");
     let v = a.cli_ok(&["push", "--restore", "p.rdydump"]);
