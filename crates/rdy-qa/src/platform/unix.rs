@@ -2179,8 +2179,10 @@ mod tests {
             std::os::unix::net::UnixStream::connect(agent.socket_path()).expect("connect");
         // a client that waits for a reply gets end of file, not a hang
         let mut buf = [0u8; 1];
-        use std::io::Read;
-        assert_eq!(held.read(&mut buf).expect("read"), 0);
+        assert_eq!(
+            crate::http::read_retry(&mut held, &mut buf).expect("read"),
+            0
+        );
         assert_eq!(agent.connections(), 2);
     }
 

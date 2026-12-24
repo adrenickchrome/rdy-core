@@ -373,7 +373,7 @@ fn sg6_landing_child() {
         }
         std::fs::write(&marker, b"").expect("the marker file");
         // the parent kills this process here; EOF means the parent is gone
-        let _ = std::io::Read::read(&mut std::io::stdin(), &mut [0u8; 1]);
+        let _ = rdy_qa::http::read_retry(&mut std::io::stdin(), &mut [0u8; 1]);
         std::process::exit(3);
     });
     let run = rdy_daemon::start(ServeOptions {

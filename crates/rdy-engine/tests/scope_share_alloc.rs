@@ -789,6 +789,16 @@ const CENSUS_AT: [usize; 4] = [0, 5, 24, 96];
 const REWRITTEN: usize = 5;
 const REVIEWS: usize = 3;
 
+/// The first landing whose allocations the content run records: in a deep run the first after
+/// the release at 24, else the first of the last 12.
+fn first_recorded() -> usize {
+    if std::env::var("RDY_QA_DEEP").is_ok_and(|v| v == "1") {
+        CENSUS_AT[2] + 1
+    } else {
+        CENSUS_AT[3] - 11
+    }
+}
+
 fn sentence(k: usize, n: usize) -> String {
     format!(
         "Every job of kind {k} retries for {:03} seconds and then reports a failure to the owner of queue {k}.",
@@ -1092,8 +1102,8 @@ struct Released {
     logged_published: bool,
     /// The excess once every owner is released and the fresh open's reads are made again.
     excess: isize,
-    /// At the last checkpoint of a tracked run: the allocations made from the first
-    /// checkpoint's release to this checkpoint that are still live after its release, by owner
+    /// At the last checkpoint of a tracked run: the allocations made in the recorded window
+    /// that are still live after this checkpoint's release, by owner
     /// ([`attribute`]). Made inside the recorder: dropped with `drop_uncounted`.
     survivors: Option<Survivors>,
     /// At the last checkpoint of a tracked run: the allocations of the same window that the
@@ -1588,10 +1598,10 @@ struct Run {
 /// The census's four runs, made once and read by each census pin under the binary's lock:
 /// reused names, a new view closed per landing, real content added per landing, and the second
 /// workload again with an old reader held from landing 5 to the release at 96. Where each
-/// allocation is made is kept between the two releases in the run that adds content, which
+/// allocation is made is kept from [`first_recorded`] to 96 in the run that adds content, which
 /// takes the path a new view closed per landing takes too, and over landings 1 to 5 (the old
 /// reader's) in both runs of the second workload: the recorder captures a backtrace for each
-/// allocation, so the other runs keep the binary's time down.
+/// allocation, so these windows keep the binary's time down.
 fn runs() -> &'static [Run] {
     static RUNS: std::sync::OnceLock<Vec<Run>> = std::sync::OnceLock::new();
     RUNS.get_or_init(|| {
@@ -1604,7 +1614,7 @@ fn runs() -> &'static [Run] {
         .into_iter()
         .map(|(kind, reader)| {
             let window = match kind {
-                Kind::Content => Some((25, CENSUS_AT[3])),
+                Kind::Content => Some((first_recorded(), CENSUS_AT[3])),
                 Kind::NewClosed => Some((1, 5)),
                 Kind::Reused => None,
             };
@@ -1639,31 +1649,32 @@ fn print_release(kind: Kind, reader: bool, rel: &Released) {
     }
 }
 
-/// r6901: the same-workload census, reconciled owner by owner. In each workload (reused
-/// names, a new view closed per landing, and real content added per landing) what the
-/// project's handle retains beyond a fresh open of the same project, less both drift caches,
-/// is counted at 0, 5, 24 and 96 landings, with the owners counted apart. The views, closed
-/// entries and plan heads are copied and measured: within the metadata model at every
-/// checkpoint. No state published at one checkpoint is held at the next. The brief registry
-/// and the store's snapshot maps stay within their caps. At 24 and 96 every owner is released
-/// alone, in turn ([`RELEASES`]), and what each frees is reported: the drift cache frees no
-/// more than it accounts, and the index database is released with every other owner already
-/// released (canon's steps emptied, the state republished on the same index). In the content
-/// run, where each allocation made between the two releases was made is kept while it lives:
-/// every allocation of those 72 landings that the index database's release frees belongs to
-/// the database (redb) or to the store's included sets by view name, and after the release at
-/// 96 every one still live belongs to a named owner. An old reader held from landing 5 frees
-/// bytes of its own when it drops; landings 1 to 5, the reader's, keep where each allocation
-/// they make was made, and once the reader drops and every owner is released at 96, every one
-/// still live belongs to a named owner. Its excess at 96 is reported beside the same workload's
-/// run without it.
+/// r6901: the same-workload census, reconciled owner by owner. In each workload (reused names,
+/// a new view closed per landing, and real content added per landing) what the project's handle
+/// retains beyond a fresh open of the same project, less both drift caches, is counted at 0, 5,
+/// 24 and 96 landings, with the owners counted apart. The views, closed entries and plan heads
+/// are copied and measured: within the metadata model at every checkpoint. No state published
+/// at one checkpoint is held at the next. The brief registry and the store's snapshot maps stay
+/// within their caps. At 24 and 96 every owner is released alone, in turn ([`RELEASES`]), and
+/// what each frees is reported: the drift cache frees no more than it accounts, and the index
+/// database is released with every other owner already released (canon's steps emptied, the
+/// state republished on the same index). In the content run, where each allocation of the
+/// recorded landings ([`first_recorded`] to 96) was made is kept while it lives: every
+/// allocation of those landings that the index database's release frees belongs to the database
+/// (redb) or to the store's included sets by view name, and after the release at 96 every one
+/// still live belongs to a named owner. An old reader held from landing 5 frees bytes of its
+/// own when it drops; landings 1 to 5, the reader's, keep where each allocation they make was
+/// made, and once the reader drops and every owner is released at 96, every one still live
+/// belongs to a named owner. Its excess at 96 is reported beside the same workload's run
+/// without it.
 #[test]
 fn r6901_retained_bytes_census() {
     let _serial = serial();
     let plain = &run_of(Kind::NewClosed, false).released;
+    let recorded = CENSUS_AT[3] - first_recorded() + 1;
     for run in runs() {
         let (kind, reader, rows, released) = (run.kind, run.reader, &run.rows, &run.released);
-        // the run whose 72 landings between the releases are tracked
+        // the run whose last landings are tracked
         let tracked = kind == Kind::Content;
         for r in rows {
             eprintln!(
@@ -1802,7 +1813,7 @@ fn r6901_retained_bytes_census() {
             .expect("the reindex freed the window's");
         assert!(
             freed_unnamed.is_empty(),
-            "{kind:?}: the index database's release freed {} allocations of the 72 landings with no named owner",
+            "{kind:?}: the index database's release freed {} allocations of the {recorded} landings with no named owner",
             freed_unnamed.len()
         );
         let (named, unnamed) = late.survivors.as_ref().expect("the run was tracked");
@@ -1812,12 +1823,12 @@ fn r6901_retained_bytes_census() {
             .map(|(_, b, _)| b)
             .sum();
         eprintln!(
-            "{kind:?}: of the 72 landings' allocations, {rdy_bytes} bytes stay live with named owners of rdy's (the excess grew {})",
+            "{kind:?}: of the {recorded} landings' allocations, {rdy_bytes} bytes stay live with named owners of rdy's (the excess grew {})",
             late.excess - early.excess
         );
         assert!(
             unnamed.is_empty(),
-            "{kind:?}: {} allocations of the 72 landings stay live after every release with no named owner; first allocation: {:#?}",
+            "{kind:?}: {} allocations of the {recorded} landings stay live after every release with no named owner; first allocation: {:#?}",
             unnamed.len(),
             unnamed.first()
         );
