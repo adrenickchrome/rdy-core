@@ -606,7 +606,7 @@ pub fn read_tail(mut r: impl Read, cap: usize) -> (Vec<u8>, usize) {
     let mut dropped = 0;
     let mut chunk = [0u8; 65536];
     loop {
-        match r.read(&mut chunk) {
+        match crate::http::read_retry(&mut r, &mut chunk) {
             Ok(0) | Err(_) => break,
             Ok(n) => {
                 buf.extend_from_slice(&chunk[..n]);
@@ -2186,6 +2186,12 @@ pub fn pool_order(keys: &[String], os: &str, allowances: &Allowances) -> Vec<usi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn issue180_read_tail_reads_past_an_interrupted_read() {
+        let r = crate::http::Script::interrupted(b"first ", b"second");
+        assert_eq!(read_tail(r, 1024), (b"first second".to_vec(), 0));
+    }
 
     fn args_of(c: &Command) -> Vec<String> {
         c.get_args()

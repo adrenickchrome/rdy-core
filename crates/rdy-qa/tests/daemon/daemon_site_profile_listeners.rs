@@ -463,7 +463,7 @@ fn assert_refusal(r: &http::Response, f: Refusal, what: &str) {
 /// ends, so it fails at once rather than waiting.
 #[track_caller]
 fn refused_events(port: u16, query: &str) -> http::Response {
-    use std::io::{Read, Write};
+    use std::io::Write;
     let mut s = TcpStream::connect(sock(port)).unwrap();
     s.set_read_timeout(Some(T)).unwrap();
     write!(
@@ -475,7 +475,7 @@ fn refused_events(port: u16, query: &str) -> http::Response {
     let mut chunk = [0u8; 4096];
     let mut checked = false;
     loop {
-        match s.read(&mut chunk) {
+        match http::read_retry(&mut s, &mut chunk) {
             Ok(0) => break,
             Ok(n) => got.extend_from_slice(&chunk[..n]),
             Err(e) => panic!(

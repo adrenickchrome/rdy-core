@@ -1234,7 +1234,7 @@ impl Consumer {
         let (tx, chunks) = mpsc::channel();
         std::thread::spawn(move || {
             let mut buf = [0u8; 4096];
-            while let Ok(n @ 1..) = stdout.read(&mut buf) {
+            while let Ok(n @ 1..) = rdy_qa::http::read_retry(&mut stdout, &mut buf) {
                 if tx.send(buf[..n].to_vec()).is_err() {
                     break;
                 }

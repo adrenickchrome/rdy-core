@@ -17,7 +17,7 @@ use rdy_qa::fixtures::{approver, writer};
 use rdy_qa::golden::{land, tiny};
 use rdy_qa::http::{self, Sse};
 use serde_json::{Value, json};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::TcpStream;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -162,7 +162,7 @@ fn get_or_head(url: &str) -> http::Response {
                 };
             }
         }
-        match s.read(&mut chunk) {
+        match http::read_retry(&mut s, &mut chunk) {
             Ok(0) | Err(_) => break,
             Ok(n) => got.extend_from_slice(&chunk[..n]),
         }
@@ -500,7 +500,7 @@ fn next_frame(client: &mut TcpStream, got: &mut Vec<u8>, from: usize) -> usize {
         if let Some(at) = got[from..].windows(2).position(|w| w == b"\n\n") {
             return from + at + 2;
         }
-        match client.read(&mut chunk) {
+        match http::read_retry(client, &mut chunk) {
             Ok(0) | Err(_) => return got.len(),
             Ok(n) => got.extend_from_slice(&chunk[..n]),
         }
@@ -517,7 +517,7 @@ fn stream_head(client: &mut TcpStream, got: &mut Vec<u8>) -> usize {
             assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
             return at + sse::RETRY.len();
         }
-        match client.read(&mut chunk) {
+        match http::read_retry(client, &mut chunk) {
             Ok(n) if n > 0 => got.extend_from_slice(&chunk[..n]),
             _ => panic!("the stream ended before its head"),
         }

@@ -2,6 +2,7 @@
 //! real TCP socket, independent of the daemon's dispatch. One request per connection; a reply is
 //! read whole (by `Content-Length`, chunked, or to the close), and an open reply is read one SSE
 //! message at a time with a deadline. Blocking std sockets, no new crate.
+use crate::http::read_retry;
 use serde_json::{Value, json};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -175,10 +176,15 @@ pub fn send_parts(addr: SocketAddr, parts: &[&[u8]]) -> Reply {
             break;
         }
     }
+    parse(read_reply(&mut s, addr))
+}
+
+/// Reads the reply from `addr` to its end.
+fn read_reply(s: &mut impl Read, addr: SocketAddr) -> Vec<u8> {
     let mut got = Vec::new();
     let mut chunk = [0u8; 16384];
     loop {
-        match s.read(&mut chunk) {
+        match read_retry(s, &mut chunk) {
             Ok(0) => break,
             Ok(n) => got.extend_from_slice(&chunk[..n]),
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
@@ -187,7 +193,7 @@ pub fn send_parts(addr: SocketAddr, parts: &[&[u8]]) -> Reply {
             Err(_) => break,
         }
     }
-    parse(got)
+    got
 }
 
 /// One reply off `bytes`: its head, and its body by its framing.
@@ -290,7 +296,7 @@ impl Stream {
             if let Some(at) = got.windows(4).position(|w| w == b"\r\n\r\n") {
                 break at;
             }
-            match stream.read(&mut chunk) {
+            match read_retry(&mut stream, &mut chunk) {
                 Ok(0) | Err(_) => panic!("no reply head: {}", String::from_utf8_lossy(&got)),
                 Ok(n) => got.extend_from_slice(&chunk[..n]),
             }
@@ -359,6 +365,8 @@ impl Stream {
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
                     return None;
                 }
+                // round the loop, so the time left to the deadline is worked out again
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(_) => self.ended = true,
             }
         }
@@ -435,4 +443,17 @@ pub fn initialize(id: u64, revision: &str) -> Value {
 pub fn listen(id: u64, uris: &[&str], meta: Value) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "method": "subscriptions/listen",
         "params": {"_meta": meta, "notifications": {"resourceSubscriptions": uris}}})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http::Script;
+
+    #[test]
+    fn issue180_an_interrupted_read_does_not_end_the_reply() {
+        let mut r = Script::interrupted(b"HTTP/1.1 200 OK\r\n", b"\r\nbody");
+        let got = read_reply(&mut r, SocketAddr::from(([127, 0, 0, 1], 1)));
+        assert_eq!(String::from_utf8_lossy(&got), "HTTP/1.1 200 OK\r\n\r\nbody");
+    }
 }

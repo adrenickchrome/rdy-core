@@ -282,7 +282,7 @@ fn events_head(url: &str, path: &str) -> String {
     let mut got = Vec::new();
     let mut byte = [0u8; 1];
     while !got.ends_with(b"retry: 2000\n\n") {
-        let n = s.read(&mut byte).unwrap();
+        let n = http::read_retry(&mut s, &mut byte).unwrap();
         assert_eq!(
             n,
             1,

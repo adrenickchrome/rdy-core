@@ -36,7 +36,7 @@ use rdy_render::publish::PublicationRenderer;
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -293,7 +293,7 @@ fn read_request(tls: &mut StreamOwned<ServerConnection, TcpStream>) -> Option<Re
         if let Some(i) = find(&buf, b"\r\n\r\n") {
             break i;
         }
-        match tls.read(&mut chunk) {
+        match rdy_qa::http::read_retry(tls, &mut chunk) {
             Ok(0) | Err(_) => return None,
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
         }
@@ -313,7 +313,7 @@ fn read_request(tls: &mut StreamOwned<ServerConnection, TcpStream>) -> Option<Re
         .map_or(0, |(_, v)| v.parse::<usize>().expect("content-length"));
     let mut body = buf[end + 4..].to_vec();
     while body.len() < length {
-        match tls.read(&mut chunk) {
+        match rdy_qa::http::read_retry(tls, &mut chunk) {
             Ok(0) | Err(_) => return None,
             Ok(n) => body.extend_from_slice(&chunk[..n]),
         }
