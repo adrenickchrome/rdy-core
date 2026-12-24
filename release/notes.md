@@ -1,6 +1,6 @@
 **Your intent, ready for anyone who needs it.** rdy stores what you intend and decided, and gives it to whoever needs it in a form they can use: a docs site for people, briefings and instructions for agents. Before an agent writes, rdy shows it what governs the change and what depends on it. After the write, rdy shows what the change affected. Nothing joins the accepted design until a person approves it.
 
-An agent can now read a doc as Markdown, edit it, and send the whole text back with one `markdown` op. rdy works out the block changes by anchor. The Markdown read now has end marks, so a program that parses that read must expect them: see Changes. On macOS and Linux, `rdy setup` and the hooks no longer overwrite a save that another tool makes while they run. The store and dump formats and the store features do not change, so rdy 0.72.0 opens a 0.71.0 store as it is. You do not need to dump and load. This release keeps the compatibility promise of Release 1. See "About Release 1" below.
+rdy 0.73.0 is a fix release for people who share a project through a hub. A push that a hub rule refuses now reads as refused, with the hub's message and fix. A pull now replays a landing that records a decision in a stable doc. It also replays a landing that chose an alternative, and `rdy fsck` passes after it. A pull can still set changes aside in a `pull-<n>` view: see Fixes for the limits. The store and dump formats and the store features do not change, so you do not need to dump and load. This release keeps the compatibility promise of Release 1. See "About Release 1" below.
 
 ## What you get
 
@@ -29,26 +29,26 @@ To install from the archive instead:
 **macOS (Apple silicon):**
 
 ```sh
-curl -LO https://github.com/adrenickchrome/rdy-core/releases/download/v0.72.0/rdy-0.72.0-aarch64-apple-darwin.tar.gz
-tar -xzf rdy-0.72.0-aarch64-apple-darwin.tar.gz
-mkdir -p ~/.local/bin && mv rdy-0.72.0-aarch64-apple-darwin/rdy ~/.local/bin/
+curl -LO https://github.com/adrenickchrome/rdy-core/releases/download/v0.73.0/rdy-0.73.0-aarch64-apple-darwin.tar.gz
+tar -xzf rdy-0.73.0-aarch64-apple-darwin.tar.gz
+mkdir -p ~/.local/bin && mv rdy-0.73.0-aarch64-apple-darwin/rdy ~/.local/bin/
 ```
 
 **Linux (x86_64):**
 
 ```sh
-curl -LO https://github.com/adrenickchrome/rdy-core/releases/download/v0.72.0/rdy-0.72.0-x86_64-unknown-linux-gnu.tar.gz
-tar -xzf rdy-0.72.0-x86_64-unknown-linux-gnu.tar.gz
-mkdir -p ~/.local/bin && mv rdy-0.72.0-x86_64-unknown-linux-gnu/rdy ~/.local/bin/
+curl -LO https://github.com/adrenickchrome/rdy-core/releases/download/v0.73.0/rdy-0.73.0-x86_64-unknown-linux-gnu.tar.gz
+tar -xzf rdy-0.73.0-x86_64-unknown-linux-gnu.tar.gz
+mkdir -p ~/.local/bin && mv rdy-0.73.0-x86_64-unknown-linux-gnu/rdy ~/.local/bin/
 ```
 
 **Windows (x86_64), in PowerShell:**
 
 ```powershell
-Invoke-WebRequest -OutFile rdy-0.72.0-x86_64-pc-windows-msvc.tar.gz https://github.com/adrenickchrome/rdy-core/releases/download/v0.72.0/rdy-0.72.0-x86_64-pc-windows-msvc.tar.gz
-tar.exe -xzf rdy-0.72.0-x86_64-pc-windows-msvc.tar.gz
+Invoke-WebRequest -OutFile rdy-0.73.0-x86_64-pc-windows-msvc.tar.gz https://github.com/adrenickchrome/rdy-core/releases/download/v0.73.0/rdy-0.73.0-x86_64-pc-windows-msvc.tar.gz
+tar.exe -xzf rdy-0.73.0-x86_64-pc-windows-msvc.tar.gz
 New-Item -ItemType Directory -Force "$HOME\.local\bin" | Out-Null
-Move-Item -Force rdy-0.72.0-x86_64-pc-windows-msvc\rdy.exe "$HOME\.local\bin\"
+Move-Item -Force rdy-0.73.0-x86_64-pc-windows-msvc\rdy.exe "$HOME\.local\bin\"
 ```
 
 On macOS and Linux, if `~/.local/bin` is not on your PATH, add `export PATH="$HOME/.local/bin:$PATH"` to your shell profile. On Windows, add `$HOME\.local\bin` to your PATH. Then check:
@@ -57,7 +57,7 @@ On macOS and Linux, if `~/.local/bin` is not on your PATH, add `export PATH="$HO
 rdy --version
 ```
 
-It prints `rdy 0.72.0`.
+It prints `rdy 0.73.0`.
 
 On macOS, if you downloaded the archive in a browser instead of with curl, macOS may block the binary. Run `xattr -d com.apple.quarantine ~/.local/bin/rdy` once.
 
@@ -77,7 +77,7 @@ Each installer checks the release signature and the archive's SHA-256 before it 
 
 ## Release key
 
-This release is signed by rdy's machine release key, the same key that signed 0.46.0, 0.47.0, 0.48.0, 0.49.0, 0.50.0, 0.51.0, 0.52.0, 0.53.0, 0.54.0, 0.55.0, 0.56.0, 0.57.0, 0.60.0, 0.61.0, 0.62.0, 0.63.0, 0.64.0, 0.65.0, 0.66.0, 0.67.0, 0.68.0, 0.69.0, 0.70.0 and 0.71.0. To check the signature of your download, follow "Verify the download" in the README. The allowed-signers line for v0.72.0:
+This release is signed by rdy's machine release key, the same key that signed 0.46.0, 0.47.0, 0.48.0, 0.49.0, 0.50.0, 0.51.0, 0.52.0, 0.53.0, 0.54.0, 0.55.0, 0.56.0, 0.57.0, 0.60.0, 0.61.0, 0.62.0, 0.63.0, 0.64.0, 0.65.0, 0.66.0, 0.67.0, 0.68.0, 0.69.0, 0.70.0, 0.71.0 and 0.72.0. To check the signature of your download, follow "Verify the download" in the README. The allowed-signers line for v0.73.0:
 
 ```text
 rdy-release namespaces="rdy-release-v1" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIUyk+U70yjuD/Ixg86ti9BBo0Kc/NL0ps3KAOAIVC/8
@@ -85,7 +85,7 @@ rdy-release namespaces="rdy-release-v1" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIUy
 
 Fingerprint: `SHA256:Tj8hfra0U07asaeSZkt1b5e1HGJ+w8vMzLrn+G6/+/M`.
 
-Compare this line and fingerprint with the ones in the README at v0.72.0. Use the key only when both match.
+Compare this line and fingerprint with the ones in the README at v0.73.0. Use the key only when both match.
 
 ## Try it: your first project
 
@@ -161,56 +161,33 @@ Compare this line and fingerprint with the ones in the README at v0.72.0. Use th
 
    The site keeps running after `rdy site` exits. To stop it, close your agent's session first: quit the agent, or end the `rdy mcp` process that your client started. `rdy mcp` ends when its standard input closes. Then run `rdy serve --stop` in the project folder. An `rdy mcp` that is still open logs `E_DAEMON_GONE`. `rdy serve --stop` prints `stopped`, or `no daemon running` when none was running. Your meta project has its own daemon, which starts at the agent's first `rdy_instructions` call. Stop it with `rdy serve --stop --project <path>`. Use the path that `rdy setup` printed when it created the project. By default, the path is `.rdy/meta` in your home folder, such as `~/.rdy/meta`.
 
-## What changed since 0.71.0
-
-### New features
-
-- **Write a whole doc as Markdown.** An agent reads a doc with `rdy_read` in `markdown` format and edits the text. It sends the text back with one `markdown` op in `rdy_write`: `{"op":"markdown","id":<doc id or path>,"markdown":".."}`. rdy matches blocks by their anchors, never by their text, and computes the creates, updates, moves and deletes. A block with no anchor is new.
-- **What the op keeps.** Decisions, questions, rationale, findings, sources and other supporting blocks stay as they are. rdy refuses a text that changes one. Links and other fields that the read does not show stay too.
-- **The reply.** It adds `markdown: {doc, creates, updates, moves, deletes, unmapped}`. `rdy_schema` lists the op under `ops.markdown`.
-- **For programs that embed rdy.** The engine API gains `OpInput::Markdown`, `WriteResult.markdown` and the `markdown_write` module.
-
-An agent reads the whole doc in one page, edits the text, briefs the doc, and writes it back:
-
-```text
-rdy_read {"id": "guides/limits", "format": "markdown", "max_tokens": 100000}
-
-(edit the text of the reply; keep each anchor and each end mark)
-
-rdy_brief {"ids": ["<doc id>"]}
-rdy_write {"ops": [{"op": "markdown", "id": "guides/limits", "markdown": "<the edited text>"}], "brief": "<base.token>"}
-```
-
-**Know the costs before you use the op:**
-
-- **A block that you leave out of the text is deleted.** The reply lists every create, update, move and delete.
-- **rdy refuses a delete while the block's own anchor is still in the text.** An unclosed code fence or comment, a lost blank line, or a bullet, quote mark or emphasis before the anchor causes this refusal. To delete a block, take out its anchor too.
-- **In some cases rdy still deletes the block.** This happens when its anchor stands between the anchor and the end mark of another block. Its words then become part of that other block. It also happens when a `#`, a table pipe, a backslash or an invisible character is before a content block's anchor. It also happens when the id stands in the middle of a line, or in the other kind's form, such as `{#<id>}` for a content block. The reply lists the delete.
-- **A damaged anchor loses more than the anchor.** The words stay as a new block, but the old id, the hidden fields and the links are lost. A `#` before an anchor also makes a new section, and the blocks after it move into it.
-- **The doc must fit in one page of at most 100,000 tokens.** Read it with a `max_tokens` that holds it. rdy refuses a partial read. A doc that needs more cannot use the op, and a doc that has a section with a body cannot either.
-- **The op is the only op of its write.** The write needs a briefing that covers the doc, also for a draft doc.
-- **A doc that changed after your read is refused** with `E_STALE_BASE`. Read the doc again and make your edit in the new text. A new briefing does not help.
+## What changed since 0.72.0
 
 ### Changes
 
-- **The Markdown read has end marks. A program that parses this read must expect them.** A `markdown` read now holds lines that are not content. `` `/<id>` `` ends a block or a section where Markdown alone would lose the end. `` `/<doc id>@<12 hex>` `` ends a doc when one page holds the whole read. `` `!<id>` `` ends a block that the budget cut. What to do: skip these lines. A mark starts with `/` or `!`, so do not read it as a block anchor. Each block or section mark follows a blank line. Do not copy a mark into the `body` of a `create` or `update` op. The marks count in the token budget, so a doc that just fit one page can now page. `compact` and `yaml` reads do not change.
-- **A root lock outside `.rdy` can refuse a command.** While another process holds it, rdy refuses a writable open, `rdy init`, `rdy upgrade` and a load with `E_LOCKED`. It also refuses a clone of a dump or a project folder this way. A daemon start fails with `E_DAEMON_START`. What to do: run `rdy serve --stop` in the project. When someone removed or replaced `.rdy`, that command can print `no daemon running` while the old daemon still runs. Then close the agent sessions of the project, and try again.
-- **A writer stops when its store is gone.** When someone removes, moves or replaces `.rdy` or `.rdy/store` under a writer, it refuses the write with `E_IO`. A daemon then stops. What to do: start a new session on the store that you want.
-- **rdy needs a folder for the root lock.** When it cannot use that folder, no writable open works, and rdy reports `E_IO`. A command that needs a new daemon reports `E_DAEMON_START`, also when it only reads. On Windows, a service or script that clears `LOCALAPPDATA` meets this. What to do: keep `LOCALAPPDATA` set. On macOS and Linux, make the folder that the message names your own private directory. On Linux you can also unset `XDG_RUNTIME_DIR`.
+- **Upgrade to 0.73.0.** You need no step of your own for the store. Store format 19, dump format 4 and the store features stay as in rdy 0.72.0. You do not need to dump and load. rdy 0.73.0 opens a 0.72.0 store as it is, and loads every earlier dump. The agent guide's text changes, so the rulesets whose text changed get new kungfu values. After the upgrade, each agent calls `rdy_instructions` again for its current values.
 
-- **Upgrade to 0.72.0.** You need no step of your own for the store. Store format 19, dump format 4 and the store features stay as in rdy 0.71.0. rdy 0.72.0 opens a 0.71.0 store as it is, and loads every earlier dump. rdy 0.71.0 also opens a store that rdy 0.72.0 wrote. rdy 0.71.0 takes no root lock, so stop every older rdy process of a project before you load or clone over it. The agent guide's text changes, so the rulesets whose text changed get new kungfu values. After the upgrade, each agent calls `rdy_instructions` again for its current values.
+**After a pull that met a choice between alternatives, use only rdy 0.73.0 or later on that project folder.** rdy 0.72.0 still opens a store that rdy 0.73.0 wrote. But its `rdy fsck` fails there, and it refuses to load a dump of that project. This holds when the pull replayed the choice, and when it set the choice aside in a `pull-<n>` view.
+
+- **For programs that embed rdy.** `readiness::Candidate` gains the field `acceptance`. `check::landing_projection` gains the argument `acceptance`.
 
 ### Fixes
 
-- **`rdy setup` and the hooks keep a save from another tool.** On macOS and Linux, `rdy setup` and the hook install or removal no longer overwrite such a save. The hook reports `W_HOOK_CONFLICT`. `rdy setup` reads the file again, up to 3 times, then refuses with `E_IO`. Run `rdy setup` again. Windows is unchanged.
-- **A load no longer starts under an old writer.** A load, or a clone of a dump or a project folder, is now refused while an old writer of the target runs. This also holds when someone removed or replaced `.rdy`.
-- **Two different snapshot deltas for one landing are refused** before they reach disk. Before, they could stay in the log and fail the replay.
-- **A log that lost acknowledged writes is refused,** also when rdy rebuilds an index that an older rdy wrote. A refused open keeps the old index.
+- **A push that a hub rule refuses is reported as refused.** Before, rdy said `E_UPSTREAM_UNCERTAIN`: the push may have completed. Now rdy shows the hub's code, message and fix, and a request id to quote to the operator. The write reads as refused, and rdy removes the pending write. rdy knows five more hub codes: `E_HUB_FORCE_BLOCKED`, `E_HUB_PUSH_RESTRICTED`, `E_HUB_APPROVAL_NEEDED`, `E_HUB_APPROVAL_UNVERIFIED` and `E_HUB_REQUEST_AMBIGUOUS`. Other hub refusals whose entries have no `severity` or `block` now read as refusals too, also on reads. For a hub code that rdy does not know, rdy says only that the hub refused the request.
+- **A pull replays a landing that records a decision in a stable doc.** Before, the pull stopped with `E_BRIEF_REQUIRED` and moved the changes to a `pull-<n>` view. Now the pull replays the landing, also a landing that you made with rdy 0.72.0. A `pull-<n>` view that holds a decision now proposes and lands in your project.
+- **A pull replays a landing that chose an alternative.** Before, the pull set the landing aside with `E_ALT_DECISION`, and `rdy fsck` then failed. Now the pull replays it, in a stable or a draft doc, and `rdy fsck` passes after it.
+
+**What these fixes do not cover:**
+
+- A pull still moves changes to a `pull-<n>` view for other causes. Examples are a conflict with the hub, another gate failure, removed content, `--strict` and `reviews.require_up_to_date`.
+- A pull can still move a landing that a policy approved to a `pull-<n>` view. Propose that view and have a person approve it.
+- A hub that checks landings with its own rdy can refuse a landed `pull-<n>` view that holds a decision.
+- A push still reads as `E_UPSTREAM_UNCERTAIN` when rdy cannot prove that the hub refused it, for example after a lost connection. An ambiguous landing request can read this way: see Known issues.
+- While the hub runs an older rdy, these three fixes work with rdy 0.73.0 on your machine. A hub that checks landings with an older rdy can still refuse a landing that your pull replayed.
 
 ### Project and build
 
-- **A new contract.** The folder `crates/rdy-qa/fixtures/contracts/` gains `rdy-0720-v1.json`.
-- **Tests.** Test changes make the whole nightly suite pass on macOS and Windows. They do not change how rdy behaves.
+- **Tests.** Changes to the tests and the test report do not change how rdy behaves.
 
 ## Feedback
 
@@ -276,6 +253,9 @@ This is early. Tell us what worked and what did not: https://github.com/adrenick
   - A clone refuses a hub pack whose custom parent pack this rdy does not have, with `E_BAD_INPUT`.
   - When the last flush of the folder fails after the clone is in place, the clone returns `E_IO` but leaves the project there.
   - A pull reply does not list the warnings about removals that a publication does not cover. `rdy status` and `rdy_overview` show them in `uncovered_warnings`.
+  - A pull can still move a landing that a policy approved to a `pull-<n>` view. Propose that view and have a person approve it.
+  - With a hub that sends no code, message and fix for each entry, an ambiguous landing request can still read as `E_UPSTREAM_UNCERTAIN`. If a second push gives the same error, look on the hub for more than one open landing request that matches your push.
+  - A hub that checks landings with its own rdy can refuse a landed `pull-<n>` view that holds a decision.
 - Forks at a tag:
   - When the last sync of the folder fails after a fork is in place, the fork returns `E_IO` but leaves a complete project there. A retry then gives `E_ALREADY_EXISTS`. Check the project with `rdy fsck`, or remove the folder and fork again.
   - In a fork, a search in the scope of a proposal, by its full hash, can read a correction made after the tag.
@@ -291,7 +271,7 @@ This is early. Tell us what worked and what did not: https://github.com/adrenick
   - Your own writes made before a pull or a clone into the project wait for `rdy compact` too. The pass after a later write does not count them.
   - `rdy fsck` accepts a `Received` row in the span map that points past the end of the log. Only store files that do not match can make one.
   - In rdy-adapter, a hub move with no removals writes no `Received` row, so the next write on that holder maps the moved history.
-- Sync with a hub, from this release:
+- Hub downloads and large replies:
   - A dump download refuses a reply with any `Content-Encoding` other than identity.
   - A get that a hub refuses for its size, with no `args.get_batch_bytes` in the refusal, ends the clone or pull with the hub's error.
 - Search:
@@ -392,8 +372,8 @@ This is early. Tell us what worked and what did not: https://github.com/adrenick
 
 rdy is licensed MIT OR Apache-2.0. The binaries also contain two libraries under the [Mozilla Public License 2.0](https://www.mozilla.org/MPL/2.0/): `imbl` 7.0.2 and `imbl-sized-chunks` 0.2.0. This release attaches the exact source code of each, as its crates.io crate file. Each SHA-256 matches rdy's `Cargo.lock` at this release:
 
-- [imbl-7.0.2.crate](https://github.com/adrenickchrome/rdy-core/releases/download/v0.72.0/imbl-7.0.2.crate) — SHA-256: `46bad832b9b463ed9398b8506488cc2e3b897a9d44f13af115f382aac71f4fec`
-- [imbl-sized-chunks-0.2.0.crate](https://github.com/adrenickchrome/rdy-core/releases/download/v0.72.0/imbl-sized-chunks-0.2.0.crate) — SHA-256: `2a0813be332553f857953298749fa19549e8b61b80589757c29b4e2a804fa9c6`
+- [imbl-7.0.2.crate](https://github.com/adrenickchrome/rdy-core/releases/download/v0.73.0/imbl-7.0.2.crate) — SHA-256: `46bad832b9b463ed9398b8506488cc2e3b897a9d44f13af115f382aac71f4fec`
+- [imbl-sized-chunks-0.2.0.crate](https://github.com/adrenickchrome/rdy-core/releases/download/v0.73.0/imbl-sized-chunks-0.2.0.crate) — SHA-256: `2a0813be332553f857953298749fa19549e8b61b80589757c29b4e2a804fa9c6`
 
 Each archive's `THIRD-PARTY-NOTICES.txt` gives the license of every library in the binary.
 
@@ -452,11 +432,11 @@ cd '/path/to/download' &&
 'printf' '%s\n' 'rdy-release namespaces="rdy-release-v1" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIUyk+U70yjuD/Ixg86ti9BBo0Kc/NL0ps3KAOAIVC/8' > '/path/to/download/release-allowed-signers' &&
 'ssh-keygen' '-Y' 'verify' '-f' 'release-allowed-signers' '-I' 'rdy-release' '-n' 'rdy-release-v1' '-s' 'SHA256SUMS.sig' < '/path/to/download/SHA256SUMS' &&
 'shasum' '-a' '256' '-c' '--ignore-missing' 'SHA256SUMS' &&
-'mkdir' '/path/to/unpack' '/path/to/rdy-0.72.0' &&
-'tar' '-xzf' '/path/to/download/rdy-0.72.0-aarch64-apple-darwin.tar.gz' '-C' '/path/to/unpack' &&
-'mkdir' '-p' '/path/to/rdy-0.72.0/bin' &&
-'install' '-m' '755' '/path/to/unpack/rdy-0.72.0-aarch64-apple-darwin/rdy' '/path/to/rdy-0.72.0/bin/rdy' &&
-'/path/to/rdy-0.72.0/bin/rdy' '--version'
+'mkdir' '/path/to/unpack' '/path/to/rdy-0.73.0' &&
+'tar' '-xzf' '/path/to/download/rdy-0.73.0-aarch64-apple-darwin.tar.gz' '-C' '/path/to/unpack' &&
+'mkdir' '-p' '/path/to/rdy-0.73.0/bin' &&
+'install' '-m' '755' '/path/to/unpack/rdy-0.73.0-aarch64-apple-darwin/rdy' '/path/to/rdy-0.73.0/bin/rdy' &&
+'/path/to/rdy-0.73.0/bin/rdy' '--version'
 ```
 
 On Linux amd64:
@@ -466,11 +446,11 @@ cd '/path/to/download' &&
 'printf' '%s\n' 'rdy-release namespaces="rdy-release-v1" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIUyk+U70yjuD/Ixg86ti9BBo0Kc/NL0ps3KAOAIVC/8' > '/path/to/download/release-allowed-signers' &&
 'ssh-keygen' '-Y' 'verify' '-f' 'release-allowed-signers' '-I' 'rdy-release' '-n' 'rdy-release-v1' '-s' 'SHA256SUMS.sig' < '/path/to/download/SHA256SUMS' &&
 'sha256sum' '-c' '--ignore-missing' 'SHA256SUMS' &&
-'mkdir' '/path/to/unpack' '/path/to/rdy-0.72.0' &&
-'tar' '-xzf' '/path/to/download/rdy-0.72.0-x86_64-unknown-linux-gnu.tar.gz' '-C' '/path/to/unpack' &&
-'mkdir' '-p' '/path/to/rdy-0.72.0/bin' &&
-'install' '-m' '755' '/path/to/unpack/rdy-0.72.0-x86_64-unknown-linux-gnu/rdy' '/path/to/rdy-0.72.0/bin/rdy' &&
-'/path/to/rdy-0.72.0/bin/rdy' '--version'
+'mkdir' '/path/to/unpack' '/path/to/rdy-0.73.0' &&
+'tar' '-xzf' '/path/to/download/rdy-0.73.0-x86_64-unknown-linux-gnu.tar.gz' '-C' '/path/to/unpack' &&
+'mkdir' '-p' '/path/to/rdy-0.73.0/bin' &&
+'install' '-m' '755' '/path/to/unpack/rdy-0.73.0-x86_64-unknown-linux-gnu/rdy' '/path/to/rdy-0.73.0/bin/rdy' &&
+'/path/to/rdy-0.73.0/bin/rdy' '--version'
 ```
 
 On Windows amd64, in PowerShell:
@@ -483,16 +463,16 @@ $s = [IO.File]::Open('C:\path\to\download\release-allowed-signers', [IO.FileMode
 & 'cmd.exe' '/d' '/c' 'ssh-keygen.exe -Y verify -f release-allowed-signers -I rdy-release -n rdy-release-v1 -s SHA256SUMS.sig < SHA256SUMS'
 if ($LASTEXITCODE -ne 0) { throw 'a step failed' }
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $n = 0; foreach ($line in [IO.File]::ReadAllLines('C:\path\to\download\SHA256SUMS')) { $want = $line.Substring(0, 64); $name = $line.Substring(66); $file = [IO.Path]::Combine('C:\path\to\download', $name); if (Test-Path -LiteralPath $file) { $got = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLower(); if ($got -cne $want) { throw ($name + ': FAILED') }; [Console]::Out.Write($name + ': OK' + [char]10); $n++ } }; if ($n -eq 0) { throw 'no archive was checked' }
-foreach ($dir in @('C:\path\to\unpack', 'C:\path\to\rdy-0.72.0')) { if (Test-Path -LiteralPath $dir) { throw ($dir + ' exists') }; [void][IO.Directory]::CreateDirectory($dir) }
-& (Join-Path $env:SystemRoot 'System32\tar.exe') '-xzf' 'C:\path\to\download\rdy-0.72.0-x86_64-pc-windows-msvc.tar.gz' '-C' 'C:\path\to\unpack'
+foreach ($dir in @('C:\path\to\unpack', 'C:\path\to\rdy-0.73.0')) { if (Test-Path -LiteralPath $dir) { throw ($dir + ' exists') }; [void][IO.Directory]::CreateDirectory($dir) }
+& (Join-Path $env:SystemRoot 'System32\tar.exe') '-xzf' 'C:\path\to\download\rdy-0.73.0-x86_64-pc-windows-msvc.tar.gz' '-C' 'C:\path\to\unpack'
 if ($LASTEXITCODE -ne 0) { throw 'a step failed' }
-[void][IO.Directory]::CreateDirectory('C:\path\to\rdy-0.72.0\bin')
-[IO.File]::Copy('C:\path\to\unpack\rdy-0.72.0-x86_64-pc-windows-msvc\rdy.exe', 'C:\path\to\rdy-0.72.0\bin\rdy.exe')
-& 'C:\path\to\rdy-0.72.0\bin\rdy.exe' '--version'
+[void][IO.Directory]::CreateDirectory('C:\path\to\rdy-0.73.0\bin')
+[IO.File]::Copy('C:\path\to\unpack\rdy-0.73.0-x86_64-pc-windows-msvc\rdy.exe', 'C:\path\to\rdy-0.73.0\bin\rdy.exe')
+& 'C:\path\to\rdy-0.73.0\bin\rdy.exe' '--version'
 if ($LASTEXITCODE -ne 0) { throw 'a step failed' }
 }
 # Add the version's bin directory to PATH in this session:
-# $env:Path = 'C:\path\to\rdy-0.72.0\bin;' + $env:Path
+# $env:Path = 'C:\path\to\rdy-0.73.0\bin;' + $env:Path
 # rdy needs SSH_AUTH_SOCK, even when ssh works without it. Set it to the agent pipe:
 # $env:SSH_AUTH_SOCK = '\\.\pipe\openssh-ssh-agent'
 ```
@@ -506,16 +486,16 @@ cd '/path/to/download' &&
 'printf' '%s\n' 'rdy-release namespaces="rdy-release-v1" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIUyk+U70yjuD/Ixg86ti9BBo0Kc/NL0ps3KAOAIVC/8' > '/path/to/download/release-allowed-signers' &&
 'ssh-keygen' '-Y' 'verify' '-f' 'release-allowed-signers' '-I' 'rdy-release' '-n' 'rdy-release-v1' '-s' 'SHA256SUMS.sig' < '/path/to/download/SHA256SUMS' &&
 'shasum' '-a' '256' '-c' '--ignore-missing' 'SHA256SUMS' &&
-'xattr' '-d' 'com.apple.quarantine' '/path/to/download/rdy-0.72.0-aarch64-apple-darwin.tar.gz' &&
-'mkdir' '/path/to/unpack' '/path/to/rdy-0.72.0' &&
-'tar' '-xzf' '/path/to/download/rdy-0.72.0-aarch64-apple-darwin.tar.gz' '-C' '/path/to/unpack' &&
-'mkdir' '-p' '/path/to/rdy-0.72.0/bin' &&
-'install' '-m' '755' '/path/to/unpack/rdy-0.72.0-aarch64-apple-darwin/rdy' '/path/to/rdy-0.72.0/bin/rdy' &&
-'/path/to/rdy-0.72.0/bin/rdy' '--version'
+'xattr' '-d' 'com.apple.quarantine' '/path/to/download/rdy-0.73.0-aarch64-apple-darwin.tar.gz' &&
+'mkdir' '/path/to/unpack' '/path/to/rdy-0.73.0' &&
+'tar' '-xzf' '/path/to/download/rdy-0.73.0-aarch64-apple-darwin.tar.gz' '-C' '/path/to/unpack' &&
+'mkdir' '-p' '/path/to/rdy-0.73.0/bin' &&
+'install' '-m' '755' '/path/to/unpack/rdy-0.73.0-aarch64-apple-darwin/rdy' '/path/to/rdy-0.73.0/bin/rdy' &&
+'/path/to/rdy-0.73.0/bin/rdy' '--version'
 ```
 
 Add the version's bin directory to PATH in this shell.
-Replace `<version-prefix>` with the version prefix, such as `/path/to/rdy-0.72.0`:
+Replace `<version-prefix>` with the version prefix, such as `/path/to/rdy-0.73.0`:
 
 ```sh
 export PATH="<version-prefix>/bin:$PATH"
