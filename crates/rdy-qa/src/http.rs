@@ -88,23 +88,7 @@ pub fn try_raw(addr: SocketAddr, request: &str) -> std::io::Result<Response> {
     // a server that closes at once may reset the write: what it sent still counts
     let wrote = s.write_all(request.as_bytes());
     if wrote.is_ok() {
-        let mut chunk = [0u8; 8192];
-        loop {
-            match s.read(&mut chunk) {
-                Ok(0) => {
-                    ended = "end of stream".into();
-                    break;
-                }
-                Ok(n) => got.extend_from_slice(&chunk[..n]),
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                    panic!("no answer from {addr} in {READ_TIMEOUT:?}")
-                }
-                Err(e) => {
-                    ended = format!("read error {:?}: {e}", e.kind());
-                    break;
-                }
-            }
-        }
+        ended = read_answer(&mut s, &mut got, addr);
     }
     let note = format!(
         "{local} -> {addr}: write {}, {ended} after {} bytes, {:?}",
@@ -116,6 +100,33 @@ pub fn try_raw(addr: SocketAddr, request: &str) -> std::io::Result<Response> {
     let mut r = parse(&got);
     r.transport = note;
     Ok(r)
+}
+
+/// One `read` of `r`, tried again while a signal interrupts it: std does not retry a bare `read`,
+/// and an interrupted one is not the end of what is read.
+pub fn read_retry(r: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
+    loop {
+        match r.read(buf) {
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            other => return other,
+        }
+    }
+}
+
+/// Reads the answer from `addr` into `got`, to its end; returns how the read ended, for the
+/// transport note.
+fn read_answer(s: &mut impl Read, got: &mut Vec<u8>, addr: SocketAddr) -> String {
+    let mut chunk = [0u8; 8192];
+    loop {
+        match read_retry(s, &mut chunk) {
+            Ok(0) => return "end of stream".into(),
+            Ok(n) => got.extend_from_slice(&chunk[..n]),
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                panic!("no answer from {addr} in {READ_TIMEOUT:?}")
+            }
+            Err(e) => return format!("read error {:?}: {e}", e.kind()),
+        }
+    }
 }
 
 fn parse(bytes: &[u8]) -> Response {
@@ -164,7 +175,7 @@ impl Sse {
             if let Some(at) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
                 break at;
             }
-            let n = stream.read(&mut chunk).unwrap();
+            let n = read_retry(&mut stream, &mut chunk).unwrap();
             assert!(
                 n > 0,
                 "the stream closed in its head: {}",
@@ -230,6 +241,8 @@ impl Sse {
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
                     return None;
                 }
+                // round the loop, so the time left to the deadline is worked out again
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(_) => self.ended = true,
             }
         }
@@ -376,9 +389,58 @@ pub fn normalize(text: &str, port: u16) -> String {
         .join("\n")
 }
 
+/// A reader that gives each scripted read in turn, then end of stream.
+#[cfg(test)]
+pub(crate) struct Script(std::collections::VecDeque<std::io::Result<&'static [u8]>>);
+
+#[cfg(test)]
+impl Script {
+    pub(crate) fn new<const N: usize>(reads: [std::io::Result<&'static [u8]>; N]) -> Script {
+        Script(reads.into())
+    }
+
+    /// `first` and `second`, with an interrupted read before each.
+    pub(crate) fn interrupted(first: &'static [u8], second: &'static [u8]) -> Script {
+        let signal = || Err(ErrorKind::Interrupted.into());
+        Script::new([signal(), Ok(first), signal(), Ok(second)])
+    }
+}
+
+#[cfg(test)]
+impl Read for Script {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let piece = self.0.pop_front().unwrap_or(Ok(&[]))?;
+        buf[..piece.len()].copy_from_slice(piece);
+        Ok(piece.len())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn answer_of(mut r: Script) -> (Vec<u8>, String) {
+        let mut got = Vec::new();
+        let ended = read_answer(&mut r, &mut got, SocketAddr::from(([127, 0, 0, 1], 1)));
+        (got, ended)
+    }
+
+    #[test]
+    fn issue180_an_interrupted_read_does_not_end_the_answer() {
+        let (got, ended) = answer_of(Script::interrupted(b"HTTP/1.1 200 OK\r\n", b"\r\nbody"));
+        assert_eq!(
+            (String::from_utf8_lossy(&got).as_ref(), ended.as_str()),
+            ("HTTP/1.1 200 OK\r\n\r\nbody", "end of stream")
+        );
+    }
+
+    #[test]
+    fn issue180_another_read_error_still_ends_the_answer() {
+        let reset = std::io::Error::from(ErrorKind::ConnectionReset);
+        let want = format!("read error {:?}: {reset}", reset.kind());
+        let (got, ended) = answer_of(Script::new([Ok(b"part"), Err(reset), Ok(b"never")]));
+        assert_eq!((got.as_slice(), ended), (&b"part"[..], want));
+    }
 
     /// ui9: the forms a page holds are read back as a browser submits them.
     #[test]
