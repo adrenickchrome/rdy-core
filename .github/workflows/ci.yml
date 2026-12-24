@@ -1,6 +1,6 @@
 # The CI control tests on every PR and push to main. The test suite runs in gate.yml (the release gate on a push of
 # S to rel/<V>, on our machines) and in the nightly workflow (the whole suite, the deep and perf gates, the hosted
-# OS images and coverage).
+# OS images and coverage). A pull request also runs the test hygiene check on the lines it adds to test code.
 name: ci
 on:
   pull_request:
@@ -23,6 +23,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # The first parent of the merge commit of a pull request is its base.
+          fetch-depth: 2
+      - name: Test hygiene
+        # Plain rustc and no cargo build: a new fixed wait or chosen port in test code fails the job.
+        if: github.event_name == 'pull_request'
+        env:
+          RDY_TEST_HYGIENE_BASE: HEAD^1
+        run: |
+          rustup toolchain install 1.99.0 --profile minimal
+          rustc --edition 2024 -o "$RUNNER_TEMP/test-hygiene" scripts/ci/test_hygiene.rs
+          "$RUNNER_TEMP/test-hygiene"
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.13"
