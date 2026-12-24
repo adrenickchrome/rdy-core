@@ -4380,6 +4380,48 @@ fn nb10_paginated_group_reply_is_compared_whole() {
     assert!(follow_pages(&looped, |_| Some(page(&["pi-2"], Some("c1")))).is_err());
 }
 
+/// The first landing of `pref` that a `land` or `land_found` entry names. An entry can name none:
+/// `land_found` is journaled also when its read shows that the proposal has not landed (the kill
+/// cut the landing before it committed), and the person then lands it again.
+fn nb10_landing_of(entries: &[Entry], pref: &str) -> Option<String> {
+    entries
+        .iter()
+        .filter(|x| (x.act == "land" && x.outcome == Met::Ok) || x.act == run::LAND_FOUND)
+        .filter(|x| x.block.as_deref() == Some(pref))
+        .find_map(|x| {
+            landing_fields(x.reply.as_ref()?)["landing"]
+                .as_str()
+                .map(str::to_string)
+        })
+}
+
+/// nb10: a `land_found` entry that names no landing does not hide the later landing.
+#[test]
+fn nb10_landing_lookup_passes_over_an_entry_that_names_none() {
+    let entry = |act, outcome, block: &str, reply: Option<Value>| {
+        let mut e = Entry::new("person", 0, act, outcome);
+        e.block = Some(block.to_string());
+        e.reply = reply;
+        e
+    };
+    let mut j = vec![
+        entry("land", Met::Lost, "p-1", None),
+        entry(run::LAND_FOUND, Met::Ok, "p-1", None),
+        entry(
+            "land",
+            Met::Ok,
+            "p-1",
+            Some(serde_json::json!({"landing": {"landing": "l-1"}})),
+        ),
+    ];
+    assert_eq!(nb10_landing_of(&j, "p-1").as_deref(), Some("l-1"));
+    assert_eq!(nb10_landing_of(&j, "p-2"), None, "another proposal's entry");
+    j.pop();
+    assert_eq!(nb10_landing_of(&j, "p-1"), None, "it never landed");
+    j[1].reply = Some(serde_json::json!({"landing": "l-2"}));
+    assert_eq!(nb10_landing_of(&j, "p-1").as_deref(), Some("l-2"));
+}
+
 /// nb10: a kill and a reconnect keep the neighbor answers. Two agents each write a stable claim
 /// and propose; the run kills the daemon once, at the existing seam (`Config::kill_at`), and the
 /// drain lands what is left. Each acknowledged grouped answer is a group of the displayed items,
@@ -4446,22 +4488,12 @@ fn nb10_kill_and_reconnect_preserve_neighbor_answers() {
             .find(|x| x.act == "propose" && x.outcome == Met::Ok && x.view == e.view)
             .and_then(|x| x.block.clone())
             .unwrap_or_else(|| panic!("swarm seed {SEED}: no proposal after {e:?}"));
-        let landing = o
-            .journal
-            .iter()
-            .filter(|x| (x.act == "land" && x.outcome == Met::Ok) || x.act == run::LAND_FOUND)
-            .find(|x| x.block.as_deref() == Some(pref.as_str()))
-            .and_then(|x| {
-                landing_fields(x.reply.as_ref()?)["landing"]
-                    .as_str()
-                    .map(str::to_string)
-            })
-            .unwrap_or_else(|| {
-                panic!(
-                    "swarm seed {SEED}: {pref} never landed:\n{}",
-                    lines(&o.journal)
-                )
-            });
+        let landing = nb10_landing_of(&o.journal, &pref).unwrap_or_else(|| {
+            panic!(
+                "swarm seed {SEED}: {pref} never landed:\n{}",
+                lines(&o.journal)
+            )
+        });
         let q = PlanQuery {
             landing: Some(landing),
             max_tokens: Some(100_000),
