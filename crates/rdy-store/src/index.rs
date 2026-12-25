@@ -2467,6 +2467,16 @@ impl Index {
         landing_of_in(&self.view()?, change)
     }
 
+    /// Whether the LANDING frame of `landing` carries `change` itself: one key read. It follows
+    /// no replay.
+    pub fn carries(&self, landing: &Hash, change: &Hash) -> Result<bool, StoreError> {
+        let r = self.view()?;
+        let t = r.table(CARRIERS).map_err(db)?;
+        let mut key = change.0.to_vec();
+        key.extend_from_slice(&landing.0);
+        Ok(t.get(&key[..]).map_err(db)?.is_some())
+    }
+
     /// Every landing whose LANDING frame carries `change`, on canon or not, in ascending hash
     /// order. It follows no replay.
     pub fn carriers(&self, change: &Hash) -> Result<Vec<Hash>, StoreError> {

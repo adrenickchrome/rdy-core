@@ -1421,13 +1421,16 @@ fn entry_refusal(code: &str, file: &FileIdentity) -> RdyError {
 
 /// The hub's refusal with a `code` that neither the hub code table nor core knows:
 /// `E_UPSTREAM_REFUSED`, whose message names the code and quotes the hub's, with the hub's fix
-/// (D-VYRZC). The caller has checked all three against the reply's bounds and token scan.
+/// (D-VYRZC). It carries the code as [`RdyError::upstream_code`]. The caller has checked all three
+/// against the reply's bounds and token scan.
 fn unknown_code_refusal(code: &str, message: &str, fix: String) -> RdyError {
-    RdyError::new(
+    let mut e = RdyError::new(
         E_UPSTREAM_REFUSED,
         format!("{UPSTREAM_REFUSED_MESSAGE} with {code}: {message}"),
         fix,
-    )
+    );
+    e.upstream_code = Some(code.into());
+    e
 }
 
 fn issue(dto: IssueDto) -> Issue {

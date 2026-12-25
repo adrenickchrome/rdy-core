@@ -541,6 +541,136 @@ fn scc3_replay_order_and_sources_are_exact() {
     assert_eq!(w.applied_tip(), Some(t2));
 }
 
+// ---- FAC-1317: a dependency names the replayed change that canon carries ----
+
+/// Runs `run` on a new world until the source of a replay had both the smaller hash and the
+/// larger one; `run` asserts its case and answers whether the source's hash was the smaller.
+/// The index lists a version's producers by hash, and each run's hashes differ with `i`.
+fn both_hash_orders(mut run: impl FnMut(u32) -> bool) {
+    let mut seen = [false; 2];
+    for i in 0..64 {
+        seen[usize::from(run(i))] = true;
+        if seen == [true; 2] {
+            return;
+        }
+    }
+    panic!(
+        "64 tries never gave both hash orders: source smaller {}, source larger {}",
+        seen[1], seen[0]
+    );
+}
+
+/// Writes `ops` in `view` and lands it; returns the one landed change.
+fn land_one(r: &mut Rdy, view: &str, ops: Value, message: &str) -> Hash {
+    write_in(r, view, ops, message);
+    let l = land_view(r, view, message, LandOptions::default());
+    let changes = r.store().reader().landing(&l).unwrap().changes;
+    let [c] = changes.as_slice() else {
+        panic!("{changes:?}")
+    };
+    *c
+}
+
+/// The local project lands `ops` on the shared base, the hub lands something else, and a pull
+/// replays the local landing. Returns the world, the landed change and its replay.
+fn replayed_world(ops: impl FnOnce(&World) -> Value, message: &str) -> (World, Hash, Hash) {
+    let mut w = world();
+    w.applied(w.base);
+    let ops = ops(&w);
+    let source = land_one(&mut w.local, "work", ops, message);
+    land_doc(&mut w.hub, "hub");
+    let out = w.pull();
+    assert_eq!(out.status, PULLED, "{out:?}");
+    let replay = h(&out.replayed[0].changes[0].change);
+    (w, source, replay)
+}
+
+fn reword(id: &str, body: &str) -> Value {
+    json!([{"op": "update", "id": id, "body": body}])
+}
+
+/// The chain rules of a holder over canon's whole chain.
+fn canon_chain_rules(r: &Rdy) -> Result<(), rdy_store::StoreError> {
+    let reader = r.store().reader();
+    let head = reader.canon_head().unwrap().unwrap();
+    let chain: Vec<_> = reader
+        .tag_chain(&head)?
+        .into_iter()
+        .map(|(h, l)| (h, std::sync::Arc::new(l)))
+        .collect();
+    rdy_store::check_holder::chain_rules("canon", &chain, &mut |_, c| {
+        reader.change(c).map(|c| Some(std::sync::Arc::new(c)))
+    })
+}
+
+#[test]
+fn fac1317_a_write_after_a_replay_depends_on_the_replayed_change() {
+    let _clock = pin_clock(1_000_000);
+    // the next write in a fresh view, then in the view the first write used
+    for view in ["after", "work"] {
+        both_hash_orders(|i| {
+            let (mut w, source, replay) = replayed_world(
+                |w| reword(&w.prose, &format!("local {i}")),
+                "local rewording",
+            );
+            let prose = w.prose.clone();
+            let next = land_one(
+                &mut w.local,
+                view,
+                reword(&prose, "reworded again"),
+                "again",
+            );
+            canon_chain_rules(&w.local)
+                .unwrap_or_else(|e| panic!("view {view}, source {source}, replay {replay}: {e}"));
+            assert_eq!(w.change(&next).deps, [replay], "view {view}");
+            source < replay
+        });
+    }
+}
+
+#[test]
+fn fac1317_a_re_create_after_a_replayed_delete_depends_on_the_replayed_delete() {
+    let _clock = pin_clock(1_000_000);
+    both_hash_orders(|i| {
+        let (mut w, source, replay) = replayed_world(
+            |w| json!([{"op": "delete", "id": w.prose}]),
+            &format!("local delete {i}"),
+        );
+        let ops = json!([{"op": "create", "type": "prose", "id": w.prose, "parent": w.doc, "body": "back"}]);
+        let next = land_one(&mut w.local, "work", ops, "create again");
+        canon_chain_rules(&w.local)
+            .unwrap_or_else(|e| panic!("source {source}, replay {replay}: {e}"));
+        assert_eq!(w.change(&next).deps, [replay]);
+        source < replay
+    });
+}
+
+#[test]
+fn fac1317_a_write_after_two_replays_depends_on_the_last_replay() {
+    let _clock = pin_clock(1_000_000);
+    both_hash_orders(|i| {
+        let (mut w, source, first) = replayed_world(
+            |w| reword(&w.prose, &format!("local {i}")),
+            "local rewording",
+        );
+        land_doc(&mut w.hub, "hub-again");
+        let out = w.pull();
+        assert_eq!(out.status, PULLED, "{out:?}");
+        let second = h(&out.replayed[0].changes[0].change);
+        let prose = w.prose.clone();
+        let next = land_one(
+            &mut w.local,
+            "work",
+            reword(&prose, "reworded again"),
+            "again",
+        );
+        canon_chain_rules(&w.local)
+            .unwrap_or_else(|e| panic!("source {source}, replays {first} then {second}: {e}"));
+        assert_eq!(w.change(&next).deps, [second]);
+        source.min(first) < second
+    });
+}
+
 /// D-QCE8M: a conflict stops the replay; the prefix stays, the rest goes into `pull-1`, which
 /// the caller owns and which holds the source changes by the view replay (caller authorship),
 /// and `replaced/<old tip>` keeps the old chain readable.

@@ -1107,6 +1107,52 @@ fn scc8_held_lookup_refusal_warns_and_the_pull_goes_on() {
     assert_eq!(writes(&k).len(), before);
 }
 
+/// A held push whose outcome lookup the hub refuses with a code rdy does not know and `fix`: the
+/// pull warns once, naming the hub's code, never its message, and `held` stays.
+fn r1298_refused_unknown_lookup(fix: &str, want_fix: &str) {
+    let k = kit(&["a", "b"]);
+    let mut c = writer(&k);
+    k.hub.fault(Fault::HoldWrite(4));
+    let v = mcp_ok(&mut c, "rdy_push", json!({}));
+    assert_eq!(v["canon"]["status"], "held", "{v}");
+    let push = v["canon"]["push"].as_str().unwrap().to_string();
+    let body = json!({"code": "E_HUB_SOMETHING_NEW", "message": "Words only the hub says.",
+        "fix": fix, "issues": [], "request_id": "req_00000000000000000000000010"});
+    k.hub.fault(Fault::RefuseOutcome(409, body.to_string()));
+    let v = mcp_ok(&mut c, "rdy_pull", json!({}));
+    assert_eq!(
+        v["warnings"],
+        json!([{
+            "code": "W_UPSTREAM_HELD_LOOKUP",
+            "message":
+                format!("the outcome of held push {push} could not be read: E_HUB_SOMETHING_NEW"),
+            "fix": want_fix,
+        }]),
+        "{v}"
+    );
+    assert!(!v.to_string().contains("Words only the hub says."), "{v}");
+    // held stays: the next push sends no write and reports the open request
+    k.hub.fault(Fault::None);
+    let before = writes(&k).len();
+    let v = mcp_ok(&mut c, "rdy_push", json!({}));
+    assert_eq!(v["canon"]["status"], "held_open", "{v}");
+    assert_eq!(v["canon"]["request"], 4, "{v}");
+    assert_eq!(writes(&k).len(), before);
+}
+
+#[test]
+fn r1298_held_lookup_unknown_code_warns_with_the_hubs_code_and_fix() {
+    r1298_refused_unknown_lookup(
+        "ask the hub about its new code",
+        "ask the hub about its new code",
+    );
+}
+
+#[test]
+fn r1298_held_lookup_unknown_code_with_no_fix_says_pull_again_later() {
+    r1298_refused_unknown_lookup("", "pull again later");
+}
+
 // ---------------------------------------------------------------------------------------------
 // The fetch of a hub dump (D-7CDEQ)
 // ---------------------------------------------------------------------------------------------

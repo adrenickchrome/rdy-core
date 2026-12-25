@@ -5788,9 +5788,12 @@ impl StoreReader {
         }
     }
 
-    /// The change that carried `version` into canon: of its producers, the one whose landing was
-    /// written first, or, when none has landed, the one written first. A version two changes
-    /// wrote identically has two producers; a side from canon names the one canon got it from.
+    /// The change that carried `version` into canon. Of its producers that have landed, those
+    /// that their landing carries itself come before those that read landed only through a replay
+    /// (`replayed_from`). Then the one whose landing was written first wins, then the smallest
+    /// hash. When none has landed, the one written first wins. A version two changes wrote
+    /// identically has two producers; a side from canon names the one canon got it from. A
+    /// replay and its source are two such producers, and canon carries the replay.
     pub fn producer(&self, version: &Hash) -> Result<Option<Hash>, StoreError> {
         let all = self.index().producers(version)?;
         if all.len() <= 1 {
@@ -5799,14 +5802,16 @@ impl StoreReader {
         let at = |kind: u8, h: &Hash| -> Result<Location, StoreError> {
             self.index().typed(kind, h)?.ok_or(StoreError::NotFound(*h))
         };
-        let mut landed: Option<(Location, Hash)> = None;
+        // (read landed only through a replay, the landing's location, the change)
+        let mut landed: Option<(bool, Location, Hash)> = None;
         for c in &all {
             if let Some(l) = self.index().landing_of(c)? {
-                let key = (at(kinds::LANDING, &l)?, *c);
+                let replayed = !self.index().carries(&l, c)?;
+                let key = (replayed, at(kinds::LANDING, &l)?, *c);
                 landed = Some(landed.map_or(key, |k| k.min(key)));
             }
         }
-        if let Some((_, c)) = landed {
+        if let Some((_, _, c)) = landed {
             return Ok(Some(c));
         }
         let mut first: Option<(Location, Hash)> = None;
@@ -5820,8 +5825,10 @@ impl StoreReader {
     /// For each of `blocks` that canon removed at or before landing `head`, the change that
     /// removed it most recently: of the deletes of it that landed by then, those of the latest
     /// landing whose state lacks the block while the state before it held it (of one landing's,
-    /// the smallest hash). A delete that landed after the block was already gone removed nothing
-    /// and is never the one. None for a block with no such landing, and for all with no `head`.
+    /// those the landing carries itself before those that read landed only through a replay,
+    /// then the smallest hash). A delete that landed after the block was already gone removed
+    /// nothing and is never the one. None for a block with no such landing, and for all with no
+    /// `head`.
     /// A merge onto `head`'s state names it as the side of a block that state lacks, and a
     /// re-create committed on that base depends on it, so the two agree.
     pub fn deleters_at<'a>(
@@ -5959,7 +5966,13 @@ impl StoreReader {
                         .blocks
                         .contains_key(&block)
                 {
-                    out.insert(block, *deletes.iter().min().expect("one delete at least"));
+                    // a replayed delete and its source are both rows of the replay's landing
+                    let mut best: Option<(bool, Hash)> = None;
+                    for c in deletes {
+                        let key = (!self.index().carries(&l, &c)?, c);
+                        best = Some(best.map_or(key, |k| k.min(key)));
+                    }
+                    out.insert(block, best.expect("one delete at least").1);
                     break;
                 }
             }

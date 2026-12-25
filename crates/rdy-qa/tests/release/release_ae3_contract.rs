@@ -6,8 +6,8 @@
 //! the capture.
 //!
 //! The cut adds no command, flag or error, so `cli.tree` is the predecessor's. `release_contract.rs`
-//! selects the successor of this one (`release_0720_contract.rs`), because its capture is the one
-//! that moved. The command tree is walked
+//! selects the latest successor of this one (`release_0740_contract.rs`), because its capture is
+//! the one that moved. The command tree is walked
 //! by `rdy-cli`'s `contract` and the rule listing is read by `cli_rules`; both compare `cli.tree`
 //! and keep naming the M5c fixture, whose tree this one holds byte for byte (`ae34`). A successor
 //! that changes the tree moves them with it.
@@ -49,7 +49,7 @@ const AE3_ALLOWED_DELTA: &[&str] = &[
 /// The fixture that the selector in `file` (a path from the workspace root) names now.
 pub(crate) fn selected_by(file: &str) -> &'static str {
     if file.ends_with("tests/release/release_contract.rs") {
-        crate::release_0720_contract::SUCCESSOR
+        crate::release_0740_contract::SUCCESSOR
     } else {
         PREDECESSOR
     }
@@ -114,6 +114,7 @@ fn ae31_successor_starts_from_the_byte_copy_of_the_m5c_fixture() {
             PREDECESSOR,
             SUCCESSOR,
             crate::release_0720_contract::SUCCESSOR,
+            crate::release_0740_contract::SUCCESSOR,
         ] {
             if other != selected {
                 assert!(
@@ -130,7 +131,7 @@ fn ae31_successor_starts_from_the_byte_copy_of_the_m5c_fixture() {
     }
     assert_eq!(
         selected_by("crates/rdy-qa/tests/release/release_contract.rs"),
-        crate::release_0720_contract::SUCCESSOR
+        crate::release_0740_contract::SUCCESSOR
     );
 }
 

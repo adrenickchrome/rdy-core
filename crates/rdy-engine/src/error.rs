@@ -687,6 +687,11 @@ pub struct RdyError {
     /// own retries. Never serialized.
     #[serde(skip)]
     pub upstream_retry_after: Option<u64>,
+    /// The hub's own code of a refusal whose code rdy does not know, on the error whose `code` is
+    /// then `E_UPSTREAM_REFUSED`. A code of an issue alone does not set it. A pull's held lookup
+    /// reads it to name the code in `W_UPSTREAM_HELD_LOOKUP` (D-H67EN). Never serialized.
+    #[serde(skip)]
+    pub upstream_code: Option<Box<str>>,
 }
 
 impl RdyError {
@@ -702,6 +707,7 @@ impl RdyError {
             upstream_status: None,
             hub_get_cap: None,
             upstream_retry_after: None,
+            upstream_code: None,
         }
     }
 
@@ -1206,9 +1212,11 @@ pub const UPSTREAM_TRANSPORT_MESSAGE: &str = "the hub request failed";
 /// The fix of `E_UPSTREAM_TRANSPORT`.
 pub const UPSTREAM_TRANSPORT_FIX: &str =
     "check the install address, network and CA setting, then try again";
-/// The message of `E_UPSTREAM_REFUSED`.
+/// rdy's own message of `E_UPSTREAM_REFUSED`. For a hub code rdy does not know, the message goes
+/// on with `with <code>: <the hub's message>` (D-VYRZC).
 pub const UPSTREAM_REFUSED_MESSAGE: &str = "the hub refused the request";
-/// The fix of `E_UPSTREAM_REFUSED`.
+/// rdy's own fix of `E_UPSTREAM_REFUSED`. For a hub code rdy does not know, the fix is the hub's
+/// instead (D-VYRZC).
 pub const UPSTREAM_REFUSED_FIX: &str = "check the account's access on the hub before trying again";
 /// The message of `E_UPSTREAM_UNCERTAIN`.
 pub const UPSTREAM_UNCERTAIN_MESSAGE: &str = "the hub request may have completed";
