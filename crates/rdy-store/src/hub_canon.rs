@@ -50,6 +50,10 @@
 //! [`Moved::Behind`] with the tip or head it found. A chain rule that fails is
 //! `StoreError::Refused` (E_BAD_INPUT) with D-47HVF's one reason for the move. The hub chooses
 //! the move; core checks the move it is given and never chooses between them.
+//!
+//! The batch check also applies the chain rules (`check_holder::chain_rules`) to a pushed head
+//! that is a landing. A break is `StoreError::ChainRules` (E_BAD_RECORD). The check knows no
+//! move, so it comes before the move's compare and chain rule. See `check_pushed_chain`.
 use crate::error::StoreError;
 use crate::format::{StoreFeature, StoreFeatures};
 use crate::holder::StoreMode;
@@ -61,7 +65,7 @@ use crate::snapshot::{FoldRefusal, SnapshotSource};
 use crate::store::{OpenGeneration, Store, StoreReader};
 use crate::take_batch::TakeError;
 use crate::view::{ResolvedOp, ViewHead, ViewOp, ViewOpKind};
-use rdy_model::{Answer, Block, Hash, LandingRecord, SnapshotDelta, StateSnapshot, Tag};
+use rdy_model::{Answer, Block, Change, Hash, LandingRecord, SnapshotDelta, StateSnapshot, Tag};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
@@ -597,6 +601,50 @@ fn walk_landings(
     Ok((out, true))
 }
 
+/// The chain rules over the chain of the pushed landing `head`, as a take applies them
+/// ([`crate::check_holder::chain_rules`]). Every landing record of the chain is read. A landed
+/// change is read only for a landing that the push brings: one of the plan's own records, also
+/// when the holder stores it already. A removed change has no dependencies to read.
+///
+/// A chain that [`walk_landings`] does not read to its first landing is not checked: it keeps
+/// the refusal of the move. So a chain past the depth bound is not checked either.
+fn check_pushed_chain(overlay: &Overlay<'_>, head: &Hash) -> Result<(), StoreError> {
+    /// A rule that the chain breaks, or a read that failed.
+    enum Failed {
+        Rule(StoreError),
+        Read(StoreError),
+    }
+    impl From<StoreError> for Failed {
+        fn from(e: StoreError) -> Failed {
+            Failed::Rule(e)
+        }
+    }
+    let mut records: Vec<Arc<LandingRecord>> = vec![];
+    let (chain, complete) = walk_landings(head, &mut |h| {
+        let rec = overlay.landing(h)?;
+        records.extend(rec.clone().map(Arc::new));
+        Ok(rec)
+    })?;
+    if !complete {
+        return Ok(());
+    }
+    let chain: Vec<(Hash, Arc<LandingRecord>)> = chain.into_iter().zip(records).collect();
+    crate::check_holder::chain_rules(&format!("landing:{head}"), &chain, &mut |l, c| {
+        if overlay.local(kinds::LANDING, l).is_none() {
+            return Ok(None);
+        }
+        match overlay.typed::<Change>(kinds::CHANGE, c) {
+            Ok(change) => Ok(change.map(Arc::new)),
+            Err(StoreError::Redacted { .. }) => Ok(None),
+            Err(e) => Err(Failed::Read(e)),
+        }
+    })
+    .map_err(|e| match e {
+        Failed::Rule(StoreError::Decode(m)) => StoreError::ChainRules(m),
+        Failed::Rule(e) | Failed::Read(e) => e,
+    })
+}
+
 /// The ops of view `name`'s chain from `head` back to its root, newest first: each op must be
 /// an op of `name`, and the root a `Create` or a `Fork`. A broken chain is `Decode`, with the
 /// view chain's own texts.
@@ -865,7 +913,10 @@ impl StoreReader {
     /// of the plan does not have exactly one snapshot delta that keeps the delta rules
     /// (`landing <landing>: expected exactly one snapshot delta`, D-8T7PA). A holder that does
     /// not list `snapshot_delta` takes no move until its upgrade (`UpgradeRequired`). The
-    /// record rules of each kind are the take's; the chain rule is the move's.
+    /// record rules of each kind are the take's; D-47HVF's rule of each move is the move's.
+    ///
+    /// Last, a head that is a landing keeps the chain rules (`check_pushed_chain`), else
+    /// `ChainRules` (E_BAD_RECORD).
     pub fn check_move_batch(
         &self,
         records: Vec<(u8, Vec<u8>)>,
@@ -923,6 +974,9 @@ impl StoreReader {
                 )));
             }
         };
+        if head_kind == kinds::LANDING {
+            check_pushed_chain(&overlay, &head)?;
+        }
         Ok(MoveBatch {
             records,
             head,
@@ -941,7 +995,8 @@ impl StoreReader {
     /// does not list `snapshot_delta`, too many records, or a head that is not one landing or
     /// view op of the records or the holder. The records' links, the removal's proofs, the
     /// stale-content rule and the closure are the take's checks, which the move runs over the
-    /// holder under the writer ([`Store::move_canon_with`]).
+    /// holder under the writer ([`Store::move_canon_with`]). A head that is a landing keeps the
+    /// chain rules here, as in [`StoreReader::check_move_batch`].
     pub fn check_history_move_batch(
         &self,
         records: Vec<(u8, Vec<u8>)>,
@@ -978,6 +1033,9 @@ impl StoreReader {
                 )));
             }
         };
+        if head_kind == kinds::LANDING {
+            check_pushed_chain(&overlay, &head)?;
+        }
         drop(overlay);
         Ok(MoveBatch {
             records,

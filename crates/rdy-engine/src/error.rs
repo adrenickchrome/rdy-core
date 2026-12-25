@@ -896,6 +896,9 @@ impl From<StoreError> for RdyError {
                 format!("the dump is damaged at byte {at}: {what}"),
                 "dump the project again; rdy never repairs a dump",
             ),
+            StoreError::ChainRules(message) => {
+                RdyError::new(E_BAD_RECORD, message, crate::render_source::STRUCTURE_FIX)
+            }
             StoreError::Refused(message) => RdyError::new(
                 E_BAD_INPUT,
                 message,

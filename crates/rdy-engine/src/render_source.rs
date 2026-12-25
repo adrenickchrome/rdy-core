@@ -1200,7 +1200,7 @@ fn structural(e: StoreError, key: ObjectKey) -> RdyError {
 }
 
 /// The fix of a structural refusal.
-const STRUCTURE_FIX: &str = "upload the history as its source project exported it";
+pub(crate) const STRUCTURE_FIX: &str = "upload the history as its source project exported it";
 
 /// `e`, an engine limit error of the record `key`, with the one issue the stream conversion
 /// gives: the same code, message and fix, naming the object.

@@ -134,18 +134,32 @@ impl Src {
     /// the snapshot, the proposal, the landing and its delta. Returns the landing and the
     /// frames.
     fn land(&mut self, prev: Option<Hash>, id: &str, body: &str) -> (Hash, Records) {
+        self.land_with(prev, id, body, &[], &[])
+    }
+
+    /// [`Src::land`] whose change depends on `deps` too, and whose landing lists the changes
+    /// `again` after its own.
+    fn land_with(
+        &mut self,
+        prev: Option<Hash>,
+        id: &str,
+        body: &str,
+        deps: &[Hash],
+        again: &[Hash],
+    ) -> (Hash, Records) {
         let mut landing = Hash([0; 32]);
         let recs = self.capture(|src| {
             let b = block(id, body);
             let s = &mut src.s;
             s.put(kinds::BLOCK, &b).unwrap();
-            let deps = prev
+            let mut on = prev
                 .map(|p| s.reader().landing(&p).unwrap().changes)
                 .unwrap_or_default();
+            on.extend_from_slice(deps);
             let c = s
                 .put(
                     kinds::CHANGE,
-                    &change(vec![Op::Create { block: b.clone() }], deps, body),
+                    &change(vec![Op::Create { block: b.clone() }], on, body),
                 )
                 .unwrap();
             let mut blocks = prev.map(|p| src.states[&p].clone()).unwrap_or_default();
@@ -157,19 +171,20 @@ impl Src {
                     .collect(),
             };
             let state = src.s.put(kinds::SNAPSHOT, &state).unwrap();
+            let changes: Vec<Hash> = [c].iter().chain(again).copied().collect();
             let proposal = Proposal {
                 stable: None,
                 prev: None,
                 title: body.into(),
                 view: "work".into(),
-                changes: vec![c],
+                changes: changes.clone(),
                 alternative: None,
                 provenance: prov(2),
                 canon_at: prev,
                 summary: None,
             };
             let proposal = src.s.put(kinds::PROPOSAL, &proposal).unwrap();
-            let rec = landing_record(proposal, prev, state, &[c]);
+            let rec = landing_record(proposal, prev, state, &changes);
             landing = src.s.put_landing_for_tests(&rec).unwrap();
             src.states.insert(landing, blocks);
         });
@@ -1179,4 +1194,148 @@ fn cra9_seed_from_the_stored_held_head_lands_it_into_the_empty_canon() {
     let index = h.index_dump_for_tests().unwrap();
     h.reindex().unwrap();
     assert_eq!(h.index_dump_for_tests().unwrap(), index);
+}
+
+// ---------------------------------------------------------------------------------------------
+// FAC-1339 item 2: a move batch refuses a pushed chain that breaks the chain rules
+
+/// A change that no landing carries, stored in `src` and returned with its frames.
+fn unlanded(src: &mut Src) -> (Hash, Records) {
+    let mut id = Hash([0; 32]);
+    let recs = src.capture(|src| {
+        let b = block("b-09999", "never landed");
+        src.s.put(kinds::BLOCK, &b).unwrap();
+        let c = change(vec![Op::Create { block: b }], vec![], "never landed");
+        id = src.s.put(kinds::CHANGE, &c).unwrap();
+    });
+    (id, recs)
+}
+
+/// A landing on `prev` whose change depends on a change that no landing carries: the landing,
+/// the frames that push it and the chain rules' text for a push of it.
+fn broken(src: &mut Src, prev: Hash) -> (Hash, Records, String) {
+    let (u, ru) = unlanded(src);
+    let (l, rl) = src.land_with(Some(prev), "b-00009", "broken", &[u], &[]);
+    let c = src.s.reader().landing(&l).unwrap().changes[0];
+    let text = format!(
+        "landing:{l}: change {c} of landing {l} depends on {u}, which is not landed at or before it"
+    );
+    (l, cat(&[&ru, &rl]), text)
+}
+
+/// The move is refused as a pushed chain that breaks the chain rules, with `text`, and `s`
+/// writes nothing.
+fn assert_broken_chain(
+    s: &mut Store,
+    records: Records,
+    head: Hash,
+    m: CanonMove,
+    expected: Option<Hash>,
+    text: &str,
+) {
+    let before = (state(s), s.index_dump_for_tests().unwrap());
+    let got = mv(s, records, head, m, expected);
+    let e = got.expect_err("the push is refused");
+    assert_eq!(format!("{e:?}"), format!("ChainRules({text:?})"));
+    assert_eq!((state(s), s.index_dump_for_tests().unwrap()), before);
+}
+
+/// M6: canon that already holds a broken landing is repaired by a force to a good chain. The
+/// stored head is seeded with no record of a landing, so the move brings none.
+#[test]
+fn fac1339_m6_a_force_from_a_broken_canon_to_a_good_chain_moves() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut src = Src::new(dir.path(), "src");
+    let (l1, r1) = src.land(None, "b-00001", "one");
+    let (bad, rbad, _) = broken(&mut src, l1);
+    let (good, rgood) = src.land(Some(l1), "b-00002", "good");
+    let mut h = holder(dir.path(), "h");
+    h.write(cat(&[&r1, &rbad])).unwrap();
+    assert_eq!(
+        mv(&mut h, vec![], bad, CanonMove::Seed, None).unwrap(),
+        Moved::Moved { tip: bad }
+    );
+    let damage = h.reader().check_holder().unwrap_err().to_string();
+    assert!(damage.contains("depends on"), "{damage}");
+    assert_eq!(
+        mv(&mut h, rgood, good, CanonMove::Force, Some(bad)).unwrap(),
+        Moved::Moved { tip: good }
+    );
+    h.check_holder().unwrap();
+}
+
+/// M8, pins: a chain that does not reach its first landing is not checked, so each move keeps
+/// D-47HVF's reason; and a batch that is refused today keeps that refusal.
+#[test]
+fn fac1339_m8_a_refusal_of_today_stays_the_same_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut src = Src::new(dir.path(), "src");
+    let (l0, r0) = src.land(None, "b-00001", "zero");
+    let (l1, r1) = src.land(Some(l0), "b-00002", "one");
+    let (bad, rbad, _) = broken(&mut src, l1);
+    let (other, rother) = src.land(None, "b-00003", "other");
+    let mut h = holder(dir.path(), "h");
+    // the holder stores `l1` and lacks the landing before it
+    let cut: Records = r0
+        .iter()
+        .filter(|(k, _)| codec::logical_kind(*k) != kinds::LANDING)
+        .cloned()
+        .collect();
+    h.write(cat(&[&cut, &r1])).unwrap();
+    let check = |h: &mut Store, m, expected| {
+        let before = state(h);
+        let text = refused(mv(h, rbad.clone(), bad, m, expected));
+        assert_eq!(state(h), before);
+        text
+    };
+    assert_eq!(check(&mut h, CanonMove::Seed, None), SEED_REASON);
+    assert_eq!(check(&mut h, CanonMove::Hold, None), SEED_REASON);
+    mv(&mut h, rother, other, CanonMove::Seed, None).unwrap();
+    assert_eq!(
+        check(&mut h, CanonMove::Extend, Some(other)),
+        hub_canon::extend_reason(&other)
+    );
+    assert_eq!(check(&mut h, CanonMove::Force, Some(other)), SEED_REASON);
+    assert_eq!(check(&mut h, CanonMove::Hold, Some(other)), HOLD_REASON);
+    // a batch refusal comes before the chain rules: a pushed landing without its delta
+    let mut whole = holder(dir.path(), "whole");
+    mv(&mut whole, cat(&[&r0, &r1]), l1, CanonMove::Seed, None).unwrap();
+    let no_delta: Records = rbad
+        .iter()
+        .filter(|(k, _)| codec::logical_kind(*k) != kinds::SNAPSHOT_DELTA)
+        .cloned()
+        .collect();
+    assert_eq!(
+        refused(mv(&mut whole, no_delta, bad, CanonMove::Extend, Some(l1))),
+        format!("landing {bad}: expected exactly one snapshot delta")
+    );
+}
+
+/// The batch check knows no move: a broken chain that reaches its first landing is refused by
+/// the chain rules also where the move's own rule would refuse it.
+#[test]
+fn fac1339_m8_a_whole_broken_chain_is_refused_whatever_the_move() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut src = Src::new(dir.path(), "src");
+    let (l1, r1) = src.land(None, "b-00001", "one");
+    let (bad, rbad, text) = broken(&mut src, l1);
+    let (other, rother) = src.land(None, "b-00003", "other");
+    let mut h = holder(dir.path(), "h");
+    mv(&mut h, rother, other, CanonMove::Seed, None).unwrap();
+    let records = cat(&[&r1, &rbad]);
+    assert_broken_chain(&mut h, records, bad, CanonMove::Extend, Some(other), &text);
+}
+
+#[test]
+fn fac1339_m10_a_change_that_lands_twice_in_the_pushed_chain_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut src = Src::new(dir.path(), "src");
+    let (l1, r1) = src.land(None, "b-00001", "one");
+    let c1 = src.s.reader().landing(&l1).unwrap().changes[0];
+    let (l2, r2) = src.land_with(Some(l1), "b-00002", "two", &[], &[c1]);
+    let mut h = holder(dir.path(), "h");
+    mv(&mut h, r1, l1, CanonMove::Seed, None).unwrap();
+    let text = format!("landing:{l2}: change {c1} lands in landing {l2} and in landing {l1}");
+    assert_broken_chain(&mut h, r2, l2, CanonMove::Extend, Some(l1), &text);
+    h.check_holder().unwrap();
 }

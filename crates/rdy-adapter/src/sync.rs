@@ -591,8 +591,9 @@ impl Snapshot {
     /// Each file passes core's batch check for the holder's repo (`E_REPO_MISMATCH` otherwise);
     /// the files name one header (`batch header differs`); a dropped record is refused; every
     /// object's links resolve in the push or the holder; and each pushed landing has its one
-    /// snapshot delta. The handles are cloned and read from their start; the files stay the
-    /// caller's. Nothing is written.
+    /// snapshot delta. A pushed head that is a landing keeps the chain rules (E_BAD_RECORD). The
+    /// handles are cloned and read from their start; the files stay the caller's. Nothing is
+    /// written.
     pub fn check_quarantine(&self, batches: &[File]) -> Result<CheckedQuarantine, RdyError> {
         self.read_state().ensure_current_epoch()?;
         let repo = self.identity().repo_id;
