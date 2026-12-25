@@ -6211,13 +6211,17 @@ impl StoreReader {
     /// `commit_change`), sorted ascending and deduplicated:
     /// - for each op's base, its producers that `view` includes; when it includes none (the base
     ///   came from canon), or there is no view, `producer(base)`. A version two views wrote
-    ///   identically has a producer in each, and a dep must name the writer's own;
+    ///   identically has a producer in each, and a dep must name the writer's own. An included
+    ///   producer is left out when it landed only through a replay, at or before the view's
+    ///   `effective_base`. No landing carries it, so a dep must not name it. A merge of the view
+    ///   leaves it out (`leave_out_sources`);
     /// - for each id one of its ops creates: when committed to `view`, every change `view`
     ///   includes that deletes it (so a delete and a re-create under one id merge in that
-    ///   order); and the delete that removed it from canon as of the landing the writer read
-    ///   (`effective_base`, canon's head with no view; see `deleters_at`), as the writer saw the
-    ///   id deleted there. A re-create that does not depend on the delete that removed the id
-    ///   from its merge base conflicts with it in the merge.
+    ///   order). A delete that landed only through a replay is left out in the same way;
+    /// - for each such id, also the delete that removed it from canon as of the landing the
+    ///   writer read (`effective_base`, canon's head with no view; see `deleters_at`), as the
+    ///   writer saw the id deleted there. A re-create that does not depend on the delete that
+    ///   removed the id from its merge base conflicts with it in the merge.
     pub fn change_deps(
         &self,
         change: &Change,
@@ -6228,7 +6232,8 @@ impl StoreReader {
 
     /// `change_deps`, plus, for each op whose block has a conflict in `conflicts`, the change of
     /// every side that has one: a write under a recorded conflict depends on every side, so the
-    /// merge reads it as the conflict's resolution (res1).
+    /// merge reads it as the conflict's resolution (res1). The merge leaves a source that is
+    /// already in the view's base out (`leave_out_sources`), so it is no side there.
     pub fn change_deps_resolving(
         &self,
         change: &Change,
@@ -6256,10 +6261,13 @@ impl StoreReader {
                         && let Some(view) = view
                     {
                         let included = self.included_set(&mut included, view)?;
-                        let own: Vec<Hash> = producers
-                            .into_iter()
-                            .filter(|p| included.contains(p))
-                            .collect();
+                        let base = self.effective_base(view)?;
+                        let mut own = vec![];
+                        for p in producers.into_iter().filter(|p| included.contains(p)) {
+                            if !self.landed_by_replay(&p, base.as_ref())? {
+                                own.push(p);
+                            }
+                        }
                         if !own.is_empty() {
                             deps.extend(own);
                             continue;
@@ -6280,13 +6288,13 @@ impl StoreReader {
             let base = match view {
                 Some(view) => {
                     let included = self.included_set(&mut included, view)?;
-                    deps.extend(
-                        rows.values()
-                            .flatten()
-                            .map(|(d, _)| *d)
-                            .filter(|d| included.contains(d)),
-                    );
-                    self.effective_base(view)?
+                    let base = self.effective_base(view)?;
+                    for (d, _) in rows.values().flatten() {
+                        if included.contains(d) && !self.landed_by_replay(d, base.as_ref())? {
+                            deps.insert(*d);
+                        }
+                    }
+                    base
                 }
                 None => self.canon_head()?,
             };
@@ -6320,6 +6328,27 @@ impl StoreReader {
             Some(h) if h.pinned || h.len > 0 => Ok(h.base),
             _ => self.canon_head(),
         }
+    }
+
+    /// Whether `change` landed at or before landing `base` only through a replay: the landing
+    /// it reads landed at does not carry it itself (D-NME32).
+    pub(crate) fn landed_by_replay(
+        &self,
+        change: &Hash,
+        base: Option<&Hash>,
+    ) -> Result<bool, StoreError> {
+        let (Some(base), Some(l)) = (base, self.index().landing_of(change)?) else {
+            return Ok(false);
+        };
+        if self.index().carries(&l, change)? {
+            return Ok(false);
+        }
+        let at = |h: &Hash| -> Result<Location, StoreError> {
+            self.index()
+                .typed(kinds::LANDING, h)?
+                .ok_or(StoreError::NotFound(*h))
+        };
+        Ok(at(&l)? <= at(base)?)
     }
 
     fn included_set<'a>(
