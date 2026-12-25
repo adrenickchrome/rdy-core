@@ -304,8 +304,15 @@ impl Rdy {
         let by = s.provenance();
         // the sources this state's own history reaches (D-99CWC)
         let mut sources = Eligibility::lazy(&st);
-        let (prepared, replayed_list) =
-            replay_changes(&st, view, &head, &requested, &by, &mut sources)?;
+        let (prepared, replayed_list) = replay_changes(
+            &st,
+            view,
+            &head,
+            &requested,
+            &HashMap::new(),
+            &by,
+            &mut sources,
+        )?;
         // 7. the one write, then publish and report
         drop(st);
         let (include, ids) = self.store.view_replay_prepared(view, &prepared, &by)?;
@@ -337,6 +344,25 @@ impl Rdy {
     }
 }
 
+/// Puts in place of each dep on a change of `left_out` that change's own deps, through any
+/// number of left-out changes.
+fn through(deps: &mut Vec<Hash>, left_out: &HashMap<Hash, Vec<Hash>>) {
+    if !deps.iter().any(|d| left_out.contains_key(d)) {
+        return;
+    }
+    let mut todo = std::mem::take(deps);
+    let mut seen = HashSet::new();
+    while let Some(d) = todo.pop() {
+        if !seen.insert(d) {
+            continue;
+        }
+        match left_out.get(&d) {
+            Some(more) => todo.extend(more),
+            None => deps.push(d),
+        }
+    }
+}
+
 /// The new changes of a replay of `requested` (distinct sources) into `view` on `st`, whose
 /// head is `head`, by `by`: steps 3 to 6 of [`Rdy::view_replay`] (each source read once and
 /// bounded, the foreign pins, the order, the preview and the new changes, the parent rule and
@@ -347,11 +373,16 @@ impl Rdy {
 /// `sources` says which changes may be sources (D-99CWC). It is checked for each source before
 /// its contents are read, and a change it refuses is `E_NOT_FOUND`. It comes from the sources'
 /// state, which a pull captures before its canon moves; `st` is the target's.
+///
+/// `left_out` holds, with its deps, each change that the caller keeps out of `requested` and
+/// whose order must still hold (D-HE3DQ): a dep on one is a dep on what it depends on.
+/// [`Rdy::view_replay`] passes none.
 pub(crate) fn replay_changes(
     st: &ReadState,
     view: &str,
     head: &str,
     requested: &[Hash],
+    left_out: &HashMap<Hash, Vec<Hash>>,
     by: &Provenance,
     sources_ok: &mut Eligibility<'_>,
 ) -> Result<Prepared, RdyError> {
@@ -387,6 +418,9 @@ pub(crate) fn replay_changes(
                 .filter(|n| *n <= MAX_REPLAY_OPS)
                 .ok_or_else(limit)?;
             sources.push((*c, change));
+        }
+        for (_, source) in &mut sources {
+            through(&mut source.deps, left_out);
         }
         // the foreign pins of every source, before anything is ordered or written: a source
         // another path carried here cannot bring a pin whose delivery this store lacks

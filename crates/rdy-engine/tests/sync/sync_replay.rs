@@ -8,6 +8,7 @@ use crate::common;
 use ed25519_dalek::Signer as _;
 use rdy_engine::alt::{AltMemberInput, AltPick};
 use rdy_engine::landing_check::{CheckInputs, LandingCheck, check_landing};
+use rdy_engine::pending::{CARD_MAX_TOKENS, ItemKind, PendingQuery};
 use rdy_engine::plan::api::{ItemState, PlanAnswerInput, PlanRow};
 use rdy_engine::plan::compute::allowed_acts;
 use rdy_engine::redaction::RedactInput;
@@ -186,6 +187,21 @@ impl World {
             url: URL.into(),
             fetched: Some(applied),
             applied: Some(applied),
+            held: None,
+        };
+        self.local
+            .store_mut()
+            .write_sync("origin", vec![SyncStep::Canon(state)])
+            .unwrap();
+    }
+
+    /// Records a sync state with no `applied` tip.
+    fn forget_applied(&mut self) {
+        let state = SyncCanon {
+            repo_id: self.repo(),
+            url: URL.into(),
+            fetched: None,
+            applied: None,
             held: None,
         };
         self.local
@@ -1800,6 +1816,12 @@ fn write_cited(r: &mut Rdy, view: &str, briefed: &[&str], ops: Value) -> WriteRe
 }
 
 fn stable_world() -> Stable {
+    stable_world_with(|_, _| {})
+}
+
+/// [`stable_world`], where `more` lands on the hub, given the stable section, before the local
+/// project is copied from it.
+fn stable_world_with(more: impl FnOnce(&mut Rdy, &str)) -> Stable {
     let mut ids = BTreeMap::new();
     let mut w = world_after(|hub, _| {
         ids = write_cited(
@@ -1828,7 +1850,9 @@ fn stable_world() -> Stable {
             &[claim],
             json!([{"op": "update", "id": claim, "body": "Refunds take four days."}]),
         );
-        land_view(hub, "edit", "edit", LandOptions::default())
+        land_view(hub, "edit", "edit", LandOptions::default());
+        more(hub, &ids["$s"]);
+        hub.store().reader().canon_head().unwrap().unwrap()
     });
     let base = w.base;
     w.applied(base);
@@ -2045,38 +2069,595 @@ fn r7855_a_new_order_key_in_a_stable_doc_replays() {
 
 #[test]
 fn r7855_a_parked_decision_view_proposes_and_lands() {
+    let clock = pin_clock(1_000_000_000);
     let mut t = stable_world();
-    let (x, _) = local_stable_decision(&mut t);
-    land_doc(&mut t.w.hub, "hub-doc");
-    let out = t.w.pull_with(false, true).unwrap();
-    assert_eq!(out.view.as_deref(), Some("pull-1"), "{out:?}");
+    let (x, l) = local_stable_decision(&mut t);
+    let original = t.w.landing(&l);
+    drop(clock);
+    let _clock = pin_clock(2_000_000_000);
+    let out = park(&mut t.w);
     assert_eq!(out.not_replayed[0].reason, StopReason::Strict);
     let st = t.w.local.read();
-    let scope = Scope::View("pull-1".into());
     let id = BlockId::parse(&x).unwrap();
-    assert!(st.conflict_info(&scope, &id).unwrap().is_none());
+    assert!(st.conflict_info(&pull_scope(), &id).unwrap().is_none());
     drop(st);
+    // the view holds the author's change alone, so the decision is proposed again
+    assert_eq!(parked_sources(&t.w), original.changes[..1]);
+    assert_eq!(view_field(&t.w.local, &x, "status"), "proposed");
 
-    let p =
-        t.w.local
-            .propose(&puller(), "pull-1", "pull", Some(common::TEST_SUMMARY))
-            .unwrap();
-    common::confirm_exceptions(&mut t.w.local, &session(Role::Approver), &p);
-    let l: Hash =
-        t.w.local
-            .land_with(&session(Role::Approver), &p.id, LandOptions::default())
-            .unwrap_or_else(|e| panic!("land pull-1: {e:#?}"))
-            .landing
-            .parse()
-            .unwrap();
+    let p = propose_pull(&mut t.w.local);
+    let card = approve_card(&t.w.local, &p);
+    assert!(card.contains(&format!("1 new: {x}")), "{card}");
+    let landed = land_pull(&mut t.w.local, &p);
     assert_eq!(status_of(&t.w.local, &x), "accepted");
-    let st = t.w.local.read();
-    let record = st.reader().landing(&l).unwrap();
-    let check = check_landing(&st, &record, &CheckInputs::of_state(&st)).unwrap();
-    assert!(check.pass, "{check:#?}");
-    drop(st);
-    // the view's landing has no acceptance of its own; it replays on the next pull
+    assert_fsck(&t.w.local);
+    // the view's landing has its own acceptance, decided now
+    let acceptance = acceptance_of(&t.w, landed);
+    assert!(!original.changes.contains(&acceptance));
+    let decided = |c: &Hash| match &t.w.change(c).ops[..] {
+        [Op::Update { block, .. }] => {
+            assert_eq!(block.id.to_string(), x);
+            assert_eq!(block.field_str("status"), Some("accepted"));
+            block.field_str("decided_at").unwrap().to_string()
+        }
+        other => panic!("{other:?}"),
+    };
+    assert_ne!(decided(&acceptance), decided(&original.changes[1]));
+    // the view's landing replays on the next pull
     assert_eq!(pull_clean(&mut t.w, "hub-doc-2").replayed.len(), 1);
+}
+
+// ---- r7870 (FAC-1265, D-HE3DQ): a pull view gets no acceptance change ----
+
+/// The hub lands another doc, then local pulls with `--strict`: each unpushed landing parks in
+/// `pull-1`.
+fn park(w: &mut World) -> PullOutcome {
+    land_doc(&mut w.hub, "hub-doc");
+    let out = w.pull_with(false, true).unwrap();
+    assert_eq!(out.view.as_deref(), Some("pull-1"), "{out:?}");
+    out
+}
+
+fn pull_scope() -> Scope {
+    Scope::View("pull-1".into())
+}
+
+/// The sources of the changes of `pull-1`, in the view's order; a resolve's change has none.
+fn parked_sources(w: &World) -> Vec<Hash> {
+    w.local
+        .read()
+        .included("pull-1")
+        .iter()
+        .filter_map(|c| w.change(c).links.replayed_from)
+        .collect()
+}
+
+fn view_field(r: &Rdy, id: &str, field: &str) -> String {
+    let block = r
+        .read()
+        .block(&pull_scope(), &BlockId::parse(id).unwrap())
+        .unwrap();
+    block.field_str(field).unwrap().to_string()
+}
+
+fn propose_pull(r: &mut Rdy) -> ProposalInfo {
+    answer_items(r, "pull-1");
+    r.propose(&puller(), "pull-1", "pull", Some(common::TEST_SUMMARY))
+        .unwrap()
+}
+
+fn approve_card(r: &Rdy, p: &ProposalInfo) -> String {
+    let queue = r
+        .read()
+        .pending(&PendingQuery {
+            person: session(Role::Approver).actor,
+            session_ref: None,
+            max_tokens: CARD_MAX_TOKENS,
+        })
+        .unwrap();
+    queue
+        .items
+        .iter()
+        .find(|i| i.kind == ItemKind::Approve && i.r#ref == p.r#ref)
+        .unwrap_or_else(|| panic!("no approve card of {}", p.r#ref))
+        .card
+        .clone()
+}
+
+/// Confirms the cards of `p` and lands it; the landing passes the check on its own base.
+fn land_pull(r: &mut Rdy, p: &ProposalInfo) -> Hash {
+    common::confirm_exceptions(r, &session(Role::Approver), p);
+    let l: Hash = r
+        .land_with(&session(Role::Approver), &p.id, LandOptions::default())
+        .unwrap_or_else(|e| panic!("land pull-1: {e:#?}"))
+        .landing
+        .parse()
+        .unwrap();
+    let check = check_of(r, l);
+    assert!(check.pass, "{check:#?}");
+    l
+}
+
+/// The acceptance change that the record of landing `l` names: its version is the approved
+/// version's changes and that one.
+fn acceptance_of(w: &World, l: Hash) -> Hash {
+    let record = w.landing(&l);
+    let approved = record
+        .approved_version
+        .expect("a separate approved version");
+    assert_ne!(approved, record.proposal);
+    let reader = w.local.store().reader();
+    let approved = reader.proposal(&approved).unwrap().changes;
+    let fin = reader.proposal(&record.proposal).unwrap().changes;
+    let (last, rest) = fin.split_last().unwrap();
+    assert_eq!(rest, approved);
+    *last
+}
+
+#[test]
+fn r7870_a_replayed_landing_parks_without_its_acceptance() {
+    let _clock = pin_clock(1_000_000);
+    let mut t = stable_world();
+    let (x, _) = local_stable_decision(&mut t);
+    pull_clean(&mut t.w, "hub-doc-0");
+    let replayed = t.w.landing(&t.w.canon().unwrap()).changes;
+    assert_eq!(replayed.len(), 2, "the author's change and the acceptance");
+    park(&mut t.w);
+    assert_eq!(parked_sources(&t.w), replayed[..1]);
+    assert_eq!(view_field(&t.w.local, &x, "status"), "proposed");
+    let p = propose_pull(&mut t.w.local);
+    land_pull(&mut t.w.local, &p);
+    assert_eq!(status_of(&t.w.local, &x), "accepted");
+}
+
+#[test]
+fn r7870_each_stop_cause_leaves_the_acceptance_out() {
+    let _clock = pin_clock(1_000_000);
+    #[derive(Clone, Copy, Debug)]
+    enum Cause {
+        Conflict,
+        AfterStop,
+        RequireUpToDate,
+        NoSyncState,
+    }
+    for cause in [
+        Cause::Conflict,
+        Cause::AfterStop,
+        Cause::RequireUpToDate,
+        Cause::NoSyncState,
+    ] {
+        let mut t = stable_world();
+        let doc = t.w.doc.clone();
+        let retitle = json!([{"op": "update", "id": doc, "fields": {"title": "Local title"}}]);
+        if let Cause::AfterStop = cause {
+            land_title(&mut t.w.local, &doc, "Local title");
+        }
+        let s = t.s.clone();
+        let x = write_decision(&mut t.w.local, "dec", &[&s], &s);
+        if let Cause::Conflict = cause {
+            write_cited(&mut t.w.local, "dec", &[], retitle);
+        }
+        let l = land_stable(&mut t.w.local, "dec");
+        let changes = t.w.landing(&l).changes;
+        let authored = &changes[..changes.len() - 1];
+        match cause {
+            Cause::Conflict | Cause::AfterStop => {
+                land_title(&mut t.w.hub, &doc, "Hub title");
+            }
+            Cause::RequireUpToDate => {
+                t.w.close_local();
+                let config = t.w.dir.path().join("local/.rdy.yaml");
+                let mut text = std::fs::read_to_string(&config).unwrap_or_default();
+                text.push_str("reviews:\n  require_up_to_date: true\n");
+                std::fs::write(&config, text).unwrap();
+                t.w.local = Rdy::open(&t.w.dir.path().join("local")).unwrap();
+                assert!(t.w.local.read().require_up_to_date());
+                land_doc(&mut t.w.hub, "hub-doc");
+            }
+            Cause::NoSyncState => {
+                t.w.forget_applied();
+                land_doc(&mut t.w.hub, "hub-doc");
+            }
+        }
+        let out = t.w.pull();
+        assert_eq!(out.view.as_deref(), Some("pull-1"), "{cause:?}: {out:?}");
+        let reason = out
+            .not_replayed
+            .iter()
+            .find(|n| n.landing == l.to_string())
+            .unwrap()
+            .reason;
+        let want = match cause {
+            Cause::Conflict => StopReason::Conflict,
+            Cause::AfterStop => StopReason::AfterStop,
+            Cause::RequireUpToDate => StopReason::Strict,
+            Cause::NoSyncState => StopReason::NoSyncState,
+        };
+        assert_eq!(reason, want, "{cause:?}");
+        let held = parked_sources(&t.w);
+        assert!(authored.iter().all(|c| held.contains(c)), "{cause:?}");
+        assert!(!held.contains(changes.last().unwrap()), "{cause:?}");
+        assert_eq!(
+            view_field(&t.w.local, &x, "status"),
+            "proposed",
+            "{cause:?}"
+        );
+    }
+}
+
+/// Lands, on `r`, a decision under `parent` that supersedes decision `old`; returns its id and
+/// the landing.
+fn land_superseding(r: &mut Rdy, parent: &str, old: &str) -> (String, Hash) {
+    let y = write_cited(
+        r,
+        "sup",
+        &[parent],
+        json!([{"op": "create", "type": "decision", "id": "$y", "parent": parent,
+            "fields": {"statement": "Support approves refunds", "status": "proposed"},
+            "links": {"supersedes": [{"target": old}]}}]),
+    )
+    .created["$y"]
+        .clone();
+    let l = land_stable(r, "sup");
+    (y, l)
+}
+
+fn derived(r: &Rdy, id: &str) -> String {
+    let st = r.read();
+    let graph = st.graph(&Scope::Canon).unwrap();
+    graph
+        .status(&BlockId::parse(id).unwrap())
+        .unwrap()
+        .tag()
+        .to_string()
+}
+
+#[test]
+fn r7870_a_parked_superseding_decision_names_the_old_one() {
+    let _clock = pin_clock(1_000_000);
+    let mut old = String::new();
+    let mut t = stable_world_with(|hub, s| {
+        old = write_decision(hub, "old", &[s], s);
+        land_stable(hub, "old");
+    });
+    let s = t.s.clone();
+    let (y, _) = land_superseding(&mut t.w.local, &s, &old);
+    let ordinary = derived(&t.w.local, &old);
+    assert_eq!(ordinary, "superseded");
+    park(&mut t.w);
+    assert_eq!(derived(&t.w.local, &old), "live");
+    assert_eq!(view_field(&t.w.local, &y, "status"), "proposed");
+
+    let p = propose_pull(&mut t.w.local);
+    let card = approve_card(&t.w.local, &p);
+    let line = |name: &str| {
+        card.lines()
+            .find(|l| l.trim_start().starts_with(name))
+            .unwrap_or_else(|| panic!("no {name}: {card}"))
+            .to_string()
+    };
+    assert!(line("Decisions").contains(&y), "{card}");
+    assert!(line("Supersedes").contains(&old), "{card}");
+    assert!(line("Exceptions").contains(&y), "{card}");
+    land_pull(&mut t.w.local, &p);
+    assert_eq!(status_of(&t.w.local, &y), "accepted");
+    assert_eq!(derived(&t.w.local, &old), ordinary);
+}
+
+/// A decision and the decision that supersedes it, both landed locally and both parked.
+#[test]
+fn r7870_a_parked_pair_that_supersedes_lands() {
+    let _clock = pin_clock(1_000_000);
+    let mut t = stable_world();
+    let (x, _) = local_stable_decision(&mut t);
+    let s = t.s.clone();
+    let (y, _) = land_superseding(&mut t.w.local, &s, &x);
+    park(&mut t.w);
+    assert_eq!(view_field(&t.w.local, &x, "status"), "proposed");
+    assert_eq!(view_field(&t.w.local, &y, "status"), "proposed");
+    let p = propose_pull(&mut t.w.local);
+    let card = approve_card(&t.w.local, &p);
+    assert!(card.contains("2 new: "), "{card}");
+    land_pull(&mut t.w.local, &p);
+    assert_eq!(status_of(&t.w.local, &x), "accepted");
+    assert_eq!(derived(&t.w.local, &x), "superseded");
+    assert_eq!(status_of(&t.w.local, &y), "accepted");
+    assert_eq!(derived(&t.w.local, &y), "live");
+    assert_fsck(&t.w.local);
+}
+
+/// A local decision landing, then a landing that sets its tracking field `built`, both parked.
+struct Edited {
+    t: Stable,
+    x: String,
+    created: Hash,
+    edit: Hash,
+}
+
+fn parked_edit(built: &str) -> Edited {
+    let mut t = stable_world();
+    let (x, l1) = local_stable_decision(&mut t);
+    write_cited(
+        &mut t.w.local,
+        "built",
+        &[&x],
+        json!([{"op": "update", "id": x, "fields": {"built": built}}]),
+    );
+    let l2 = land_stable(&mut t.w.local, "built");
+    let created = t.w.landing(&l1).changes[0];
+    let edit = t.w.landing(&l2).changes[0];
+    park(&mut t.w);
+    Edited {
+        t,
+        x,
+        created,
+        edit,
+    }
+}
+
+/// Excludes from `pull-1` the change that replayed `source`.
+fn exclude_source(t: &mut Stable, source: Hash) {
+    let held: Vec<String> =
+        t.w.local
+            .read()
+            .included("pull-1")
+            .iter()
+            .filter(|c| t.w.change(c).links.replayed_from == Some(source))
+            .map(Hash::to_string)
+            .collect();
+    t.w.local
+        .view_exclude(&puller(), "pull-1", &held, false)
+        .unwrap_or_else(|e| panic!("exclude the edit: {e:#?}"));
+}
+
+/// The view orders its changes by their deps, then by source hash. The edit depends on the
+/// left-out acceptance alone, so it must take that change's dep on the creation: else it comes
+/// first whenever its hash sorts first. The loop runs until three variants had that hash order.
+#[test]
+fn r7870_an_edit_of_a_parked_decision_follows_its_creation() {
+    let _clock = pin_clock(1_000_000);
+    let mut edit_sorts_first = 0;
+    for n in 0..48 {
+        let mut e = parked_edit(&format!("{n}.0.0"));
+        assert_eq!(parked_sources(&e.t.w), [e.created, e.edit], "variant {n}");
+        exclude_source(&mut e.t, e.edit);
+        assert_eq!(parked_sources(&e.t.w), [e.created], "variant {n}");
+        edit_sorts_first += usize::from(e.edit < e.created);
+        if edit_sorts_first == 3 {
+            return;
+        }
+    }
+    panic!("48 variants gave {edit_sorts_first} with the edit's hash first");
+}
+
+#[test]
+fn r7870_an_edit_of_a_parked_decision_is_a_conflict() {
+    let _clock = pin_clock(1_000_000);
+    let Edited {
+        mut t,
+        x,
+        created,
+        edit,
+    } = parked_edit("1.0.0");
+    assert_eq!(parked_sources(&t.w), [created, edit], "nothing is dropped");
+    let conflicts = t.w.local.read().conflicts(&pull_scope()).unwrap();
+    assert_eq!(conflicts.len(), 1, "{conflicts:#?}");
+    assert_eq!(conflicts[0].block.to_string(), x);
+    let p = propose_pull(&mut t.w.local);
+    assert!(!p.ready, "{p:#?}");
+    assert!(
+        p.issues.iter().any(|i| i.code == E_CONFLICT_UNRESOLVED),
+        "{:#?}",
+        p.issues
+    );
+    let refused =
+        t.w.local
+            .view_resolve_landed(&puller(), "pull-1", &x)
+            .unwrap_err();
+    assert_eq!(refused.code, E_FROZEN, "{refused:#?}");
+
+    exclude_source(&mut t, edit);
+    assert!(
+        t.w.local
+            .read()
+            .conflicts(&pull_scope())
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(view_field(&t.w.local, &x, "status"), "proposed");
+    let id = BlockId::parse(&x).unwrap();
+    assert!(t.w.local.read().block(&Scope::Canon, &id).is_err());
+    let p = propose_pull(&mut t.w.local);
+    let card = approve_card(&t.w.local, &p);
+    assert!(card.contains(&format!("1 new: {x}")), "{card}");
+    land_pull(&mut t.w.local, &p);
+    assert_eq!(status_of(&t.w.local, &x), "accepted");
+    assert_fsck(&t.w.local);
+    // the person writes the tracking field again, on canon
+    write_cited(
+        &mut t.w.local,
+        "again",
+        &[&x],
+        json!([{"op": "update", "id": x, "fields": {"built": "1.0.0"}}]),
+    );
+    land_stable(&mut t.w.local, "again");
+    let block = t.w.local.read().block(&Scope::Canon, &id).unwrap();
+    assert_eq!(block.field_str("built"), Some("1.0.0"));
+    assert_eq!(block.field_str("status"), Some("accepted"));
+}
+
+/// An editorial write into `pull-1` by its owner, citing a briefing of block `id` in the view.
+fn resolve_write(r: &mut Rdy, id: &str, ops: Value) -> Result<WriteResult, RdyError> {
+    let b = r
+        .read()
+        .brief(
+            &pull_scope(),
+            &Coverage {
+                ids: vec![id.to_string()],
+                path: None,
+            },
+            None,
+        )
+        .unwrap();
+    b.register(&r.briefs());
+    let token = b.base.token.clone();
+    r.write_briefed(
+        &puller(),
+        WriteRequest {
+            view: "pull-1".into(),
+            ops: parse_ops(serde_json::from_value(ops).unwrap()).unwrap(),
+            justification: Some(Justification::Editorial {
+                class: EditorialClass::Clarify,
+                reason: "r7870".into(),
+            }),
+            message: "resolve".into(),
+        },
+        Some(token),
+    )
+}
+
+/// Both `a` and `b` append under the stable section, so `b`'s landing gives a new order key;
+/// `c` then edits `b`'s paragraph. All three park: the edit has the acceptance's version as
+/// its base, so it is a conflict. A write from the side that made the paragraph, with the
+/// edited text, resolves it.
+#[test]
+fn r7870_an_edit_of_a_reordered_paragraph_is_a_conflict() {
+    let _clock = pin_clock(1_000_000);
+    let mut t = stable_world();
+    let s = t.s.clone();
+    let ids: Vec<String> = [("a", "From a."), ("b", "From b.")]
+        .map(|(view, body)| {
+            write_cited(
+                &mut t.w.local,
+                view,
+                &[&s],
+                json!([{"op": "create", "type": "prose", "id": "$p", "parent": s, "body": body}]),
+            )
+            .created["$p"]
+                .clone()
+        })
+        .into();
+    land_stable(&mut t.w.local, "a");
+    let lb = land_stable(&mut t.w.local, "b");
+    assert_eq!(t.w.landing(&lb).changes.len(), 2, "a new order key");
+    write_cited(
+        &mut t.w.local,
+        "c",
+        &[&ids[1]],
+        json!([{"op": "update", "id": ids[1], "body": "From b, edited."}]),
+    );
+    let lc = land_stable(&mut t.w.local, "c");
+    let (created, edit) = (t.w.landing(&lb).changes[0], t.w.landing(&lc).changes[0]);
+    park(&mut t.w);
+    let held = parked_sources(&t.w);
+    let at = |c: Hash| held.iter().position(|h| *h == c).unwrap();
+    assert!(at(created) < at(edit), "{held:?}");
+    let conflicts = t.w.local.read().conflicts(&pull_scope()).unwrap();
+    assert_eq!(conflicts.len(), 1, "{conflicts:#?}");
+    assert_eq!(conflicts[0].block.to_string(), ids[1]);
+    // the side that made the paragraph holds the order key the view holds
+    let side = conflicts[0]
+        .sides
+        .iter()
+        .find(|s| s.change.is_some_and(|c| t.w.change(&c).message == "b"))
+        .and_then(|s| s.version)
+        .unwrap();
+    resolve_write(
+        &mut t.w.local,
+        &ids[1],
+        json!([{"op": "update", "id": ids[1], "base": side.to_string(), "body": "From b, edited."}]),
+    )
+    .unwrap_or_else(|e| panic!("resolve: {e:#?}"));
+    let p = propose_pull(&mut t.w.local);
+    assert!(p.ready, "{:#?}", p.issues);
+    land_pull(&mut t.w.local, &p);
+    assert_fsck(&t.w.local);
+    let id = BlockId::parse(&ids[1]).unwrap();
+    let block = t.w.local.read().block(&Scope::Canon, &id).unwrap();
+    assert_eq!(block.body, "From b, edited.");
+}
+
+#[test]
+fn r7870_the_parked_landing_and_its_acceptance_stay_readable() {
+    let _clock = pin_clock(1_000_000);
+    let mut t = stable_world();
+    let (_, l) = local_stable_decision(&mut t);
+    let record = t.w.landing(&l);
+    let acceptance = acceptance_of(&t.w, l);
+    let change = t.w.change(&acceptance);
+    let out = park(&mut t.w);
+    let tip = t.w.canon().unwrap();
+    assert_eq!(out.replaced, Some(l.to_string()));
+    let p = propose_pull(&mut t.w.local);
+    land_pull(&mut t.w.local, &p);
+    t.w.reopen();
+    assert_eq!(t.w.replaced(&l).unwrap().by, tip);
+    assert_eq!(t.w.landing(&l), record);
+    assert_eq!(t.w.change(&acceptance), change);
+}
+
+#[test]
+fn r7870_a_replay_by_hand_takes_the_named_acceptance() {
+    let _clock = pin_clock(1_000_000);
+    let mut t = stable_world();
+    let (x, l) = local_stable_decision(&mut t);
+    let changes = t.w.landing(&l).changes;
+    land_doc(&mut t.w.hub, "hub-doc");
+    t.w.pull_with(true, false).unwrap();
+    let replayed = replay_into(&mut t.w.local, "again", &changes).unwrap();
+    assert_eq!(
+        sorted(replayed.iter().map(|s| h(s)).collect()),
+        sorted(changes)
+    );
+    let id = BlockId::parse(&x).unwrap();
+    let block =
+        t.w.local
+            .read()
+            .block(&Scope::View("again".into()), &id)
+            .unwrap();
+    assert_eq!(block.field_str("status"), Some("accepted"));
+}
+
+#[test]
+fn r7870_a_parked_choosing_landing_view_lands() {
+    let _clock = pin_clock(1_000_000);
+    let mut t = stable_world();
+    let c = stable_choice(&mut t);
+    park(&mut t.w);
+    let p = propose_pull(&mut t.w.local);
+    assert!(p.ready, "{:#?}", p.issues);
+    land_pull(&mut t.w.local, &p);
+    assert_eq!(status_of(&t.w.local, &c.x), "accepted");
+    assert_fsck(&t.w.local);
+}
+
+/// D-3M81W: an acceptance that holds removed content gives its `removed` rows as before.
+#[test]
+fn r7870_a_removed_decision_keeps_the_rows_of_its_acceptance() {
+    let _clock = pin_clock(1_000_000);
+    let mut t = stable_world();
+    let (x, l) = local_stable_decision(&mut t);
+    let changes = t.w.landing(&l).changes;
+    t.w.local
+        .redact_in(
+            &session(Role::Writer),
+            "redact",
+            RedactInput {
+                targets: vec![x.clone()],
+                reason_class: "secret".into(),
+                reason: "a leaked token".into(),
+                dry_run: false,
+            },
+        )
+        .unwrap();
+    land_stable(&mut t.w.local, "redact");
+    let out = park(&mut t.w);
+    let rows: Vec<&str> = out.removed.iter().map(|r| r.change.as_str()).collect();
+    assert_eq!(
+        rows,
+        changes.iter().map(Hash::to_string).collect::<Vec<_>>()
+    );
+    assert!(parked_sources(&t.w).iter().all(|c| !changes.contains(c)));
 }
 
 /// A proposed version V of a briefed decision under the stable section, and V2 = V plus one
