@@ -811,6 +811,7 @@ fn scc10_predecessor_fixtures_keep_their_bytes() {
         .chain(["rdy-0700-v1.json"])
         .chain(["ae3-v1.json"])
         .chain(["rdy-0720-v1.json"])
+        .chain(["rdy-0740-v1.json"])
         .collect();
     want.sort();
     assert_eq!(

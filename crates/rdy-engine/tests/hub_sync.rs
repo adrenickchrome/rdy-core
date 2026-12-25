@@ -1462,20 +1462,37 @@ fn scc8_pull_clears_held_only_on_applied_or_closed_request() {
 
     // D-H67EN: a refused lookup keeps `held`, the pull goes on (fetch and replay) and warns
     // W_UPSTREAM_HELD_LOOKUP with the hub's code and fix, or `pull again later` for a code with
-    // no fix; the next pull asks again
-    for (refusal, fix) in [
+    // no fix; the next pull asks again. A code rdy does not know is named as the hub wrote it
+    let unknown = |fix: &str| {
+        let mut e = RdyError::new(
+            E_UPSTREAM_REFUSED,
+            "the hub refused the request with E_HUB_SOMETHING_NEW: the hub's words",
+            fix,
+        );
+        e.upstream_code = Some("E_HUB_SOMETHING_NEW".into());
+        e
+    };
+    for (refusal, named, fix) in [
         (
             RdyError::new(
                 "E_HUB_NOT_FOUND",
                 "push not found",
                 "check the push id, and sign in with the account that opened push p",
             ),
+            "E_HUB_NOT_FOUND",
             "check the push id, and sign in with the account that opened push p",
         ),
         (
             RdyError::new("E_HUB_BUSY", "the hub is busy", ""),
+            "E_HUB_BUSY",
             "pull again later",
         ),
+        (
+            unknown("ask the hub about its new code"),
+            "E_HUB_SOMETHING_NEW",
+            "ask the hub about its new code",
+        ),
+        (unknown(""), "E_HUB_SOMETHING_NEW", "pull again later"),
     ] {
         let e = env(2);
         let tip = e.landings[0];
@@ -1495,7 +1512,6 @@ fn scc8_pull_clears_held_only_on_applied_or_closed_request() {
         else {
             panic!("{out:?}")
         };
-        let code = refusal.code;
         hub.fail_at("outcome", 1, refusal);
         let (_dir, hub_store) = copy_project(&e);
         hub.serve(hub_store.read());
@@ -1506,7 +1522,7 @@ fn scc8_pull_clears_held_only_on_applied_or_closed_request() {
             pulled.warnings,
             [SyncWarning {
                 code: "W_UPSTREAM_HELD_LOOKUP".into(),
-                message: format!("the outcome of held push {held_push} could not be read: {code}"),
+                message: format!("the outcome of held push {held_push} could not be read: {named}"),
                 fix: fix.into(),
             }]
         );
