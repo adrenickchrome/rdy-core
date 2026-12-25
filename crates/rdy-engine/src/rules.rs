@@ -1,8 +1,9 @@
 //! Rules from chat (FW-MH.rules, D-ZSRBN): one rule change as one normal write, in a private view
 //! named by the request, and its proposal.
 //!
-//! A request becomes a default doc when needed, a direct-ruling decision and an instruction, all
-//! in one `WriteRequest`, so no failure can leave a reason with no rule. Targets, decision
+//! A request becomes a new doc when needed (the default ruleset, or the one an add names for the
+//! first time), a direct-ruling decision and an instruction, all in one `WriteRequest`, so no
+//! failure can leave a reason with no rule. Targets, decision
 //! dependents and stable content are checked first, on canon, before the view exists. The change's
 //! message is the request's receipt: a repeated request finds its view by name, checks its owner
 //! and its receipt ([`lifecycle`]), and continues from what is durable, never writing the content
@@ -434,6 +435,22 @@ fn wrong_type(id: &BlockId, actual: &str, expected: &str) -> RdyError {
     )
 }
 
+fn cannot_name(given: &str) -> RdyError {
+    RdyError::new(
+        E_BAD_INPUT,
+        format!("\"{given}\" cannot name a ruleset"),
+        "use a name with a letter or digit and no \"/\"",
+    )
+}
+
+fn not_a_ruleset(given: &str, id: &BlockId) -> RdyError {
+    RdyError::new(
+        E_BAD_INPUT,
+        format!("\"{given}\" is the name of {id}, which is not a ruleset"),
+        "use another ruleset name",
+    )
+}
+
 fn no_whole_reason(id: &BlockId) -> RdyError {
     RdyError::new(
         E_BAD_INPUT,
@@ -468,12 +485,17 @@ fn unsuitable_default(path: &str) -> RdyError {
 
 // ---- the change ----
 
-/// The ruleset an add writes to, or a moved edit: an existing doc, or the default doc to create.
+/// The ruleset an add writes to, or a moved edit: an existing doc, or the doc an add creates.
 enum Target {
     Existing(BlockId),
     NewDefault {
         path: &'static str,
         title: &'static str,
+    },
+    /// The ruleset an add names for the first time: a top-level doc that is not required.
+    NewNamed {
+        name: String,
+        title: String,
     },
 }
 
@@ -500,6 +522,49 @@ fn named_doc(m: &Materialized, r: &RulesetRef) -> Result<BlockId, RdyError> {
         return Err(wrong_type(&id, &b.block_type, "doc"));
     }
     Ok(id)
+}
+
+/// The ruleset an add names by `given` (D-5HE10, D-RBM78). A key or a path finds its doc, as for
+/// any other request. Else the top-level doc named by the slug of `given` is it, when it holds an
+/// instruction, and any other block of that name is refused. Else the add creates the ruleset. A
+/// path with `/`, or a text that two blocks answer to, stays not found.
+fn added_target(m: &Materialized, given: &str) -> Result<Target, RdyError> {
+    match crate::keys::resolve_text(m, given) {
+        Ok(_) => return named_doc(m, &RulesetRef::Path(given.into())).map(Target::Existing),
+        // the key of one block and the path of another, or the key of two
+        Err(e) if e.code == E_BAD_INPUT => return Err(not_found(given)),
+        Err(_) => {}
+    }
+    if given.contains('/') {
+        return Err(not_found(given));
+    }
+    let name = rdy_model::tree::slug(given);
+    let hits = m.named(None, &name);
+    if let Some(id) = hits.first() {
+        if hits.len() == 1 && m.get(id).is_some_and(is_doc) && holds_instruction(m, id) {
+            return Ok(Target::Existing(id.clone()));
+        }
+        return Err(not_a_ruleset(given, id));
+    }
+    if rdy_model::tree::name_problem(&name).is_some() {
+        return Err(cannot_name(given));
+    }
+    Ok(Target::NewNamed {
+        name,
+        title: given.to_string(),
+    })
+}
+
+/// Whether an instruction sits anywhere under `doc`.
+fn holds_instruction(m: &Materialized, doc: &BlockId) -> bool {
+    let mut under = m.children(Some(doc));
+    while let Some(b) = under.pop() {
+        if b.block_type == INSTRUCTION {
+            return true;
+        }
+        under.extend(m.children(Some(&b.id)));
+    }
+    false
 }
 
 /// The default doc of `d` in `m` when one stands at its path or holds its key and suits a ruleset;
@@ -724,6 +789,7 @@ impl Rdy {
         let canon = st.materialized(&Scope::Canon)?;
         let target = match m {
             RuleMutation::Add(_) => Some(match m.ruleset() {
+                Some(RulesetRef::Path(p)) => added_target(&canon, p)?,
                 Some(r) => Target::Existing(named_doc(&canon, r)?),
                 None => default_target(&canon, c.destination)?,
             }),
@@ -766,6 +832,7 @@ impl Rdy {
             let doc = match &target {
                 Some(Target::Existing(id)) => id.to_string(),
                 Some(Target::NewDefault { path, .. }) => (*path).to_string(),
+                Some(Target::NewNamed { name, .. }) => name.clone(),
                 None => here.unwrap_or_default(),
             };
             let now = current.as_ref().map(|cur| selector_list(&cur.rule));
@@ -796,25 +863,14 @@ impl Rdy {
         let mut ops: Vec<OpInput> = vec![];
         let parent = match &target {
             Some(Target::NewDefault { path, title }) => {
-                let doc_type = crate::paths::default_doc_type(&self.pack)?;
-                let mut values = vec![json!({
-                    "op": "create", "type": rdy_model::tree::DOC, "id": "$doc",
-                    "fields": {
-                        "name": path, "key": path, "title": title, "doc_type": doc_type,
-                        "lifecycle": "draft", (REQUIRED_FIELD): true,
-                    },
-                })];
-                values.extend(crate::paths::skeleton_ops(&self.pack, &doc_type, "$doc"));
-                if values.len() + 2 > MAX_RULE_OPS {
-                    return Err(too_many_ops());
-                }
-                ops = serde_json::from_value(Value::Array(values)).map_err(|e| {
-                    RdyError::new(
-                        E_INTERNAL,
-                        format!("the default ruleset ops do not parse: {e}"),
-                        "report this as a bug in rdy",
-                    )
-                })?;
+                ops = self.new_ruleset_ops(json!({
+                    "name": path, "key": path, "title": title, (REQUIRED_FIELD): true,
+                }))?;
+                Some("$doc".to_string())
+            }
+            // no key: rdy derives one from the name, and no required field
+            Some(Target::NewNamed { name, title }) => {
+                ops = self.new_ruleset_ops(json!({"name": name, "title": title}))?;
                 Some("$doc".to_string())
             }
             Some(Target::Existing(id)) => Some(id.to_string()),
@@ -918,6 +974,28 @@ impl Rdy {
             return Err(stable_refusal(&st, m, stable)?);
         }
         Ok(ops)
+    }
+
+    /// The ops that create the draft doc `$doc` with `fields` and the pack's skeleton, in the
+    /// default doc type, with room left for the decision and the instruction.
+    fn new_ruleset_ops(&self, mut fields: Value) -> Result<Vec<OpInput>, RdyError> {
+        let doc_type = crate::paths::default_doc_type(&self.pack)?;
+        fields["doc_type"] = json!(doc_type);
+        fields["lifecycle"] = json!("draft");
+        let mut values = vec![json!({
+            "op": "create", "type": rdy_model::tree::DOC, "id": "$doc", "fields": fields,
+        })];
+        values.extend(crate::paths::skeleton_ops(&self.pack, &doc_type, "$doc"));
+        if values.len() + 2 > MAX_RULE_OPS {
+            return Err(too_many_ops());
+        }
+        serde_json::from_value(Value::Array(values)).map_err(|e| {
+            RdyError::new(
+                E_INTERNAL,
+                format!("the new ruleset ops do not parse: {e}"),
+                "report this as a bug in rdy",
+            )
+        })
     }
 
     /// The name of the view request `m` works in: `rule-<digest>`. It reads no target.

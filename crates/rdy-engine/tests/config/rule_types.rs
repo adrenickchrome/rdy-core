@@ -712,6 +712,7 @@ fn rtc1_reply_shapes_and_the_blocker_list() {
             id: "ai-AAAAA".into(),
             text: "t".into(),
             ruleset: "d-AAAAA".into(),
+            ruleset_required: true,
             retired: false,
         },
         decision: "D-AAAAA".into(),
@@ -724,7 +725,8 @@ fn rtc1_reply_shapes_and_the_blocker_list() {
     assert_eq!(
         landed,
         json!({"scope": "person", "project": {"name": "p", "repo_id": "r"},
-               "rule": {"id": "ai-AAAAA", "text": "t", "ruleset": "d-AAAAA", "retired": false},
+               "rule": {"id": "ai-AAAAA", "text": "t", "ruleset": "d-AAAAA",
+                        "ruleset_required": true, "retired": false},
                "decision": "D-AAAAA", "landing": {"x": 1}})
     );
     let entry = CardEntry {

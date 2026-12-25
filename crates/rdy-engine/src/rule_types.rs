@@ -886,6 +886,8 @@ pub struct RuleInfo {
     pub id: String,
     pub text: String,
     pub ruleset: String,
+    /// Whether the doc that `ruleset` names is required.
+    pub ruleset_required: bool,
     pub retired: bool,
 }
 
@@ -954,6 +956,7 @@ impl Reply {
                 "id": self.rule.id,
                 "text": self.rule.text,
                 "ruleset": self.rule.ruleset,
+                "ruleset_required": self.rule.ruleset_required,
                 "retired": self.rule.retired,
             },
             "decision": self.decision,

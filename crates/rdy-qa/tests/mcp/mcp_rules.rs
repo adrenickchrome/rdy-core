@@ -5,7 +5,7 @@
 //! project. The tool belongs to the `write` ruleset, so it warns and counts like its neighbours,
 //! once per request, and never changes what the call does. Every person lives in an isolated home.
 use rdy_qa::daemon::short_tempdir;
-use rdy_qa::fixtures::output_within;
+use rdy_qa::fixtures::{land, output_within, parse_test_ops, write, writer};
 use rdy_qa::instructions::{World, plain};
 use rdy_qa::mcp::{McpClient, Reply};
 use serde_json::{Value, json};
@@ -485,4 +485,158 @@ fn rtc5_projectless_rule_counts_once_at_meta() {
     let v = body(c.call("rdy_rule", args));
     assert!(v["scope"] == "person" || v["code"].is_string(), "{v}");
     assert_eq!(totals(&file_rows(&meta), "write"), (3, 1, 0));
+}
+
+// ---- a ruleset on first use (D-5HE10, D-RBM78) ----
+
+/// An add into the ruleset `ruleset`, for reviewers.
+fn add_for_reviewers(scope: &str, ruleset: &str, text: &str) -> Value {
+    let mut v = add(scope, text);
+    v["ruleset"] = json!(ruleset);
+    v["applies_to"] = json!(["profile:reviewer"]);
+    v
+}
+
+/// A session of `agent:r` run `run` on `c` that claims `profile`.
+fn claim(c: &mut McpClient, run: &str, profile: Value) {
+    ok(
+        c,
+        "rdy_session",
+        json!({"actor": "agent:r", "run": run, "role": "reader", "profile": profile}),
+    );
+}
+
+#[test]
+fn ap74_t5_a_rule_for_reviewers_is_one_call() {
+    let w = World::new();
+    let meta = w.project();
+    w.person(meta.path());
+    let dir = w.project();
+    let mut c = w.mcp(dir.path());
+    session_as(&mut c, "agent:a", "a1", "writer");
+    for scope in ["project", "person"] {
+        let v = ok(
+            &mut c,
+            "rdy_rule",
+            add_for_reviewers(scope, "Reviewer", &format!("Review for the {scope}.")),
+        );
+        assert!(v["landing"]["landing"].is_string(), "{v}");
+        assert_eq!(v["rule"]["ruleset_required"], false, "{v}");
+    }
+    // a session with no profile gets neither; one that claims it gets both
+    let mut r = w.mcp(dir.path());
+    claim(&mut r, "r1", json!([]));
+    let v = ok(&mut r, "rdy_instructions", json!({}));
+    assert!(texts(&v, "project").is_empty(), "{v}");
+    assert!(texts(&v, "person").is_empty(), "{v}");
+    claim(&mut r, "r1", json!(["reviewer"]));
+    let v = ok(&mut r, "rdy_instructions", json!({}));
+    assert_eq!(texts(&v, "project"), ["Review for the project."], "{v}");
+    assert_eq!(texts(&v, "person"), ["Review for the person."], "{v}");
+}
+
+#[test]
+fn ap74_t5_the_reply_says_whether_the_ruleset_is_required() {
+    let w = World::new();
+    let dir = w.project();
+    let mut c = w.mcp(dir.path());
+    session_as(&mut c, "agent:a", "a1", "writer");
+    // the default ruleset is required; a ruleset made on first use is not
+    for (name, required) in [(None, true), (Some("Reviewer"), false)] {
+        let mut v = add("project", &format!("A rule, required {required}."));
+        if let Some(name) = name {
+            v["ruleset"] = json!(name);
+        }
+        let added = ok(&mut c, "rdy_rule", v.clone());
+        assert_eq!(added["rule"]["ruleset_required"], required, "{added}");
+        // a repeat reads the same
+        let again = ok(&mut c, "rdy_rule", v);
+        assert_eq!(again["rule"], added["rule"], "{again}");
+        let id = added["rule"]["id"].clone();
+        let edited = ok(
+            &mut c,
+            "rdy_rule",
+            json!({"scope": "project", "op": "edit", "id": id,
+                   "text": format!("A wider rule, required {required}."), "why": "Wider.",
+                   "evidence": "yes", "session_ref": "chat-2"}),
+        );
+        assert_eq!(edited["rule"]["ruleset_required"], required, "{edited}");
+        assert_eq!(edited["rule"]["ruleset"], added["rule"]["ruleset"]);
+        let removed = ok(
+            &mut c,
+            "rdy_rule",
+            json!({"scope": "project", "op": "remove", "id": id, "why": "No longer wanted.",
+                   "evidence": "drop it", "session_ref": "chat-3"}),
+        );
+        assert_eq!(removed["rule"]["ruleset_required"], required, "{removed}");
+    }
+}
+
+/// Lands in the project at `dir`, which no process holds, a policy that asks for a card for
+/// each rule from chat.
+fn land_card_policy(dir: &Path) {
+    let mut r = rdy_engine::Rdy::open(dir).expect("open the project");
+    let w = write(
+        &mut r,
+        "pol",
+        json!([
+            {"op": "create", "type": "doc", "id": "$d",
+             "fields": {"name": "rules", "title": "Rules", "doc_type": "page"}},
+            {"op": "create", "type": "decision", "id": "$dec", "parent": "$d",
+             "fields": {"statement": "Adopt the policy", "status": "proposed", "needs_content": false}}
+        ]),
+    )
+    .expect("the rules doc");
+    r.write(
+        &writer(),
+        rdy_engine::WriteRequest {
+            view: "pol".into(),
+            ops: parse_test_ops(json!([
+                {"op": "create", "type": "authority_policy", "parent": w.created["$d"],
+                 "fields": {"key": "authority-policy", "agent_may_accept": [], "roles": {},
+                            "require": [], "owners": [], "rules_from_chat": "card"}}
+            ]))
+            .expect("the policy op"),
+            justification: Some(rdy_model::Justification::Implements(vec![
+                rdy_model::BlockId::parse(&w.created["$dec"]).expect("an id"),
+            ])),
+            message: String::new(),
+        },
+    )
+    .expect("the policy");
+    land(&mut r, "pol").expect("land the policy");
+    r.close().expect("close the project");
+}
+
+#[test]
+fn ap74_t5_a_card_policy_shows_the_card_first() {
+    let w = World::new();
+    let dir = w.project();
+    land_card_policy(dir.path());
+    let mut c = w.mcp(dir.path());
+    session_as(&mut c, "agent:a", "a1", "writer");
+    let card = ok(
+        &mut c,
+        "rdy_rule",
+        add_for_reviewers("project", "Reviewer", "Read the whole diff."),
+    );
+    assert_eq!(card["state"], "card", "{card}");
+    assert!(card.get("landing").is_none(), "{card}");
+    assert_eq!(card["rule"]["ruleset_required"], false, "{card}");
+    // nothing landed: the person has not seen it yet
+    let mut r = w.mcp(dir.path());
+    claim(&mut r, "r1", json!(["reviewer"]));
+    let v = ok(&mut r, "rdy_instructions", json!({}));
+    assert!(texts(&v, "project").is_empty(), "{v}");
+
+    let done = ok(
+        &mut c,
+        "rdy_rule",
+        json!({"scope": "project", "answer": {"ref": card["ref"], "option": "approve",
+            "card_hash": card["card_hash"], "evidence": "yes", "question": "Approve?"}}),
+    );
+    assert!(done["landing"]["landing"].is_string(), "{done}");
+    assert_eq!(done["rule"], card["rule"], "{done}");
+    let v = ok(&mut r, "rdy_instructions", json!({}));
+    assert_eq!(texts(&v, "project"), ["Read the whole diff."], "{v}");
 }

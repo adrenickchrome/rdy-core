@@ -33,7 +33,7 @@ pub struct RuleArgs {
     /// The id of the instruction to change (edit and remove), at most 96 bytes.
     #[schemars(length(max = 96))]
     pub id: Option<String>,
-    /// The ruleset that holds the rule: a doc id or path in the selected scope, or its person: or project: handle (add and edit). Default: the scope's default ruleset.
+    /// The ruleset that holds the rule: a doc id or path in the selected scope, or its person: or project: handle (add and edit). Default: the scope's default ruleset. On add, a name that does not exist creates that ruleset, not required.
     #[schemars(length(max = 1024))]
     pub ruleset: Option<String>,
     /// When the rule applies, 1 to 1024 selectors of at most 256 bytes each (add and edit). Default for add: all.

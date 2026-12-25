@@ -15,7 +15,7 @@ use crate::rule_types::{
 };
 use crate::{ProposalRef, ReadState, Scope, Session};
 use rdy_model::{Block, BlockId, Change, FieldValue, Hash, Op, decision};
-use rdy_schema::instruction::{APPLIES_TO, INSTRUCTION};
+use rdy_schema::instruction::{APPLIES_TO, INSTRUCTION, REQUIRED_FIELD};
 use rdy_store::view::{ViewHead, ViewOpKind};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -256,9 +256,21 @@ fn statement_fits(st: &ReadState, content: &Change, m: RuleMutation<'_>, written
         .is_some_and(|doc| doc.is_empty() || BlockId::parse(doc).is_ok())
 }
 
+/// Whether `doc` is the ruleset that an add naming `given` creates: a top-level draft doc with
+/// that title, named by its slug, not required.
+fn is_new_ruleset(doc: &Block, given: &str) -> bool {
+    doc.parent.is_none()
+        && doc.field_str("title") == Some(given)
+        && doc.field_str("name") == Some(rdy_model::tree::slug(given).as_str())
+        && doc.field_str("lifecycle") == Some("draft")
+        && !doc.fields.contains_key(REQUIRED_FIELD)
+}
+
 /// Whether `content`'s ops are exactly what request `m` writes.
 fn holds_request(st: &ReadState, content: &Change, m: RuleMutation<'_>) -> bool {
     let (mut reason, mut rule) = (None, None);
+    // the doc that an add's first use of a named ruleset creates
+    let mut named = None;
     for op in &content.ops {
         match op {
             Op::Create { block } if block.block_type == decision::DECISION => {
@@ -280,9 +292,25 @@ fn holds_request(st: &ReadState, content: &Change, m: RuleMutation<'_>) -> bool 
                 rule = Some(block);
             }
             Op::Create { block } if block.block_type == "section" || block.block_type == "doc" => {
-                // only a first use writes a doc and its skeleton
-                if !matches!(m, RuleMutation::Add(_)) || m.ruleset().is_some() {
+                // only a first use writes a doc and its skeleton: the default ruleset, or the
+                // one the request names
+                let RuleMutation::Add(r) = m else {
                     return false;
+                };
+                match &r.ruleset {
+                    None => {}
+                    Some(RulesetRef::Path(given)) if block.block_type == "doc" => {
+                        if named.is_some() || !is_new_ruleset(block, given) {
+                            return false;
+                        }
+                        named = Some(&block.id);
+                    }
+                    Some(RulesetRef::Path(_)) => {
+                        if named.is_none() || block.parent.as_ref() != named {
+                            return false;
+                        }
+                    }
+                    Some(RulesetRef::Doc(_)) => return false,
                 }
             }
             Op::Update { block, .. } => {
@@ -309,6 +337,9 @@ fn holds_request(st: &ReadState, content: &Change, m: RuleMutation<'_>) -> bool 
     let (Some(reason), Some(rule)) = (reason, rule) else {
         return false;
     };
+    if named.is_some() && rule.parent.as_ref() != named {
+        return false;
+    }
     rule.links
         .get(decision::DECIDED_BY)
         .is_some_and(|l| matches!(l.as_slice(), [one] if one.target == *reason))
@@ -605,10 +636,18 @@ pub(super) fn describe(
         Scope::View(view.to_string())
     };
     let mat = st.materialized(&scope)?;
+    // the doc that holds the rule: as the view or canon holds it, else as this change creates it,
+    // for a change that never landed
+    let doc = rule.parent.as_ref().and_then(|p| {
+        mat.doc_of(p).or_else(|| {
+            content.ops.iter().find_map(|o| match o {
+                Op::Create { block } if block.id == *p && block.block_type == "doc" => Some(block),
+                _ => None,
+            })
+        })
+    });
     let ruleset = match rule.parent.as_ref() {
-        Some(p) => mat
-            .doc_of(p)
-            .map_or_else(|| p.to_string(), |d| d.id.to_string()),
+        Some(p) => doc.map_or_else(|| p.to_string(), |d| d.id.to_string()),
         None => String::new(),
     };
     Ok((
@@ -616,6 +655,8 @@ pub(super) fn describe(
             id: rule.id.to_string(),
             text: rule.body.clone(),
             ruleset,
+            ruleset_required: doc
+                .is_some_and(|d| d.fields.get(REQUIRED_FIELD) == Some(&FieldValue::Bool(true))),
             retired,
         },
         reason,
