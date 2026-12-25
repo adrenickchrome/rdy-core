@@ -1,10 +1,12 @@
 """The load proof of changed tests: scripts/ci/load_proof.py. No cargo build happens here."""
 import contextlib
+import ctypes
 import importlib.util
 import io
 import json
 import os
 import pathlib
+import signal
 import subprocess
 import sys
 import tempfile
@@ -139,6 +141,7 @@ class Pick(unittest.TestCase):
 
 
 # The fake test binary. The behaviour of a test comes from the start of its name.
+# What it leaves behind sleeps for 600 s only, so that a failing run does not leak it for long.
 BINARY = '''#!/bin/sh
 case "$*" in
     "--list --format terse") sed 's/$/: test/' "$FAKE/names"; exit 0 ;;
@@ -152,6 +155,29 @@ case "$2" in
     miss*) if (set -C; : > "$FAKE/missed") 2>/dev/null; then echo "boom in one copy"; exit 101; fi ;;
     zero*) ran=0 ;;
     hang*) echo $$ >> "$FAKE/pids"; : > "$FAKE/hung"; exec sleep 3600 ;;
+    # A detached process: its own session, no environment, deaf to SIGTERM.
+    left*) setsid env -i /bin/sh -c 'trap "" TERM; echo $$ > "$1"; exec env -i /bin/sleep 600' \
+            sh "$FAKE/left.$$" &
+        await() { [ -s "$FAKE/left.$$" ]; } ;;
+    # The same, with a child of its own.
+    tree*) setsid env -i /bin/sh -c 'trap "" TERM; env -i /bin/sleep 600 & echo $$ $! > "$1"
+            exec env -i /bin/sleep 600' sh "$FAKE/left.$$" &
+        await() { [ -s "$FAKE/left.$$" ]; } ;;
+    # An orphan that exits during the round. kill -0 still finds it while it is a zombie.
+    orphan*) ( sleep 1 & echo $! > "$FAKE/orphan.$$" )
+        read -r orphan < "$FAKE/orphan.$$"
+        await() { ! kill -0 "$orphan" 2>/dev/null; } ;;
+    skip*) echo "RDY-QA-SKIP demo::$2: node is not installed" >&2 ;;
+    thread*) echo "test $2 ... RDY-QA-SKIP demo::$2: git is not installed"; echo ok ;;
+    mixed*) if (set -C; : > "$FAKE/mixed") 2>/dev/null; then echo "boom in one copy"; exit 101; fi
+        echo "RDY-QA-SKIP demo::$2: node is not installed" >&2 ;;
+esac
+# at least 60 s
+case "$2" in left*|tree*|orphan*)
+    n=0
+    until await; do
+        n=$((n + 1)); [ "$n" -le 600 ] || { echo "waited too long"; exit 101; }; sleep 0.1
+    done ;;
 esac
 echo "test result: ok. $ran passed; 0 failed; 0 ignored"
 '''
@@ -208,12 +234,17 @@ class Run(unittest.TestCase):
             status = lp.main(['run', '\n'.join('demo lib ' + n for n in names)])
         return status, out.getvalue()
 
-    def assert_copies_are_gone(self):
-        pids = (self.fake / 'pids').read_text().split()
+    def assert_gone(self, pids):
         self.assertTrue(pids)
         for pid in pids:
             with self.assertRaises(ProcessLookupError):
                 os.kill(int(pid), 0)
+
+    def assert_copies_are_gone(self):
+        self.assert_gone((self.fake / 'pids').read_text().split())
+
+    def left_behind(self):
+        return [pid for f in self.fake.glob('left.*') for pid in f.read_text().split()]
 
     def test_2_the_31st_test_is_not_proven(self):
         status, out = self.run_picks(['ok_%02d' % n for n in range(31)])
@@ -350,6 +381,92 @@ class Run(unittest.TestCase):
         self.assertEqual(status, 0, out)
         self.assertIn('proven demo lib ok_a 3 of 3', out)
         self.assertEqual(rounds, [20, 3])
+
+    @unittest.skipUnless(sys.platform == 'linux', 'needs a child subreaper and setsid')
+    def test_7a_a_detached_process_is_stopped(self):
+        status, out = self.run_picks(['left_a'])
+        self.assertEqual(status, 0, out)
+        self.assertIn('proven demo lib left_a 20 of 20', out)
+        self.assertEqual(len(self.left_behind()), 20)
+        self.assert_gone(self.left_behind())
+
+    @unittest.skipUnless(sys.platform == 'linux', 'needs a child subreaper and setsid')
+    def test_7b_the_child_of_a_detached_process_is_stopped(self):
+        status, out = self.run_picks(['tree_a'])
+        self.assertEqual(status, 0, out)
+        self.assertIn('proven demo lib tree_a 20 of 20', out)
+        self.assertEqual(len(self.left_behind()), 40)
+        self.assert_gone(self.left_behind())
+
+    @unittest.skipUnless(sys.platform == 'linux', 'needs a child subreaper')
+    def test_7c_an_orphan_that_exits_is_reaped_during_the_round(self):
+        # each copy passes only once its own orphan's number is gone
+        status, out = self.run_picks(['orphan_a'])
+        self.assertEqual(status, 0, out)
+        self.assertIn('proven demo lib orphan_a 20 of 20', out)
+
+    @unittest.skipUnless(sys.platform == 'linux', 'needs a child subreaper and setsid')
+    def test_7d_only_children_and_their_own_groups_are_signalled(self):
+        # an earlier test leaves this process a subreaper, which would adopt the bystander
+        zero = ctypes.c_ulong(0)
+        self.assertEqual(ctypes.CDLL(None).prctl(36, zero, zero, zero, zero), 0)
+        shell = subprocess.run(
+            ['sh', '-c', 'sleep 600 </dev/null >/dev/null 2>&1 & echo $!'],
+            check=True, capture_output=True, text=True)
+        bystander = int(shell.stdout)
+
+        def remove():
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(bystander, signal.SIGKILL)
+
+        self.addCleanup(remove)
+
+        def stat(pid):
+            text = pathlib.Path('/proc/%d/stat' % pid).read_text()
+            return text.rpartition(')')[2].split()
+
+        self.assertNotEqual(int(stat(bystander)[1]), os.getpid())
+        groups, sent = set(), []
+        spawn, kill, killpg = lp.spawn, os.kill, os.killpg
+
+        def spawned(*args, **options):
+            process = spawn(*args, **options)
+            groups.add(process.pid)
+            return process
+
+        def checked(real, group):
+            def send(pid, number):
+                # a child, not yet reaped, and for a group one that the script made
+                own = pid > 1 and int(stat(pid)[1]) == os.getpid()
+                sent.append((group, pid, own and (not group or pid in groups)))
+                return real(pid, number)
+            return send
+
+        with mock.patch.object(lp, 'spawn', spawned), \
+                mock.patch.object(os, 'kill', checked(kill, False)), \
+                mock.patch.object(os, 'killpg', checked(killpg, True)):
+            status, out = self.run_picks(['tree_a', 'ok_b'])
+        self.assertEqual(status, 0, out)
+        self.assertEqual({group for group, _, _ in sent}, {False, True})
+        self.assertEqual([call for call in sent if not call[2]], [])
+        self.assertNotIn(bystander, [pid for _, pid, _ in sent])
+        self.assertNotIn(stat(bystander)[0], ('Z', 'X'))
+
+    def test_8a_a_test_that_skips_itself_is_not_proven(self):
+        status, out = self.run_picks(['skip_a', 'thread_b'])
+        self.assertEqual(status, 0, out)
+        self.assertIn('not proven demo lib skip_a: the test skipped itself: node is not installed\n',
+                      out)
+        self.assertIn('not proven demo lib thread_b: the test skipped itself: git is not installed\n',
+                      out)
+        self.assertIn('load proof: 0 proven, 0 missed, 2 not proven', out)
+
+    def test_8b_a_miss_among_skips_is_a_miss(self):
+        status, out = self.run_picks(['mixed_a'])
+        self.assertEqual(status, 1, out)
+        self.assertIn('MISSED demo lib mixed_a 19 of 20', out)
+        self.assertNotIn('skipped itself', out)
+        self.assertIn('load proof: 0 proven, 1 missed, 0 not proven', out)
 
 
 if __name__ == '__main__':

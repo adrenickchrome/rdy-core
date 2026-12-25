@@ -15,8 +15,16 @@ A round in which the kernel refused a task, because of the task limit of the cgr
 nothing for or against the test. The test then runs once more with 3 copies, and they decide. A second
 void round leaves the test "not proven". Where the count of refused tasks cannot be read, no round is
 void.
+
+A test that skips itself passes without testing anything, so it is "not proven" too, unless a copy
+failed.
+
+A test may leave a daemon behind, which leaves its process group and clears its environment. On Linux
+`run` therefore adopts the orphans among its descendants, and after each round and at its end it
+kills its children until none is left. It signals nothing else. Elsewhere a detached process stays.
 """
 import argparse
+import ctypes
 import json
 import os
 import posixpath
@@ -37,6 +45,9 @@ MAX_TESTS = 30
 TEST_SECONDS = 15 * 60
 COMMAND_SECONDS = 20 * 60
 TAIL_LINES = 60
+PR_SET_CHILD_SUBREAPER = 36
+# libtest writes `test <name> ... ` first on the same line when it runs one test thread
+SKIPPED = re.compile(rb'^(?:test .*? \.\.\. )?RDY-QA-SKIP ([^\n]*)', re.M)
 clock = time.monotonic
 
 # --- reading Rust source -----------------------------------------------------------------------
@@ -464,38 +475,97 @@ def spawn(argv, output, errors=subprocess.STDOUT, **options):
                                 start_new_session=True, **options)
 
 
+def ended(process):
+    """Whether it has exited. It stays unreaped, so that its number stays its own."""
+    if process.returncode is not None:
+        return True
+    if not hasattr(os, 'waitid'):
+        return process.poll() is not None
+    return os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+
+
 def stop(process):
     """Kill a process and its whole group."""
-    try:
-        os.killpg(process.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError):
-        pass
+    if process.returncode is None:  # once reaped, the number can be someone else's
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
     process.wait()
 
 
 def finish(process, deadline):
     """The exit status, or None when the deadline came first. The group is gone afterwards."""
     try:
-        while process.poll() is None:
+        while not ended(process):
             if clock() >= deadline:
                 return None
             time.sleep(0.05)
-        return process.returncode
     finally:
         stop(process)
+    return process.returncode
 
 
-def stop_strays(tmp):
-    """Kill what left its process group (a detached daemon): it still has this pick's TMPDIR."""
-    wanted = b'TMPDIR=' + os.fsencode(tmp)
+def become_reaper():
+    """Whether an orphaned descendant becomes our own child, where the cleanup can find it."""
+    # were it ignored, a child's number would be free before we have reaped it
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+    try:
+        prctl = ctypes.CDLL(None).prctl
+    except (OSError, AttributeError):
+        return False
+    one, zero = ctypes.c_ulong(1), ctypes.c_ulong(0)
+    return (os.path.exists('/proc/self/stat')
+            and prctl(PR_SET_CHILD_SUBREAPER, one, zero, zero, zero) == 0)
+
+
+def children():
+    """The numbers of this process's direct children."""
+    found, me = [], os.getpid()
     for entry in os.listdir('/proc') if os.path.isdir('/proc') else []:
-        if entry.isdigit() and int(entry) != os.getpid():
+        if entry.isdigit():
             try:
-                with open('/proc/%s/environ' % entry, 'rb') as f:
-                    if wanted in f.read().split(b'\0'):
-                        os.kill(int(entry), signal.SIGKILL)
+                with open('/proc/%s/stat' % entry, 'rb') as f:
+                    stat = f.read()
             except OSError:
-                pass
+                continue
+            # the name before the last `)` may hold spaces and brackets of its own
+            if int(stat.rpartition(b')')[2].split()[1]) == me:
+                found.append(int(entry))
+    return found
+
+
+def stop_all():
+    """Kill and reap every child until none is left: what a killed one leaves behind comes to us."""
+    # a stop that arrives now waits, so that it cannot cut the cleanup short
+    held = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+    try:
+        denied = set()  # not ours to signal (it changed its user), and waiting would never end
+        while found := set(children()) - denied:
+            for pid in found:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                    os.waitpid(pid, 0)
+                except PermissionError:
+                    denied.add(pid)
+                except (ProcessLookupError, ChildProcessError):
+                    pass
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, held)
+
+
+def reap_orphans(started):
+    """Reap adopted processes that have exited, and leave the status of the `started` ones.
+
+    A zombie counts against the task limit, and a test may wait until its daemon's number is gone."""
+    while hasattr(os, 'waitid'):
+        try:
+            seen = os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        except ChildProcessError:
+            return
+        if seen is None or seen.si_pid in started:  # ours is reaped on the next tick, then the rest
+            return
+        os.waitpid(seen.si_pid, 0)
 
 
 def tail(path, lines=TAIL_LINES):
@@ -596,6 +666,17 @@ def passed(status, output):
     return status == 0 and bool(summaries) and summaries[-1] == (b'ok', b'1')
 
 
+def skip_reason(logs, number):
+    """Why a copy of the round says it skipped itself, or None when none does."""
+    for n in range(number):
+        with open(os.path.join(logs, 'copy%d' % n), 'rb') as f:
+            found = SKIPPED.search(f.read())
+        if found:
+            record = found.group(1).decode('utf-8', 'replace')  # `<test>: <reason>`
+            return record.partition(': ')[2] or record
+    return None
+
+
 def task_limit():
     """(the tasks the kernel has refused, the limit) of this process's cgroup, or None."""
     try:
@@ -624,7 +705,7 @@ def under_load(executable, name, others, cwd, env, logs, deadline, number):
             output = os.path.join(logs, 'copy%d' % n)
             copies[spawn([executable, '--exact', name], output, cwd=cwd, env=env)] = output
         while copies:
-            for process in [p for p in copies if p.poll() is not None]:
+            for process in [p for p in copies if ended(p)]:
                 output = copies.pop(process)
                 stop(process)
                 if passed(process.returncode, output):
@@ -633,15 +714,16 @@ def under_load(executable, name, others, cwd, env, logs, deadline, number):
                     bad.append((process.returncode, output))
             if copies and clock() >= deadline:
                 return good, bad, True
-            if copies and rest and rest.poll() is not None:
+            if copies and rest and ended(rest):
                 stop(rest)
                 rest = start_rest()
+            reap_orphans({p.pid for p in [*copies, *([rest] if rest else [])]})
             time.sleep(0.05)
         return good, bad, False
     finally:
         for process in [*copies, *([rest] if rest else [])]:
             stop(process)
-        stop_strays(env['TMPDIR'])
+        stop_all()
 
 
 def run(arguments):
@@ -661,6 +743,8 @@ def run(arguments):
     deadline = started + COMMAND_SECONDS
     blocked = unbuildable()
     wanted = [p for p in picks[:MAX_TESTS] if p[:2] not in blocked]
+    if not become_reaper():
+        say('load proof: a detached process cannot be found on this system')
     logs = tempfile.mkdtemp(prefix='lplog', dir='/tmp')
     proven = missed = left = 0
     used = 0.0
@@ -707,7 +791,8 @@ def run(arguments):
                     names[executable] = (every, skipped)
                 every, skipped = names[executable]
                 if name not in every:
-                    not_proven(line, 'the binary does not list it on this platform')
+                    not_proven(line, 'the binary does not list it on this platform or with '
+                               'the default features')
                     continue
                 if name in skipped:
                     not_proven(line, 'the test is ignored')
@@ -754,6 +839,7 @@ def run(arguments):
                     if failure:
                         raise failure
                     good, bad, _ = result
+                    reason = None if bad else skip_reason(logs, copies)
                     if bad:
                         missed += 1
                         say('MISSED %s %d of %d (%.1f s%s)%s'
@@ -761,6 +847,8 @@ def run(arguments):
                         status, output = bad[0]
                         say('  one failing copy, exit status %d:' % status)
                         say(tail(output))
+                    elif reason is not None:
+                        not_proven(line, 'the test skipped itself: %s%s' % (reason, first))
                     elif cut:
                         not_proven(line, 'cut by the cap of %s after %.1f s, %d of %d passed%s%s'
                                    % (cap, seconds, good, copies, alone, first))
@@ -775,6 +863,7 @@ def run(arguments):
         say('load proof: failed: %s' % failure)
         return 1
     finally:
+        stop_all()
         shutil.rmtree(logs, ignore_errors=True)
     say('load proof: %d proven, %d missed, %d not proven, %.1f s total'
         % (proven, missed, left, clock() - started))
@@ -794,6 +883,10 @@ def main(argv=None):
 
 
 if __name__ == '__main__':
-    # a stopped run still kills the process groups it started
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    # a stopped run still kills what it started
+    def stopped(*_):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)  # a second stop must not cut the cleanup
+        sys.exit(143)
+
+    signal.signal(signal.SIGTERM, stopped)
     sys.exit(main())
