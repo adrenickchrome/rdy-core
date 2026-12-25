@@ -650,23 +650,27 @@ impl Store {
                 .collect(),
             None => HashMap::new(),
         };
-        // A version's producer as the index will answer after this write: when none of the
-        // version's producers has landed yet, the ones this landing lands (the acceptance change
-        // included) win, smallest hash first, as `Store::producer` breaks ties within a landing.
-        // Otherwise an earlier landing's producer already wins, before the write and after it.
+        // A version's producer as the index will answer after this write: when no earlier landing
+        // carries one of the version's producers itself, the ones this landing lands (the
+        // acceptance change included) win, smallest hash first, as `Store::producer` breaks ties
+        // within a landing. A producer that reads landed only through a replay does not beat
+        // them. Otherwise an earlier landing's producer already wins, before the write and after
+        // it.
         // A read error fails the landing: read as "no producer", it would settle canon's side.
         // `rebase_conflicts` asks this only for the versions its merge needs, and keeps each
         // answer in `producers` for the next view.
         let producer = |v: &Hash| -> Result<Option<Hash>, StoreError> {
             let all = self.index().producers(v)?;
-            let mut landed_before = false;
+            let mut carried_before = false;
             for c in &all {
-                if self.landing_of(c)?.is_some() {
-                    landed_before = true;
+                if let Some(l) = self.landing_of(c)?
+                    && self.index().carries(&l, c)?
+                {
+                    carried_before = true;
                     break;
                 }
             }
-            if !landed_before {
+            if !carried_before {
                 let mine = all
                     .iter()
                     .filter(|c| landed.contains(c))
