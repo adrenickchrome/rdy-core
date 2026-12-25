@@ -766,3 +766,231 @@ fn agi3_refused_instructions_keep_the_reminder_due() {
     assert!(instructions(&mut a1, json!({"load": ["rdy:nowhere"]})).is_err());
     assert!(overview(&mut a1, json!({})).get("reminder").is_none());
 }
+
+// ---- ap74 (D-5HE10): a session claims its profiles, and their rules arrive ----
+
+/// Two optional rulesets, each taken by a profile; the first holds a rule with another selector.
+const PROFILE_SETS: &[Set] = &[
+    Set {
+        name: "reviewing",
+        title: "Reviewing",
+        required: false,
+        lead: Some("For a reviewer."),
+        rules: &[
+            (&["profile:reviewer"], "Read the whole diff."),
+            (&["type:claim"], "Check every claim."),
+        ],
+    },
+    Set {
+        name: "coding",
+        title: "Coding",
+        required: false,
+        lead: None,
+        rules: &[(&["profile:coder"], "Write the test first.")],
+    },
+];
+
+/// The person's own reviewer ruleset.
+const PROFILE_META_SETS: &[Set] = &[Set {
+    name: "mine",
+    title: "Mine",
+    required: false,
+    lead: None,
+    rules: &[(&["profile:reviewer"], "Say what you did not check.")],
+}];
+
+const REVIEWING: [&str; 2] = ["Read the whole diff.", "Check every claim."];
+const CODING: [&str; 1] = ["Write the test first."];
+
+/// The texts of the stored rows of an instructions reply, without their value lines.
+fn stored_texts(v: &Value) -> Vec<String> {
+    without_rdy(v)["instructions"]
+        .as_array()
+        .unwrap_or_else(|| panic!("instructions in {v}"))
+        .iter()
+        .map(|r| plain(r["text"].as_str().unwrap()))
+        .collect()
+}
+
+/// A raw client's `rdy_session` for `run` of `agent:a`, with `profile` when it is not null.
+fn claim_profiles(c: &mut McpClient, run: &str, profile: Value) -> Value {
+    let mut args = json!({"actor": "agent:a", "run": run, "role": "reader"});
+    if !profile.is_null() {
+        args["profile"] = profile;
+    }
+    c.call("rdy_session", args).ok()
+}
+
+fn read_rules(c: &mut McpClient) -> Vec<String> {
+    stored_texts(&c.call("rdy_instructions", json!({})).ok())
+}
+
+fn reminded(c: &mut McpClient) -> bool {
+    c.call("rdy_overview", json!({}))
+        .ok()
+        .get("reminder")
+        .is_some()
+}
+
+#[test]
+fn ap74_t4_a_session_claims_a_profile_and_the_rules_arrive() {
+    let w = World::new();
+    let (pd, md) = (w.project(), w.project());
+    author(pd.path(), "Small changes keep review cheap", PROFILE_SETS);
+    author(md.path(), "One spelling in every reply", PROFILE_META_SETS);
+    w.person(md.path());
+    let mut c = w.mcp(pd.path()).raw();
+    let s = claim_profiles(&mut c, "a1", json!(["reviewer"]));
+    assert_eq!(s["profile"], json!(["reviewer"]), "{s}");
+    // the whole ruleset of the project and of the person layer, through the daemons
+    let v = c.call("rdy_instructions", json!({})).ok();
+    assert_eq!(
+        stored_texts(&v),
+        [REVIEWING[0], REVIEWING[1], "Say what you did not check."],
+        "{v}"
+    );
+    c.alive();
+}
+
+#[test]
+fn ap74_t4_meta_holds_for_one_call() {
+    let w = World::new();
+    let pd = w.project();
+    author(pd.path(), "Small changes keep review cheap", PROFILE_SETS);
+    let mut c = w.mcp(pd.path()).raw();
+    let meta = |profile: Value| {
+        let mut m = claim("agent:a", "a1");
+        m["rdy/profile"] = profile;
+        m
+    };
+    // the connection's first claim, with a profile: it is not saved
+    let v = call_meta(
+        &mut c,
+        "rdy_instructions",
+        json!({}),
+        meta(json!(["reviewer"])),
+    )
+    .ok();
+    assert_eq!(stored_texts(&v), REVIEWING, "{v}");
+    assert!(read_rules(&mut c).is_empty());
+    // over a saved list, `_meta` wins for its call, an empty one too
+    claim_profiles(&mut c, "a1", json!(["coder"]));
+    let only = json!({"rdy/profile": ["reviewer"]});
+    let v = call_meta(&mut c, "rdy_instructions", json!({}), only).ok();
+    assert_eq!(stored_texts(&v), REVIEWING, "{v}");
+    assert_eq!(read_rules(&mut c), CODING);
+    let none = json!({"rdy/profile": []});
+    let v = call_meta(&mut c, "rdy_instructions", json!({}), none).ok();
+    assert!(stored_texts(&v).is_empty(), "{v}");
+    assert_eq!(read_rules(&mut c), CODING);
+    // `_meta` on rdy_session saves nothing: the reply names the saved list, and a `_meta`
+    // profile alone never brings the reminder back
+    let s = call_meta(
+        &mut c,
+        "rdy_session",
+        json!({"actor": "agent:a", "run": "a1", "role": "reader"}),
+        meta(json!(["reviewer"])),
+    )
+    .ok();
+    assert_eq!(s["profile"], json!(["coder"]), "{s}");
+    assert!(!reminded(&mut c));
+    let v = call_meta(&mut c, "rdy_overview", json!({}), meta(json!(["reviewer"]))).ok();
+    assert!(v.get("reminder").is_none(), "{v}");
+    assert_eq!(read_rules(&mut c), CODING);
+    c.alive();
+}
+
+#[test]
+fn ap74_t4_two_runs_do_not_share_profiles() {
+    let w = World::new();
+    let pd = w.project();
+    author(pd.path(), "Small changes keep review cheap", PROFILE_SETS);
+    let mut a = w.mcp(pd.path()).raw();
+    let mut b = w.mcp(pd.path()).raw();
+    claim_profiles(&mut a, "a1", json!(["reviewer"]));
+    let s = claim_profiles(&mut b, "a2", Value::Null);
+    assert!(s.get("profile").is_none(), "{s}");
+    assert_eq!(read_rules(&mut a), REVIEWING);
+    assert!(read_rules(&mut b).is_empty());
+    claim_profiles(&mut b, "a2", json!(["coder"]));
+    assert_eq!(read_rules(&mut b), CODING);
+    assert_eq!(read_rules(&mut a), REVIEWING);
+    a.alive();
+    b.alive();
+}
+
+#[test]
+fn ap74_t4_a_changed_list_brings_the_reminder_back() {
+    let w = World::new();
+    let pd = w.project();
+    author(pd.path(), "Small changes keep review cheap", PROFILE_SETS);
+    let mut c = w.mcp(pd.path()).raw();
+    claim_profiles(&mut c, "a1", Value::Null);
+    assert!(reminded(&mut c));
+    read_rules(&mut c);
+    assert!(!reminded(&mut c));
+    // no list, or an empty one over an empty one, changes nothing
+    claim_profiles(&mut c, "a1", Value::Null);
+    claim_profiles(&mut c, "a1", json!([]));
+    assert!(!reminded(&mut c));
+    // the first profile: the session reply's own overview owes the reminder
+    let s = claim_profiles(&mut c, "a1", json!(["reviewer", "coder"]));
+    assert_eq!(s["overview"]["reminder"], REMINDER, "{s}");
+    assert!(reminded(&mut c));
+    read_rules(&mut c);
+    assert!(!reminded(&mut c));
+    // the same names in another order, or repeated, and a call without the list
+    for same in [
+        json!(["coder", "reviewer"]),
+        json!(["reviewer", "coder", "reviewer"]),
+        Value::Null,
+    ] {
+        let s = claim_profiles(&mut c, "a1", same.clone());
+        assert!(s["overview"].get("reminder").is_none(), "{same}: {s}");
+        assert!(!reminded(&mut c), "{same}");
+    }
+    for changed in [json!(["coder"]), json!([])] {
+        claim_profiles(&mut c, "a1", changed.clone());
+        assert!(reminded(&mut c), "{changed}");
+        read_rules(&mut c);
+        assert!(!reminded(&mut c), "{changed}");
+    }
+    c.alive();
+}
+
+#[test]
+fn ap74_t4_the_list_expires_with_the_settings() {
+    let w = World::new();
+    let pd = w.project();
+    author(pd.path(), "Small changes keep review cheap", PROFILE_SETS);
+    let engine = local(&w, pd.path());
+    let base = Instant::now();
+    let now = Arc::new(Mutex::new(base));
+    let clock = {
+        let now = Arc::clone(&now);
+        Arc::new(move || *now.lock().unwrap())
+    };
+    let at = |secs: u64| *now.lock().unwrap() = base + Duration::from_secs(secs);
+    let hub = NotifyHub::with_claims(Registry::with_clock(clock));
+    let mut st = state(&engine, &hub);
+    let p = serde_json::from_value(
+        json!({"actor": "agent:a", "run": "a1", "role": "reader", "profile": ["reviewer"]}),
+    )
+    .unwrap();
+    claims::call(&mut st, None, "rdy_session", |st| tools::rdy_session(st, p))
+        .expect("rdy_session");
+    let key = ("agent:a".to_string(), Some("a1".to_string()));
+    let saved = || hub.claims().get(&key).map(|s| s.profile);
+    // a second before the hour, a call still uses the list and keeps it alive
+    at(SETTINGS_IDLE.as_secs() - 1);
+    let v = instructions(&mut st, json!({})).unwrap();
+    assert_eq!(stored_texts(&v), REVIEWING, "{v}");
+    at(2 * SETTINGS_IDLE.as_secs() - 2);
+    assert_eq!(saved(), Some(vec!["reviewer".to_string()]));
+    // at one hour without a call the list goes with the settings
+    at(2 * SETTINGS_IDLE.as_secs() - 1);
+    assert_eq!(saved(), None);
+    let v = instructions(&mut st, json!({})).unwrap();
+    assert!(stored_texts(&v).is_empty(), "{v}");
+    assert_eq!(saved(), Some(vec![]));
+}

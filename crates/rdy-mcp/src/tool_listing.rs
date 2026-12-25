@@ -23,7 +23,8 @@ pub const MAX_LISTED_NOTE_BYTES: usize = 30;
 pub const MAX_TOOL_NAME_BYTES: usize = 96;
 
 /// The parameters that four or more tools share (D-6XAC2). The listing gives them no
-/// description; `rdy:bootstrap` explains each once.
+/// description; `rdy:bootstrap` explains each once. `rdy_session`'s `profile` shares only the
+/// name, so it keeps [`SESSION_PROFILE_NOTE`].
 pub const SHARED_PARAMS: [&str; 21] = [
     "answer",
     "brief",
@@ -47,6 +48,10 @@ pub const SHARED_PARAMS: [&str; 21] = [
     "session_ref",
     "view",
 ];
+
+/// The listed note of `rdy_session`'s `profile`, which names an agent's profiles (D-5HE10), not
+/// the publication profile that the other tools take.
+pub const SESSION_PROFILE_NOTE: &str = "Your agent profiles.";
 
 /// Each tool's listing caption, in tool-name order.
 pub const CAPTIONS: [(&str, &str); 65] = [
@@ -155,11 +160,20 @@ pub fn listing_for(set: &rdy_engine::mcp_tools::ToolSet) -> Vec<Tool> {
 }
 
 /// The listed copy of `tool`: its caption for its description (a tool outside the table keeps
-/// none) and its input schema projected by [`compact_schema`]. Everything else is unchanged.
+/// none) and its input schema projected by [`compact_schema`], with [`SESSION_PROFILE_NOTE`] on
+/// `rdy_session`'s `profile`. Everything else is unchanged.
 pub fn compact(tool: &Tool) -> Tool {
     let mut out = tool.clone();
     out.description = caption(&tool.name).map(Into::into);
-    out.input_schema = Arc::new(compact_schema(&tool.input_schema));
+    let mut schema = compact_schema(&tool.input_schema);
+    if tool.name == "rdy_session"
+        && let Some(Value::Object(profile)) = schema
+            .get_mut("properties")
+            .and_then(|p| p.get_mut("profile"))
+    {
+        profile.insert("description".into(), SESSION_PROFILE_NOTE.into());
+    }
+    out.input_schema = Arc::new(schema);
     out
 }
 

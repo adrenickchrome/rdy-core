@@ -5,8 +5,8 @@ use rdy_engine::engine::Local;
 use rdy_mcp::notify::NotifyHub;
 use rdy_mcp::server::{RdyServer, serve};
 use rdy_mcp::tool_listing::{
-    CAPTIONS, LISTING_BUDGET, MAX_LISTED_NOTE_BYTES, MAX_TOOL_NAME_BYTES, SHARED_PARAMS, caption,
-    compact_schema, full_tools, help, listing,
+    CAPTIONS, LISTING_BUDGET, MAX_LISTED_NOTE_BYTES, MAX_TOOL_NAME_BYTES, SESSION_PROFILE_NOTE,
+    SHARED_PARAMS, caption, compact_schema, full_tools, help, listing,
 };
 use rdy_mcp::tools::{McpState, SchemaParams, rdy_schema};
 use serde_json::{Value, json};
@@ -217,6 +217,10 @@ fn r6202_listing_has_every_caption_and_only_short_notes() {
                 d.len()
             );
             for shared in SHARED_PARAMS {
+                // D-5HE10: rdy_session's `profile` shares only the name, and keeps its note
+                if t.name == "rdy_session" && shared == "profile" {
+                    continue;
+                }
                 assert_ne!(at, format!("/properties/{shared}"), "{}: {d}", t.name);
             }
         }
@@ -434,4 +438,55 @@ fn r6202_listed_descriptions_are_one_short_line_and_help_keeps_the_detail() {
             t.name
         );
     }
+}
+
+/// D-5HE10: the published schema of `rdy_session` lists `profile` as a list of strings, in full
+/// help and in the listing.
+#[test]
+fn ap74_t4_the_schema_lists_profile() {
+    let full = help("rdy_session").unwrap();
+    let p = &full["inputSchema"]["properties"]["profile"];
+    assert_eq!(p["type"], json!(["array", "null"]), "{p}");
+    assert_eq!(p["items"], json!({"type": "string"}), "{p}");
+    assert_eq!(
+        p["description"],
+        "The profiles of this agent, such as reviewer: each ruleset with a matching profile:<name> selector arrives in full from rdy_instructions. [] clears them."
+    );
+    let listed = listing().iter().find(|t| t.name == "rdy_session").unwrap();
+    assert_eq!(
+        listed.input_schema["properties"]["profile"],
+        json!({"type": "array", "items": {"type": "string"}, "description": "Your agent profiles."})
+    );
+    assert_eq!(listed.input_schema["required"], json!(["actor"]));
+}
+
+/// D-5HE10, D-6XAC2: `profile` is a shared name of the publication profile. `rdy_session`'s
+/// keeps a short note of its own, and no other tool's gains one.
+#[test]
+fn ap74_t4_the_listing_note_is_not_the_publication_one() {
+    assert_eq!(SESSION_PROFILE_NOTE, "Your agent profiles.");
+    assert!(SESSION_PROFILE_NOTE.len() <= MAX_LISTED_NOTE_BYTES);
+    let mut noted = vec![];
+    let mut bare = 0;
+    for t in listing() {
+        let props = t.input_schema.get("properties");
+        let Some(p) = props.and_then(|p| p.get("profile")) else {
+            continue;
+        };
+        match p.get("description") {
+            Some(d) => noted.push((t.name.to_string(), d.clone())),
+            None => bare += 1,
+        }
+    }
+    assert_eq!(
+        noted,
+        [("rdy_session".to_string(), json!("Your agent profiles."))]
+    );
+    assert_eq!(bare, 5, "the publication profile's tools carry no note");
+    let full = help("rdy_session").unwrap();
+    assert!(
+        !full["inputSchema"]["properties"]["profile"]
+            .to_string()
+            .contains("publication")
+    );
 }

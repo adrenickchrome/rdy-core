@@ -1455,6 +1455,7 @@ mod tests {
             view: None,
             areas: None,
             harness_session: None,
+            profile: None,
         };
         let out = serde_json::to_value(server.run("rdy_session", Ok(p), tools::rdy_session).await)
             .unwrap()
@@ -1748,6 +1749,7 @@ mod tests {
             view: None,
             areas: None,
             harness_session: None,
+            profile: None,
         };
         let out = serde_json::to_value(server.run("rdy_session", Ok(p), tools::rdy_session).await)
             .unwrap();
@@ -2256,6 +2258,7 @@ mod mcp1_id_tests {
             view: None,
             areas: None,
             harness_session: None,
+            profile: None,
         };
         let out = serde_json::to_value(server.run("rdy_session", Ok(p), tools::rdy_session).await)
             .unwrap()
@@ -2272,6 +2275,7 @@ mod mcp1_id_tests {
             view: None,
             areas: None,
             harness_session: None,
+            profile: None,
         };
         let out = serde_json::to_value(server.run("rdy_session", Ok(p), tools::rdy_session).await)
             .unwrap();
@@ -2295,6 +2299,7 @@ mod mcp1_id_tests {
             view: None,
             areas: None,
             harness_session: None,
+            profile: None,
         };
         let out =
             serde_json::to_value(server.run("rdy_session", Ok(bad), tools::rdy_session).await)
@@ -2311,6 +2316,7 @@ mod mcp1_id_tests {
             view: None,
             areas: None,
             harness_session: None,
+            profile: None,
         };
         let out = serde_json::to_value(server.run("rdy_session", Ok(ok), tools::rdy_session).await)
             .unwrap();

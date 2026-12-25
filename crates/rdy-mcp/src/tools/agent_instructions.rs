@@ -1,6 +1,7 @@
 //! rdy_instructions (ain4, D-8X04F, D-YQPB6, D-A8N0E): the required instructions in full, the
-//! rulesets a call loads, and the menu of every ruleset, from the project and the person layer
-//! in one reply. The reminder that overview and briefings carry until such a reply goes out.
+//! rulesets a call loads or a claimed profile takes (D-5HE10), and the menu of every ruleset,
+//! from the project and the person layer in one reply. The reminder that overview and briefings
+//! carry until such a reply goes out.
 
 use super::*;
 use rdy_engine::instructions::{self, Caller, LoadRequest, REMINDER, REMINDER_KEY, Reply};
@@ -55,7 +56,8 @@ pub(crate) fn reply_value(reply: &Reply) -> Result<Value, RdyError> {
     })
 }
 
-/// One instructions call as `caller`: the load ids are checked first, then the project's
+/// One instructions call as `caller`, which claims the profiles `profile` (checked when they
+/// were claimed): the load ids are checked first, then the project's
 /// captured state and the person layer are read and merged, and each complete ruleset that has a
 /// value gets its line ([`instructions::deliver_valued`]). `None` for `project` is a call outside
 /// any project.
@@ -65,9 +67,12 @@ pub(crate) fn instructions_reply(
     caller: &Caller,
     load: Option<Vec<String>>,
     full: bool,
+    profile: &[String],
     values: &rdy_engine::kungfu_session::SessionValues,
 ) -> Result<(Value, instructions::Delivered), RdyError> {
-    let load = LoadRequest::parse(&load.unwrap_or_default())?.with_full(full);
+    let load = LoadRequest::parse(&load.unwrap_or_default())?
+        .with_full(full)
+        .with_profiles(profile)?;
     let delivered = instructions::deliver_valued(project, &load, caller, host, values)?;
     Ok((reply_value(&delivered.reply)?, delivered))
 }
@@ -104,6 +109,12 @@ pub fn rdy_instructions(st: &mut McpState, p: InstructionsParams) -> Result<Valu
     };
     // the serving project's secret: a delivery that cannot state a valid value is refused
     let values = crate::kungfu::values(st)?;
+    // D-5HE10: the call's `_meta` list, else the one `rdy_session` saved
+    let profile = crate::claims::call_profiles(
+        st.hub.claims(),
+        st.claim.as_ref(),
+        &(s.actor.clone(), s.run.clone()),
+    );
     let state = st.engine.read();
     let root = st.engine.root();
     let host = st.engine.person_host();
@@ -113,6 +124,7 @@ pub fn rdy_instructions(st: &mut McpState, p: InstructionsParams) -> Result<Valu
         &caller,
         p.load,
         p.full,
+        &profile,
         &values,
     )?;
     drop(state);

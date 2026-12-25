@@ -1624,6 +1624,7 @@ fn sdc5_mcp_and_cli_show_the_same_evidence() {
             view: None,
             areas: None,
             harness_session: None,
+            profile: None,
         },
     )
     .unwrap();

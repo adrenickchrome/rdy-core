@@ -12,7 +12,8 @@
 //!
 //! Who acts follows D-4PHYQ as on the project server: the first valid explicit claim, by
 //! `rdy_session` or by `_meta`, binds the connection, and the session settings (with the
-//! instructions read bit) live in the server's claims registry.
+//! instructions read bit and the claimed profiles, D-5HE10) live in the server's claims
+//! registry.
 //!
 //! The kungfu values (D-FPHWP) have no project secret here: the server uses the process's one
 //! ephemeral secret and keeps its sessions' delivery marks itself. A meta project that a later
@@ -176,7 +177,12 @@ fn session(
     asked: Option<&Asked>,
     p: SessionParams,
 ) -> Result<Value, RdyError> {
-    let (session, role, view) = tools::checked_session(&p, st.bound.as_ref(), asked)?;
+    let tools::Checked {
+        session,
+        role,
+        view,
+        profile,
+    } = tools::checked_session(&p, st.bound.as_ref(), asked)?;
     if p.areas.is_some() {
         return Err(rdy_engine::config_levels::missing_project(&st.dir));
     }
@@ -184,8 +190,13 @@ fn session(
     st.hub.claims().check_room(&key)?;
     let dedupe = asked.and_then(Asked::dedupe);
     st.hub.claims().save(&key, view.clone(), role, dedupe)?;
+    if let Some(list) = profile {
+        st.hub.claims().save_profile(&key, list);
+    }
+    let mut out = json!({"view": view, "role": p.role});
+    tools::add_profile(&mut out, &st.hub, &key);
     st.bound.get_or_insert(key);
-    Ok(json!({"view": view, "role": p.role}))
+    Ok(out)
 }
 
 /// `rdy_instructions` outside a project: the person layer alone, or an empty reply and the
@@ -203,12 +214,14 @@ fn instructions(
         run: key.1.clone(),
     };
     let values = SessionValues::ephemeral()?;
+    let profile = claims::call_profiles(st.hub.claims(), asked, &key);
     let (mut out, delivered) = tools::instructions_reply(
         None,
         Some(st.host.as_ref()),
         &caller,
         p.load,
         p.full,
+        &profile,
         &values,
     )?;
     let serving = delivered
