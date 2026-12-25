@@ -3698,6 +3698,7 @@ not json
         "cli_query_language::qly5_staged_text_headers_columns_and_values_are_exact: test",
         "cli_query_language::qly6_help_prints_filter_then_query_guide: test",
         "cli_query_language::qly7_cli_query_refusals_keep_the_legacy_filter_branch: test",
+        "cli_sync_chain::fac1317_cli_clone_pull_and_edit_keep_the_chain_rules: test",
     ];
 
     /// The `cli` area was one binary of 460 tests, and the Windows gate packed its pool around that
