@@ -6,7 +6,7 @@ use redb::{
     Database, Durability, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition,
     TableHandle,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -80,8 +80,9 @@ const PRODUCERS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("producers
 const VIEW_OPS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("view_ops");
 /// change hash -> the oldest landing of current canon's chain that carries it, or that carries a
 /// change whose `links.replayed_from` chain reaches it (D-QCE8M, D-NME32). Derived from canon:
-/// a canon move and its rows commit together ([`follow_canon`]). A chain that left
-/// canon lands nothing.
+/// a canon move and its rows commit together ([`follow_canon`]). A replay link that arrives
+/// after its change's row gives the sources that landing too ([`land_sources`]). A chain that
+/// left canon lands nothing.
 const LANDED: TableDefinition<&[u8], &[u8]> = TableDefinition::new("landed");
 /// A landing's hash -> what its LANDING frame names: a byte 0 (no `prev`) or 1 and `prev`, then
 /// the hashes of the changes it carries. A canon move reads it to update [`LANDED`].
@@ -1539,7 +1540,8 @@ fn carries_from(v: &[u8]) -> Result<(Option<Hash>, Vec<Hash>), StoreError> {
 /// Moves the [`LANDED`] rows from canon's head `was` to `now` (D-QCE8M, D-NME32), in the commit
 /// that moves the ref. The landings from `now` back to `was` extend canon: each change they
 /// carry, and each change its `replayed_from` chain reaches, gets a row when it has none, the
-/// oldest landing first, so a row keeps the oldest carrier. A move that does not extend canon
+/// oldest landing first, so a row keeps the oldest carrier. The chain reaches as far as the
+/// links the index holds: a later link is [`land_sources`]'s. A move that does not extend canon
 /// (`was` is not on `now`'s chain) empties the table and walks `now`'s whole chain, so a chain
 /// that left canon lands nothing. The walk ends at a landing the index does not hold. Staged
 /// ([`Index::stage`]), the emptied table is a delta whose `landed` is cleared, with the rows of
@@ -1576,27 +1578,72 @@ fn follow_canon(
     if !extends {
         rows.clear(Tbl::Landed)?;
     }
-    let steps = rows.len(Tbl::Replays)?;
     for (l, changes) in chain.iter().rev() {
         for c in changes {
-            let mut next = Some(*c);
-            let mut n = 0u64;
-            while let Some(x) = next {
+            for x in replay_chain(rows, *c)? {
                 if rows.get(Tbl::Landed, &x.0[..])?.is_none() {
                     rows.set(Tbl::Landed, &x.0[..], &l.0[..])?;
                 }
-                if n >= steps {
-                    break;
-                }
-                n += 1;
-                next = match rows.get(Tbl::Replays, &x.0[..])? {
-                    Some(v) => Some(hash_from(&v, "replay entry")?),
-                    None => None,
-                };
             }
         }
     }
     Ok(())
+}
+
+/// `change`, then each change its `replayed_from` chain reaches in [`REPLAYS`].
+fn replay_chain(rows: &mut impl TableRows, change: Hash) -> Result<Vec<Hash>, StoreError> {
+    let mut out = vec![change];
+    // a repeated hash is a loop of damaged rows, and ends the walk; no row is counted, since
+    // a staged apply's count reads each row its delta holds
+    let mut seen = HashSet::from([change]);
+    let mut at = change;
+    while let Some(v) = rows.get(Tbl::Replays, &at.0[..])? {
+        at = hash_from(&v, "replay entry")?;
+        if !seen.insert(at) {
+            break;
+        }
+        out.push(at);
+    }
+    Ok(out)
+}
+
+/// Gives `landing`, the landed row of a change that replays `source`, to `source` and to each
+/// change its chain reaches: a change with no row gets it, and a row with a newer landing of
+/// canon is replaced by it. Any other row is kept.
+fn land_sources(rows: &mut impl TableRows, source: Hash, landing: Hash) -> Result<(), StoreError> {
+    for x in replay_chain(rows, source)? {
+        let replace = match rows.get(Tbl::Landed, &x.0[..])? {
+            None => true,
+            Some(row) => row[..] != landing.0[..] && newer_on_canon(rows, &row, &landing)?,
+        };
+        if replace {
+            rows.set(Tbl::Landed, &x.0[..], &landing.0[..])?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether the landing `row` names is newer than `than`: a walk from canon's head meets it
+/// first. False when the walk meets `than` first, or neither.
+fn newer_on_canon(rows: &mut impl TableRows, row: &[u8], than: &Hash) -> Result<bool, StoreError> {
+    let mut at = rows
+        .get(Tbl::Refs, CANON_REF.as_bytes())?
+        .and_then(|v| canon_value(&v));
+    // a repeated landing is a loop of damaged rows, and ends the walk
+    let mut seen = HashSet::new();
+    while let Some(l) = at {
+        if l == *than || !seen.insert(l) {
+            break;
+        }
+        if l.0[..] == *row {
+            return Ok(true);
+        }
+        let Some(carries) = rows.get(Tbl::LandingCarries, &l.0[..])? else {
+            break;
+        };
+        at = carries_from(&carries)?.0;
+    }
+    Ok(false)
 }
 
 /// What an apply computation found beyond its rows: whether a redaction mask row was set, so
@@ -1734,6 +1781,12 @@ pub(crate) fn derive_rows(
             IndexEntry::Replay { change, source } => {
                 if rows.get(Tbl::Replays, &change.0[..])?.is_none() {
                     rows.set(Tbl::Replays, &change.0[..], &source.0[..])?;
+                    // a change landed before its record arrived (a clone's state takes the
+                    // landing first): its sources are landed by the same landing
+                    if let Some(row) = rows.get(Tbl::Landed, &change.0[..])? {
+                        let landing = hash_from(&row, "landed entry")?;
+                        land_sources(rows, *source, landing)?;
+                    }
                 }
             }
             IndexEntry::Deleted { block, change } => {
