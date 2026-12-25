@@ -6,17 +6,21 @@ frozen sample dump of the commit and a SHA256SUMS manifest over exactly those fi
 the macOS, Windows and Linux archives, then tally.rdydump). A preview candidate (macOS and Linux
 archives, no sample) assembles through `assemble`, which the retained signer tools still read. It is built from `git archive S` in a new
 workspace, packaged with the existing native tool, inspected for host paths, and run once to compare
-its built-in rows with the guide bundle at the commit. Every upload is
+its built-in rows with the guide bundle at the commit. The builds run in release-build.yml on the push
+of S; the candidate run assembles them. Every upload is
 addressed by run, run attempt, artifact id, artifact digest and target, and is downloaded and
-rehashed before assembly. Nothing here signs, holds a key or writes to GitHub.
+rehashed before assembly. The fast-gate counts that the record keeps are the gate run's, never a
+build's. Nothing here signs, holds a key or writes to GitHub.
 
 Subcommands (each failure is one `release controller: <reason>` line on stderr and exit 1;
 invalid arguments exit 2):
-  check-ref    the candidate ref, main ancestry, Cargo version and target policy at S
-  gate-counts  the native fast gate's exact test counts from its report
-  build        build, package and inspect one target in an isolated workspace
-  assemble     verify the downloaded build artifacts and write SHA256SUMS and candidate.json
-               (`--source` adds the frozen sample and makes a Release 1 candidate)
+  check-ref      the candidate ref, main ancestry, Cargo version and target policy at S
+  gate-counts    the native fast gate's exact test counts from its report
+  build-version  the version that one release build makes: the Cargo version at S
+  build          build, package and inspect one target in an isolated workspace
+  assemble       check the gate run's counts, verify the downloaded build artifacts and write
+                 SHA256SUMS and candidate.json (`--source` adds the frozen sample and makes a
+                 Release 1 candidate)
 """
 import argparse
 import difflib
@@ -75,6 +79,7 @@ ZIP_MAX = len(RELEASE_TARGETS) * ARCHIVE_MAX + SAMPLE_MAX + 2 * RECORD_MAX + ZIP
 
 VERSION_RE = re.compile(r'0\.[1-9][0-9]*\.0')
 CANDIDATE_REF_RE = re.compile(r'refs/tags/candidate/v(0\.[1-9][0-9]*\.0)')
+RELEASE_BRANCH_RE = re.compile(r'refs/heads/rel/(0\.[1-9][0-9]*\.0)')
 COMMIT_RE = re.compile(r'[0-9a-f]{40}')
 SHA256_RE = re.compile(r'[0-9a-f]{64}')
 DIGEST_RE = re.compile(r'(?:sha256:)?([0-9a-f]{64})')
@@ -346,6 +351,15 @@ def cargo_version(toml):
     return found
 
 
+def version_at(repo, sha):
+    """The Cargo version, 0.<minor>.0, of the commit `sha`."""
+    status, out = git(repo, 'show', sha + ':Cargo.toml', cap=RECORD_MAX)
+    found = cargo_version(out.decode('utf-8', 'replace')) if status == 0 else None
+    if found is None or not VERSION_RE.fullmatch(found):
+        raise ControllerError('the Cargo version at the commit is unreadable')
+    return found
+
+
 def check_ref(repo, ref, sha, main_ref):
     """Checks that `ref` is `refs/tags/candidate/v<V>` and resolves directly to commit `sha`, that the
     commit is on `main_ref`'s first-parent chain with Cargo version V and the release target
@@ -367,10 +381,7 @@ def check_ref(repo, ref, sha, main_ref):
         raise ControllerError('main is not available')
     if sha not in out.decode('ascii', 'replace').split('\n'):
         raise ControllerError("the commit is not on main's first-parent chain")
-    status, out = git(repo, 'show', sha + ':Cargo.toml', cap=RECORD_MAX)
-    found = cargo_version(out.decode('utf-8', 'replace')) if status == 0 else None
-    if found is None or not VERSION_RE.fullmatch(found):
-        raise ControllerError('the Cargo version at the commit is unreadable')
+    found = version_at(repo, sha)
     if found != version:
         raise ControllerError('Cargo version ' + found + ' at the commit is not ' + version)
     status, _ = git(repo, 'cat-file', '-e', sha + ':release-keys/policy.json')
@@ -386,6 +397,29 @@ def check_ref(repo, ref, sha, main_ref):
             raise ControllerError('v' + version + ' is already reserved or released; a retry reuses its '
                                   'reserved candidate and never rebuilds')
     return {'ref': ref, 'version': version, 'commit': sha, 'targets': list(RELEASE_TARGETS)}
+
+
+# ---------------------------------------------------------------------------------------------
+# build-version
+# ---------------------------------------------------------------------------------------------
+
+def build_version(repo, commit, ref, event):
+    """The version that one release build of `commit` makes: its Cargo version. A push to rel/<V> builds V
+    only, so another Cargo version refuses. A manual dispatch builds the Cargo version on any ref; its run
+    is never release evidence."""
+    if not (isinstance(commit, str) and COMMIT_RE.fullmatch(commit)):
+        raise ControllerError('the commit is not a full 40-hex SHA')
+    if event not in ('push', 'workflow_dispatch'):
+        raise ControllerError('the event is not push or workflow_dispatch')
+    branch = None
+    if event == 'push':
+        branch = RELEASE_BRANCH_RE.fullmatch(ref) if isinstance(ref, str) else None
+        if not branch:
+            raise ControllerError('the ref is not refs/heads/rel/<V>')
+    found = version_at(repo, commit)
+    if branch and found != branch.group(1):
+        raise ControllerError('Cargo version ' + found + ' at the commit is not ' + branch.group(1))
+    return found
 
 
 # ---------------------------------------------------------------------------------------------
@@ -715,14 +749,15 @@ def check_baseline_cpu(binary, version, source, work, env):
 
 
 def build_receipt(version, commit, target, run_id, run_attempt, archive_name, archive_bytes=None,
-                  fast_gate=None, sources=(), archive_sha256=None, archive_size=None):
-    """The closed build receipt of one target. It keeps S, the commit the archive was built from."""
+                  sources=(), archive_sha256=None, archive_size=None):
+    """The closed build receipt of one target. It keeps S, the commit the archive was built from, and the
+    build run and attempt that made it."""
     if archive_bytes is not None:
         archive_sha256, archive_size = hashlib.sha256(archive_bytes).hexdigest(), len(archive_bytes)
-    return {'schema': 1, 'repository': REPOSITORY, 'version': version, 'commit': commit, 'target': target,
+    return {'schema': 2, 'repository': REPOSITORY, 'version': version, 'commit': commit, 'target': target,
             'run_id': run_id, 'run_attempt': run_attempt,
             'archive': {'name': archive_name, 'sha256': archive_sha256, 'size': archive_size},
-            'fast_gate': fast_gate, 'host_paths': 0, 'sources': list(sources)}
+            'host_paths': 0, 'sources': list(sources)}
 
 
 def check_arguments(version, commit, target, run_id, run_attempt):
@@ -760,7 +795,7 @@ def tar_program(target):
     return 'tar'
 
 
-def build(repo, commit, version, target, work, out, fast_gate_path, run_id, run_attempt, env=None):
+def build(repo, commit, version, target, work, out, run_id, run_attempt, env=None):
     """Builds `target` from `git archive <commit>` in the new workspace `work`, stages the MPL source
     crates with qa-release-sources (which checks release/notes.md first), packages with
     qa-release-package, inspects the packaged binary, and writes the archive and its build receipt
@@ -769,7 +804,6 @@ def build(repo, commit, version, target, work, out, fast_gate_path, run_id, run_
     env = dict(os.environ if env is None else env)
     check_arguments(version, commit, target, run_id, run_attempt)
     windows = target == WINDOWS_TARGET
-    fast_gate = check_fast_gate(loads(Path(fast_gate_path).read_bytes()[:RECORD_MAX + 1]), target)
     work, out = Path(work), Path(out)
     if not (work.is_absolute() and out.is_absolute()):
         raise ControllerError('a build path is not a plain absolute path')
@@ -841,7 +875,7 @@ def build(repo, commit, version, target, work, out, fast_gate_path, run_id, run_
     shutil.copyfile(str(packaged), str(out / name))
     if sha256_file(out / name, ARCHIVE_MAX) != (digest, size):
         raise ControllerError('the ' + target + ' archive changed while it was copied')
-    receipt = build_receipt(version, commit, target, run_id, run_attempt, name, fast_gate=fast_gate,
+    receipt = build_receipt(version, commit, target, run_id, run_attempt, name,
                             sources=sources, archive_sha256=digest, archive_size=size)
     write_new(out / ('build-' + target + '.json'), canonical(receipt))
     return receipt
@@ -935,13 +969,13 @@ def extract_member(archive, name, dest, limit, mode=0o644):
 
 
 def check_build_receipt(receipt, target, version, commit, run_id, run_attempt, name_of=None):
-    """A downloaded build receipt names exactly this run, commit, version and target, and an attempt of this
-    run up to `run_attempt`, the assembly's: a rerun of the failed jobs keeps a build that passed in an
-    earlier attempt, and that build's receipt names the attempt that made it."""
+    """A downloaded build receipt names exactly the build run `run_id`, this commit, version and target,
+    and an attempt of that run up to `run_attempt`, the run's latest: a rerun of the failed jobs keeps a
+    build that passed in an earlier attempt, and that build's receipt names the attempt that made it."""
     keys = ('schema', 'repository', 'version', 'commit', 'target', 'run_id', 'run_attempt', 'archive',
-            'fast_gate', 'host_paths', 'sources')
+            'host_paths', 'sources')
     closed(receipt, keys, 'the ' + target + ' build receipt')
-    want = {'schema': 1, 'repository': REPOSITORY, 'version': version, 'commit': commit, 'target': target,
+    want = {'schema': 2, 'repository': REPOSITORY, 'version': version, 'commit': commit, 'target': target,
             'run_id': run_id, 'host_paths': 0}
     for key in ('schema', 'repository', 'version', 'commit', 'target', 'run_id', 'run_attempt', 'host_paths'):
         if key == 'run_attempt':
@@ -953,7 +987,6 @@ def check_build_receipt(receipt, target, version, commit, run_id, run_attempt, n
     file_entry(receipt['archive'], 'the ' + target + ' build receipt archive')
     if receipt['archive']['name'] != (name_of or archive_name)(version, target):
         raise ControllerError('the ' + target + ' archive does not match its build receipt')
-    check_fast_gate(receipt['fast_gate'], target)
     sources = receipt['sources']
     malformed = ControllerError('the ' + target + ' build receipt sources are malformed')
     if not (isinstance(sources, list) and 0 < len(sources) <= ASSET_MAX):
@@ -1017,39 +1050,63 @@ def read_sample(source, commit):
                   'size': len(data), 'freeze_sha256': hashlib.sha256(freeze_raw).hexdigest()}
 
 
-def assemble(inputs, version, commit, run_id, run_attempt, out, source=None):
+def read_gate_counts(path, target):
+    """The counts of the gate run's fast-gate.json of `target`, checked: a regular file, never a link."""
+    path = Path(path)
+    if path.is_symlink() or not path.is_file():
+        raise ControllerError('the ' + target + ' fast gate counts are missing')
+    with open(str(path), 'rb') as handle:
+        data = handle.read(RECORD_MAX + 1)
+    return check_fast_gate(loads(data), target)
+
+
+def assemble(inputs, version, commit, run_id, run_attempt, out, source=None, *, gate_run_id, build_run_id,
+             build_run_attempt, fast_gates):
     """Verifies each target's downloaded build artifact (`inputs`: target -> (download directory,
     artifact id, artifact digest)) and writes the archives, SHA256SUMS over exactly the files, and
     candidate.json to the new directory `out`. Returns the candidate record.
 
+    `run_id` and `run_attempt` are the candidate run's. Each build receipt names the build run
+    `build_run_id` and an attempt up to `build_run_attempt`. `fast_gates` (target -> fast-gate.json of
+    the gate run `gate_run_id`) holds the counts that each build keeps in the record; every target's
+    counts are checked before anything is written.
+
     With `source` (the checkout at `commit`) this is a Release 1 candidate: the macOS, Windows and
     Linux archives with their plain names, the frozen sample from `source`, a four-line manifest and
-    a schema 2 record. Without it, a preview candidate: two archives, no sample, schema 1. When
-    `source` has no samples/tally/ folder, the Release 1 candidate has no sample entry."""
+    a schema 3 record that names the gate run and the build run. Without it, a preview candidate: two
+    archives, no sample, schema 1. When `source` has no samples/tally/ folder, the Release 1 candidate
+    has no sample entry."""
     check_arguments(version, commit, None, run_id, run_attempt)
+    if not (is_int(gate_run_id, 1) and is_int(build_run_id, 1) and is_int(build_run_attempt, 1)):
+        raise ControllerError('the gate run, the build run and its attempt are not positive integers')
     release = source is not None
     targets = RELEASE_TARGETS if release else TARGETS
     if sorted(inputs) != sorted(targets):
         raise ControllerError('the candidate needs exactly the ' + targets_text(targets) + ' builds')
+    if sorted(fast_gates) != sorted(targets):
+        raise ControllerError('the candidate needs exactly the ' + targets_text(targets) + ' fast gate counts')
     for target in targets:
         if not is_int(inputs[target][1], 1):
             raise ControllerError('the ' + target + ' artifact id is not a positive integer')
         digest_value(inputs[target][2], target)
     if len({inputs[t][1] for t in targets}) != len(targets):
         raise ControllerError('two builds share one artifact id')
+    counts = {target: read_gate_counts(fast_gates[target], target) for target in targets}
     sample = read_sample(source, commit) if release else None
     out = Path(out)
     if out.exists() or out.is_symlink():
         raise ControllerError('the output directory already exists')
     out.mkdir(mode=0o700, parents=True)
     try:
-        return assemble_into(inputs, version, commit, run_id, run_attempt, out, targets, sample, release)
+        return assemble_into(inputs, version, commit, run_id, run_attempt, out, targets, sample, release,
+                             (gate_run_id, build_run_id, build_run_attempt), counts)
     except BaseException:
         shutil.rmtree(str(out), ignore_errors=True)
         raise
 
 
-def assemble_into(inputs, version, commit, run_id, run_attempt, out, targets, sample, release=False):
+def assemble_into(inputs, version, commit, run_id, run_attempt, out, targets, sample, release, runs, counts):
+    gate_run_id, build_run_id, build_run_attempt = runs
     builds, files = [], []
     name_for = release_archive_name if release else archive_name
     for target in targets:
@@ -1061,17 +1118,19 @@ def assemble_into(inputs, version, commit, run_id, run_attempt, out, targets, sa
             ARCHIVE_MAX + RECORD_MAX + MIB)
         with archive:
             raw = read_member(archive, receipt_name, RECORD_MAX)
-            receipt = check_build_receipt(loads(raw), target, version, commit, run_id, run_attempt, name_for)
+            receipt = check_build_receipt(loads(raw), target, version, commit, build_run_id, build_run_attempt,
+                                          name_for)
             actual = extract_member(archive, name, out / name, ARCHIVE_MAX)
         if actual != (receipt['archive']['sha256'], receipt['archive']['size']):
             raise ControllerError('the ' + target + ' archive does not match its build receipt')
         files.append({'name': name, 'sha256': actual[0], 'size': actual[1]})
-        # the build artifact's name holds the attempt that built it; the record's run_attempt is the assembly's
+        # the build artifact's name holds the build run's attempt that built it; the record's run_attempt is the
+        # assembly's
         builds.append({'target': target,
                        'artifact': {'id': ident, 'name': artifact_name(target, receipt['run_attempt']),
                                     'digest': artifact_digest, 'size': artifact_size},
                        'receipt_sha256': hashlib.sha256(raw).hexdigest(),
-                       'fast_gate': receipt['fast_gate'], 'sources': receipt['sources']})
+                       'fast_gate': counts[target], 'sources': receipt['sources']})
     record = {'schema': 1, 'repository': REPOSITORY, 'ref': 'refs/tags/candidate/v' + version, 'version': version,
               'commit': commit, 'run_id': run_id, 'run_attempt': run_attempt}
     if sample is not None:
@@ -1080,7 +1139,7 @@ def assemble_into(inputs, version, commit, run_id, run_attempt, out, targets, sa
         files.append({'name': SAMPLE_NAME, 'sha256': facts['sha256'], 'size': facts['size']})
         record['sample'] = facts
     if release:
-        record['schema'] = 2
+        record.update({'schema': 3, 'gate_run_id': gate_run_id, 'build_run_id': build_run_id})
     files.sort(key=lambda f: f['name'])
     manifest = manifest_bytes(files)
     write_new(out / 'SHA256SUMS', manifest)
@@ -1119,13 +1178,13 @@ def load_candidate(raw):
     return record
 
 
-RELEASE_CANDIDATE_KEYS = CANDIDATE_KEYS
+RELEASE_CANDIDATE_KEYS = CANDIDATE_KEYS + ('gate_run_id', 'build_run_id')
 OPTIONAL_KEYS = ('sample',)
 SAMPLE_KEYS = ('name', 'source', 'commit', 'sha256', 'size', 'freeze_sha256')
 
 
 def load_release_candidate(raw):
-    """Parses and checks a schema 2 (Release 1) candidate.json record."""
+    """Parses and checks a schema 3 (Release 1) candidate.json record."""
     raw_record = loads(raw)
     with_sample = isinstance(raw_record, dict) and 'sample' in raw_record
     record = closed(raw_record, RELEASE_CANDIDATE_KEYS + (OPTIONAL_KEYS if with_sample else ()),
@@ -1133,7 +1192,9 @@ def load_release_candidate(raw):
     version = record['version']
     check_arguments(version, record['commit'], None, record['run_id'], record['run_attempt'])
     malformed = ControllerError('the candidate record is malformed')
-    if record['schema'] != 2 or record['repository'] != REPOSITORY or record['ref'] != 'refs/tags/candidate/v' + version:
+    if record['schema'] != 3 or record['repository'] != REPOSITORY or record['ref'] != 'refs/tags/candidate/v' + version:
+        raise malformed
+    if not (is_int(record['gate_run_id'], 1) and is_int(record['build_run_id'], 1)):
         raise malformed
     if not (isinstance(record['manifest_sha256'], str) and SHA256_RE.fullmatch(record['manifest_sha256'])):
         raise malformed
@@ -1163,6 +1224,14 @@ def load_release_candidate(raw):
 # CLI
 # ---------------------------------------------------------------------------------------------
 
+def parse_fast_gate(value):
+    """TARGET=FILE."""
+    match = re.fullmatch(r'([a-z0-9_-]+)=(.+)', value)
+    if not match:
+        raise argparse.ArgumentTypeError('expected TARGET=FILE')
+    return match.group(1), Path(match.group(2))
+
+
 def parse_input(value):
     """TARGET=DIR,ID,DIGEST."""
     match = re.fullmatch(r'([a-z0-9_-]+)=([^,]+),([0-9]{1,19}),([^,]+)', value)
@@ -1185,8 +1254,14 @@ def main(argv=None):
     p.add_argument('--report', type=Path, required=True)
     p.add_argument('--commit', required=True)
     p.add_argument('--out', type=Path, required=True)
+    p = sub.add_parser('build-version')
+    p.add_argument('--repo', type=Path, required=True)
+    p.add_argument('--commit', required=True)
+    p.add_argument('--ref', required=True)
+    p.add_argument('--event', required=True)
+    p.add_argument('--github-output', type=Path)
     p = sub.add_parser('build')
-    for name in ('--repo', '--work', '--out', '--fast-gate'):
+    for name in ('--repo', '--work', '--out'):
         p.add_argument(name, type=Path, required=True)
     p.add_argument('--commit', required=True)
     p.add_argument('--version', required=True)
@@ -1199,6 +1274,10 @@ def main(argv=None):
     p.add_argument('--run-id', type=int, required=True)
     p.add_argument('--run-attempt', type=int, required=True)
     p.add_argument('--input', type=parse_input, action='append', required=True)
+    p.add_argument('--gate-run-id', type=int, required=True)
+    p.add_argument('--build-run-id', type=int, required=True)
+    p.add_argument('--build-run-attempt', type=int, required=True)
+    p.add_argument('--fast-gate', type=parse_fast_gate, action='append', required=True)
     p.add_argument('--source', type=Path)
     p.add_argument('--out', type=Path, required=True)
     args = parser.parse_args(argv)
@@ -1214,17 +1293,26 @@ def main(argv=None):
                 counts = fast_gate_counts(report.read(REPORT_MAX + 1), args.commit)
             write_new(args.out, canonical(counts))
             sys.stdout.buffer.write(canonical(counts))
+        elif args.command == 'build-version':
+            version = build_version(args.repo, args.commit, args.ref, args.event)
+            if args.github_output:
+                with open(str(args.github_output), 'a') as output:
+                    output.write('version=' + version + '\n')
+            sys.stdout.write(version + '\n')
         elif args.command == 'build':
-            receipt = build(args.repo, args.commit, args.version, args.target, args.work, args.out, args.fast_gate,
+            receipt = build(args.repo, args.commit, args.version, args.target, args.work, args.out,
                             args.run_id, args.run_attempt)
             sys.stdout.buffer.write(canonical(receipt))
         else:
-            inputs = dict(args.input)
+            inputs, fast_gates = dict(args.input), dict(args.fast_gate)
+            needs = 'the candidate needs exactly the ' + targets_text(RELEASE_TARGETS if args.source else TARGETS)
             if len(inputs) != len(args.input):
-                raise ControllerError('the candidate needs exactly the ' + targets_text(
-                    RELEASE_TARGETS if args.source else TARGETS) + ' builds')
+                raise ControllerError(needs + ' builds')
+            if len(fast_gates) != len(args.fast_gate):
+                raise ControllerError(needs + ' fast gate counts')
             record = assemble(inputs, args.version, args.commit, args.run_id, args.run_attempt, args.out,
-                              source=args.source)
+                              source=args.source, gate_run_id=args.gate_run_id, build_run_id=args.build_run_id,
+                              build_run_attempt=args.build_run_attempt, fast_gates=fast_gates)
             sys.stdout.buffer.write(canonical(record))
     except ControllerError as error:
         sys.stderr.write('release controller: ' + str(error) + '\n')

@@ -1552,7 +1552,7 @@ class WindowsScriptPolicy(unittest.TestCase):
         self.assertIn('"RDY_CI_ROOT=$root"', gate)
         self.assertLess(gate.index('RDY_CI_ROOT=$root'), gate.index('New-LocalUser'))
         for path in ('.github/workflows/gate.yml', '.github/workflows/release-candidate.yml',
-                     'scripts/ci/windows_gate_inner.ps1', 'scripts/ci/windows_report.ps1',
+                     '.github/workflows/release-build.yml', 'scripts/ci/windows_gate_inner.ps1', 'scripts/ci/windows_report.ps1',
                      'scripts/ci/windows_gate_cleanup.ps1', 'scripts/ci/windows_disk_report.ps1'):
             text = (ROOT / path).read_text()
             self.assertNotIn('C:\\rdy-ci', text, path)
@@ -1809,12 +1809,15 @@ class GateWorkflowPolicy(unittest.TestCase):
                                  ['cargo fetch --locked'])
         gate = (WORKFLOWS / 'gate.yml').read_text()
         candidate = (WORKFLOWS / 'release-candidate.yml').read_text()
+        builds = (WORKFLOWS / 'release-build.yml').read_text()
         for word in ('actions/cache', 'sccache', 'RUSTC_WRAPPER', 'rustc-wrapper'):
             self.assertNotIn(word, gate, word)
             self.assertNotIn(word, candidate, word)
-        # no test moved into the candidate: it reads the gate's counts and runs no test of its own
+            self.assertNotIn(word, builds, word)
+        # no test moved into the candidate or the builds: the candidate reads the gate's counts and runs no test
         for word in ('cargo test', 'cargo qa', 'nextest', '--no-run'):
             self.assertNotIn(word, candidate, word)
+            self.assertNotIn(word, builds, word)
 
     def test_only_the_three_warm_gate_calls_prune_warm_targets(self):
         """Linux, macOS and the self-hosted Windows gate opt in to the bounded warm-target cleanup; the retries

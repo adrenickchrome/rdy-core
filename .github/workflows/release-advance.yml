@@ -1,11 +1,11 @@
 # The release advancer. Every 30 minutes, and on demand, it reads GitHub for the release chain of one version V
-# and prints the next step: published, rel, gate, security, candidate, publish. The candidate run publishes the
+# and prints the next step: published, rel, gate, build, security, candidate, publish. The candidate run publishes the
 # release in its own last job, so the advancer only waits on that job. The `advance` job writes nothing: no push,
 # no dispatch, no release, no comment. Its token is read only, and it has no environment, App token, identity
 # token or stored credential. The rel/<V> push stays a hand step.
 #
 # The one write is the `push` job, which runs only when the plan says push-candidate: the tag candidate/v<V> is
-# absent and the gate and security stages passed. With no controller key stored it prints the dry-run line and
+# absent and the gate, build and security stages passed. With no controller key stored it prints the dry-run line and
 # succeeds. With the key it mints the controller App token and creates the ref once, then reads it back.
 #
 # The optional version input and the plan's outputs reach the scripts through env only, never as an expression in

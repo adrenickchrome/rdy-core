@@ -4,17 +4,26 @@
 Subcommands (each refusal is one `gate budget: <reason>` line on stderr and exit 1; invalid
 arguments exit 2):
   gate-run  the newest gate.yml run that passed on S: a push of S to rel/<V>. Its id goes to
-            GITHUB_OUTPUT as `gate_run_id`; the candidate builds read its fast-gate artifacts.
+            GITHUB_OUTPUT as `gate_run_id`; the candidate's assembly reads its fast-gate artifacts.
+  build-run the newest release-build.yml run that passed on a push of S to rel/<V> (a dispatched run
+            is never release evidence). Its id and attempt go to GITHUB_OUTPUT as `build_run_id` and
+            `build_run_attempt`, and for each of its six jobs the id and artifact-service digest of
+            the artifact of the newest attempt that ran the job and passed it (`build_mac_id`,
+            `build_mac_digest`, ..., `checker_windows_digest`). A job that a rerun copied counts in
+            the attempt that ran it. No such attempt, no artifact of that name, two of them or an
+            expired one refuses.
   check     the gate time of release V at release commit S (--commit, the commit the candidate's
-            check job verified) against its budget. It reads every gate.yml and security.yml run on
-            rel/<V> and every release-candidate.yml run on candidate/v<V>; a run at another commit is
-            left out and listed in excluded_runs. The run that --candidate-run-id names is read by its id,
+            check job verified) against its budget. It reads every gate.yml, security.yml and
+            release-build.yml run on rel/<V> and every release-candidate.yml run on candidate/v<V>; a
+            run at another commit is left out and listed in excluded_runs. The run that --candidate-run-id names is read by its id,
             so a branch list that omits it changes nothing; it must be a release-candidate.yml run of
             candidate/v<V> at S.
-            The verdict reads one pass: the newest passing gate.yml push attempt at S, and the
-            candidate run being signed (--candidate-run-id and --candidate-attempt; without them, the
-            newest successful candidate run at S). A job that a rerun of the failed jobs copied counts
-            once, as the job that ran it. The union of those jobs' run intervals (GitHub's own start and
+            The verdict reads one pass: the newest passing gate.yml push attempt at S, the newest
+            passing release-build.yml push attempt at S, and the candidate run being signed
+            (--candidate-run-id and --candidate-attempt; without them, the newest successful candidate
+            run at S). A candidate run that ran the builds itself (0.73.0 and before) is measured
+            without a build run; another candidate run without one leaves the timing incomplete. A job
+            that a rerun of the failed jobs copied counts once, as the job that ran it. The union of those jobs' run intervals (GitHub's own start and
             end times; a running job ends now) is total_seconds. Before signing (the estimate) the sign
             and install jobs are the allowances of the budget file; with --final it reads the candidate's
             sign job and its three `Native install (<target>)` jobs instead, and all three installs must
@@ -46,12 +55,13 @@ import github as gh  # noqa: E402
 
 ControllerError = cand.ControllerError
 GATE_WORKFLOW = 'gate.yml'
-# Release evidence comes from a push of S to rel/<V> only. A manual run (the hosted proof mode among
-# them) or a run on another branch is not evidence.
+BUILD_WORKFLOW = 'release-build.yml'
+# Release evidence, of the gate and of the builds, comes from a push of S to rel/<V> only. A manual run
+# (the hosted proof mode among them) or a run on another branch is not evidence.
 GATE_EVENT = 'push'
 CANDIDATE_WORKFLOW = 'release-candidate.yml'
 SECURITY_WORKFLOW = 'security.yml'
-WORKFLOWS = (GATE_WORKFLOW, SECURITY_WORKFLOW, CANDIDATE_WORKFLOW)
+WORKFLOWS = (GATE_WORKFLOW, SECURITY_WORKFLOW, BUILD_WORKFLOW, CANDIDATE_WORKFLOW)
 TARGET_VARIABLE = 'RDY_GATE_TARGET_SECONDS'
 CEILING_VARIABLE = 'RDY_GATE_CEILING_SECONDS'
 CONTROL_TEST = 'tests/ci/test_gate_budget.py'
@@ -68,17 +78,25 @@ TARGET_LITERAL_RE = re.compile(r'^RELEASE_GATE_TARGET_SECONDS = ([0-9]+)$', re.M
 CEILING_LITERAL_RE = re.compile(r'^RELEASE_GATE_CEILING_SECONDS = ([0-9]+)$', re.M)
 STATES = ('on_target', 'over_target', 'over_ceiling')
 ESTIMATE, FINAL = 'estimate', 'final'
-# The release-candidate.yml jobs of each budget line (the gate line is every gate.yml job). The lines
-# are targets for the table; only the total is checked. The install checker jobs run beside the builds;
-# their time shows under candidate_build.
+# The jobs of each budget line: the gate line is every gate.yml job, and the candidate_build line every
+# build and checker job of release-build.yml, or of a release-candidate.yml run that ran them itself.
+# The lines are targets for the table; only the total is checked. The install checker jobs run beside
+# the builds; their time shows under candidate_build.
+CHECK_JOB = 'Candidate source and version'
 BUDGET_JOB = 'Release gate budget'
 SIGN_JOB = 'Sign SHA256SUMS'
-CANDIDATE_LINES = {'Candidate source and version': 'candidate_check', 'Candidate manifest': 'manifest',
+CANDIDATE_LINES = {CHECK_JOB: 'candidate_check', 'Candidate manifest': 'manifest',
                    BUDGET_JOB: 'budget', SIGN_JOB: 'sign'}
 CANDIDATE_BUILD_PREFIX = 'Native candidate ('
 CHECKER_PREFIX = 'Install checker ('
 INSTALL_PREFIX = 'Native install ('
 INSTALL_JOBS = tuple(INSTALL_PREFIX + target + ')' for target in cand.RELEASE_TARGETS)
+# The six jobs of release-build.yml whose artifacts the candidate run takes: (output prefix, job name,
+# kind, target).
+BUILD_JOBS = tuple((kind + '_' + short, prefix + target + ')', kind, target)
+                   for kind, prefix in (('build', CANDIDATE_BUILD_PREFIX), ('checker', CHECKER_PREFIX))
+                   for short, target in (('mac', cand.RELEASE_TARGETS[0]), ('linux', cand.LINUX_TARGET),
+                                         ('windows', cand.WINDOWS_TARGET)))
 # Read only by the final report: before signing these are the allowances of the budget file.
 AFTER_SIGNING = (SIGN_JOB,) + INSTALL_JOBS
 UTC_FORMAT = '%Y-%m-%dT%H:%M:%SZ'
@@ -128,6 +146,49 @@ def gate_run(client, version, commit):
     if run is None:
         raise ControllerError('no gate run passed at ' + commit)
     return run.run_id
+
+
+def build_artifact_name(kind, target, attempt):
+    """The Actions artifact name of one build or checker job of release-build.yml in one attempt."""
+    if kind == 'build':
+        return cand.artifact_name(target, attempt)
+    return 'rdy-checker-' + target + '-a' + str(attempt)
+
+
+def build_run(client, version, commit, now):
+    """(run id, attempt, artifacts) of the newest release-build.yml run that passed on `commit`, pushed to
+    rel/<version>. artifacts: (output prefix, artifact fact) for each of BUILD_JOBS, from the newest attempt
+    that ran the job and passed it; a job that a rerun copied ran in an earlier attempt."""
+    branch = gate_branch(version)
+    full_commit(commit)
+    runs = client.workflow_runs(BUILD_WORKFLOW, branch=branch, event=GATE_EVENT, head_sha=commit,
+                                status='success')
+    run = newest_passed(runs, commit, branch, GATE_EVENT)
+    if run is None:
+        raise ControllerError('no build run passed at ' + commit)
+    if run.run_attempt > ATTEMPTS_MAX:
+        raise ControllerError('run ' + str(run.run_id) + ' has more than ' + str(ATTEMPTS_MAX) + ' attempts')
+    where = 'build run ' + str(run.run_id)
+    passed = {}
+    for attempt in range(run.run_attempt, 0, -1):
+        for job in client.attempt_job_times(run.run_id, attempt):
+            if job.conclusion == 'success' and job_intervals(job, now)[0] in (RAN, INVALID):
+                passed.setdefault(job.name, attempt)
+    artifacts = client.run_artifacts(run.run_id)
+    chosen = []
+    for key, job_name, kind, target in BUILD_JOBS:
+        if job_name not in passed:
+            raise ControllerError('no attempt of ' + where + ' ran and passed ' + job_name)
+        name = build_artifact_name(kind, target, passed[job_name])
+        found = [artifact for artifact in artifacts if artifact.name == name]
+        if not found:
+            raise ControllerError(where + ' has no artifact ' + name)
+        if len(found) > 1:
+            raise ControllerError(where + ' has more than one artifact ' + name)
+        if found[0].expired:
+            raise ControllerError('the artifact ' + name + ' of ' + where + ' has expired')
+        chosen.append((key, found[0]))
+    return run.run_id, run.run_attempt, chosen
 
 
 def read_budget(raw):
@@ -232,9 +293,10 @@ def line_of(workflow, job_name):
     """The budget line a job's time shows under in the table, or None (the security run has no line)."""
     if workflow == GATE_WORKFLOW:
         return 'gate'
+    if workflow in (BUILD_WORKFLOW, CANDIDATE_WORKFLOW) and job_name.startswith((CANDIDATE_BUILD_PREFIX,
+                                                                                 CHECKER_PREFIX)):
+        return 'candidate_build'
     if workflow == CANDIDATE_WORKFLOW:
-        if job_name.startswith(CANDIDATE_BUILD_PREFIX) or job_name.startswith(CHECKER_PREFIX):
-            return 'candidate_build'
         if job_name.startswith(INSTALL_PREFIX):
             return 'install_check'
         return CANDIDATE_LINES.get(job_name)
@@ -266,7 +328,7 @@ def release_attempts(client, version, commit, now, named=None):
     branch = gate_branch(version)
     full_commit(commit)
     rows, excluded, listed, timed = [], [], {}, {}
-    for workflow, ref in ((GATE_WORKFLOW, branch), (SECURITY_WORKFLOW, branch),
+    for workflow, ref in ((GATE_WORKFLOW, branch), (SECURITY_WORKFLOW, branch), (BUILD_WORKFLOW, branch),
                           (CANDIDATE_WORKFLOW, 'candidate/v' + version)):
         listed[workflow] = []
         found = client.workflow_runs(workflow, branch=ref)
@@ -339,12 +401,15 @@ def candidate_selection(listed, version, commit, candidate):
 
 
 def select(listed, timed, version, commit, candidate, final):
-    """(selected, missing, gate, candidate): the jobs of one pass and the evidence that is not there.
+    """(selected, missing, gate, candidate, build): the jobs of one pass and the evidence that is not there.
 
     The gate pass is every job of the newest passing gate.yml push attempt at S. The candidate is the
     attempt `candidate_selection` names: each of its successful jobs and its budget job, each copied job
     resolved to the attempt that ran it. Before signing (the estimate) its sign and install jobs are not
     read; a final report reads them and needs the sign job and the three install jobs to have passed.
+    The builds are every job of the newest passing release-build.yml push attempt at S, unless the
+    candidate attempt holds build jobs of its own (0.73.0 and before). A candidate attempt with its check
+    job and no build job needs that run.
     A selected job appears once: (workflow, run id, attempt, job id, name, interval)."""
     selected, missing = {}, []
 
@@ -356,21 +421,28 @@ def select(listed, timed, version, commit, candidate, final):
             selected[(workflow, run_id, ran_in, job.job_id)] = (job.name, interval)
         return how
 
-    gate = newest_passed(listed[GATE_WORKFLOW], commit, gate_branch(version), GATE_EVENT)
+    def take_passed(workflow):
+        """Takes every job of the newest passing push attempt at S of `workflow`: (run id, attempt) or None."""
+        run = newest_passed(listed[workflow], commit, gate_branch(version), GATE_EVENT)
+        if run is None:
+            return None
+        attempts = timed[(workflow, run.run_id)]
+        for entry in attempts[run.run_attempt]:
+            take(workflow, run.run_id, attempts, run.run_attempt, entry)
+        return run.run_id, run.run_attempt
+
+    gate = take_passed(GATE_WORKFLOW)
     if gate is None:
         missing.append({'workflow': GATE_WORKFLOW, 'job': None, 'reason': 'no gate run passed at the release commit'})
-    else:
-        attempts = timed[(GATE_WORKFLOW, gate.run_id)]
-        for entry in attempts[gate.run_attempt]:
-            take(GATE_WORKFLOW, gate.run_id, attempts, gate.run_attempt, entry)
-        gate = (gate.run_id, gate.run_attempt)
     chosen = candidate_selection(listed, version, commit, candidate)
+    names = set()
     if chosen is not None:
         run_id, attempt = chosen
         attempts = timed[(CANDIDATE_WORKFLOW, run_id)]
         named = {}
         for entry in attempts[attempt]:
             job = entry[0]
+            names.add(job.name)
             if job.name in AFTER_SIGNING:
                 named.setdefault(job.name, entry)
                 if not final:
@@ -384,12 +456,18 @@ def select(listed, timed, version, commit, candidate, final):
                     missing.append({'workflow': CANDIDATE_WORKFLOW, 'job': name, 'reason': 'missing'})
                 elif entry[0].conclusion != 'success':
                     missing.append({'workflow': CANDIDATE_WORKFLOW, 'job': name, 'reason': 'did not pass'})
+    build = None
+    if not any(name.startswith((CANDIDATE_BUILD_PREFIX, CHECKER_PREFIX)) for name in names):
+        build = take_passed(BUILD_WORKFLOW)
+        if build is None and CHECK_JOB in names:
+            missing.append({'workflow': BUILD_WORKFLOW, 'job': None,
+                            'reason': 'no build run passed at the release commit'})
     order = {workflow: n for n, workflow in enumerate(WORKFLOWS)}
     rows = [{'workflow': key[0], 'run_id': key[1], 'attempt': key[2], 'job_id': key[3], 'name': name,
              'interval': interval} for key, (name, interval) in selected.items()]
     rows.sort(key=lambda row: (order[row['workflow']], row['interval'][0], row['run_id'], row['attempt'],
                                row['job_id']))
-    return rows, missing, gate, chosen
+    return rows, missing, gate, chosen, build
 
 
 def check(client, version, commit, budget, literals, target_variable, ceiling_variable, now, candidate=None,
@@ -407,7 +485,7 @@ def check(client, version, commit, budget, literals, target_variable, ceiling_va
     target, ceiling = agreed_lines(budget, literals, target_variable, ceiling_variable)
     named = None if candidate is None else named_run(client, version, commit, candidate[0])
     rows, excluded, listed, timed = release_attempts(client, version, commit, now, named)
-    selected, missing, gate, chosen = select(listed, timed, version, commit, candidate, final)
+    selected, missing, gate, chosen, build = select(listed, timed, version, commit, candidate, final)
     invalid = sorted({job_id for row in rows for job_id in row['invalid']})
     complete = not missing and not invalid
     spent = union_seconds([interval for row in rows for interval in row['ran']])
@@ -444,6 +522,7 @@ def check(client, version, commit, budget, literals, target_variable, ceiling_va
         'invalid_time_jobs': invalid, 'missing_evidence': missing,
         'gate_run': None if gate is None else {'run_id': gate[0], 'attempt': gate[1]},
         'candidate_run': None if chosen is None else {'run_id': chosen[0], 'attempt': chosen[1]},
+        'build_run': None if build is None else {'run_id': build[0], 'attempt': build[1]},
         'selected_jobs': [{'workflow': row['workflow'], 'run_id': row['run_id'], 'attempt': row['attempt'],
                            'job_id': row['job_id'], 'name': row['name'],
                            'started_at': utc_text(row['interval'][0]), 'ended_at': utc_text(row['interval'][1]),
@@ -479,7 +558,8 @@ def table(record):
               'Measurement: ' + record['measurement'] + '.',
               'Runs at another commit (not counted): ' + str(len(record['excluded_runs'])) + '.',
               'Selected gate pass: ' + run_text(record['gate_run']) + '; candidate: '
-              + run_text(record['candidate_run']) + '.',
+              + run_text(record['candidate_run'])
+              + ('' if record['build_run'] is None else '; builds: ' + run_text(record['build_run'])) + '.',
               'Gate time (the union of the job times above): ' + str(record['gate_seconds']) + ' s.',
               'Waste (every run and attempt on this commit; never a verdict): ' + str(record['retry_seconds']) + ' s.',
               'Queue time (jobs that waited for a runner; not counted): ' + str(record['queue_seconds']) + ' s.',
@@ -526,10 +606,11 @@ def main(argv=None, environ=None, client=None, now=None, gh=None):
     parser = argparse.ArgumentParser(prog='gate_budget.py', description='The release gate evidence and time.')
     sub = parser.add_subparsers(dest='command')
     sub.required = True
-    p = sub.add_parser('gate-run')
-    p.add_argument('--version', required=True)
-    p.add_argument('--commit', required=True)
-    p.add_argument('--github-output', type=Path)
+    for name in ('gate-run', 'build-run'):
+        p = sub.add_parser(name)
+        p.add_argument('--version', required=True)
+        p.add_argument('--commit', required=True)
+        p.add_argument('--github-output', type=Path)
     p = sub.add_parser('check')
     p.add_argument('--version', required=True)
     p.add_argument('--repo', required=True)
@@ -554,14 +635,24 @@ def main(argv=None, environ=None, client=None, now=None, gh=None):
     p.add_argument('--target-issue-body', type=Path, required=True)
     p.add_argument('--run-url', required=True)
     args = parser.parse_args(argv)
-    if args.command == 'gate-run':
+    if args.command in ('gate-run', 'build-run'):
         try:
             client = client or client_from(environ)
-            run_id = gate_run(client, args.version, args.commit)
+            if args.command == 'gate-run':
+                run_id = gate_run(client, args.version, args.commit)
+                lines = ['gate_run_id=' + str(run_id)]
+                said = 'gate run ' + str(run_id) + ' passed at ' + args.commit
+            else:
+                moment = int(datetime.now(timezone.utc).timestamp()) if now is None else now
+                run_id, attempt, chosen = build_run(client, args.version, args.commit, moment)
+                lines = ['build_run_id=' + str(run_id), 'build_run_attempt=' + str(attempt)]
+                for key, artifact in chosen:
+                    lines += [key + '_id=' + str(artifact.artifact_id), key + '_digest=' + artifact.digest]
+                said = 'build run ' + str(run_id) + ' passed at ' + args.commit
             if args.github_output:
                 with open(str(args.github_output), 'a') as output:
-                    output.write('gate_run_id=' + str(run_id) + '\n')
-            sys.stdout.write('gate run ' + str(run_id) + ' passed at ' + args.commit + '\n')
+                    output.write(''.join(line + '\n' for line in lines))
+            sys.stdout.write(said + '\n')
         except ControllerError as error:
             sys.stderr.write('gate budget: ' + str(error) + '\n')
             return 1
