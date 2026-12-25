@@ -526,9 +526,10 @@ fn named_doc(m: &Materialized, r: &RulesetRef) -> Result<BlockId, RdyError> {
 
 /// The ruleset an add names by `given` (D-5HE10, D-RBM78). A key or a path finds its doc, as for
 /// any other request. Else the top-level doc named by the slug of `given` is it, when it holds an
-/// instruction, and any other block of that name is refused. Else the add creates the ruleset. A
-/// path with `/`, or a text that two blocks answer to, stays not found.
-fn added_target(m: &Materialized, given: &str) -> Result<Target, RdyError> {
+/// instruction, and any other block of that name is refused. Else a slug that is the path of the
+/// default ruleset of `d` gets the target of an add with no ruleset, and any other add creates the
+/// ruleset. A path with `/`, or a text that two blocks answer to, stays not found.
+fn added_target(m: &Materialized, d: Destination, given: &str) -> Result<Target, RdyError> {
     match crate::keys::resolve_text(m, given) {
         Ok(_) => return named_doc(m, &RulesetRef::Path(given.into())).map(Target::Existing),
         // the key of one block and the path of another, or the key of two
@@ -545,6 +546,9 @@ fn added_target(m: &Materialized, given: &str) -> Result<Target, RdyError> {
             return Ok(Target::Existing(id.clone()));
         }
         return Err(not_a_ruleset(given, id));
+    }
+    if name == d.default_doc().0 {
+        return default_target(m, d);
     }
     if rdy_model::tree::name_problem(&name).is_some() {
         return Err(cannot_name(given));
@@ -789,7 +793,7 @@ impl Rdy {
         let canon = st.materialized(&Scope::Canon)?;
         let target = match m {
             RuleMutation::Add(_) => Some(match m.ruleset() {
-                Some(RulesetRef::Path(p)) => added_target(&canon, p)?,
+                Some(RulesetRef::Path(p)) => added_target(&canon, c.destination, p)?,
                 Some(r) => Target::Existing(named_doc(&canon, r)?),
                 None => default_target(&canon, c.destination)?,
             }),
@@ -1031,7 +1035,7 @@ impl Rdy {
         let repo = st.repo_id()?.to_string();
         let receipt = lifecycle::Receipt::of(&repo, c, m)?;
         let view = receipt.view_name();
-        let found = lifecycle::find(&st, &view, s, &receipt, m)?;
+        let found = lifecycle::find(&st, c.destination, &view, s, &receipt, m)?;
         drop(st);
         match found {
             lifecycle::Found::Nothing => {

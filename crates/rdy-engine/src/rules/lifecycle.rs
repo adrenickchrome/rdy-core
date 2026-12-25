@@ -6,7 +6,7 @@
 //! receipt's bytes and the change's shape before it reuses anything; whatever else the view holds
 //! is `E_STALE_BASE`. The lookup reads this view's own chain and its proposal lineage, so its cost
 //! does not grow with the project's history. Nothing here rewrites the log.
-use super::{RuleCaller, RuleMutation, kept_words_parts, selector_list};
+use super::{Destination, RuleCaller, RuleMutation, kept_words_parts, selector_list};
 use crate::error::*;
 use crate::gate::{latest_version, open_proposal_of_view, ref_hash, version_number};
 use crate::rule_types::{
@@ -256,18 +256,27 @@ fn statement_fits(st: &ReadState, content: &Change, m: RuleMutation<'_>, written
         .is_some_and(|doc| doc.is_empty() || BlockId::parse(doc).is_ok())
 }
 
-/// Whether `doc` is the ruleset that an add naming `given` creates: a top-level draft doc with
-/// that title, named by its slug, not required.
-fn is_new_ruleset(doc: &Block, given: &str) -> bool {
-    doc.parent.is_none()
-        && doc.field_str("title") == Some(given)
-        && doc.field_str("name") == Some(rdy_model::tree::slug(given).as_str())
+/// Whether `doc` is the ruleset that an add naming `given` creates in `d`: a top-level draft doc
+/// named by the slug of `given`. When that slug is the default path of `d`, it is the default
+/// ruleset, with its key and fixed title, required. Else its title is `given`, not required.
+fn is_new_ruleset(doc: &Block, d: Destination, given: &str) -> bool {
+    let name = rdy_model::tree::slug(given);
+    let (path, title) = d.default_doc();
+    let shape = if name == path {
+        doc.field_str("title") == Some(title)
+            && doc.field_str("key") == Some(path)
+            && doc.fields.get(REQUIRED_FIELD) == Some(&FieldValue::Bool(true))
+    } else {
+        doc.field_str("title") == Some(given) && !doc.fields.contains_key(REQUIRED_FIELD)
+    };
+    shape
+        && doc.parent.is_none()
+        && doc.field_str("name") == Some(name.as_str())
         && doc.field_str("lifecycle") == Some("draft")
-        && !doc.fields.contains_key(REQUIRED_FIELD)
 }
 
-/// Whether `content`'s ops are exactly what request `m` writes.
-fn holds_request(st: &ReadState, content: &Change, m: RuleMutation<'_>) -> bool {
+/// Whether `content`'s ops are exactly what request `m` writes in `d`.
+fn holds_request(st: &ReadState, d: Destination, content: &Change, m: RuleMutation<'_>) -> bool {
     let (mut reason, mut rule) = (None, None);
     // the doc that an add's first use of a named ruleset creates
     let mut named = None;
@@ -300,7 +309,7 @@ fn holds_request(st: &ReadState, content: &Change, m: RuleMutation<'_>) -> bool 
                 match &r.ruleset {
                     None => {}
                     Some(RulesetRef::Path(given)) if block.block_type == "doc" => {
-                        if named.is_some() || !is_new_ruleset(block, given) {
+                        if named.is_some() || !is_new_ruleset(block, d, given) {
                             return false;
                         }
                         named = Some(&block.id);
@@ -438,7 +447,11 @@ pub(super) struct StoredRule {
 /// The request whose view is `view`, read back from what the view holds: its name is its receipt's
 /// digest, its owner the receipt's actor and run, and its change exactly what that receipt asks
 /// for, with only the gate's changes after it. `None` for any other view: it is no rule request.
-pub(super) fn stored_rule(st: &ReadState, view: &str) -> Result<Option<StoredRule>, RdyError> {
+pub(super) fn stored_rule(
+    st: &ReadState,
+    d: Destination,
+    view: &str,
+) -> Result<Option<StoredRule>, RdyError> {
     let Some(digest) = view.strip_prefix("rule-") else {
         return Ok(None);
     };
@@ -475,7 +488,7 @@ pub(super) fn stored_rule(st: &ReadState, view: &str) -> Result<Option<StoredRul
     let Some(m) = RuleMutation::of(&request) else {
         return Ok(None);
     };
-    if !holds_request(st, &content, m) {
+    if !holds_request(st, d, &content, m) {
         return Ok(None);
     }
     for h in rest {
@@ -493,12 +506,16 @@ pub(super) fn stored_rule(st: &ReadState, view: &str) -> Result<Option<StoredRul
 
 /// The rule request whose complete change writes the decision `id`: a read of each rule view's
 /// first change, which an answer on a decision card needs and nothing on the normal path does.
-pub(super) fn rule_of_decision(st: &ReadState, id: &str) -> Result<Option<StoredRule>, RdyError> {
+pub(super) fn rule_of_decision(
+    st: &ReadState,
+    d: Destination,
+    id: &str,
+) -> Result<Option<StoredRule>, RdyError> {
     for view in st.view_names() {
         if !view.starts_with("rule-") {
             continue;
         }
-        let Some(rule) = stored_rule(st, &view)? else {
+        let Some(rule) = stored_rule(st, d, &view)? else {
             continue;
         };
         let writes = rule.content.ops.iter().any(|o| {
@@ -541,6 +558,7 @@ pub(super) fn target_rule(content: &Change) -> Option<&BlockId> {
 /// comes before any target check, so a repeated remove finds its landing though its rule is gone.
 pub(super) fn find(
     st: &ReadState,
+    d: Destination,
     view: &str,
     s: &Session,
     receipt: &Receipt,
@@ -563,7 +581,7 @@ pub(super) fn find(
         return Err(changed(view));
     };
     let content = st.reader().change(first)?;
-    if content.message != receipt.json() || !holds_request(st, &content, m) {
+    if content.message != receipt.json() || !holds_request(st, d, &content, m) {
         return Err(changed(view));
     }
     for h in rest {

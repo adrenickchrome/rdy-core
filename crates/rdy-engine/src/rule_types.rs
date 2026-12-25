@@ -656,7 +656,7 @@ fn id_of(t: &str) -> Result<BlockId, RdyError> {
 }
 
 /// A ruleset: a doc id or a path, or the destination's own handle on one. The other
-/// destination's handle and a built-in handle are outside the scope.
+/// destination's handle, a built-in handle and a handle of another layer are outside the scope.
 fn ruleset_of(scope: Scope, t: &str) -> Result<RulesetRef, RdyError> {
     if t.len() > MAX_RULESET_BYTES {
         return Err(exceeds("ruleset", &format!("{MAX_RULESET_BYTES} bytes")));
@@ -677,6 +677,13 @@ fn ruleset_of(scope: Scope, t: &str) -> Result<RulesetRef, RdyError> {
                 return Err(outside());
             }
             rest
+        }
+        // `cited:<alias>:<id>` and the like; a title that only holds a colon is no handle
+        _ if t.rsplit_once(':').is_some_and(|(q, id)| {
+            crate::instructions::parse_qualifier(q).is_some() && BlockId::parse(id).is_ok()
+        }) =>
+        {
+            return Err(outside());
         }
         _ => t,
     };

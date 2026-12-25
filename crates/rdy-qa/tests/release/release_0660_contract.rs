@@ -397,15 +397,23 @@ fn r66018_contract_0660_matches_the_build() {
         ECHOED[1]
     );
     let now = read(SELECTED);
-    for (name, text) in [
-        ("SELECTOR_FIX", rdy_schema::instruction::SELECTOR_FIX),
+    // the selector fix moved since: the frozen fixture keeps this release's text, and the current
+    // fixture holds this build's
+    let current = read(crate::release_0740_contract::SUCCESSOR);
+    for (fixture, name, text) in [
         (
+            &current,
+            "SELECTOR_FIX",
+            rdy_schema::instruction::SELECTOR_FIX,
+        ),
+        (
+            &now,
             "HUB_FLOOR_WRITE_MESSAGE",
             rdy_engine::HUB_FLOOR_WRITE_MESSAGE,
         ),
     ] {
         assert_eq!(
-            now["errors_warnings"]["templates"][name].as_str(),
+            fixture["errors_warnings"]["templates"][name].as_str(),
             Some(format!("\"{text}\"").as_str()),
             "{name} is the text of this build"
         );

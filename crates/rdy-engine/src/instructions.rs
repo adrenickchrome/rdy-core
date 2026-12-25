@@ -367,7 +367,7 @@ fn builtin_name(n: &str) -> bool {
 
 /// The layer and link alias a handle's qualifier names: `project`, `person`, `cited:<alias>`,
 /// `organization:<alias>` or `team:<name>:<alias>`. An alias holds no colon, so a team name may.
-fn parse_qualifier(q: &str) -> Option<(Layer, Option<String>)> {
+pub(crate) fn parse_qualifier(q: &str) -> Option<(Layer, Option<String>)> {
     match q {
         "project" => return Some((Layer::Project, None)),
         "person" => return Some((Layer::Person, None)),

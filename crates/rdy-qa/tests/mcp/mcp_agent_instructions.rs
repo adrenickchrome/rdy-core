@@ -3,6 +3,7 @@
 //! adds the chosen rulesets. Overview and every briefing route carry the reminder until a
 //! complete reply goes out for the session's actor and run; the read bit lives with the claim's
 //! saved settings, in memory only. Every person here lives in an isolated home.
+use crate::mcp_kungfu::strict;
 use rdy_daemon::instructions::PersonReader;
 use rdy_engine::engine::{Engine, Local};
 use rdy_engine::instructions::create_hint;
@@ -12,7 +13,7 @@ use rdy_mcp::tools::{self, McpState};
 use rdy_qa::daemon::short_tempdir;
 use rdy_qa::fixtures::{land, write};
 use rdy_qa::git_repo::GitRepo;
-use rdy_qa::instructions::{Authored, REMINDER, Set, World, author, plain, unvalued};
+use rdy_qa::instructions::{Authored, REMINDER, Set, World, author, plain, unvalued, values_in};
 use rdy_qa::mcp::{DEADLINE, McpClient, Reply};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -993,4 +994,122 @@ fn ap74_t4_the_list_expires_with_the_settings() {
     let v = instructions(&mut st, json!({})).unwrap();
     assert!(stored_texts(&v).is_empty(), "{v}");
     assert_eq!(saved(), Some(vec![]));
+}
+
+// ---- ap74: the end state, through a strict client on the real rdy ----
+
+/// `tool` with `args`, checked against the published schemas first, as a strict client does.
+fn send(c: &mut McpClient, tools: &[Value], tool: &str, args: Value) -> Value {
+    strict(tools, tool, &args).unwrap();
+    c.call(tool, args).ok()
+}
+
+#[test]
+fn ap74_t7_a_strict_client_gets_its_profile_rules() {
+    let w = World::new();
+    let pd = w.project();
+    let pa = author(pd.path(), "Small changes keep review cheap", PROJECT_SETS);
+    let required = [
+        "Write small changes.\n\nKeep one idea per change.",
+        "Cite a decision in every claim.",
+    ];
+    let writer = json!({"actor": "agent:w", "run": "w1", "role": "writer"});
+    let claim = |run: &str, profile: Value| {
+        let mut v = json!({"actor": "agent:r", "run": run, "role": "reader"});
+        if !profile.is_null() {
+            v["profile"] = profile;
+        }
+        v
+    };
+    let rule = |text: &str, selector: &str, chat: &str| {
+        json!({"scope": "project", "op": "add", "text": text, "why": "The person asked for it.",
+               "evidence": "Please keep this rule.", "session_ref": chat,
+               "ruleset": "Reviewer", "applies_to": [selector]})
+    };
+
+    // one run writes the rules; a raw client sends what it is given, and no `_meta`
+    let mut c = w.mcp(pd.path()).raw();
+    let tools = c.tools();
+    // every form of this test is in the published schemas, before anything is written
+    let first_rule = rule("Read the whole diff.", "profile:reviewer", "c1");
+    strict(&tools, "rdy_session", &claim("r1", json!(["reviewer"]))).unwrap();
+    strict(&tools, "rdy_rule", &first_rule).unwrap();
+    strict(&tools, "rdy_instructions", &json!({})).unwrap();
+    send(&mut c, &tools, "rdy_session", writer);
+    let added = send(&mut c, &tools, "rdy_rule", first_rule);
+    assert!(added["landing"]["landing"].is_string(), "{added}");
+    let ruleset = added["rule"]["ruleset"]
+        .as_str()
+        .expect("a ruleset")
+        .to_string();
+    // a second rule with another selector: the whole ruleset arrives, not the matching rule
+    let other = rule("Check every claim.", "type:claim", "c2");
+    let second = send(&mut c, &tools, "rdy_rule", other);
+    assert_eq!(second["rule"]["ruleset"], ruleset.as_str(), "{second}");
+
+    // a new run that claims the profile, and a bare instructions call
+    let mut r = w.mcp(pd.path()).raw();
+    let claimed = claim("r1", json!(["reviewer"]));
+    send(&mut r, &tools, "rdy_session", claimed);
+    let v = send(&mut r, &tools, "rdy_instructions", json!({}));
+    assert_eq!(
+        stored_texts(&v),
+        [
+            required[0],
+            required[1],
+            "Read the whole diff.",
+            "Check every claim."
+        ],
+        "{v}"
+    );
+    let rows = without_rdy(&v)["instructions"].clone();
+    assert_eq!(rows[0]["ruleset"], p(&pa.docs[0]), "{v}");
+    assert_eq!(rows[3]["ruleset"], p(&ruleset), "{v}");
+    // the ruleset's value is on its final row
+    assert_eq!(values_in(&rows[3]["text"]).len(), 1, "{v}");
+
+    // a run with no profile gets the menu line and no rule of the ruleset
+    let mut n = w.mcp(pd.path()).raw();
+    send(&mut n, &tools, "rdy_session", claim("r2", Value::Null));
+    let v = send(&mut n, &tools, "rdy_instructions", json!({}));
+    assert_eq!(stored_texts(&v), required, "{v}");
+    let line = v["menu"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == p(&ruleset))
+        .unwrap_or_else(|| panic!("no menu line: {v}"));
+    assert_eq!(line["name"], "Reviewer", "{line}");
+    let hints = line["hints"].as_array().unwrap();
+    assert!(hints.contains(&json!("profile:reviewer")), "{line}");
+}
+
+/// The add goes through the daemons and the approval step, in the meta project and in another.
+#[test]
+fn ap74_t7_an_add_that_names_the_default_ruleset_lands_it_required() {
+    let w = World::new();
+    let (pd, md) = (w.project(), w.project());
+    w.person(md.path());
+    let mut c = w.mcp(pd.path());
+    let writer = json!({"actor": "agent:w", "run": "w1", "role": "writer"});
+    c.call("rdy_session", writer).ok();
+    for (scope, name) in [("person", "My rules"), ("project", "Project rules")] {
+        let mut add = |ruleset: Option<&str>, text: &str, chat: &str| {
+            let mut v = json!({"scope": scope, "op": "add", "text": text, "why": "Asked.",
+                               "evidence": "Please keep this rule.", "session_ref": chat});
+            if let Some(name) = ruleset {
+                v["ruleset"] = json!(name);
+            }
+            let first = c.call("rdy_rule", v.clone()).ok();
+            assert!(first["landing"]["landing"].is_string(), "{first}");
+            assert_eq!(first["rule"]["ruleset_required"], true, "{first}");
+            // a repeat reads the same rule
+            let again = c.call("rdy_rule", v).ok();
+            assert_eq!(again["rule"], first["rule"], "{again}");
+            first["rule"]["ruleset"].clone()
+        };
+        let named = add(Some(name), &format!("Named for the {scope}."), "c1");
+        let unnamed = add(None, &format!("Unnamed for the {scope}."), "c2");
+        assert_eq!(named, unnamed, "{scope}");
+    }
 }

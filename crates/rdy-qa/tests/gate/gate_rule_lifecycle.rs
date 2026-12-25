@@ -1889,3 +1889,168 @@ fn ap74_t5_two_sessions_that_create_one_name_leave_one_ruleset() {
     land_prepared(&mut r, &again);
     assert_eq!(docs(&r), std::slice::from_ref(&a.rule.ruleset));
 }
+
+// ---- ap74: an add that names the default ruleset, and a handle of another layer ----
+
+/// An add of `text` in the scope that goes with `d`, into `ruleset` when one is named.
+fn add_in(d: Destination, ruleset: Option<&str>, text: &str, chat: &str) -> Value {
+    let mut v = add(text);
+    if d == Destination::Meta {
+        v["scope"] = json!("person");
+    }
+    if let Some(name) = ruleset {
+        v["ruleset"] = json!(name);
+    }
+    v["session_ref"] = json!(chat);
+    v
+}
+
+/// That add, landed.
+fn landed_in(
+    r: &mut Rdy,
+    d: Destination,
+    ruleset: Option<&str>,
+    text: &str,
+    chat: &str,
+) -> Prepared {
+    let p = prepare_in(r, d, add_in(d, ruleset, text, chat))
+        .unwrap_or_else(|e| panic!("{ruleset:?}: {e}"));
+    land_prepared(r, &p);
+    p
+}
+
+/// The rule of `p` sits in the default ruleset at `path`, with its fixed `title`, and no other
+/// doc exists.
+fn assert_default(r: &Rdy, p: &Prepared, path: &str, title: &str) {
+    assert!(p.rule.ruleset_required, "{:?}", p.rule);
+    let doc = doc_at(r, &Scope::Canon, path);
+    assert_eq!(p.rule.ruleset, doc.id.to_string());
+    assert_eq!(doc.parent, None);
+    assert_eq!(text_field(&doc, "title"), title);
+    assert_eq!(text_field(&doc, "name"), path);
+    assert_eq!(text_field(&doc, "key"), path);
+    assert_eq!(text_field(&doc, "lifecycle"), "draft");
+    assert_eq!(doc.fields.get("required"), Some(&FieldValue::Bool(true)));
+    assert_eq!(docs(r), std::slice::from_ref(&p.rule.ruleset));
+}
+
+/// An add that names the default by `given` creates it, and the next add with none joins it.
+fn names_the_default(d: Destination, given: &str, path: &str, title: &str) {
+    let (_dir, mut r) = project();
+    let first = landed_in(&mut r, d, Some(given), "Keep commits small.", "c1");
+    assert_default(&r, &first, path, title);
+    let next = landed_in(&mut r, d, None, "Run the tests.", "c2");
+    assert_eq!(next.rule.ruleset, first.rule.ruleset, "{given}");
+    assert_default(&r, &next, path, title);
+}
+
+#[test]
+fn ap74_t7_my_rules_by_name_is_the_required_default() {
+    names_the_default(Destination::Meta, "My rules", "my-rules", "My rules");
+}
+
+#[test]
+fn ap74_t7_project_rules_by_name_is_the_required_default() {
+    let title = "Project rules";
+    names_the_default(Destination::Project, title, "project-rules", title);
+}
+
+#[test]
+fn ap74_t7_every_spelling_of_the_default_gets_the_fixed_title() {
+    for given in ["my-rules", "MY RULES"] {
+        names_the_default(Destination::Meta, given, "my-rules", "My rules");
+    }
+}
+
+#[test]
+fn ap74_t7_the_other_scopes_default_is_an_ordinary_name() {
+    for (d, given, name, default) in [
+        (
+            Destination::Project,
+            "My rules",
+            "my-rules",
+            "project-rules",
+        ),
+        (
+            Destination::Meta,
+            "Project rules",
+            "project-rules",
+            "my-rules",
+        ),
+    ] {
+        let (_dir, mut r) = project();
+        let first = landed_in(&mut r, d, Some(given), "Keep commits small.", "c1");
+        assert!(!first.rule.ruleset_required, "{given}");
+        let doc = doc_at(&r, &Scope::Canon, name);
+        assert_eq!(first.rule.ruleset, doc.id.to_string());
+        assert!(!doc.fields.contains_key("required"), "{:?}", doc.fields);
+        let next = landed_in(&mut r, d, None, "Run the tests.", "c2");
+        assert!(next.rule.ruleset_required, "{given}");
+        let created = doc_at(&r, &Scope::Canon, default).id.to_string();
+        assert_eq!(next.rule.ruleset, created);
+    }
+}
+
+#[test]
+fn ap74_t7_a_repeated_add_of_the_default_creates_nothing_twice() {
+    let (dir, mut r) = project();
+    let d = Destination::Meta;
+    let v = add_in(d, Some("MY RULES"), "Keep commits small.", "c1");
+    let stop = RuleFault::StopAfterDraft;
+    with_rule_fault_for_tests(stop, || prepare_in(&mut r, d, v.clone())).unwrap_err();
+    let one = prepare_in(&mut r, d, v.clone()).unwrap_or_else(|e| panic!("{e}"));
+    assert!(matches!(one.state, PreparedState::Proposed { .. }));
+    assert_eq!(r.read().included(&one.view).len(), 1);
+    let before = state_of(dir.path(), &r);
+    let again = prepare_in(&mut r, d, v.clone()).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!((&again.view, &again.rule), (&one.view, &one.rule));
+    assert_eq!(state_of(dir.path(), &r), before);
+    land_prepared(&mut r, &one);
+    let landed = prepare_in(&mut r, d, v).unwrap_or_else(|e| panic!("{e}"));
+    assert!(matches!(landed.state, PreparedState::Landed { .. }));
+    assert_eq!(landed.rule, one.rule);
+    assert_default(&r, &landed, "my-rules", "My rules");
+}
+
+#[test]
+fn ap74_t7_a_key_held_elsewhere_refuses_the_default_by_name() {
+    let (dir, mut r) = project();
+    seed(
+        &mut r,
+        "seed",
+        json!([{"op": "create", "type": "doc", "fields":
+                {"name": "notes", "key": "project-rules", "title": "Notes", "doc_type": "page"}}]),
+    );
+    let before = docs(&r);
+    let v = add_to("PROJECT RULES", "A rule.", "c1");
+    let e = refused_unwritten(dir.path(), &mut r, v);
+    assert_eq!(e.code, E_BAD_INPUT, "{e}");
+    assert_eq!(
+        e.message,
+        "default ruleset project-rules is not a draft required ruleset"
+    );
+    assert_eq!(docs(&r), before, "no second doc");
+}
+
+#[test]
+fn ap74_t7_a_handle_of_another_layer_is_outside_and_a_colon_title_is_not() {
+    let (_dir, mut r) = project();
+    // the request is refused as it is read, so it reaches no store
+    for given in [
+        "cited:lib:d-00000",
+        "organization:org:d-00000",
+        "team:core:org:d-00000",
+    ] {
+        let e = parse_request(&add_to(given, "A rule.", "c1")).expect_err(given);
+        assert_eq!(e.code, E_BAD_INPUT, "{given}: {e}");
+        let message = format!("ruleset {given} is outside the selected scope");
+        assert_eq!(e.message, message);
+        assert_eq!(e.fix, "use a ruleset in the selected project");
+    }
+    let v = add_to("Review: API", "Version every route.", "c2");
+    let p = prepare(&mut r, v).unwrap_or_else(|e| panic!("{e}"));
+    land_prepared(&mut r, &p);
+    let doc = doc_at(&r, &Scope::Canon, "review-api");
+    assert_eq!(text_field(&doc, "title"), "Review: API");
+    assert_eq!(p.rule.ruleset, doc.id.to_string());
+}

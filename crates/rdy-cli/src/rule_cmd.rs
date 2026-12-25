@@ -64,7 +64,9 @@ pub(crate) struct Content {
     #[arg(long, value_name = "TEXT")]
     text: String,
     /// The ruleset that holds the rule: a doc id or path in the scope, or its person: or
-    /// project: handle. Default for an add: the scope's default ruleset.
+    /// project: handle. Default for an add: the scope's default ruleset. On add, a name that does
+    /// not exist creates that ruleset, not required. The scope's default name (My rules or Project
+    /// rules) creates it required.
     #[arg(long, value_name = "DOC")]
     ruleset: Option<String>,
     /// When the rule applies, as selectors. Default for an add: all.

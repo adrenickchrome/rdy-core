@@ -2517,7 +2517,7 @@ mod nightly {
 
 /// The check a strict client, such as Hermes, makes before it sends a call: every argument is a
 /// property of the tool's published schema and has its type, and every required one is there.
-fn strict(tools: &[Value], tool: &str, args: &Value) -> Result<(), String> {
+pub(crate) fn strict(tools: &[Value], tool: &str, args: &Value) -> Result<(), String> {
     let schema = &tools
         .iter()
         .find(|t| t["name"] == tool)

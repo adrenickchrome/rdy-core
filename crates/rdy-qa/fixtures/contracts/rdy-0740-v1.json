@@ -2835,6 +2835,7 @@
               "id": "string",
               "retired": "bool",
               "ruleset": "string",
+              "ruleset_required": "bool",
               "text": "string"
             },
             "scope": "string",
@@ -2907,6 +2908,7 @@
               "id": "string",
               "retired": "bool",
               "ruleset": "string",
+              "ruleset_required": "bool",
               "text": "string"
             },
             "scope": "string",
@@ -2951,6 +2953,7 @@
               "id": "string",
               "retired": "bool",
               "ruleset": "string",
+              "ruleset_required": "bool",
               "text": "string"
             },
             "scope": "string"
@@ -3059,6 +3062,7 @@
               "id": "string",
               "retired": "bool",
               "ruleset": "string",
+              "ruleset_required": "bool",
               "text": "string"
             },
             "scope": "string",
@@ -3103,6 +3107,7 @@
               "id": "string",
               "retired": "bool",
               "ruleset": "string",
+              "ruleset_required": "bool",
               "text": "string"
             },
             "scope": "string"
@@ -3203,6 +3208,7 @@
               "id": "string",
               "retired": "bool",
               "ruleset": "string",
+              "ruleset_required": "bool",
               "text": "string"
             },
             "scope": "string",
@@ -3253,6 +3259,7 @@
               "id": "string",
               "retired": "bool",
               "ruleset": "string",
+              "ruleset_required": "bool",
               "text": "string"
             },
             "scope": "string"
@@ -15039,6 +15046,15 @@
               ]
             },
             {
+              "action": "append",
+              "id": "profile",
+              "long": "profile",
+              "num_args": "1",
+              "value_names": [
+                "NAME"
+              ]
+            },
+            {
               "action": "set_true",
               "defaults": [
                 "false"
@@ -15098,7 +15114,8 @@
             {
               "args": [
                 "full",
-                "load"
+                "load",
+                "profile"
               ],
               "id": "InstructionsArgs",
               "multiple": true,
@@ -21182,8 +21199,8 @@
       ],
       [
         "E_UPSTREAM_REFUSED",
-        "the hub refused the request; for a code rdy does not know, the message names the hub's code and quotes the hub's message",
-        "check the account's access on the hub before trying again; for a code rdy does not know, the hub's fix"
+        "the hub refused the request; for a code rdy does not know that comes with the hub's words, the message names the hub's code and quotes the hub's message",
+        "check the account's access on the hub before trying again; for a code rdy does not know that comes with the hub's words, the hub's fix"
       ],
       [
         "E_UPSTREAM_UNCERTAIN",
@@ -21882,7 +21899,7 @@
       "SCOPE_MESSAGE": "\"This link names a version, view, proposal or profile that is not on the site now. A view or proposal leaves the site when its work lands or stops.\"",
       "SECRET_FIX": "\"repair .rdy/run/kungfu-secret, then load the ruleset again\"",
       "SECRET_MESSAGE": "\"cannot read the private kungfu secret\"",
-      "SELECTOR_FIX": "\"use all, area:<name>, type:<name>, act:<write|decide|propose|relay|review|publish|redact>, path:<glob>, or command:<words>\"",
+      "SELECTOR_FIX": "\"use all, area:<name>, type:<name>, act:<write|decide|propose|relay|review|publish|redact>, path:<glob>, command:<words>, or profile:<name>\"",
       "SELECTOR_LIMIT_FIX": "\"write 1 to 1024 selectors in applies_to, each at most 256 bytes\"",
       "SETTINGS_FIX": "\"fix the config syntax, duplicate keys or aliases\"",
       "SETTINGS_MESSAGE": "\"config is not a valid bounded mapping\"",
@@ -22280,7 +22297,7 @@
         },
         "misspelt": {
           "code": "E_BAD_INPUT",
-          "fix": "did you mean \"rdy/harness_session\"? the parameters here are rdy/actor, rdy/dedupe, rdy/harness_session, rdy/role, rdy/run",
+          "fix": "did you mean \"rdy/harness_session\"? the parameters here are rdy/actor, rdy/dedupe, rdy/harness_session, rdy/profile, rdy/role, rdy/run",
           "message": "_meta: unknown parameter \"rdy/harness_sesion\""
         },
         "not_a_string": {
@@ -22293,6 +22310,7 @@
         "rdy/actor",
         "rdy/dedupe",
         "rdy/harness_session",
+        "rdy/profile",
         "rdy/role",
         "rdy/run"
       ],
@@ -25790,6 +25808,7 @@
             "id": "string",
             "retired": "bool",
             "ruleset": "string",
+            "ruleset_required": "bool",
             "text": "string"
           },
           "scope": "string",
@@ -25850,6 +25869,7 @@
             "id": "string",
             "retired": "bool",
             "ruleset": "string",
+            "ruleset_required": "bool",
             "text": "string"
           },
           "scope": "string"
@@ -25949,6 +25969,7 @@
             "id": "string",
             "retired": "bool",
             "ruleset": "string",
+            "ruleset_required": "bool",
             "text": "string"
           },
           "scope": "string",
@@ -26059,6 +26080,7 @@
             "id": "string",
             "retired": "bool",
             "ruleset": "string",
+            "ruleset_required": "bool",
             "text": "string"
           },
           "scope": "string",
@@ -26100,6 +26122,7 @@
             "id": "string",
             "retired": "bool",
             "ruleset": "string",
+            "ruleset_required": "bool",
             "text": "string"
           },
           "scope": "string"
@@ -26139,6 +26162,7 @@
             "id": "string",
             "retired": "bool",
             "ruleset": "string",
+            "ruleset_required": "bool",
             "text": "string"
           },
           "scope": "string"
@@ -27200,6 +27224,9 @@
             "blocking": "number",
             "items": "number"
           },
+          "profile?": [
+            "string"
+          ],
           "propose": {
             "cadence": "string"
           },
@@ -27979,6 +28006,10 @@
                 "null"
               ]
             },
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
+              "type": "string"
+            },
             "max_tokens": {
               "description": "The budget for the consequences.",
               "format": "uint",
@@ -28053,6 +28084,10 @@
                 "boolean",
                 "null"
               ]
+            },
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
+              "type": "string"
             },
             "label": {
               "description": "add: the new member's label.",
@@ -28204,6 +28239,10 @@
                 "null"
               ]
             },
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
+              "type": "string"
+            },
             "note": {
               "description": "The person's note, quoted if they gave one (at most 2000 characters).",
               "type": [
@@ -28249,6 +28288,10 @@
           "additionalProperties": false,
           "properties": {
             "data_base64": {
+              "type": "string"
+            },
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
               "type": "string"
             }
           },
@@ -28315,6 +28358,10 @@
                 "null"
               ]
             },
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
+              "type": "string"
+            },
             "machine_name": {
               "description": "This machine's name on the hub: 1 to 64 characters; the host name by default. start only.",
               "type": [
@@ -28368,6 +28415,10 @@
                 "array",
                 "null"
               ]
+            },
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
+              "type": "string"
             },
             "max_tokens": {
               "description": "The budget for the briefing; the longest lists are cut to fit.",
@@ -28433,6 +28484,10 @@
                 "null"
               ]
             },
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
+              "type": "string"
+            },
             "url": {
               "description": "An https hub repo URL to clone instead, with the hub's settings and a share remote named hub. Not with file or fork.",
               "type": [
@@ -28458,6 +28513,10 @@
                 "boolean",
                 "null"
               ]
+            },
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
+              "type": "string"
             }
           },
           "type": "object"
@@ -28494,6 +28553,10 @@
                 "null"
               ]
             },
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
+              "type": "string"
+            },
             "max_tokens": {
               "description": "The budget of the reply, at most 100000 (default 1000). A cut of `ids` or `path` keeps whole blocks and says `truncated`, `omitted` and `omitted_ids`.",
               "format": "uint",
@@ -28526,6 +28589,10 @@
           "$schema": "https://json-schema.org/draft/2020-12/schema",
           "additionalProperties": false,
           "properties": {
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
+              "type": "string"
+            },
             "max_tokens": {
               "description": "Cut the answer to about this many tokens (the issues list is shortened).",
               "format": "uint",
@@ -28657,6 +28724,10 @@
                 "null"
               ]
             },
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
+              "type": "string"
+            },
             "max_tokens": {
               "description": "The budget for the response's consequences.",
               "format": "uint",
@@ -28772,6 +28843,10 @@
               "description": "The older scope: canon, a view name, view:<name>, tag:<version>, landing:<id>, proposal:P-<id>@<n> or inflight. Alone, rdy supplies the other side.",
               "type": "string"
             },
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
+              "type": "string"
+            },
             "max_tokens": {
               "description": "The budget of the reply, at most 100000 (default 4000).",
               "format": "uint",
@@ -28827,6 +28902,10 @@
                 "string",
                 "null"
               ]
+            },
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
+              "type": "string"
             },
             "landing": {
               "description": "open: the landing to dispute; list: only this landing's disputes (a hash or a prefix of 6 or more).",
@@ -28893,6 +28972,10 @@
                 "null"
               ]
             },
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
+              "type": "string"
+            },
             "out": {
               "description": "The dump file to write: absolute, or relative to the project directory. It must not exist.",
               "type": "string"
@@ -28939,6 +29022,10 @@
             "format": {
               "$ref": "#/$defs/ExportFormat",
               "description": "pdf, html or md."
+            },
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
+              "type": "string"
             },
             "layout": {
               "anyOf": [
@@ -29016,6 +29103,10 @@
               ],
               "type": "string"
             },
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
+              "type": "string"
+            },
             "message": {
               "description": "Check, kind code: the commit message, at most 65536 bytes.",
               "maxLength": 65536,
@@ -29084,6 +29175,10 @@
               "description": "A block id or a path. rdy_context also takes `id@version` or a whole ref line `[id@version] …`, and reads under that version; it also takes `<alias>:<id>`, a block cited from a linked project, which it reads without history.",
               "type": "string"
             },
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
+              "type": "string"
+            },
             "max_tokens": {
               "format": "uint",
               "minimum": 0,
@@ -29131,6 +29226,10 @@
                 "null"
               ]
             },
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
+              "type": "string"
+            },
             "md": {
               "default": null,
               "description": "Read dir as a Markdown source, not a format-3 tree. Default false.",
@@ -29162,6 +29261,10 @@
                 "boolean",
                 "null"
               ]
+            },
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
+              "type": "string"
             },
             "max_tokens": {
               "description": "The reply's token budget (default 4000).",
@@ -29199,6 +29302,13 @@
               "default": false,
               "description": "Set true to get every built-in ruleset in full. Your project's and person layer's required rules arrive either way; pass load for their optional rulesets. Default false.",
               "type": "boolean"
+            },
+            "kungfu": {
+              "description": "The kungfu values you hold, one for each ruleset you loaded.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             },
             "load": {
               "description": "Rulesets to load, by their menu ids (project:<doc-id> or person:<doc-id>); a bare doc id loads when only one layer holds it. Required rules arrive without asking.",
@@ -29271,6 +29381,10 @@
                 "null"
               ]
             },
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
+              "type": "string"
+            },
             "max_tokens": {
               "description": "list: cut the answer to about this many tokens.",
               "format": "uint",
@@ -29324,6 +29438,10 @@
               "$ref": "#/$defs/KeyKindParam",
               "description": "person (signing.key) or agent (signing.agent_key): which configured key to bind."
             },
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
+              "type": "string"
+            },
             "label": {
               "description": "The key's label on the hub: 1 to 64 characters. Default: \"person key\" or \"agent key\".",
               "type": [
@@ -29352,6 +29470,10 @@
           "properties": {
             "key": {
               "description": "The key: a public key line or its SHA256 fingerprint.",
+              "type": "string"
+            },
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
               "type": "string"
             },
             "remote": {
@@ -29384,6 +29506,10 @@
               "description": "The key: a public key line or its SHA256 fingerprint.",
               "type": "string"
             },
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
+              "type": "string"
+            },
             "remote": {
               "description": "The remote whose hub holds the key. Default: the share remote, else the only remote.",
               "type": [
@@ -29402,6 +29528,12 @@
         "input_schema": {
           "$schema": "https://json-schema.org/draft/2020-12/schema",
           "additionalProperties": false,
+          "properties": {
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
+              "type": "string"
+            }
+          },
           "type": "object"
         }
       },
@@ -29410,6 +29542,10 @@
           "$schema": "https://json-schema.org/draft/2020-12/schema",
           "additionalProperties": false,
           "properties": {
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
+              "type": "string"
+            },
             "proposal": {
               "description": "The proposal version to land: P-<id>@<n> as rdy_propose reports it, P-<id> (its latest version) or a version hash.",
               "type": "string"
@@ -29433,6 +29569,10 @@
                 "null"
               ]
             },
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
+              "type": "string"
+            },
             "op": {
               "description": "list (default): every repo link with its state, and the delivered repos no link names. show: what the link `alias` delivers and the instructions it has not adopted; needs alias. refs: the pins of canon to cited content, by repo; alias limits it to that link's repo.",
               "type": [
@@ -29455,6 +29595,10 @@
             },
             "file": {
               "description": "The dump file: absolute, or relative to the project directory.",
+              "type": "string"
+            },
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
               "type": "string"
             },
             "stop_at": {
@@ -29487,6 +29631,10 @@
           "$schema": "https://json-schema.org/draft/2020-12/schema",
           "additionalProperties": false,
           "properties": {
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
+              "type": "string"
+            },
             "landing": {
               "description": "A landing id, landing:<id> or tag:<version>: read that landing's row and its change list.",
               "type": [
@@ -29550,6 +29698,10 @@
                 "null"
               ]
             },
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
+              "type": "string"
+            },
             "max_tokens": {
               "format": "uint",
               "minimum": 0,
@@ -29581,6 +29733,10 @@
           "$schema": "https://json-schema.org/draft/2020-12/schema",
           "additionalProperties": false,
           "properties": {
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
+              "type": "string"
+            },
             "max_tokens": {
               "description": "The token budget of each card (default 2000); a longer card loses its last facts. The\ncard_hash does not change with the budget.",
               "format": "uint",
@@ -29835,6 +29991,10 @@
                 "null"
               ]
             },
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
+              "type": "string"
+            },
             "landing": {
               "description": "Read the plan a landing sealed: its full hash.",
               "type": [
@@ -29887,6 +30047,10 @@
                 "string",
                 "null"
               ]
+            },
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
+              "type": "string"
             },
             "op": {
               "description": "init: starts the authority policy. It is the only op.",
@@ -30032,6 +30196,10 @@
                 "null"
               ]
             },
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
+              "type": "string"
+            },
             "max_tokens": {
               "description": "The budget for the consequences in the result.",
               "format": "uint",
@@ -30090,6 +30258,10 @@
           "$schema": "https://json-schema.org/draft/2020-12/schema",
           "additionalProperties": false,
           "properties": {
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
+              "type": "string"
+            },
             "out": {
               "description": "A new file to write the baseline to: absolute, or relative to the project directory. It must not exist, and it must be outside .rdy. Leave it out to get the baseline in the reply.",
               "type": [
@@ -30132,6 +30304,10 @@
                 "null"
               ]
             },
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
+              "type": "string"
+            },
             "profile": {
               "description": "A publication profile id or key, or implicit:org for every doc.",
               "type": "string"
@@ -30168,6 +30344,10 @@
                 "boolean",
                 "null"
               ]
+            },
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
+              "type": "string"
             },
             "site": {
               "description": "The hub site that receives the candidate. The site selects the publication profile.",
@@ -30236,6 +30416,10 @@
                 "string",
                 "null"
               ]
+            },
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
+              "type": "string"
             },
             "out": {
               "description": "The new file a dump fetch writes (relative to the project root). Only with dump.",
@@ -30347,6 +30531,10 @@
                 "null"
               ]
             },
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
+              "type": "string"
+            },
             "question": {
               "description": "The question you asked the person. With evidence.",
               "type": [
@@ -30401,6 +30589,10 @@
                 "null"
               ]
             },
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
+              "type": "string"
+            },
             "max_tokens": {
               "description": "The budget of the reply, at most 100000 (default 4000).",
               "format": "uint",
@@ -30454,6 +30646,10 @@
                 "null"
               ]
             },
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
+              "type": "string"
+            },
             "max_tokens": {
               "format": "uint",
               "minimum": 0,
@@ -30499,6 +30695,10 @@
                 "boolean",
                 "null"
               ]
+            },
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
+              "type": "string"
             },
             "max_tokens": {
               "default": 4000,
@@ -30582,6 +30782,10 @@
           "$schema": "https://json-schema.org/draft/2020-12/schema",
           "additionalProperties": false,
           "properties": {
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
+              "type": "string"
+            },
             "level": {
               "anyOf": [
                 {
@@ -30634,6 +30838,10 @@
           "$schema": "https://json-schema.org/draft/2020-12/schema",
           "additionalProperties": false,
           "properties": {
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
+              "type": "string"
+            },
             "out": {
               "description": "The directory to write: absolute, or relative to the project directory. It must be new, empty, or a site rdy rendered before (replaced as a whole).",
               "type": "string"
@@ -30789,6 +30997,10 @@
               ],
               "description": "Dismiss the tension or the mention, with a reason. A tension is otherwise resolved by a\nchange."
             },
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
+              "type": "string"
+            },
             "mention": {
               "anyOf": [
                 {
@@ -30847,6 +31059,10 @@
                 "string",
                 "null"
               ]
+            },
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
+              "type": "string"
             },
             "op": {
               "description": "checks, run, request or list. checks lists the catalogue; run writes an author-run request and returns its case; request asks for an independent review; list shows requests and verdicts.",
@@ -30931,6 +31147,10 @@
             "kind": {
               "description": "The review kind: tension, a check's name (rdy_review {op: \"checks\"} lists them), or any.",
               "type": "string"
+            },
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
+              "type": "string"
             }
           },
           "required": [
@@ -30977,6 +31197,10 @@
                 "array",
                 "null"
               ]
+            },
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
+              "type": "string"
             },
             "reason": {
               "description": "With severity blocking: why the tension should block. A concern or fail: what the check found. 1 to 2000 characters.",
@@ -31027,6 +31251,10 @@
                 "string",
                 "null"
               ]
+            },
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
+              "type": "string"
             },
             "max_tokens": {
               "description": "The budget for the response's consequences.",
@@ -31134,6 +31362,10 @@
               "maxLength": 96,
               "type": "string"
             },
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
+              "type": "string"
+            },
             "op": {
               "description": "The change: add, edit or remove. Leave it out only to answer a card.",
               "enum": [
@@ -31149,7 +31381,7 @@
               "type": "string"
             },
             "ruleset": {
-              "description": "The ruleset that holds the rule: a doc id or path in the selected scope, or its person: or project: handle (add and edit). Default: the scope's default ruleset.",
+              "description": "The ruleset that holds the rule: a doc id or path in the selected scope, or its person: or project: handle (add and edit). Default: the scope's default ruleset. On add, a name that does not exist creates that ruleset, not required. The scope's default name (My rules or Project rules) creates it required.",
               "maxLength": 1024,
               "type": "string"
             },
@@ -31193,6 +31425,10 @@
                 "string",
                 "null"
               ]
+            },
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
+              "type": "string"
             },
             "tool": {
               "description": "One tool's full help: its whole description and input schema, as `rdy mcp --describe` prints them. Not with block_type.",
@@ -31260,6 +31496,10 @@
                 "boolean",
                 "null"
               ]
+            },
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
+              "type": "string"
             },
             "lifecycle": {
               "description": "Keep blocks whose lifecycle, as inherited, is draft, stable or deprecated.",
@@ -31411,6 +31651,16 @@
                 "null"
               ]
             },
+            "profile": {
+              "description": "The profiles of this agent, such as reviewer: each ruleset with a matching profile:<name> selector arrives in full from rdy_instructions. [] clears them.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
             "role": {
               "default": "writer",
               "description": "reader, writer or reviewer.",
@@ -31464,6 +31714,10 @@
               ],
               "description": "approval, relay or tag. Default: your own kind for a person (approval or tag), relay for an agent."
             },
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
+              "type": "string"
+            },
             "target": {
               "description": "The landing or tag to sign: a landing id (a hash or a unique prefix of 6 or more), or tag:<version>.",
               "type": "string"
@@ -31480,6 +31734,10 @@
           "$schema": "https://json-schema.org/draft/2020-12/schema",
           "additionalProperties": false,
           "properties": {
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
+              "type": "string"
+            },
             "only": {
               "description": "Serve canon through this profile on a separate port. Requires profile and scope canon. This changes presentation, not source access.",
               "type": [
@@ -31512,6 +31770,10 @@
           "properties": {
             "file": {
               "description": "The batch file: absolute, or relative to the project directory. A name of - is an ordinary file name.",
+              "type": "string"
+            },
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
               "type": "string"
             },
             "repo_id": {
@@ -31760,6 +32022,10 @@
                 "null"
               ]
             },
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
+              "type": "string"
+            },
             "old": {
               "type": "string"
             },
@@ -31789,6 +32055,10 @@
           "$schema": "https://json-schema.org/draft/2020-12/schema",
           "additionalProperties": false,
           "properties": {
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
+              "type": "string"
+            },
             "max_tokens": {
               "description": "The budget of the reply, at most 100000 (default 1000).",
               "format": "uint",
@@ -31823,6 +32093,10 @@
           "properties": {
             "evidence": {
               "description": "The person's words that ask for the tag, quoted (1 to 2000 characters).",
+              "type": "string"
+            },
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
               "type": "string"
             },
             "landing": {
@@ -31869,6 +32143,12 @@
         "input_schema": {
           "$schema": "https://json-schema.org/draft/2020-12/schema",
           "additionalProperties": false,
+          "properties": {
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
+              "type": "string"
+            }
+          },
           "type": "object"
         }
       },
@@ -31897,6 +32177,10 @@
                 "string",
                 "null"
               ]
+            },
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
+              "type": "string"
             },
             "max_tokens": {
               "description": "Cut the answer to about this many tokens (blocking tensions come first).",
@@ -31970,6 +32254,10 @@
               "description": "A block id or a path. Also `id@version` or a whole ref line `[id@version] …`, read under that version.",
               "type": "string"
             },
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
+              "type": "string"
+            },
             "max_tokens": {
               "description": "The budget of the reply, at most 100000 (default 1000). A cut drops whole decision rows, deepest first, and names each in frontier.",
               "format": "uint",
@@ -32004,6 +32292,10 @@
                 "boolean",
                 "null"
               ]
+            },
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
+              "type": "string"
             }
           },
           "type": "object"
@@ -32116,6 +32408,10 @@
                 "string",
                 "null"
               ]
+            },
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
+              "type": "string"
             },
             "landed": {
               "description": "resolve: true takes the landed side of a conflict on an accepted or rejected decision: the view then reads canon's frozen version (required).",
@@ -32327,6 +32623,10 @@
                 "null"
               ]
             },
+            "kungfu": {
+              "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions.",
+              "type": "string"
+            },
             "max_tokens": {
               "description": "The budget for the response's consequences.",
               "format": "uint",
@@ -32409,7 +32709,7 @@
             [
               "E_VALIDATION",
               "instruction ai-A1111 has invalid selector path:",
-              "use all, area:<name>, type:<name>, act:<write|decide|propose|relay|review|publish|redact>, path:<glob>, or command:<words>"
+              "use all, area:<name>, type:<name>, act:<write|decide|propose|relay|review|publish|redact>, path:<glob>, command:<words>, or profile:<name>"
             ]
           ],
           "selector": "path:"
@@ -32419,7 +32719,7 @@
             [
               "E_VALIDATION",
               "instruction ai-A1111 has invalid selector command:",
-              "use all, area:<name>, type:<name>, act:<write|decide|propose|relay|review|publish|redact>, path:<glob>, or command:<words>"
+              "use all, area:<name>, type:<name>, act:<write|decide|propose|relay|review|publish|redact>, path:<glob>, command:<words>, or profile:<name>"
             ]
           ],
           "selector": "command:"
