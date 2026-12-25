@@ -48,6 +48,7 @@ mod cli_signing;
 mod cli_signing_config;
 mod cli_site;
 mod cli_stream;
+mod cli_sync_chain;
 mod cli_trace;
 mod cli_upgrade;
 mod cli_views;
