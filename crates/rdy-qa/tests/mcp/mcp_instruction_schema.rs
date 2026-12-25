@@ -81,7 +81,7 @@ fn ain1_schema_example_creates_a_complete_instruction() {
     );
     let rule = s["instruction"].as_str().unwrap();
     for word in [
-        "all, area:<name>, type:<name>, act:<write|decide|propose|relay|review|publish|redact>, path:<glob> or command:<words>",
+        "all, area:<name>, type:<name>, act:<write|decide|propose|relay|review|publish|redact>, path:<glob>, command:<words> or profile:<name>",
         "1 to 1024 selectors",
         "W_INSTRUCTION_SELECTOR",
         "decided_by",

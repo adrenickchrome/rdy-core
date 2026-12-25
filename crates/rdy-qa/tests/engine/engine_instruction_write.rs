@@ -66,11 +66,11 @@ fn issue_rows(e: &RdyError) -> Vec<(&'static str, String, String)> {
         .collect()
 }
 
-const SELECTOR_FIX: &str = "use all, area:<name>, type:<name>, act:<write|decide|propose|relay|review|publish|redact>, path:<glob>, or command:<words>";
+const SELECTOR_FIX: &str = "use all, area:<name>, type:<name>, act:<write|decide|propose|relay|review|publish|redact>, path:<glob>, command:<words>, or profile:<name>";
 const REASON_FIX: &str = "link the instruction to its reason with decided_by: rdy_write / rdy new instruction --reason <decision>";
 const LIMIT_FIX: &str = "write 1 to 1024 selectors in applies_to, each at most 256 bytes";
 
-/// r6607: the fix of an invalid selector names all six forms.
+/// r6607: the fix of an invalid selector names every form.
 #[test]
 fn r6607_selector_fix_lists_six_forms() {
     let (_dir, mut r) = project();
@@ -88,7 +88,7 @@ fn r6607_selector_fix_lists_six_forms() {
     assert_eq!(code, "E_VALIDATION");
     assert_eq!(
         fix,
-        "use all, area:<name>, type:<name>, act:<write|decide|propose|relay|review|publish|redact>, path:<glob>, or command:<words>"
+        "use all, area:<name>, type:<name>, act:<write|decide|propose|relay|review|publish|redact>, path:<glob>, command:<words>, or profile:<name>"
     );
 }
 
@@ -454,6 +454,89 @@ fn ain1_instruction_uses_ordinary_review_and_coverage() {
     assert_eq!(back.version_hash(), landed.version_hash());
     assert_eq!(back.content_hash(), landed.content_hash());
     assert_eq!(loaded.store().features(), &features);
+    loaded.close().unwrap();
+    rdy_qa::reindex_check::reindex_reproduces(dir.path()).unwrap();
+    rdy_qa::reindex_check::reindex_reproduces(&to).unwrap();
+}
+
+/// ap74 (D-5HE10): a write takes a profile selector, and the landed rule survives a dump and a
+/// load byte for byte; `rdy check` and an import of the loaded store's export take it too.
+#[test]
+fn ap74_t2_a_store_with_a_profile_rule_dumps_loads_and_checks() {
+    let (dir, mut r) = project();
+    let (doc, _, _, d) = rules(&mut r);
+    let sels = json!(["profile:reviewer", "profile:Coding.agent_2"]);
+    let w = write(
+        &mut r,
+        "w",
+        create(
+            &doc,
+            json!({"applies_to": sels}),
+            "Read the diff twice.",
+            reason(&d),
+        ),
+    )
+    .unwrap();
+    assert_eq!(w.warnings, vec![]);
+    let id = BlockId::parse(ID).unwrap();
+    land(&mut r, "w").unwrap();
+    let landed = r.read().block(&Scope::Canon, &id).unwrap();
+    assert_eq!(
+        landed.fields["applies_to"],
+        rdy_engine::json_to_field(&sels).unwrap()
+    );
+    // a profile rule registers no store feature that a rule for all does not
+    let features = r.store().features().clone();
+    let (_control_dir, mut control) = project();
+    let (control_doc, _, _, control_d) = rules(&mut control);
+    write(
+        &mut control,
+        "w",
+        create(
+            &control_doc,
+            json!({"applies_to": ["all"]}),
+            "Read the diff twice.",
+            reason(&control_d),
+        ),
+    )
+    .unwrap();
+    land(&mut control, "w").unwrap();
+    assert_eq!(control.store().features(), &features);
+    control.close().unwrap();
+
+    let scratch = tempfile::tempdir().unwrap();
+    let file = scratch.path().join("rules.rdydump");
+    r.read().dump(&file).unwrap();
+    r.close().unwrap();
+    let to = scratch.path().join("loaded");
+    rdy_engine::load::load(&file, &to).unwrap();
+    let loaded = Rdy::open(&to).unwrap();
+    let back = loaded.read().block(&Scope::Canon, &id).unwrap();
+    assert_eq!(back, landed);
+    assert_eq!(back.version_hash(), landed.version_hash());
+    assert_eq!(loaded.store().features(), &features);
+
+    // the check reads the exported files, and the import writes them
+    let out = scratch.path().join("export");
+    loaded.read().export(&Scope::Canon, &out).unwrap();
+    let canon = loaded.read().materialized(&Scope::Canon).unwrap();
+    let diags = rdy_engine::check_path(loaded.read().pack(), Some(&canon), &out).unwrap();
+    let bad: Vec<_> = diags
+        .iter()
+        .filter(|d| d.severity == rdy_schema::Severity::Error)
+        .collect();
+    assert!(bad.is_empty(), "{bad:?}");
+    let (_fresh_dir, mut fresh) = project();
+    fresh.import(&approver(), "back", &out).unwrap();
+    assert_eq!(
+        fresh
+            .read()
+            .block(&Scope::View("back".into()), &id)
+            .unwrap()
+            .fields,
+        landed.fields
+    );
+    fresh.close().unwrap();
     loaded.close().unwrap();
     rdy_qa::reindex_check::reindex_reproduces(dir.path()).unwrap();
     rdy_qa::reindex_check::reindex_reproduces(&to).unwrap();

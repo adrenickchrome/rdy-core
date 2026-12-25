@@ -13,6 +13,9 @@
 //! a shell command ([`covering_tool`]); no other selector matches it, and neither form matches an
 //! rdy action. [`uncovered`] is the query behind the rules hook's note.
 //!
+//! A `profile:` selector (D-5HE10) names an agent's profile, not an action or a call: it matches
+//! neither.
+//!
 //! An agent session's action gets one `W_KUNGFU` row for each covering ruleset it never held
 //! ([`advisory`]), once per ruleset per session, and one `not_loaded` count each call
 //! ([`count_not_loaded`]). A proposal freezes the covering rulesets its proposing session never

@@ -548,12 +548,13 @@ fn rtc1_selectors_and_handles_use_existing_validation() {
         "act:relay",
         "act:review",
         "act:publish",
-        "act:redact"
+        "act:redact",
+        "profile:reviewer"
     ]);
     let Ok(RuleRequest::Add(a)) = sel(all) else {
         panic!("every form is valid")
     };
-    assert_eq!(a.applies_to.unwrap().len(), 10);
+    assert_eq!(a.applies_to.unwrap().len(), 11);
     // an unknown act and the other malformed selectors give the existing issues
     for no in [
         "act:dance",
@@ -563,6 +564,8 @@ fn rtc1_selectors_and_handles_use_existing_validation() {
         "everything",
         "act:",
         "area:a b",
+        "profile:",
+        "profile:work",
     ] {
         let e = sel(json!(["all", no])).expect_err(no);
         assert_eq!(e.code, E_VALIDATION, "{no}");
@@ -573,7 +576,7 @@ fn rtc1_selectors_and_handles_use_existing_validation() {
         );
         assert_eq!(
             e.fix,
-            "use all, area:<name>, type:<name>, act:<write|decide|propose|relay|review|publish|redact>, path:<glob>, or command:<words>"
+            "use all, area:<name>, type:<name>, act:<write|decide|propose|relay|review|publish|redact>, path:<glob>, command:<words>, or profile:<name>"
         );
         assert_eq!(e.issues.len(), 1);
         assert_eq!(e.issues[0].code, E_VALIDATION);
