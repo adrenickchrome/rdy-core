@@ -484,9 +484,11 @@ impl Rdy {
         let decisions_home = cfg.decisions_home();
         let site_base_path = cfg.site.base_path.clone();
         let lease_ttl_ms = i64::from(cfg.lease_ttl_minutes()) * 60_000;
+        let (seq, features) = crate::read_state::log_end_features(&store);
         // a placeholder until the first publish below, which replaces all of it
         let state = ArcSwap::from_pointee(ReadState {
-            seq: store.log_end(),
+            seq,
+            features,
             check_records: crate::read_state::check_records(&store),
             canon_head: None,
             canon: Arc::new(Entry::new(None, None, None, Arc::new(vec![]))),

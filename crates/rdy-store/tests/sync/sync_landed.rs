@@ -261,6 +261,96 @@ fn scc1_landing_of_returns_oldest_current_canon_carrier() {
     }
 }
 
+/// The landed rows of a fresh index that applies `batches` in turn, for each of `names`.
+fn rows_of(batches: &[&[IndexEntry]], names: &[&str]) -> Vec<Option<Hash>> {
+    let dir = tempfile::tempdir().unwrap();
+    let ix = Index::open(&dir.path().join("index.redb")).unwrap();
+    for (n, batch) in (1u64..).zip(batches) {
+        ix.apply(batch, at(n)).unwrap();
+    }
+    names
+        .iter()
+        .map(|c| ix.landing_of(&h(c)).unwrap())
+        .collect()
+}
+
+/// A replay link that arrives after its change's landed row (a clone holds the landing before
+/// the change's record) gives the source that landing, unless the source reads an older one.
+/// The rows are the ones the links give when they are known first, as a rebuild of the rows
+/// from a log that holds them all does.
+#[test]
+fn fac1364_a_late_replay_link_gives_its_source_the_oldest_landing() {
+    let at_l = |l: &str| Some(h(l));
+
+    // a row exists already, with a newer landing: the older one replaces it, and on down
+    // the source's own links
+    let chain = [
+        carries("l1", None, &["r", "old"]),
+        carries("l2", Some("l1"), &["s", "r2"]),
+        canon("l2"),
+    ];
+    let names = ["s", "t", "old", "r", "r2"];
+    let want = vec![at_l("l1"), at_l("l1"), at_l("l1"), at_l("l1"), at_l("l2")];
+    let early = || replays_of("s", "t");
+    // `s` reads l2 and gets the older l1; `old` reads l1 and keeps it over l2; `r` and `old`
+    // share l1
+    let late = || {
+        [
+            replays_of("r", "s"),
+            replays_of("r2", "old"),
+            replays_of("old", "r"),
+        ]
+    };
+    let got = rows_of(&[&[early()], &chain, &late()], &names);
+    assert_eq!(got, want, "late links over existing rows");
+    let mut known = vec![early()];
+    known.extend(late());
+    assert_eq!(rows_of(&[&known, &chain], &names), got, "links known first");
+
+    // two links of one chain, arriving after the row, in either order
+    let chain = [
+        carries("l0", None, &["a"]),
+        carries("l1", Some("l0"), &["r2"]),
+        canon("l1"),
+    ];
+    let names = ["r2", "r1", "s", "a"];
+    let want = vec![at_l("l1"), at_l("l1"), at_l("l1"), at_l("l0")];
+    fn near() -> IndexEntry {
+        replays_of("r2", "r1")
+    }
+    fn far() -> IndexEntry {
+        replays_of("r1", "s")
+    }
+    for (first, second, order) in [
+        (
+            near as fn() -> IndexEntry,
+            far as fn() -> IndexEntry,
+            "near first",
+        ),
+        (far, near, "far first"),
+    ] {
+        let got = rows_of(&[&chain, &[first(), second()]], &names);
+        assert_eq!(got, want, "one batch, {order}");
+        let got = rows_of(&[&chain, &[first()], &[second()]], &names);
+        assert_eq!(got, want, "two batches, {order}");
+    }
+    // the links known before the landings give the same rows
+    let mut known = vec![near(), far()];
+    known.extend(chain);
+    assert_eq!(rows_of(&[&known], &names), want, "links first");
+
+    // two links that name each other, as damaged rows may: each walk ends, known before the
+    // landing or after it
+    let looped = || [replays_of("x", "y"), replays_of("y", "x")];
+    let landed = [carries("l0", None, &["x"]), canon("l0")];
+    let names = ["x", "y"];
+    let want = vec![at_l("l0"), at_l("l0")];
+    let got = rows_of(&[&looped(), &landed], &names);
+    assert_eq!(got, want, "a loop known first");
+    let got = rows_of(&[&landed, &looped()], &names);
+    assert_eq!(got, want, "a late loop");
+}
+
 /// The landed rows an index an earlier rdy wrote would hold for `changes`: none. The index
 /// loses `changes`' rows and the mark of this rdy's landed rows; then an index left so reads as
 /// an earlier rdy's.

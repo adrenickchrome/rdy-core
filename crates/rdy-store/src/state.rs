@@ -13,7 +13,7 @@ use rdy_model::{
     StateSnapshot, Tag, decision,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 /// The kind of one merge conflict (D-2QX9W): the words `merge_checked`'s refusals name.
@@ -413,7 +413,7 @@ impl StoreReader {
         changes: &[Change],
     ) -> Result<Merged, StoreError> {
         Ok(self
-            .merge_onto_indexed(Deletions::AsOf(at), base, changes)?
+            .merge_onto_indexed(Deletions::AsOf(at), base, changes, at.as_ref())?
             .0)
     }
 
@@ -426,8 +426,70 @@ impl StoreReader {
         deleters: &HashMap<BlockId, Hash>,
     ) -> Result<Merged, StoreError> {
         Ok(self
-            .merge_onto_indexed(Deletions::Given(deleters), base, changes)?
+            .merge_onto_indexed(Deletions::Given(deleters), base, changes, None)?
             .0)
+    }
+
+    /// Takes out of `input`, a merge onto `base`, every source that is already in that base: one
+    /// that landed only through a replay at or before landing `at`, or that `landing` names (the
+    /// replays of a landing the index does not hold yet). `deleted` says whether a block `base`
+    /// lacks was deleted. Only a merge whose `base` is the state of `at` may call it: a landing
+    /// check merges the changes it checks, whatever canon carries now.
+    ///
+    /// It reads the index only for a change with an op that does not apply to `base` as it stands,
+    /// and then for a change that writes a block of a source found that way (the source's
+    /// earlier write of it applies). So a damaged entry of any other change does not fail the
+    /// merge.
+    pub fn leave_out_sources(
+        &self,
+        base: &StateSnapshot,
+        at: Option<&Hash>,
+        landing: &HashSet<Hash>,
+        deleted: &dyn Fn(&BlockId) -> bool,
+        input: &mut Vec<MergeChange<'_>>,
+    ) -> Result<(), StoreError> {
+        if at.is_none() && landing.is_empty() {
+            return Ok(());
+        }
+        let applies = |op: &Op| match op.base() {
+            Some(v) => base.blocks.get(op.block_id()) == Some(&v),
+            None => !base.blocks.contains_key(op.block_id()) && !deleted(op.block_id()),
+        };
+        let mut next: Vec<usize> = (0..input.len())
+            .filter(|&i| !input[i].ops.iter().all(applies))
+            .collect();
+        let mut looked: HashSet<usize> = next.iter().copied().collect();
+        let mut sources = HashSet::new();
+        while !next.is_empty() {
+            let mut blocks = HashSet::new();
+            for i in next.drain(..) {
+                let id = input[i].id;
+                if landing.contains(&id) || self.landed_by_replay(&id, at)? {
+                    sources.insert(i);
+                    blocks.extend(input[i].ops.iter().map(Op::block_id));
+                }
+            }
+            if !blocks.is_empty() {
+                next = (0..input.len())
+                    .filter(|i| {
+                        !looked.contains(i)
+                            && input[*i]
+                                .ops
+                                .iter()
+                                .any(|op| blocks.contains(op.block_id()))
+                    })
+                    .collect();
+                looked.extend(&next);
+            }
+        }
+        if !sources.is_empty() {
+            let mut i = 0;
+            input.retain(|_| {
+                i += 1;
+                !sources.contains(&(i - 1))
+            });
+        }
+        Ok(())
     }
 
     /// `merge_onto`, with each applied change's position in `changes` (see `merge_indexed`).
@@ -436,8 +498,9 @@ impl StoreReader {
         deletions: Deletions<'_>,
         base: &StateSnapshot,
         changes: &[Change],
+        sources_at: Option<&Hash>,
     ) -> Result<(Merged, Vec<usize>), StoreError> {
-        let input: Vec<MergeChange<'_>> = changes
+        let mut input: Vec<MergeChange<'_>> = changes
             .iter()
             .map(|c| MergeChange {
                 id: c.id(),
@@ -456,17 +519,28 @@ impl StoreReader {
             )?,
             Deletions::Given(given) => given.clone(),
         };
+        // a source left out takes its position with it: only `merge_onto`, which reads none,
+        // gives `sources_at`
+        if sources_at.is_some() {
+            self.leave_out_sources(
+                base,
+                sources_at,
+                &HashSet::new(),
+                &|b| deleters.contains_key(b),
+                &mut input,
+            )?;
+        }
         // the producer of each base version an op touches, read before the merge, so a read
         // error fails the merge: read as "no producer", it would settle canon's side
         let mut producers: HashMap<Hash, Option<Hash>> = HashMap::new();
-        for op in changes.iter().flat_map(|c| c.ops.iter()) {
+        for op in input.iter().flat_map(|c| c.ops) {
             if let Some(v) = base.blocks.get(op.block_id())
                 && !producers.contains_key(v)
             {
                 producers.insert(*v, self.producer(v)?);
             }
         }
-        let order_only = self.order_only_pairs(base, changes.iter().flat_map(|c| &c.ops));
+        let order_only = self.order_only_pairs(base, input.iter().flat_map(|c| c.ops));
         Ok(merge_indexed(
             base,
             &input,
@@ -590,7 +664,7 @@ impl StoreReader {
         adoption: Option<&PinAdoption>,
         first_only: bool,
     ) -> Result<(Merged, Vec<usize>, Vec<MergeConflict>), StoreError> {
-        let (merged, order) = self.merge_onto_indexed(deletions, base, changes)?;
+        let (merged, order) = self.merge_onto_indexed(deletions, base, changes, None)?;
         let mut out: Vec<MergeConflict> = merged
             .conflicts
             .iter()

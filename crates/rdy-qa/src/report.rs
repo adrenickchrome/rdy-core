@@ -384,6 +384,54 @@ fn result_name(name: &str) -> &str {
     name.rsplit(" ... test ").next().unwrap_or(name)
 }
 
+/// The listed tests of one test binary that its output gives no result for.
+#[derive(Debug, PartialEq)]
+pub struct Unfinished {
+    /// How many tests the binary's `--list` names.
+    pub listed: usize,
+    /// Those with no result row, in list order. The flag says that libtest reported the test as
+    /// running for over 60 seconds.
+    pub tests: Vec<(String, bool)>,
+}
+
+/// The tests of `list_stdout` (a binary's `--list`: its `<name>: test` lines) with no result row
+/// in `output`, the text captured from a run of that binary. A result row is `test <name> ... `
+/// and then `ok`, `FAILED`, `ignored` or `ignored, <reason>`; libtest's ` - should panic` is not
+/// part of the name, and a partial line before the row is dropped (`result_name`).
+pub fn unfinished_tests(list_stdout: &str, output: &str) -> Unfinished {
+    let mut done = BTreeSet::new();
+    let mut slow = BTreeSet::new();
+    let name_of = |head| {
+        let name = result_name(head);
+        name.strip_suffix(" - should panic").unwrap_or(name)
+    };
+    for line in output.lines() {
+        let Some(rest) = line.trim().strip_prefix("test ") else {
+            continue;
+        };
+        if let Some(head) = rest.strip_suffix(" has been running for over 60 seconds") {
+            slow.insert(name_of(head));
+        } else if let Some((head, _)) = rest.split_once(" ... ignored, ").or_else(|| {
+            rest.rsplit_once(" ... ")
+                .filter(|(_, result)| matches!(*result, "ok" | "FAILED" | "ignored"))
+        }) {
+            done.insert(name_of(head));
+        }
+    }
+    let listed: Vec<&str> = list_stdout
+        .lines()
+        .filter_map(|l| l.strip_suffix(": test"))
+        .collect();
+    Unfinished {
+        listed: listed.len(),
+        tests: listed
+            .into_iter()
+            .filter(|name| !done.contains(name))
+            .map(|name| (name.to_string(), slow.contains(name)))
+            .collect(),
+    }
+}
+
 /// The failing tests of one report area, in the given order, as a Markdown list. A test with
 /// a panic excerpt is followed by a blank line and the excerpt, every line indented eight
 /// spaces (an indented code block under the item, so a fence inside the excerpt ends nothing),
@@ -2907,6 +2955,69 @@ error: 2 targets failed:
         assert_eq!(run.completed, ["m::a", "io_load::fine"]);
         assert!(run.panics.contains_key("io_load::dl6_real"));
         assert_eq!((run.passed, run.failed), (2, 1));
+    }
+
+    /// The `--list` output of a binary with the tests `names`, a benchmark and the summary.
+    fn listing(names: &[&str]) -> String {
+        let tests: String = names.iter().map(|n| format!("{n}: test\n")).collect();
+        format!(
+            "{tests}m::speed: benchmark\n\n{} tests, 1 benchmarks\n",
+            names.len()
+        )
+    }
+
+    #[test]
+    fn unfinished_tests_takes_every_result_row_form() {
+        for row in [
+            "test m::a ... ok",
+            "test m::a ... FAILED",
+            "test m::a ... ignored",
+            "test m::a ... ignored, needs a disk ... and time",
+            "test m::a - should panic ... ok",
+            "test m::a - should panic ... ignored, later",
+            "test m::child ... test m::a ... ok",
+        ] {
+            let got = unfinished_tests(&listing(&["m::a", "m::child"]), &format!("{row}\r\n"));
+            // the child of a partial line has no result of its own
+            assert_eq!(got.tests, [("m::child".to_string(), false)], "{row}");
+            assert_eq!(got.listed, 2, "{row}");
+        }
+    }
+
+    #[test]
+    fn unfinished_tests_marks_the_slow_ones_and_keeps_list_order() {
+        // with one test thread libtest writes the name first, and the 60-second line follows it
+        let output = "running 4 tests\n\
+                      test m::a has been running for over 60 seconds\n\
+                      test m::b ... ok\n\
+                      test m::d - should panic ... test m::d has been running for over 60 seconds\n\
+                      test m::c ... ";
+        let got = unfinished_tests(&listing(&["m::a", "m::b", "m::c", "m::d"]), output);
+        assert_eq!(got.listed, 4);
+        assert_eq!(
+            got.tests,
+            [
+                ("m::a".to_string(), true),
+                ("m::c".to_string(), false),
+                ("m::d".to_string(), true),
+            ]
+        );
+        // a slow test that then finished is not unfinished
+        let got = unfinished_tests(
+            &listing(&["m::a"]),
+            "test m::a has been running for over 60 seconds\ntest m::a ... ok\n",
+        );
+        assert_eq!((got.listed, got.tests.len()), (1, 0));
+    }
+
+    #[test]
+    fn unfinished_tests_is_empty_when_every_listed_test_has_a_result() {
+        let got = unfinished_tests(
+            &listing(&["m::a", "m::b"]),
+            "test m::b ... FAILED\ntest m::a ... ok\n",
+        );
+        assert_eq!((got.listed, got.tests.len()), (2, 0));
+        assert_eq!(unfinished_tests("", "test m::a ... ok\n").listed, 0);
     }
 
     #[test]

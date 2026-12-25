@@ -19,6 +19,7 @@ use rdy_model::{
     AltSet, AltStatus, Block, BlockId, Change, Hash, Intent, IntentStatus, Op, Proposal, Tag,
 };
 use rdy_schema::{AreaMatcher, Pack};
+use rdy_store::format::StoreFeatures;
 use rdy_store::holder::StoreMode;
 use rdy_store::segment::Location;
 use rdy_store::{Conflict, Merged, StoreReader, ViewHead};
@@ -717,6 +718,12 @@ pub(crate) fn proposal_version_in(reader: &StoreReader, v: &Hash) -> Result<Prop
     Ok(reader.proposal(v)?)
 }
 
+/// The log end of `store` and the features of its sealed log, for a state's `seq` and
+/// `features`. A seal can add a feature, so a publish reads both again after it seals.
+pub(crate) fn log_end_features(store: &rdy_store::Store) -> (Location, Arc<StoreFeatures>) {
+    (store.log_end(), Arc::new(store.features().clone()))
+}
+
 /// Whether `store` may hold a check record now: its `check_request` feature, the open held
 /// batch's included. Read where a state is published, with `seq`.
 pub(crate) fn check_records(store: &rdy_store::Store) -> bool {
@@ -738,6 +745,9 @@ pub(crate) enum StateRules {
 /// with, and lazily built materializations. A held state never follows a later write.
 pub struct ReadState {
     pub(crate) seq: Location,
+    /// The store features of the log up to `seq`, set together with it ([`log_end_features`]). A
+    /// dump's header takes them from here: the live index may already name a later feature.
+    pub(crate) features: Arc<StoreFeatures>,
     /// Whether the store had the `check_request` feature when this state was published: false
     /// means the log holds no CHECK_REQUEST, Check REVIEW or AcceptVerdict ANSWER up to `seq`
     /// (each activates it in the batch that first writes one), so the check verdict reads skip
@@ -976,6 +986,7 @@ impl ReadState {
         Ok(ReadState {
             seq,
             check_records: features.has(rdy_store::format::FEATURE_CHECK_REQUEST),
+            features: Arc::new(features),
             canon_head,
             canon: Arc::new(Entry::new(None, canon_head, None, Arc::new(vec![]))),
             views,
@@ -1490,6 +1501,7 @@ impl ReadState {
         let caches = crate::handle::EpochCaches::new();
         ReadState {
             seq: self.seq,
+            features: Arc::clone(&self.features),
             check_records: self.check_records,
             canon_head: base,
             canon: Arc::new(Entry::new(None, base, None, Arc::new(vec![]))),
@@ -2110,6 +2122,7 @@ impl ReadState {
         };
         ReadState {
             seq: self.seq,
+            features: Arc::clone(&self.features),
             check_records: self.check_records,
             canon_head: self.canon_head,
             canon,

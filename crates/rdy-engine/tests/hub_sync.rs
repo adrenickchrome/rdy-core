@@ -7505,3 +7505,193 @@ fn r6805_cursor_fallbacks_equal_full_walk() {
     w.lands("w-other");
     round(&w, "another URL or repo", &[], Some(false));
 }
+
+// ---- A clone's history after a replayed landing (D-QCE8M, D-NME32, D-GGTYA) ----
+
+/// A project whose tip is a replayed landing: the project pulls once, so it has a sync state,
+/// lands one landing, and then `pulls` times the hub's copy lands one and the project pulls.
+/// Returns the world, the local change and every replay of it before the last (the sources,
+/// oldest first; the tip's change is the last replay of them) and the tip.
+fn replayed_world(pulls: usize) -> (CursorWorld, Vec<Hash>, Hash) {
+    let w = CursorWorld::new(100);
+    w.pull().unwrap();
+    let change_of = |landing: Hash| {
+        let rec = w.e.engine.read().reader().landing(&landing).unwrap();
+        assert_eq!(rec.changes.len(), 1, "{:?}", rec.changes);
+        rec.changes[0]
+    };
+    let mut tip = land_in(&w.e.engine, "mine");
+    let mut chain = vec![change_of(tip)];
+    for n in 0..pulls {
+        w.lands(&format!("w-{n}"));
+        w.pull().unwrap();
+        tip = w.e.engine.read().canon_head().unwrap();
+        let read = w.e.engine.read();
+        let rec = read.reader().landing(&tip).unwrap();
+        assert!(!rec.rebased_from.is_empty(), "a replayed landing");
+        let change = change_of(tip);
+        let replayed = read.reader().change(&change).unwrap().links.replayed_from;
+        assert_eq!(replayed, chain.last().copied(), "a replay of the last one");
+        chain.push(change);
+    }
+    chain.pop();
+    assert_landed_at(&w.e.engine, &chain, tip);
+    (w, chain, tip)
+}
+
+/// Every change of `changes` reads landed by `landing` in `engine`'s project.
+#[track_caller]
+fn assert_landed_at(engine: &Local, changes: &[Hash], landing: Hash) {
+    for c in changes {
+        let of = engine.inspect(|r| Ok(r.store().landing_of(c)?)).unwrap();
+        assert_eq!(of, Some(landing), "the landing of source change {c}");
+    }
+}
+
+/// A hub serving `w`'s project with canon at `tip`, with the tip's state.
+fn replayed_hub(w: &CursorWorld, tip: Hash) -> Hub {
+    let hub = Hub::new();
+    hub.serve(w.e.engine.read());
+    hub.state.lock().unwrap().canon = Some(tip);
+    *hub.page.lock().unwrap() = 100;
+    hub.send_canon_state();
+    hub
+}
+
+/// The clone at Ready, its history to the end, then work in the clone: the sources read
+/// landed, both checks and a reindex pass, a pull takes one more hub landing, and a local
+/// change lands.
+fn clone_completes_after_replays(pulls: usize) {
+    let (w, sources, tip) = replayed_world(pulls);
+    let hub = replayed_hub(&w, tip);
+    let dir = private_dir();
+    let dest = dir.path().join("clone");
+    let s = clone_ready(&w.e, &hub, &dest).unwrap();
+    assert!(s.history_pending());
+    let mut steps = Vec::new();
+    let done = continue_clone(&w.e, &hub, s, &mut steps);
+    assert!(done.warnings.is_empty(), "{:?}", done.warnings);
+    assert!(done.history.unwrap().complete);
+    assert!(history_ref(&dest, &done.remote).complete);
+
+    let engine = Local::open(&dest).unwrap();
+    engine.inspect(Rdy::fsck).unwrap();
+    engine.inspect(Rdy::fsck_full).unwrap();
+    assert_landed_at(&engine, &sources, tip);
+    rdy_engine::engine::with_writer_result(&engine, |r| r.reindex()).unwrap();
+    assert_landed_at(&engine, &sources, tip);
+    engine.inspect(Rdy::fsck_full).unwrap();
+
+    let (_copy, store) = copy_project(&w.e);
+    let after = land_in(&store, "after");
+    hub.serve(store.read());
+    hub.state.lock().unwrap().canon = Some(after);
+    let api = NoApi::default();
+    let clock = Clock::at(T0);
+    let renderer = Renderer::default();
+    SyncService::new(&dest, &w.e.user_file, &api, &clock, &hub, &renderer)
+        .pull(&engine, &founder(), PullRequest::default())
+        .unwrap();
+    assert_eq!(engine.read().canon_head(), Some(after));
+    let local = land_in(&engine, "new");
+    assert_eq!(engine.read().canon_head(), Some(local));
+    engine.inspect(Rdy::fsck).unwrap();
+    assert_landed_at(&engine, &sources, tip);
+    engine.close().unwrap();
+}
+
+/// T1: the tip is a replayed landing.
+#[test]
+fn fac1364_a_clone_of_a_replayed_landing_completes_its_history() {
+    clone_completes_after_replays(1);
+}
+
+/// T2: the tip's change reaches its first source in two replay steps.
+#[test]
+fn fac1364_a_clone_of_a_twice_replayed_landing_completes_its_history() {
+    clone_completes_after_replays(2);
+}
+
+/// A clone of a replayed tip at `dir` with every history key taken and the history ref still
+/// incomplete, its project closed. Returns the hub and the clone's remote.
+fn taken_replayed_clone(w: &CursorWorld, tip: Hash, dest: &std::path::Path) -> (Hub, String) {
+    let hub = replayed_hub(w, tip);
+    let want: BTreeSet<ObjectKey> = hub
+        .history(StreamPurpose::CanonHistory, tip, None)
+        .into_iter()
+        .collect();
+    let s = clone_ready(&w.e, &hub, dest).unwrap();
+    let total = s.history.unwrap().total;
+    let remote = s.remote.clone();
+    // every key staged, then the take
+    let staged_all = |st: &rdy_engine::history_fetch::HistoryFetchStep| st.progress().held == total;
+    fetch_until(&w.e, &hub, dest, &remote, &staged_all);
+    fetch_until(&w.e, &hub, dest, &remote, &|_| true);
+    assert!(holds_all(dest, &want));
+    assert!(!history_ref(dest, &remote).complete);
+    (hub, remote)
+}
+
+/// T3: after the take and before the completion, a reopened project passes the ordinary check
+/// as partial, lands local work, and completes.
+#[test]
+fn fac1364_a_taken_replayed_history_checks_and_lands_before_it_completes() {
+    let (w, sources, tip) = replayed_world(1);
+    let dir = private_dir();
+    let dest = dir.path().join("clone");
+    let (hub, remote) = taken_replayed_clone(&w, tip, &dest);
+    let engine = Local::open(&dest).unwrap();
+    let partial = |engine: &Local| {
+        let report = engine.inspect(Rdy::fsck).unwrap();
+        assert!(!report.history.unwrap().complete, "{:?}", report.history);
+    };
+    partial(&engine);
+    assert_landed_at(&engine, &sources, tip);
+    let local = land_in(&engine, "local");
+    partial(&engine);
+    assert_landed_at(&engine, &sources, tip);
+    engine.close().unwrap();
+    let (st, _) = fetch_until(&w.e, &hub, &dest, &remote, &|_| false);
+    assert!(
+        matches!(st, rdy_engine::history_fetch::HistoryFetchStep::Complete(_)),
+        "{st:?}"
+    );
+    let engine = Local::open(&dest).unwrap();
+    assert_eq!(engine.read().canon_head(), Some(local));
+    engine.inspect(Rdy::fsck_full).unwrap();
+    assert_landed_at(&engine, &sources, tip);
+    engine.close().unwrap();
+}
+
+/// T4: in a partial project that holds every key, a source change's missing row and a row that
+/// names another landing fail the partial check and the full check.
+#[test]
+fn fac1364_a_wrong_source_row_still_fails_a_partial_history() {
+    let (w, sources, tip) = replayed_world(1);
+    let c = sources[0];
+    let other = w.e.landings[0];
+    let dir = private_dir();
+    let dest = dir.path().join("clone");
+    taken_replayed_clone(&w, tip, &dest);
+    let index = dest.join(".rdy/store/index.redb");
+    for (damage, has) in [(None, None), (Some(other), Some(other))] {
+        let ix = rdy_store::index::Index::open(&index).unwrap();
+        match damage {
+            None => ix.remove_landed_for_tests(&c).unwrap(),
+            Some(l) => ix.set_landed_raw_for_tests(&c, &l.0).unwrap(),
+        }
+        drop(ix);
+        let text = format!(
+            "landing {tip}: the index has {has:?} as the landing of change {c}; run rdy reindex"
+        );
+        let engine = Local::open(&dest).unwrap();
+        for check in [Rdy::fsck, Rdy::fsck_full] {
+            let e = err(engine.inspect(check));
+            assert!(e.message.contains(&text), "{e:?}");
+        }
+        rdy_engine::engine::with_writer_result(&engine, |r| r.reindex()).unwrap();
+        engine.inspect(Rdy::fsck).unwrap();
+        engine.inspect(Rdy::fsck_full).unwrap();
+        engine.close().unwrap();
+    }
+}

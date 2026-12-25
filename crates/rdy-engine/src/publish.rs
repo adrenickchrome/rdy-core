@@ -96,7 +96,7 @@ impl Rdy {
             Ok(mut next) => {
                 let step = step.and_then(|s| self.step_holds(&prev, &next, s));
                 let logged = self.seal_with_moves(&prev, &next, recheck, step.as_ref())?;
-                next.seq = self.store.log_end();
+                (next.seq, next.features) = read_state::log_end_features(&self.store);
                 let next = Arc::new(next);
                 let n = match logged {
                     Some(n) => {
@@ -114,8 +114,10 @@ impl Rdy {
                 // with no state the moves cannot be computed: the batch is sealed without them,
                 // and the next batch that computes logs every move since `logged`
                 let sealed = self.store.seal(vec![]);
+                let (seq, features) = read_state::log_end_features(&self.store);
                 self.state.store(Arc::new(ReadState {
-                    seq: self.store.log_end(),
+                    seq,
+                    features,
                     check_records: crate::read_state::check_records(&self.store),
                     canon_head: prev.canon_head,
                     canon: Arc::clone(&prev.canon),
@@ -211,7 +213,7 @@ impl Rdy {
                 Some(_) => f.error.into(),
             });
         }
-        next.seq = self.store.log_end();
+        (next.seq, next.features) = read_state::log_end_features(&self.store);
         let next = Arc::new(next);
         if rec.is_some() {
             // the sealed moves fold the log to this state
@@ -476,7 +478,7 @@ impl Rdy {
                 self.epoch_caches(),
             );
         }
-        let seq = self.store.log_end();
+        let (seq, features) = read_state::log_end_features(&self.store);
         let canon_head = self.store.canon_head()?;
         // D-Z0EMP: a publish that moves nothing a landing detection reads may keep the landings
         // the state before detected (checked once the next state is built)
@@ -779,6 +781,7 @@ impl Rdy {
         });
         let mut next = ReadState {
             seq,
+            features,
             check_records: crate::read_state::check_records(&self.store),
             canon_head,
             canon,
@@ -1093,7 +1096,7 @@ impl Rdy {
         coord_from: &CoordHeads,
         caches: EpochCaches,
     ) -> Result<ReadState, RdyError> {
-        let seq = self.store.log_end();
+        let (seq, features) = read_state::log_end_features(&self.store);
         let canon_head = reader.canon_head()?;
         let cfg = &self.config;
         let (name, description) = site_identity(&prev.root, cfg);
@@ -1129,6 +1132,7 @@ impl Rdy {
         let tags = tags_in(&reader)?;
         Ok(ReadState {
             seq,
+            features,
             check_records: crate::read_state::check_records(&self.store),
             canon_head,
             canon: Arc::new(canon),
@@ -1245,7 +1249,7 @@ impl Rdy {
             self.epoch_caches(),
         ) {
             Ok(mut next) => {
-                next.seq = self.store.log_end();
+                (next.seq, next.features) = read_state::log_end_features(&self.store);
                 let next = Arc::new(next);
                 if rec.is_some() {
                     // the sealed moves fold the log to this state (the preview's equivalent)
@@ -1290,8 +1294,10 @@ impl Rdy {
         self.renew_epoch_caches();
         self.logged = None;
         let caches = self.epoch_caches();
+        let (seq, features) = read_state::log_end_features(&self.store);
         self.state.store(Arc::new(ReadState {
-            seq: self.store.log_end(),
+            seq,
+            features,
             check_records: crate::read_state::check_records(&self.store),
             canon_head: None,
             canon: Arc::new(Entry::new(None, None, None, Arc::new(vec![]))),

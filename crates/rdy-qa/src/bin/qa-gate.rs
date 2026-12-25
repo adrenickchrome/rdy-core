@@ -501,6 +501,9 @@ fn compare_rows(
     (verdicts, note, ok)
 }
 
+/// The deadline of the `--list` of a binary that was stopped at its deadline ([`Launch::hung_row`]).
+const HUNG_LISTING_DEADLINE: Duration = Duration::from_secs(120);
+
 /// The test binaries of one run, by key, and the environment Cargo gives each one.
 struct Launch<'a> {
     args: &'a Args,
@@ -521,10 +524,13 @@ fn binary_deadline(left: Duration, unbudgeted: Duration) -> Duration {
 }
 
 impl Launch<'_> {
-    /// The failed row of the binary that ran for the report row `label`, when the fixed deadline
-    /// of a run with no budget ended it: the timeout and the last 20 lines of its output. A run
-    /// with a budget has none, because its `BUDGET` row names the stage.
-    fn hung_row(&self, label: &str, out: &ChildOutput) -> Option<Gate> {
+    /// The failed row of the binary `bin` that ran for the report row `label`, when the fixed
+    /// deadline of a run with no budget ended it: the timeout, the tests of the binary's `--list`
+    /// with no result in its output (those libtest reported as slow first), and the last 20 lines
+    /// of that output. A row, and only a row, starts the listing, under [`HUNG_LISTING_DEADLINE`];
+    /// a failed listing is one line in the row. A run with a budget has no row, because its
+    /// `BUDGET` row names the stage.
+    fn hung_row(&self, label: &str, bin: Option<&TestBinary>, out: &ChildOutput) -> Option<Gate> {
         if !out.timed_out || left() != UNBOUNDED {
             return None;
         }
@@ -533,7 +539,42 @@ impl Launch<'_> {
         let stderr = out.stderr.trim_end();
         let stderr = stderr.strip_suffix(&line).unwrap_or(stderr);
         let mut detail = format!("timed out after {} s", self.unbudgeted.as_secs());
-        let tail = report::tail(&format!("{}{stderr}", out.stdout), 20);
+        let captured = format!("{}{stderr}", out.stdout);
+        if let Some(bin) = bin {
+            let list = run_stage(
+                &format!("list the tests of {label}"),
+                rdy_qa::gate_steps::list_command(&bin.path, &root()),
+                HUNG_LISTING_DEADLINE,
+            );
+            if !list.ok {
+                detail = format!(
+                    "{detail}\nthe tests of this binary could not be listed: {}",
+                    list.status_text()
+                );
+            } else {
+                let mut unfinished = report::unfinished_tests(&list.stdout, &captured);
+                // the sort is stable: list order stays within each group
+                unfinished.tests.sort_by_key(|(_, slow)| !slow);
+                if !unfinished.tests.is_empty() {
+                    detail = format!(
+                        "{detail}\n{} of {} listed tests have no result:",
+                        unfinished.tests.len(),
+                        unfinished.listed
+                    );
+                    for (name, slow) in &unfinished.tests {
+                        let mark = if *slow {
+                            " (running for over 60 seconds)"
+                        } else {
+                            ""
+                        };
+                        detail = format!("{detail}\n{name}{mark}");
+                    }
+                } else if unfinished.listed > 0 {
+                    detail = format!("{detail}\nevery listed test has a result");
+                }
+            }
+        }
+        let tail = report::tail(&captured, 20);
         if !tail.is_empty() {
             detail = format!("{detail}\n{tail}");
         }
@@ -1263,7 +1304,12 @@ fn main() {
         if !out.ok {
             failed_binaries.push(job_key(j));
         }
-        hung.extend(launch.hung_row(&label(j), &out));
+        let bin = match j {
+            Job::Workspace(b) => Some(*b),
+            Job::Area(a) => qa_exes.iter().copied().find(|e| e.name == *a),
+            Job::Lib => lib_bin,
+        };
+        hung.extend(launch.hung_row(&label(j), bin, &out));
         match j {
             Job::Workspace(b) => ws_out.push((b, out)),
             Job::Area(a) => {
@@ -1950,11 +1996,17 @@ mod tests {
 
     /// Builds `program`, which ends at once when it gets an argument, as `name` in `dir`.
     fn stub(dir: &Path, name: &str, program: &str) -> PathBuf {
+        stub_with(dir, name, program, &[])
+    }
+
+    /// [`stub`] with the rustc `flags` too.
+    fn stub_with(dir: &Path, name: &str, program: &str, flags: &[&str]) -> PathBuf {
         let source = dir.join(format!("{name}.rs"));
         std::fs::write(&source, program).expect("write the stub");
         let exe = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
         let built = Command::new(std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into()))
             .arg("--edition=2021")
+            .args(flags)
             .arg(&source)
             .arg("-o")
             .arg(&exe)
@@ -2138,7 +2190,9 @@ mod tests {
         let (out, _) = launch.run(&bin, "rdy-qa mcp");
         assert!(out.timed_out && !out.ok, "{}", out.combined());
 
-        let row = launch.hung_row("rdy-qa mcp", &out).expect("a row");
+        let row = launch
+            .hung_row("rdy-qa mcp", Some(&bin), &out)
+            .expect("a row");
         assert_eq!(row.name, "rdy-qa mcp");
         assert_eq!(report::gate_result(&row), "FAIL");
         // the timeout, then the last 20 lines of the binary's output, without the gate's own line
@@ -2154,8 +2208,159 @@ mod tests {
         // a binary that ended by itself has no such row
         assert!(
             launch
-                .hung_row("rdy-qa mcp", &ChildOutput::default())
+                .hung_row("rdy-qa mcp", Some(&bin), &ChildOutput::default())
                 .is_none()
+        );
+    }
+
+    /// A libtest binary: three tests that end at once and one that sleeps past the shortened
+    /// deadline, last in name order so that one test thread also reaches the others first.
+    const HUNG_TESTS: &str = r#"
+        #[test]
+        fn a_passes() {}
+        #[test]
+        #[ignore = "needs nothing"]
+        fn b_ignored() {}
+        #[test]
+        #[should_panic]
+        fn c_panics() {
+            panic!("expected");
+        }
+        #[test]
+        fn z_sleeps() {
+            // test-hygiene: allow wait the test must outlive the deadline, and ends if nothing stops it
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        }
+    "#;
+
+    /// The row of [`HUNG_TESTS`], run and stopped at a shortened deadline.
+    fn hung_tests_row() -> Gate {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let bin = TestBinary {
+            package: "rdy-qa".into(),
+            kind: "test".into(),
+            name: "mcp".into(),
+            path: stub_with(dir.path(), "hung_tests", HUNG_TESTS, &["--test"]),
+        };
+        let env = AreaEnv {
+            cwd: dir.path().to_path_buf(),
+            ..AreaEnv::default()
+        };
+        let envs = BTreeMap::from([(canonical(&bin.path), env)]);
+        let args = parse(&[]).expect("a run with no budget");
+        let launch = Launch {
+            args: &args,
+            envs: &envs,
+            tmp_root: None,
+            heavy_threads: None,
+            // test-hygiene: allow wait the deadline under test; the other tests end at once
+            unbudgeted: Duration::from_secs(5),
+        };
+        let (out, _) = launch.run(&bin, "rdy-qa mcp");
+        assert!(out.timed_out && !out.ok, "{}", out.combined());
+        launch
+            .hung_row("rdy-qa mcp", Some(&bin), &out)
+            .expect("a row")
+    }
+
+    /// The part of the row's detail that names the one unfinished test of [`HUNG_TESTS`].
+    const HUNG_TESTS_NAMED: &str = "1 of 4 listed tests have no result:\nz_sleeps\n";
+
+    #[test]
+    fn a_stopped_binary_names_its_tests_with_no_result() {
+        let row = hung_tests_row();
+        eprintln!("the row's detail:\n{}", row.detail);
+        let head = format!("timed out after 5 s\n{HUNG_TESTS_NAMED}running 4 tests\n");
+        assert!(row.detail.starts_with(&head), "{}", row.detail);
+    }
+
+    #[test]
+    fn the_names_of_a_stopped_binary_reach_both_reports() {
+        let rep = Report {
+            revision: "r".into(),
+            dirty: false,
+            machine: "m".into(),
+            mode: "full".into(),
+            duration_secs: 0.0,
+            pass: false,
+            gates: vec![hung_tests_row()],
+            areas: vec![],
+            perf: vec![],
+            perf_note: String::new(),
+            failing_seeds: vec![],
+            notes: vec![],
+            guarded: BTreeMap::new(),
+            os_excluded: vec![],
+            timing: Timing::default(),
+            failed_binaries: vec![],
+        };
+        let md = report::markdown(&rep);
+        assert!(md.contains(HUNG_TESTS_NAMED), "{md}");
+        let json: serde_json::Value = serde_json::from_str(&report::json(&rep)).unwrap();
+        let detail = json["gates"][0]["detail"].as_str().expect("a detail");
+        assert!(detail.contains(HUNG_TESTS_NAMED), "{detail}");
+    }
+
+    /// A test binary whose `--list` names three tests; built with `--cfg broken`, it fails.
+    const LIST_STUB: &str = r#"
+        fn main() {
+            if std::env::args().any(|a| a == "--list") {
+                if cfg!(broken) {
+                    std::process::exit(3);
+                }
+                println!("a_done: test\nb_waits: test\nc_slow: test\n\n3 tests, 0 benchmarks");
+            }
+        }
+    "#;
+
+    #[test]
+    fn a_stopped_binary_row_lists_the_slow_first_and_says_why_it_cannot_list() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let binary = |name: &str, flags: &[&str]| TestBinary {
+            package: "rdy-qa".into(),
+            kind: "test".into(),
+            name: "mcp".into(),
+            path: stub_with(dir.path(), name, LIST_STUB, flags),
+        };
+        let listed = binary("list_stub", &[]);
+        let broken = binary("broken_list_stub", &["--cfg", "broken"]);
+        let envs = BTreeMap::new();
+        let args = parse(&[]).expect("a run with no budget");
+        let launch = Launch {
+            args: &args,
+            envs: &envs,
+            tmp_root: None,
+            heavy_threads: None,
+            unbudgeted: UNBUDGETED_BINARY_DEADLINE,
+        };
+        let detail = |bin: &TestBinary, stdout: &str| {
+            let out = ChildOutput {
+                stdout: stdout.into(),
+                timed_out: true,
+                ..ChildOutput::default()
+            };
+            launch
+                .hung_row("rdy-qa mcp", Some(bin), &out)
+                .expect("a row")
+                .detail
+        };
+        let timeout = format!("timed out after {} s", UNBUDGETED_BINARY_DEADLINE.as_secs());
+        let slow = "test a_done ... ok\ntest c_slow has been running for over 60 seconds";
+        assert_eq!(
+            detail(&listed, slow),
+            format!(
+                "{timeout}\n2 of 3 listed tests have no result:\n\
+                 c_slow (running for over 60 seconds)\nb_waits\n{slow}"
+            )
+        );
+        let all = "test a_done ... ok\ntest b_waits ... ok\ntest c_slow ... ok";
+        assert_eq!(
+            detail(&listed, all),
+            format!("{timeout}\nevery listed test has a result\n{all}")
+        );
+        assert_eq!(
+            detail(&broken, "stuck"),
+            format!("{timeout}\nthe tests of this binary could not be listed: exit 3\nstuck")
         );
     }
 

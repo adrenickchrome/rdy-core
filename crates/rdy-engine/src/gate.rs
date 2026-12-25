@@ -682,6 +682,28 @@ pub(crate) fn landed_as(st: &ReadState, p: &Proposal) -> Result<Option<Hash>, Rd
     Ok(first.filter(|_| all))
 }
 
+/// `changes`, a view's, without those that read landed only through a replay (D-NME32), in
+/// order, and whether one of them has not landed: what a proposal of them carries, and what the
+/// view's plan and its net tensions judge.
+pub(crate) fn without_replayed(
+    st: &ReadState,
+    changes: &[Hash],
+) -> Result<(Vec<Hash>, bool), RdyError> {
+    let mut kept = Vec::with_capacity(changes.len());
+    let mut unlanded = false;
+    for c in changes {
+        match st.reader().landing_of(c)? {
+            Some(l) if through_replay(st, c, &l)? => {}
+            Some(_) => kept.push(*c),
+            None => {
+                unlanded = true;
+                kept.push(*c);
+            }
+        }
+    }
+    Ok((kept, unlanded))
+}
+
 /// Whether change `c`, which reads landed at `landing`, reads landed only through a replay of it
 /// that landing carries (D-NME32): the landing does not carry `c` itself.
 fn through_replay(st: &ReadState, c: &Hash, landing: &Hash) -> Result<bool, RdyError> {
@@ -3062,18 +3084,7 @@ impl Rdy {
         // a change that reads landed only through its replay (D-NME32) stays in the view but is
         // not carried again, while the selection holds a change that has not landed. A change
         // its landing carries itself stays in the selection, and the landing refuses it
-        let mut kept = Vec::with_capacity(ids.len());
-        let mut unlanded = false;
-        for c in &ids {
-            match st.reader().landing_of(c)? {
-                Some(l) if through_replay(&st, c, &l)? => {}
-                Some(_) => kept.push(*c),
-                None => {
-                    unlanded = true;
-                    kept.push(*c);
-                }
-            }
-        }
+        let (kept, unlanded) = without_replayed(&st, &ids)?;
         if unlanded && kept.len() < ids.len() {
             ids = kept;
         }
