@@ -628,12 +628,14 @@ pub(crate) struct ViewPlan {
 
 impl ViewPlan {
     /// The plan of `view`'s included changes on canon, with code evidence at the HEADs
-    /// captured now against its chain's first HEADs (none: the captured ones).
+    /// captured now against its chain's first HEADs (none: the captured ones). A change that
+    /// reads landed only through a replay is left out, as a proposal leaves it
+    /// (`without_replayed`): canon holds it already.
     pub(crate) fn read(st: &ReadState, view: &str) -> Result<ViewPlan, RdyError> {
         let heads = capture_heads(st)?;
         let chain = live_chain(st, view)?;
         let first = chain.as_ref().map_or(&heads, |c| &c.first_heads);
-        let changes = st.included(view);
+        let (changes, _) = crate::gate::without_replayed(st, &st.included(view))?;
         let computed = compute::compute(st, view, &changes, st.canon_head(), None, &heads, first)?;
         Ok(ViewPlan {
             computed,

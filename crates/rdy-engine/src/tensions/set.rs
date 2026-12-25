@@ -1493,17 +1493,18 @@ impl ReadState {
 
     /// FW-JU1 in a view listing: the tensions of the kinds judged on the net change
     /// ([`super::judged_on_the_net_change`]) in their landing form over every change view `view`
-    /// includes, which is what proposing the whole view lists. By id; none for a view with no
+    /// includes, which is what proposing the whole view lists: without the changes that read
+    /// landed only through a replay (`without_replayed`). By id; none for a view with no other
     /// changes. A listing scoped to the view shows these in place of the in-flight forms of
     /// those kinds, so it never shows another view's unjustified change that the view's own
     /// proposal does not judge.
     pub fn view_net_tensions(&self, view: &str) -> Result<Vec<Arc<Tension>>, RdyError> {
-        let included = self.included(view);
-        if included.is_empty() {
+        let (changes, _) = crate::gate::without_replayed(self, &self.included(view))?;
+        if changes.is_empty() {
             return Ok(vec![]);
         }
         Ok(self
-            .landing_tensions(view, &included)?
+            .landing_tensions(view, &changes)?
             .into_iter()
             .filter(|t| super::judged_on_the_net_change(t.kind))
             .collect())

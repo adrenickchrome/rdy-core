@@ -713,6 +713,21 @@ impl Store {
             removed.extend(self.removers(rows, h)?);
         }
         let deleter = |b: &BlockId| removed.get(b).copied();
+        // the sources of the replays this landing lands, to any depth: in the new state too
+        let mut replayed = HashSet::new();
+        for c in &changes {
+            let mut next = c.links.replayed_from;
+            while let Some(source) = next {
+                if !replayed.insert(source) {
+                    break;
+                }
+                next = match self.change(&source) {
+                    Ok(s) => s.links.replayed_from,
+                    Err(StoreError::NotFound(_)) => None,
+                    Err(e) => return Err(e),
+                };
+            }
+        }
         let mut rebased = vec![];
         let mut closed = vec![];
         let mut view_refs = vec![];
@@ -762,6 +777,8 @@ impl Store {
                 &producer,
                 &mut producers,
                 &deleter,
+                prev_head.as_ref(),
+                &replayed,
             )?;
             let rebase = crate::codec::item_new(
                 kinds::VIEW_OP,
@@ -1034,7 +1051,10 @@ impl Store {
     /// The conflicts a view's `remaining` changes have with canon's new `state`, on the blocks
     /// both they and the landing (`touched_l`) touch: none when they share no block, so the merge
     /// work is O(touched). `producer` reads a version's producer, and `producers` keeps the
-    /// answers across views; a read error fails the call.
+    /// answers across views; a read error fails the call. `prev_head` is canon's head before
+    /// this landing, and `replayed` the sources of the changes it lands: the merge leaves both
+    /// kinds out (`leave_out_sources`).
+    #[allow(clippy::too_many_arguments)]
     fn rebase_conflicts(
         &self,
         state: &rdy_model::StateSnapshot,
@@ -1043,6 +1063,8 @@ impl Store {
         producer: &dyn Fn(&Hash) -> Result<Option<Hash>, StoreError>,
         producers: &mut HashMap<Hash, Option<Hash>>,
         deleter: &dyn Fn(&BlockId) -> Option<Hash>,
+        prev_head: Option<&Hash>,
+        replayed: &HashSet<Hash>,
     ) -> Result<Vec<Conflict>, StoreError> {
         if remaining.is_empty() {
             return Ok(vec![]);
@@ -1060,7 +1082,7 @@ impl Store {
         if isect.is_empty() {
             return Ok(vec![]);
         }
-        let input: Vec<MergeChange<'_>> = rest
+        let mut input: Vec<MergeChange<'_>> = rest
             .iter()
             .zip(remaining)
             .map(|(c, id)| MergeChange {
@@ -1070,6 +1092,22 @@ impl Store {
                 is_replay: c.is_replay_like(),
             })
             .collect();
+        // a replay that landed before this landing did so at or before the previous head. The
+        // ones this landing lands are in `replayed`. A block the new state lacks was deleted
+        // by this landing, or before it
+        let created = input
+            .iter()
+            .flat_map(|c| c.ops)
+            .filter(|op| op.base().is_none())
+            .map(|op| op.block_id());
+        let before = self.merge_deleters(prev_head, state, created)?;
+        self.leave_out_sources(
+            state,
+            prev_head,
+            replayed,
+            &|b| deleter(b).is_some() || before.contains_key(b),
+            &mut input,
+        )?;
         // the merge asks only for canon's versions of `isect`: read them first, so a read error
         // fails here and is never read as "no producer"
         for v in isect.iter().filter_map(|b| state.blocks.get(b)) {
@@ -1078,7 +1116,7 @@ impl Store {
             }
         }
         let known = |v: &Hash| producers.get(v).copied().flatten();
-        let order_only = self.order_only_pairs(state, rest.iter().flat_map(|c| &c.ops));
+        let order_only = self.order_only_pairs(state, input.iter().flat_map(|c| c.ops));
         Ok(merge_on_blocks(
             state,
             &input,

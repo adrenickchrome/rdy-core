@@ -548,13 +548,17 @@ const READERS: [(&str, &str, Reads); 37] = [
 /// current canon as well: it skips only when a canon history walk's root is on the canon chain of
 /// the walk's read (`held_spine`), and counts a change in the closure only when its current
 /// landing is on that chain (`skipped_change`); a root off canon and a view history walk all of
-/// the held payload.
-const ADDED: [(&str, &str); 5] = [
-    ("crates/rdy-engine/src/gate.rs", "propose_relayed"),
+/// the held payload. The deps of a write and the merge of a view read it too: a view's change
+/// that landed only through a replay at or before the view's base is in that base already
+/// (`landed_by_replay`). The selection of a proposal, the plan of a view and its net tensions
+/// leave such a change out (`without_replayed`).
+const ADDED: [(&str, &str); 6] = [
+    ("crates/rdy-engine/src/gate.rs", "without_replayed"),
     ("crates/rdy-store/src/view.rs", "view_rebase_rechained"),
     ("crates/rdy-engine/src/history.rs", "writer_of"),
     ("crates/rdy-store/src/closure.rs", "held_spine"),
     ("crates/rdy-store/src/closure.rs", "skipped_change"),
+    ("crates/rdy-store/src/store.rs", "landed_by_replay"),
 ];
 
 fn workspace() -> std::path::PathBuf {

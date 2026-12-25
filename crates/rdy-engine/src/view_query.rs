@@ -410,7 +410,7 @@ impl ReadState {
         if let std::collections::hash_map::Entry::Vacant(slot) = bases.entry(entry.base) {
             slot.insert(self.reader().state_of(entry.base)?);
         }
-        let input: Vec<MergeChange<'_>> = entry
+        let mut input: Vec<MergeChange<'_>> = entry
             .included
             .iter()
             .zip(changes)
@@ -424,6 +424,13 @@ impl ReadState {
         let deleters =
             self.reader()
                 .merge_deleters(entry.base.as_ref(), &bases[&entry.base], blocks)?;
+        self.reader().leave_out_sources(
+            &bases[&entry.base],
+            entry.base.as_ref(),
+            &Default::default(),
+            &|b| deleters.contains_key(b),
+            &mut input,
+        )?;
         // the producer of each base version of `blocks`, read before the merge, so a read error
         // fails the count: read as "no producer", it would settle canon's side
         let mut producers: HashMap<Hash, Option<Hash>> = HashMap::new();
@@ -437,7 +444,7 @@ impl ReadState {
         }
         let order_only = self
             .reader()
-            .order_only_pairs(&bases[&entry.base], changes.iter().flat_map(|c| &c.ops));
+            .order_only_pairs(&bases[&entry.base], input.iter().flat_map(|c| c.ops));
         let n = merge_on_blocks(
             &bases[&entry.base],
             &input,

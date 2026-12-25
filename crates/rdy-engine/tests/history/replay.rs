@@ -7,8 +7,12 @@ use crate::common;
 
 use crate::redaction_fixture;
 
+use rdy_engine::check::api::{ReviewRequest, run_review};
+use rdy_engine::plan::{PlanAnswerInput, PlanQuery};
+use rdy_engine::tensions::TensionKind;
 use rdy_engine::views::{ReplayResult, replay_order_for_tests};
 use rdy_engine::*;
+use rdy_model::plan::PlanAct;
 use rdy_model::redaction::RedactTarget;
 use rdy_model::*;
 use rdy_store::closure::{END_OF_LOG, StoreSource, closure, write_batch};
@@ -952,6 +956,899 @@ fn ok7_source_view_lands_later_work_after_its_replay_lands() {
     );
     assert_eq!(canon_version(r, &p.z), version(r, "a", &p.z));
     assert_eq!(canon_version(r, &p.x), version(r, "a", &p.x));
+}
+
+/// The chain rules of a holder over canon's whole chain.
+fn canon_chain_rules(r: &Rdy) -> Result<(), rdy_store::StoreError> {
+    let reader = r.store().reader();
+    let head = reader.canon_head().unwrap().unwrap();
+    let chain: Vec<_> = reader
+        .tag_chain(&head)?
+        .into_iter()
+        .map(|(h, l)| (h, std::sync::Arc::new(l)))
+        .collect();
+    rdy_store::check_holder::chain_rules("canon", &chain, &mut |_, c| {
+        reader.change(c).map(|c| Some(std::sync::Arc::new(c)))
+    })
+}
+
+/// Runs `run` with varied texts until it has seen both hash orders of the source and its replay,
+/// and both of the source and the next write (the two the merge of the view orders by id when no
+/// dep does). `run` returns (source < replay, source < next).
+fn all_orders(mut run: impl FnMut(usize) -> (bool, bool)) {
+    let (mut replays, mut nexts) = (BTreeSet::new(), BTreeSet::new());
+    for n in 0..64 {
+        let (a, b) = run(n);
+        replays.insert(a);
+        nexts.insert(b);
+        if replays.len() == 2 && nexts.len() == 2 {
+            return;
+        }
+    }
+    panic!("64 tries never saw both hash orders: source/replay {replays:?}, source/next {nexts:?}");
+}
+
+fn view_conflicts(r: &Rdy, view: &str) -> Vec<rdy_store::merge::Conflict> {
+    r.read()
+        .conflicts(&Scope::View(view.into()))
+        .unwrap()
+        .to_vec()
+}
+
+/// View `view` has no conflict, live or merged from scratch, and reads `id` as `want`.
+fn assert_clean(r: &Rdy, view: &str, id: &str, want: Option<Hash>, order: &str) {
+    assert_eq!(view_conflicts(r, view), [], "{order}");
+    let merged = r.store().reader().view_merge(view).unwrap();
+    assert_eq!(merged.conflicts, [], "from scratch: {order}");
+    assert_eq!(version(r, view, id), want, "{order}");
+}
+
+/// The conflict count `view ls` gives view `view`.
+fn listed_conflicts(r: &Rdy, view: &str) -> usize {
+    let rows = r.read().view_list(false, 30, 0).unwrap();
+    rows.iter().find(|v| v.name == view).unwrap().conflicts
+}
+
+/// Closes and opens the project: every scope is then built from scratch.
+fn reopen(p: P) -> P {
+    let P {
+        dir,
+        r,
+        seed,
+        one,
+        x,
+        y,
+        z,
+        w,
+    } = p;
+    r.close().unwrap();
+    let r = Rdy::open(dir.path()).unwrap();
+    P {
+        dir,
+        r,
+        seed,
+        one,
+        x,
+        y,
+        z,
+        w,
+    }
+}
+
+/// Lands view `a`: the chain rules hold and canon reads `id` as `want`.
+fn land_a(r: &mut Rdy, id: &str, want: Option<Hash>, order: &str) {
+    land(r, "a");
+    canon_chain_rules(r).unwrap_or_else(|e| panic!("{order}: {e}"));
+    assert_eq!(canon_version(r, id), want, "{order}");
+}
+
+/// View `a` deletes y (the source), and view `b` replays it and lands.
+fn y_deleted_and_landed(n: usize) -> (P, Hash, Hash) {
+    let mut p = project();
+    let r = &mut p.r;
+    // the delete has no text of its own: its message varies its hash
+    let source = h(&r
+        .write(
+            &human(),
+            WriteRequest {
+                view: "a".into(),
+                ops: serde_json::from_value(json!([{"op": "delete", "id": p.y}])).unwrap(),
+                justification: None,
+                message: format!("delete {n}"),
+            },
+        )
+        .unwrap()
+        .change);
+    new_view(r, &human(), "b");
+    let replayed = new_of(&replay(r, &human(), "b", &[source]), &source);
+    land(r, "b");
+    (p, source, replayed)
+}
+
+/// Creates y again in view `a`.
+fn create_y(r: &mut Rdy, one: &str, y: &str, n: usize) -> Hash {
+    h(&write(
+        r,
+        &human(),
+        "a",
+        json!([{"op": "create", "type": "prose", "id": y, "parent": one, "body": format!("back {n}")}]),
+    )
+    .change)
+}
+
+/// View `a` updates x (the source), and view `b` replays it and lands. `pin` pins `a`.
+fn x_replayed_and_landed(n: usize, pin: bool) -> (P, Hash, Hash) {
+    let mut p = project();
+    let r = &mut p.r;
+    if pin {
+        r.view_create(&human(), "a", None, true).unwrap();
+    }
+    let source = update(r, &human(), "a", &p.x, &format!("x in a {n}"));
+    new_view(r, &human(), "b");
+    let replayed = new_of(&replay(r, &human(), "b", &[source]), &source);
+    land(r, "b");
+    (p, source, replayed)
+}
+
+#[test]
+fn fac1339_t1_the_source_views_next_write_depends_on_the_replay() {
+    all_orders(|n| {
+        let (mut p, source, replayed) = x_replayed_and_landed(n, false);
+        let r = &mut p.r;
+        let next = update(r, &human(), "a", &p.x, &format!("x again {n}"));
+        let order = format!("source {source}, replay {replayed}, next {next}");
+        assert_eq!(change(r, &next).deps, [replayed], "{order}");
+        let want = Some(change_version(r, &next));
+        assert_clean(r, "a", &p.x, want, &order);
+        land_a(r, &p.x, want, &order);
+        (source < replayed, source < next)
+    });
+}
+
+#[test]
+fn fac1339_t2_a_re_create_depends_on_the_replayed_delete() {
+    all_orders(|n| {
+        let (mut p, source, replayed) = y_deleted_and_landed(n);
+        let r = &mut p.r;
+        let next = create_y(r, &p.one, &p.y, n);
+        let order = format!("source {source}, replay {replayed}, next {next}");
+        assert_eq!(change(r, &next).deps, [replayed], "{order}");
+        let want = Some(change_version(r, &next));
+        assert_clean(r, "a", &p.y, want, &order);
+        land_a(r, &p.y, want, &order);
+        (source < replayed, source < next)
+    });
+}
+
+#[test]
+fn fac1339_t3_a_third_write_depends_on_the_second() {
+    all_orders(|n| {
+        let (mut p, source, replayed) = x_replayed_and_landed(n, false);
+        let r = &mut p.r;
+        let second = update(r, &human(), "a", &p.x, &format!("x again {n}"));
+        let third = update(r, &human(), "a", &p.x, &format!("x a third time {n}"));
+        let order = format!("source {source}, replay {replayed}, second {second}, third {third}");
+        assert_eq!(change(r, &third).deps, [second], "{order}");
+        let want = Some(change_version(r, &third));
+        assert_clean(r, "a", &p.x, want, &order);
+        let la = land(r, "a");
+        assert_eq!(r.store().landing_of(&second).unwrap(), Some(la), "{order}");
+        assert_eq!(r.store().landing_of(&third).unwrap(), Some(la), "{order}");
+        canon_chain_rules(r).unwrap_or_else(|e| panic!("{order}: {e}"));
+        assert_eq!(canon_version(r, &p.x), want, "{order}");
+        (source < replayed, source < second)
+    });
+}
+
+/// A pinned view's base does not hold the replay's landing: the view still reads the block from
+/// its source, so the next write depends on the source.
+#[test]
+fn fac1339_t4_a_pinned_views_next_write_still_depends_on_its_source() {
+    all_orders(|n| {
+        let (mut p, source, replayed) = x_replayed_and_landed(n, true);
+        let r = &mut p.r;
+        let next = update(r, &human(), "a", &p.x, &format!("x again {n}"));
+        let order = format!("source {source}, replay {replayed}, next {next}");
+        assert_eq!(change(r, &next).deps, [source], "{order}");
+        // a merge from scratch, as a reopened store reads the view
+        let merged = r.store().reader().view_merge("a").unwrap();
+        assert_eq!(merged.conflicts, [], "{order}");
+        assert_eq!(
+            version(r, "a", &p.x),
+            Some(change_version(r, &next)),
+            "{order}"
+        );
+        (source < replayed, source < next)
+    });
+}
+
+#[test]
+fn fac1339_t5_before_the_replay_lands_the_next_write_depends_on_the_source() {
+    all_orders(|n| {
+        let mut p = project();
+        let r = &mut p.r;
+        let source = update(r, &human(), "a", &p.x, &format!("x in a {n}"));
+        new_view(r, &human(), "b");
+        let replayed = new_of(&replay(r, &human(), "b", &[source]), &source);
+        let next = update(r, &human(), "a", &p.x, &format!("x again {n}"));
+        assert_eq!(change(r, &next).deps, [source]);
+        (source < replayed, source < next)
+    });
+}
+
+#[test]
+fn fac1339_t6_a_reopened_source_view_reads_clean_and_lands() {
+    all_orders(|n| {
+        let (mut p, source, replayed) = x_replayed_and_landed(n, false);
+        let next = update(&mut p.r, &human(), "a", &p.x, &format!("x again {n}"));
+        let mut p = reopen(p);
+        let r = &mut p.r;
+        let order = format!("update: source {source}, replay {replayed}, next {next}");
+        let want = Some(change_version(r, &next));
+        // the list counts the conflicts before any read builds the view
+        assert_eq!(listed_conflicts(r, "a"), 0, "{order}");
+        assert_clean(r, "a", &p.x, want, &order);
+        assert_eq!(r.read().conflicts(&Scope::Inflight).unwrap().len(), 0);
+        land_a(r, &p.x, want, &order);
+        (source < replayed, source < next)
+    });
+    all_orders(|n| {
+        let (mut p, source, replayed) = y_deleted_and_landed(n);
+        let next = create_y(&mut p.r, &p.one, &p.y, n);
+        let mut p = reopen(p);
+        let r = &mut p.r;
+        let order = format!("re-create: source {source}, replay {replayed}, next {next}");
+        let want = Some(change_version(r, &next));
+        // the list counts the conflicts before any read builds the view
+        assert_eq!(listed_conflicts(r, "a"), 0, "{order}");
+        assert_clean(r, "a", &p.y, want, &order);
+        assert_eq!(r.read().conflicts(&Scope::Inflight).unwrap().len(), 0);
+        land_a(r, &p.y, want, &order);
+        (source < replayed, source < next)
+    });
+}
+
+/// The conflicts the last `Rebase` op of view `view` recorded.
+fn rebase_recorded(r: &Rdy, view: &str) -> Vec<rdy_store::merge::Conflict> {
+    let st = r.read();
+    let head = st.view_head(view).unwrap().head;
+    match st.reader().view_op(&head).unwrap().op {
+        ViewOpKind::Rebase { conflicts, .. } => conflicts,
+        op => panic!("{op:?}"),
+    }
+}
+
+#[test]
+fn fac1339_t7_the_source_view_rebases_over_a_later_landing() {
+    // another block moves canon
+    all_orders(|n| {
+        let (mut p, source, replayed) = x_replayed_and_landed(n, false);
+        let r = &mut p.r;
+        let next = update(r, &human(), "a", &p.x, &format!("x again {n}"));
+        update(r, &human(), "k", &p.y, "y in k");
+        land(r, "k");
+        let order = format!("other block: source {source}, replay {replayed}, next {next}");
+        assert_eq!(rebase_recorded(r, "a"), [], "{order}");
+        let want = Some(change_version(r, &next));
+        assert_clean(r, "a", &p.x, want, &order);
+        land_a(r, &p.x, want, &order);
+        (source < replayed, source < next)
+    });
+    // the later landing writes x and the view has not written x since: it reads canon's
+    all_orders(|n| {
+        let (mut p, source, replayed) = x_replayed_and_landed(n, false);
+        let r = &mut p.r;
+        let canon = update(r, &human(), "k", &p.x, &format!("x in k {n}"));
+        land(r, "k");
+        let order = format!("unwritten: source {source}, replay {replayed}, k {canon}");
+        assert_eq!(rebase_recorded(r, "a"), [], "{order}");
+        let want = Some(change_version(r, &canon));
+        assert_clean(r, "a", &p.x, want, &order);
+        (source < replayed, source < canon)
+    });
+    // the later landing writes x itself: one conflict, which a write resolves
+    all_orders(|n| {
+        let (mut p, source, replayed) = x_replayed_and_landed(n, false);
+        let r = &mut p.r;
+        let next = update(r, &human(), "a", &p.x, &format!("x again {n}"));
+        let canon = update(r, &human(), "k", &p.x, &format!("x in k {n}"));
+        land(r, "k");
+        let order = format!("x: source {source}, replay {replayed}, next {next}");
+        let conflicts = view_conflicts(r, "a");
+        assert_eq!(conflicts.len(), 1, "{order}");
+        let sides: BTreeSet<Option<Hash>> = conflicts[0].sides.iter().map(|s| s.change).collect();
+        assert_eq!(sides, [Some(canon), Some(next)].into(), "{order}");
+        // the landing recorded what a merge from scratch reads
+        assert_eq!(rebase_recorded(r, "a"), conflicts, "{order}");
+        let merged = r.store().reader().view_merge("a").unwrap();
+        assert_eq!(merged.conflicts, conflicts, "{order}");
+        let base = conflicts[0].base.unwrap().to_string();
+        let fix = write(
+            r,
+            &human(),
+            "a",
+            json!([{"op": "update", "id": p.x, "base": base, "body": format!("x resolved {n}")}]),
+        );
+        let want = Some(change_version(r, &h(&fix.change)));
+        assert_clean(r, "a", &p.x, want, &order);
+        land_a(r, &p.x, want, &order);
+        (source < replayed, source < next)
+    });
+    // the replay lands after the next write, which still names the source: the rebase at that
+    // landing records no conflict
+    all_orders(|n| {
+        let mut p = project();
+        let r = &mut p.r;
+        let source = update(r, &human(), "a", &p.x, &format!("x in a {n}"));
+        new_view(r, &human(), "b");
+        let replayed = new_of(&replay(r, &human(), "b", &[source]), &source);
+        let next = update(r, &human(), "a", &p.x, &format!("x again {n}"));
+        land(r, "b");
+        let order = format!("same landing: source {source}, next {next}");
+        assert_eq!(rebase_recorded(r, "a"), [], "{order}");
+        assert_clean(r, "a", &p.x, Some(change_version(r, &next)), &order);
+        (source < replayed, source < next)
+    });
+}
+
+#[test]
+fn fac1339_t8_a_view_that_includes_the_next_write_reads_clean() {
+    for with_source in [false, true] {
+        all_orders(|n| {
+            let (mut p, source, replayed) = x_replayed_and_landed(n, false);
+            let r = &mut p.r;
+            let next = update(r, &human(), "a", &p.x, &format!("x again {n}"));
+            let order = format!("source {source}, replay {replayed}, next {next}");
+            // the landed source cannot be included, so a fork brings both
+            if with_source {
+                r.view_fork(&human(), "a", "u").unwrap();
+            } else {
+                new_view(r, &human(), "u");
+                r.view_include(&human(), "u", &[next.to_string()]).unwrap();
+            }
+            assert_eq!(included(r, "u").contains(&source), with_source, "{order}");
+            let want = Some(change_version(r, &next));
+            assert_clean(r, "u", &p.x, want, &order);
+            let p = reopen(p);
+            assert_clean(&p.r, "u", &p.x, want, &order);
+            (source < replayed, source < next)
+        });
+    }
+}
+
+#[test]
+fn fac1339_t9_exclude_the_source_or_undo_the_next_write() {
+    all_orders(|n| {
+        let (mut p, source, replayed) = x_replayed_and_landed(n, false);
+        let r = &mut p.r;
+        let next = update(r, &human(), "a", &p.x, &format!("x again {n}"));
+        let order = format!("source {source}, replay {replayed}, next {next}");
+        let want = Some(change_version(r, &next));
+        // the next write does not depend on the source: no cascade
+        let out = r
+            .view_exclude(&human(), "a", &[source.to_string()], false)
+            .unwrap();
+        assert!(out.cascaded.is_empty(), "{order}");
+        assert_eq!(included(r, "a"), [next], "{order}");
+        assert_clean(r, "a", &p.x, want, &order);
+        // the source reads landed, so it cannot come back and merge after the next write
+        let e = r.undo(&human(), "a", Some(&out.head), false).unwrap_err();
+        assert_eq!(e.code, E_UNDO_LANDING, "{order}");
+        (source < replayed, source < next)
+    });
+    all_orders(|n| {
+        let (mut p, source, replayed) = x_replayed_and_landed(n, false);
+        let r = &mut p.r;
+        let before = version(r, "a", &p.x);
+        let next = update(r, &human(), "a", &p.x, &format!("x again {n}"));
+        let order = format!("source {source}, replay {replayed}, next {next}");
+        r.undo(&human(), "a", None, false).unwrap();
+        assert_eq!(included(r, "a"), [source], "{order}");
+        assert_clean(r, "a", &p.x, before, &order);
+        (source < replayed, source < next)
+    });
+}
+
+/// A source that writes the text back: each source wrote the other's base, and the merge must
+/// not order them in a circle.
+#[test]
+fn fac1339_t10_two_sources_that_undo_each_other() {
+    all_orders(|n| {
+        let mut p = project();
+        let r = &mut p.r;
+        let s1 = update(r, &human(), "a", &p.x, &format!("x in a {n}"));
+        let s2 = update(r, &human(), "a", &p.x, "Text x.");
+        new_view(r, &human(), "b");
+        replay(r, &human(), "b", &[s1, s2]);
+        land(r, "b");
+        assert_clean(
+            r,
+            "a",
+            &p.x,
+            canon_version(r, &p.x),
+            &format!("sources {s1} {s2}"),
+        );
+        let next = update(r, &human(), "a", &p.x, &format!("x again {n}"));
+        assert_eq!(change(r, &next).deps.len(), 1, "sources {s1} {s2}");
+        assert!(![s1, s2].contains(&change(r, &next).deps[0]));
+        let order = format!("sources {s1} {s2}, next {next}");
+        let p = reopen(p);
+        assert_clean(&p.r, "a", &p.x, Some(change_version(&p.r, &next)), &order);
+        (s1 < s2, s1 < next)
+    });
+}
+
+/// The live build of view `a` equals a merge of it from scratch, block `id` and conflicts.
+fn assert_live_is_scratch(r: &Rdy, id: &str, order: &str) {
+    let merged = r.store().reader().view_merge("a").unwrap();
+    assert_eq!(view_conflicts(r, "a"), merged.conflicts, "{order}");
+    let scratch = merged
+        .state
+        .blocks
+        .get(&BlockId::parse(id).unwrap())
+        .copied();
+    assert_eq!(version(r, "a", id), scratch, "{order}");
+}
+
+/// Reopens the project when `again`.
+fn reopen_if(p: P, again: bool) -> P {
+    if again { reopen(p) } else { p }
+}
+
+/// View `a` writes `id` once more after the replay: the write depends on exactly `deps`, the
+/// view reads it, live as from scratch, it lands, and the chain rules pass. After it lands the
+/// view holds no conflict (ISSUE-7917). With `again`, the project is closed and opened before
+/// and after the write.
+fn next_lands(
+    p: P,
+    id: &str,
+    again: bool,
+    write_it: impl FnOnce(&mut P) -> Hash,
+    deps: &[Hash],
+    order: &str,
+) -> (P, Hash) {
+    let order = format!("reopened {again}: {order}");
+    let mut p = reopen_if(p, again);
+    assert_eq!(view_conflicts(&p.r, "a"), [], "before the write: {order}");
+    assert_live_is_scratch(&p.r, id, &order);
+    let next = write_it(&mut p);
+    let order = format!("{order}, next {next}");
+    assert_eq!(change(&p.r, &next).deps, deps, "{order}");
+    let mut p = reopen_if(p, again);
+    let want = Some(change_version(&p.r, &next));
+    assert_clean(&p.r, "a", id, want, &order);
+    assert_live_is_scratch(&p.r, id, &order);
+    land_a(&mut p.r, id, want, &order);
+    let p = reopen_if(p, again);
+    assert_clean(&p.r, "a", id, want, &format!("after landing: {order}"));
+    assert_live_is_scratch(&p.r, id, &order);
+    (p, next)
+}
+
+#[test]
+fn fac1339_t11_two_replayed_sources_of_one_block() {
+    for again in [false, true] {
+        all_orders(|n| {
+            let mut p = project();
+            let r = &mut p.r;
+            let s1 = update(r, &human(), "a", &p.x, &format!("x one {n}"));
+            let s2 = update(r, &human(), "a", &p.x, &format!("x two {n}"));
+            new_view(r, &human(), "b");
+            let res = replay(r, &human(), "b", &[s1, s2]);
+            let (r1, r2) = (new_of(&res, &s1), new_of(&res, &s2));
+            land(r, "b");
+            let x = p.x.clone();
+            let order = format!("sources {s1} {s2}, replays {r1} {r2}");
+            let write_it = |p: &mut P| update(&mut p.r, &human(), "a", &p.x, &format!("x {n}"));
+            let (_, next) = next_lands(p, &x, again, write_it, &[r2], &order);
+            (s2 < r2, s2 < next)
+        });
+    }
+}
+
+#[test]
+fn fac1339_t12_a_second_round_after_the_source_view_lands() {
+    for again in [false, true] {
+        all_orders(|n| {
+            let (p, source, replayed) = x_replayed_and_landed(n, false);
+            let x = p.x.clone();
+            let order = format!("source {source}, replay {replayed}");
+            let write_it = |p: &mut P| update(&mut p.r, &human(), "a", &p.x, &format!("x {n}"));
+            let (p, first) = next_lands(p, &x, again, write_it, &[replayed], &order);
+            let write_it = |p: &mut P| update(&mut p.r, &human(), "a", &p.x, &format!("y {n}"));
+            let (_, second) = next_lands(p, &x, again, write_it, &[first], &order);
+            (source < replayed, source < second)
+        });
+    }
+}
+
+#[test]
+fn fac1339_t13_canon_moved_on_the_block() {
+    for again in [false, true] {
+        all_orders(|n| {
+            let (mut p, source, replayed) = x_replayed_and_landed(n, false);
+            let canon = update(&mut p.r, &human(), "k", &p.x, &format!("x in k {n}"));
+            land(&mut p.r, "k");
+            let x = p.x.clone();
+            let order = format!("source {source}, replay {replayed}, k {canon}");
+            let write_it = |p: &mut P| update(&mut p.r, &human(), "a", &p.x, &format!("x {n}"));
+            let (_, next) = next_lands(p, &x, again, write_it, &[canon], &order);
+            (source < replayed, source < next)
+        });
+    }
+}
+
+#[test]
+fn fac1339_t14_a_replayed_update_and_delete_then_a_re_create() {
+    for again in [false, true] {
+        all_orders(|n| {
+            let mut p = project();
+            let r = &mut p.r;
+            let s1 = update(r, &human(), "a", &p.y, &format!("y one {n}"));
+            let s2 = h(&write(r, &human(), "a", json!([{"op": "delete", "id": p.y}])).change);
+            new_view(r, &human(), "b");
+            let res = replay(r, &human(), "b", &[s1, s2]);
+            let (r1, r2) = (new_of(&res, &s1), new_of(&res, &s2));
+            land(r, "b");
+            let y = p.y.clone();
+            let order = format!("sources {s1} {s2}, replays {r1} {r2}");
+            let write_it = |p: &mut P| create_y(&mut p.r, &p.one, &p.y, n);
+            let (_, next) = next_lands(p, &y, again, write_it, &[r2], &order);
+            (s2 < r2, s2 < next)
+        });
+    }
+}
+
+/// The change plan of view `view`: each item as (kind, subject, edge), sorted.
+fn plan_items(r: &Rdy, view: &str, order: &str) -> Vec<(String, String, String)> {
+    let mut out: Vec<(String, String, String)> = plan_rows(r, view, order)
+        .iter()
+        .map(|i| {
+            let text = |k: &str| i[k].as_str().unwrap().to_string();
+            (text("kind"), text("subject"), text("edge"))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+fn plan_rows(r: &Rdy, view: &str, order: &str) -> Vec<Value> {
+    let query = PlanQuery {
+        view: Some(view.into()),
+        max_tokens: Some(100_000),
+        ..Default::default()
+    };
+    let reply = r
+        .read()
+        .change_plan(&query, "work")
+        .unwrap_or_else(|e| panic!("plan of view {view}, {order}: {e}"));
+    serde_json::to_value(reply).unwrap()["items"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+/// The plan items with the fixture's blocks by name: ids differ between two projects.
+fn named(p: &P, items: Vec<(String, String, String)>) -> Vec<(String, String, String)> {
+    let names = [
+        (&p.one, "one"),
+        (&p.x, "x"),
+        (&p.y, "y"),
+        (&p.z, "z"),
+        (&p.w, "w"),
+    ];
+    let mut out: Vec<_> = items
+        .into_iter()
+        .map(|(kind, mut subject, edge)| {
+            for (id, name) in names {
+                subject = subject.replace(id.as_str(), name);
+            }
+            (kind, subject, edge)
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+#[test]
+fn fac1339_t15_the_plan_of_the_source_view() {
+    all_orders(|n| {
+        // the same write by a view with no source
+        let want = {
+            let mut p = project();
+            update(&mut p.r, &human(), "k", &p.x, &format!("x in a {n}"));
+            land(&mut p.r, "k");
+            update(&mut p.r, &human(), "a", &p.x, &format!("x again {n}"));
+            named(&p, plan_items(&p.r, "a", "no source"))
+        };
+        assert!(!want.is_empty());
+        let (mut p, source, replayed) = x_replayed_and_landed(n, false);
+        let next = update(&mut p.r, &human(), "a", &p.x, &format!("x again {n}"));
+        let order = format!("source {source}, replay {replayed}, next {next}");
+        assert_eq!(named(&p, plan_items(&p.r, "a", &order)), want, "{order}");
+        land(&mut p.r, "a");
+        assert_eq!(plan_items(&p.r, "a", &order), [], "{order}");
+        (source < replayed, source < next)
+    });
+}
+
+#[test]
+fn fac1339_t16_the_plan_in_the_three_shapes() {
+    // A: two sources of one block
+    all_orders(|n| {
+        let mut p = project();
+        let r = &mut p.r;
+        let s1 = update(r, &human(), "a", &p.x, &format!("x one {n}"));
+        let s2 = update(r, &human(), "a", &p.x, &format!("x two {n}"));
+        new_view(r, &human(), "b");
+        replay(r, &human(), "b", &[s1, s2]);
+        land(r, "b");
+        let next = update(r, &human(), "a", &p.x, &format!("x {n}"));
+        let order = format!("A: sources {s1} {s2}, next {next}");
+        assert!(!plan_items(r, "a", &order).is_empty(), "{order}");
+        land(r, "a");
+        assert_eq!(plan_items(r, "a", &order), [], "{order}");
+        (s1 < s2, s2 < next)
+    });
+    // B: the source view lands, then writes once more
+    all_orders(|n| {
+        let (mut p, source, replayed) = x_replayed_and_landed(n, false);
+        let r = &mut p.r;
+        let first = update(r, &human(), "a", &p.x, &format!("x {n}"));
+        let order = format!("B: source {source}, replay {replayed}, first {first}");
+        assert!(!plan_items(r, "a", &order).is_empty(), "{order}");
+        land(r, "a");
+        assert_eq!(plan_items(r, "a", &order), [], "{order}");
+        let second = update(r, &human(), "a", &p.x, &format!("y {n}"));
+        let order = format!("{order}, second {second}");
+        assert!(!plan_items(r, "a", &order).is_empty(), "{order}");
+        land(r, "a");
+        assert_eq!(plan_items(r, "a", &order), [], "{order}");
+        (source < replayed, source < second)
+    });
+    // C: canon moved on the block
+    all_orders(|n| {
+        let (mut p, source, replayed) = x_replayed_and_landed(n, false);
+        let r = &mut p.r;
+        update(r, &human(), "k", &p.x, &format!("x in k {n}"));
+        land(r, "k");
+        let order = format!("C: source {source}, replay {replayed}");
+        assert_eq!(plan_items(r, "a", &order), [], "{order}");
+        let next = update(r, &human(), "a", &p.x, &format!("x {n}"));
+        let order = format!("{order}, next {next}");
+        assert!(!plan_items(r, "a", &order).is_empty(), "{order}");
+        land(r, "a");
+        assert_eq!(plan_items(r, "a", &order), [], "{order}");
+        (source < replayed, source < next)
+    });
+}
+
+#[test]
+fn fac1339_t17_a_view_of_only_sources_has_an_empty_plan() {
+    all_orders(|n| {
+        let (p, source, replayed) = x_replayed_and_landed(n, false);
+        let order = format!("one source {source}, replay {replayed}");
+        assert_eq!(plan_items(&p.r, "a", &order), [], "{order}");
+        let mut p = project();
+        let r = &mut p.r;
+        let s1 = update(r, &human(), "a", &p.x, &format!("x one {n}"));
+        let s2 = update(r, &human(), "a", &p.x, &format!("x two {n}"));
+        new_view(r, &human(), "b");
+        replay(r, &human(), "b", &[s1, s2]);
+        land(r, "b");
+        let order = format!("sources {s1} {s2}");
+        assert_eq!(included(r, "a"), [s1, s2], "{order}");
+        assert_eq!(plan_items(r, "a", &order), [], "{order}");
+        (source < replayed, s1 < s2)
+    });
+}
+
+#[test]
+fn fac1339_t18_an_answer_to_the_source_views_plan_is_kept() {
+    all_orders(|n| {
+        let (mut p, source, replayed) = x_replayed_and_landed(n, false);
+        let r = &mut p.r;
+        let next = update(r, &human(), "a", &p.x, &format!("x again {n}"));
+        let order = format!("source {source}, replay {replayed}, next {next}");
+        let rows = plan_rows(r, "a", &order);
+        let item = rows
+            .iter()
+            .find(|i| i["state"] == "open")
+            .unwrap_or_else(|| panic!("no open item: {rows:?}"))["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        r.answer_plan(
+            &human(),
+            "a",
+            &[PlanAnswerInput {
+                item: item.clone(),
+                act: PlanAct::Confirm,
+                reason: Some("still right".into()),
+            }],
+        )
+        .unwrap_or_else(|e| panic!("answer, {order}: {e}"));
+        let pr = r
+            .propose(&human(), "a", "ok7", Some(common::TEST_SUMMARY))
+            .unwrap_or_else(|e| panic!("propose, {order}: {e}"));
+        let query = PlanQuery {
+            proposal: Some(pr.r#ref.clone()),
+            max_tokens: Some(100_000),
+            ..Default::default()
+        };
+        let reply = serde_json::to_value(r.read().change_plan(&query, "work").unwrap()).unwrap();
+        let row = reply["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == item.as_str())
+            .unwrap_or_else(|| panic!("no item {item}: {reply}"));
+        assert_eq!(row["answer"]["reason"], "still right", "{order}: {row}");
+        (source < replayed, source < next)
+    });
+}
+
+/// The source is justified and the next write is not: the view's net change is the next write
+/// alone, as its proposal judges it.
+#[test]
+fn fac1339_t19_the_source_views_net_tensions_are_its_proposals() {
+    all_orders(|n| {
+        let mut p = project();
+        let r = &mut p.r;
+        // a claim, which is normative, in a stable doc
+        let made = write(
+            r,
+            &human(),
+            "st",
+            json!([
+                {"op": "create", "type": "section", "id": "$s", "parent": p.one, "fields": {"title": "Rules"}},
+                {"op": "create", "type": "claim", "id": "$c", "parent": "$s", "body": "One holds."}
+            ]),
+        );
+        let claim = made.created["$c"].clone();
+        land_answered(r, "st");
+        send(
+            r,
+            "st",
+            &p.one,
+            json!([{"op": "update", "id": p.one, "fields": {"lifecycle": "stable"}}]),
+            None,
+        );
+        land_answered(r, "st");
+        let source = send(
+            r,
+            "a",
+            &claim,
+            json!([{"op": "update", "id": claim, "body": format!("Held in a {n}.")}]),
+            Some(clearer()),
+        );
+        new_view(r, &human(), "b");
+        let replayed = new_of(&replay(r, &human(), "b", &[source]), &source);
+        land_answered(r, "b");
+        let next = send(
+            r,
+            "a",
+            &claim,
+            json!([{"op": "update", "id": claim, "body": format!("Held again {n}.")}]),
+            None,
+        );
+        let order = format!("source {source}, replay {replayed}, next {next}");
+        let listed: Vec<BlockId> = r
+            .read()
+            .view_net_tensions("a")
+            .unwrap()
+            .iter()
+            .filter(|t| t.kind == TensionKind::UnjustifiedChange)
+            .map(|t| t.blocks()[0].clone())
+            .collect();
+        let pr = r
+            .propose(&human(), "a", "ok7", Some(common::TEST_SUMMARY))
+            .unwrap_or_else(|e| panic!("propose, {order}: {e}"));
+        let proposed: Vec<&Vec<String>> = pr
+            .tensions
+            .iter()
+            .filter(|t| t.kind == TensionKind::UnjustifiedChange)
+            .map(|t| &t.blocks)
+            .collect();
+        assert_eq!(proposed, [&vec![claim.clone()]], "the proposal, {order}");
+        assert_eq!(
+            listed,
+            [BlockId::parse(&claim).unwrap()],
+            "the view's listing, {order}"
+        );
+        (source < replayed, source < next)
+    });
+}
+
+/// Lands `view` after confirming its open plan items, which stable content needs.
+fn land_answered(r: &mut Rdy, view: &str) {
+    let answers: Vec<PlanAnswerInput> = plan_rows(r, view, "before its landing")
+        .iter()
+        .filter(|i| i["state"] == "open")
+        .map(|i| PlanAnswerInput {
+            item: i["id"].as_str().unwrap().to_string(),
+            act: PlanAct::Confirm,
+            reason: Some("still right".into()),
+        })
+        .collect();
+    if !answers.is_empty() {
+        r.answer_plan(&human(), view, &answers).unwrap();
+    }
+    land(r, view);
+}
+
+/// A write to stable content by the human, citing a briefing of `about`.
+fn send(
+    r: &mut Rdy,
+    view: &str,
+    about: &str,
+    ops: Value,
+    justification: Option<Justification>,
+) -> Hash {
+    let cover = Coverage {
+        ids: vec![about.to_string()],
+        path: None,
+    };
+    let brief = r.read().brief(&Scope::Canon, &cover, None).unwrap();
+    brief.register(&r.briefs());
+    let request = WriteRequest {
+        view: view.into(),
+        ops: serde_json::from_value(ops).unwrap(),
+        justification,
+        message: format!("write to {view}"),
+    };
+    let sent = r
+        .write_briefed(&human(), request, Some(brief.base.token))
+        .unwrap_or_else(|e| panic!("write to {view}: {e}"));
+    h(&sent.change)
+}
+
+fn clearer() -> Justification {
+    Justification::Editorial {
+        class: EditorialClass::Clarify,
+        reason: "clearer".into(),
+    }
+}
+
+/// A check on the next write reads canon's text before it, not the source's: the holder of a
+/// change subject applies the view's changes ahead of it to the view's base.
+#[test]
+fn fac1339_t20_a_check_on_the_next_write_reads_canons_text_before_it() {
+    all_orders(|n| {
+        let (mut p, source, replayed) = x_replayed_and_landed(n, false);
+        update(&mut p.r, &human(), "k", &p.x, &format!("x in k {n}"));
+        land(&mut p.r, "k");
+        let next = h(&p
+            .r
+            .write(
+                &human(),
+                WriteRequest {
+                    view: "a".into(),
+                    ops: serde_json::from_value(
+                        json!([{"op": "update", "id": p.x, "body": format!("x again {n}")}]),
+                    )
+                    .unwrap(),
+                    justification: Some(clearer()),
+                    message: "next".into(),
+                },
+            )
+            .unwrap()
+            .change);
+        let order = format!("source {source}, replay {replayed}, next {next}");
+        let local = Local::new(p.r);
+        let request = ReviewRequest::from_value(json!({
+            "op": "run",
+            "check": "meaning_preservation",
+            "subject": next.to_string(),
+        }))
+        .unwrap();
+        let reply = run_review(&local, &human(), "human:founder", false, None, request)
+            .unwrap_or_else(|e| panic!("review, {order}: {e}"))
+            .to_string();
+        assert!(reply.contains(&format!("x in k {n}")), "{order}: {reply}");
+        assert!(!reply.contains(&format!("x in a {n}")), "{order}: {reply}");
+        (source < replayed, source < next)
+    });
 }
 
 #[test]
