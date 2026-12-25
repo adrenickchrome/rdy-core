@@ -1,6 +1,7 @@
 //! kfu5 (FW-MH.kungfu, D-Y18E1): `rdy_overview` carries the local kungfu summary from the
 //! recorder's memory, at every content scope, after its bounded content and with no wait for a
-//! flush; `rdy_schema` documents the `W_KUNGFU` code without a parameter, a value or a hint.
+//! flush; `rdy_schema` documents the `W_KUNGFU` code without a parameter, a value or a hint. The
+//! tool schemas list the argument, with no value (D-EQ96Q).
 use rdy_engine::Rdy;
 use rdy_engine::kungfu_counts as kc;
 use rdy_mcp::tools::ERROR_ROWS;
@@ -162,18 +163,16 @@ fn kfu5_errors_reference_names_code_without_parameter() {
     let value = derived_value(pd.path(), "agent:s", Some("s1"), "rdy_tags");
     assert!(!schema.to_string().contains(&value));
 
-    // no tool's input schema gains the key
+    // D-EQ96Q: the tool list names the argument on every tool but the session's, with no value
     for tool in c.tools() {
-        let schema = tool["inputSchema"].to_string();
-        assert!(
-            !schema.to_lowercase().contains("kungfu"),
+        assert_eq!(
+            tool["inputSchema"]["properties"].get("kungfu").is_some(),
+            tool["name"] != "rdy_session",
             "{}",
             tool["name"]
         );
     }
     let all = c.tools().iter().map(Value::to_string).collect::<String>();
-    assert!(
-        !all.to_lowercase().contains("kungfu"),
-        "no discovery hint in the tool list"
-    );
+    assert!(!all.contains("kf-"), "no value in the tool list");
+    assert!(!all.contains(&value));
 }

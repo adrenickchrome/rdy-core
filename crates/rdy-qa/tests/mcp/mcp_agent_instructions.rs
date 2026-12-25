@@ -177,7 +177,7 @@ fn ain4_one_tool_delivers_required_and_selected_rules_over_mcp() {
         .unwrap()
         .keys()
         .collect();
-    assert_eq!(keys, ["full", "load"]);
+    assert_eq!(keys, ["full", "kungfu", "load"]);
     assert_eq!(
         listed[0]["inputSchema"]["properties"]["full"]["type"],
         "boolean"
@@ -652,7 +652,7 @@ fn agi3_both_servers_share_full_and_closed_inputs() {
             .keys()
             .collect();
         keys.sort();
-        assert_eq!(keys, ["full", "load"]);
+        assert_eq!(keys, ["full", "kungfu", "load"]);
     }
     // false and absent read the same: the bootstrap whole, the menu, no optional body
     let (a, b) = (

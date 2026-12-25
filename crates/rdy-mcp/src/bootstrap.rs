@@ -24,7 +24,7 @@ use crate::kungfu::{self, Check};
 use crate::notify::NotifyHub;
 use crate::order::{Order, Ordered, Stamped};
 use crate::params::parse_params;
-use crate::server::{INSTRUCTIONS, RdyServer, pump_lines};
+use crate::server::{INSTRUCTIONS, pump_lines};
 use crate::tools::{self, InstructionsParams, RuleParams, SessionParams};
 use rdy_engine::instructions::{Caller, PersonHost};
 use rdy_engine::instructions_config::PersonPath;
@@ -80,20 +80,17 @@ impl ProjectlessServer {
     pub fn new(dir: &Path, host: Arc<dyn PersonHost>, hub: Arc<NotifyHub>) -> ProjectlessServer {
         // the kungfu owners are ready before the first call
         rdy_engine::kungfu::owners();
-        // the project server's own listing of the two tools: the same names, descriptions and
-        // closed input schemas
-        let tools: Vec<Tool> = RdyServer::session_router()
-            .list_all()
-            .into_iter()
-            .chain(RdyServer::agent_instructions_router().list_all())
-            .filter(|t| t.name == SESSION_TOOL || t.name == INSTRUCTIONS_TOOL)
-            .collect();
-        // the project router's own entry: the same name, description and closed input schema
-        let rule = RdyServer::rule_router()
-            .list_all()
-            .into_iter()
-            .find(|t| t.name == RULE_TOOL)
-            .expect("the project server lists rdy_rule");
+        // the project server's own registry entries: the same names, descriptions and closed
+        // input schemas
+        let registered = |name: &str| {
+            crate::tool_listing::full_tools()
+                .iter()
+                .find(|t| t.name == name)
+                .cloned()
+                .expect("the project server registers it")
+        };
+        let tools = vec![registered(SESSION_TOOL), registered(INSTRUCTIONS_TOOL)];
+        let rule = registered(RULE_TOOL);
         ProjectlessServer {
             state: Arc::new(Mutex::new(Projectless {
                 dir: dir.to_path_buf(),

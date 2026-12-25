@@ -378,7 +378,14 @@ fn plb1_schema_explains_the_decision_parent() {
         .iter()
         .map(|name| {
             let t = tools.iter().find(|t| t["name"] == *name).unwrap();
-            let bytes = serde_json::to_vec(&t["inputSchema"]).unwrap();
+            // D-EQ96Q: each also lists `kungfu`; the digest is of the rest, which did not move
+            let mut schema = t["inputSchema"].clone();
+            let kungfu = schema["properties"]
+                .as_object_mut()
+                .unwrap()
+                .remove("kungfu");
+            assert_eq!(kungfu.unwrap()["type"], "string", "{name}");
+            let bytes = serde_json::to_vec(&schema).unwrap();
             (name.to_string(), rdy_model::Hash::of(&bytes).to_string())
         })
         .collect();

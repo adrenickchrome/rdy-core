@@ -490,3 +490,72 @@ fn ap74_t4_the_listing_note_is_not_the_publication_one() {
             .contains("publication")
     );
 }
+
+/// D-EQ96Q: every tool that a ruleset covers lists `kungfu` as an optional string,
+/// `rdy_instructions` as an optional list of strings, and `rdy_session` lists none.
+#[test]
+fn ap74_t6_every_tool_with_a_ruleset_lists_it_and_rdy_session_does_not() {
+    let mut strings = 0;
+    for (full, listed) in full_tools().iter().zip(listing()) {
+        let name = full.name.as_ref();
+        let help = help(name).unwrap();
+        let in_help = help["inputSchema"]["properties"].get("kungfu");
+        let in_list = listed
+            .input_schema
+            .get("properties")
+            .and_then(|p| p.get("kungfu"));
+        let covered = rdy_engine::kungfu::policy(name).is_some_and(|p| p.ruleset.is_some());
+        let (want_help, want_list) = if name == "rdy_instructions" {
+            (
+                Some(json!({"type": "array", "items": {"type": "string"},
+                    "description": "The kungfu values you hold, one for each ruleset you loaded."})),
+                Some(json!({"type": "array", "items": {"type": "string"}})),
+            )
+        } else if covered {
+            strings += 1;
+            (
+                Some(json!({"type": "string",
+                    "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions."})),
+                Some(json!({"type": "string"})),
+            )
+        } else {
+            assert_eq!(name, "rdy_session");
+            (None, None)
+        };
+        assert_eq!(in_help, want_help.as_ref(), "{name} full help");
+        assert_eq!(in_list, want_list.as_ref(), "{name} listing");
+        for schema in [
+            &help["inputSchema"],
+            &Value::Object((*listed.input_schema).clone()),
+        ] {
+            assert_eq!(schema["additionalProperties"], json!(false), "{name}");
+            assert!(
+                !schema["required"]
+                    .as_array()
+                    .is_some_and(|r| r.contains(&json!("kungfu"))),
+                "{name} requires it"
+            );
+        }
+    }
+    assert_eq!(strings, 63);
+}
+
+/// D-6XAC2: `kungfu` is a shared parameter, so the listing gives it no note, and the listing with
+/// it stays in its budget.
+#[tokio::test]
+async fn ap74_t6_the_listing_stays_in_its_budget() {
+    assert!(SHARED_PARAMS.contains(&"kungfu"));
+    let result: Value = serde_json::from_str(&listings(1).await[0]).unwrap();
+    let listed = result["tools"].as_array().unwrap();
+    let with: Vec<&Value> = listed
+        .iter()
+        .filter_map(|t| t["inputSchema"]["properties"].get("kungfu"))
+        .collect();
+    assert_eq!(with.len(), 64);
+    assert!(with.iter().all(|p| p.get("description").is_none()));
+    let bytes = rdy_mcp::tool_listing::listing_bytes(&result);
+    assert!(
+        bytes <= LISTING_BUDGET,
+        "the listing is {bytes} bytes, over {LISTING_BUDGET}"
+    );
+}

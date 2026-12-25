@@ -9299,8 +9299,9 @@ fn agi6_release_surface_exposes_full_and_builtin_rows() {
     );
 }
 
-/// kfu6 (D-Y18E1): the release surface keeps the argument undisclosed. Every tool's input schema
-/// stays closed and holds no word of it; the errors reference names only the code `W_KUNGFU`,
+/// kfu6 (D-Y18E1, D-EQ96Q): the released surface kept the argument undisclosed. In the frozen
+/// fixture every tool's input schema stays closed and holds no word of it; the live listing names
+/// it, with no value; the errors reference names only the code `W_KUNGFU`,
 /// with no parameter, no way to send a value and no value. The other mentions name the private
 /// secret and its file, in the two pinned texts of the refusal when it cannot be read.
 #[test]
@@ -9325,14 +9326,19 @@ fn kfu6_release_surface_keeps_argument_undisclosed() {
             "{name} lists the argument"
         );
     }
-    // the live listing is the fixture's
+    // D-EQ96Q: the live listing names the argument on every tool but the session's, with no value
     let (d, r) = rdy_qa::fixtures::project();
     drop(r);
     let mut c = isolated_mcp(d.path());
     for t in c.tools() {
         let name = t["name"].as_str().expect("a name");
         let text = t["inputSchema"].to_string().to_lowercase();
-        assert!(!text.contains("kungfu") && !text.contains("kf-"), "{name}");
+        assert!(!text.contains("kf-"), "{name}");
+        assert_eq!(
+            t["inputSchema"]["properties"].get("kungfu").is_some(),
+            name != "rdy_session",
+            "{name}"
+        );
         assert_eq!(
             t["inputSchema"]["additionalProperties"],
             json!(false),

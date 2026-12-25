@@ -39,8 +39,9 @@ where
     }
 }
 
-/// The name of the undeclared argument that carries a ruleset's value (FW-MH.kungfu, D-Y18E1).
-/// No parameter struct and no schema declares it; the extractor removes it first.
+/// The name of the argument that carries a ruleset's value (FW-MH.kungfu, D-Y18E1). No parameter
+/// struct declares it: the published schema gets it at registration ([`crate::kungfu::declare`]),
+/// and the extractor removes it first.
 const KUNGFU: &str = "kungfu";
 
 /// What a call's `kungfu` argument was, judged against a ruleset's current value. The supplied
@@ -83,9 +84,9 @@ pub fn take_supplied(args: &mut JsonObject) -> crate::kungfu::Supplied {
     }
 }
 
-/// Parses `args` as `P` after removing the undeclared top-level `kungfu` argument. Use this for
+/// Parses `args` as `P` after removing the top-level `kungfu` argument. Use this for
 /// tool arguments; [`parse_params_strict`] is for internal objects. `rdy_instructions` keeps its
-/// `kungfu` list for its own hidden field; every other key still meets the strict parser, and a
+/// `kungfu` list for its own field; every other key still meets the strict parser, and a
 /// refusal never names `kungfu`.
 pub fn parse_params<P: DeserializeOwned + JsonSchema + 'static>(
     tool: &str,

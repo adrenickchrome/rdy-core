@@ -80,13 +80,17 @@ async fn kfu3_every_registered_tool_has_one_policy() {
 
 #[tokio::test]
 async fn r6205_no_listed_schema_names_the_value() {
-    // the instructions call takes its value list as a hidden field: no listing, description or
-    // schema names it, and no other tool's does either
+    // D-EQ96Q: the schemas list the argument, and no listing, description or schema gives a value
     let tools = listed().await;
     assert_eq!(tools.len(), 65);
     for t in &tools {
         let text = t.to_string().to_lowercase();
-        assert!(!text.contains("kungfu"), "{}", t["name"]);
         assert!(!text.contains("kf-"), "{}", t["name"]);
+        assert_eq!(
+            text.matches("kungfu").count(),
+            usize::from(t["name"] != "rdy_session"),
+            "{}",
+            t["name"]
+        );
     }
 }

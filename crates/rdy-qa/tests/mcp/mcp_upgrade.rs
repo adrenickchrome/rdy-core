@@ -272,7 +272,7 @@ fn ok11_upgrade_mcp_cli_json_and_errors_match() {
     let schema = &t["inputSchema"];
     assert_eq!(schema["additionalProperties"], json!(false), "{schema}");
     let props: Vec<&String> = schema["properties"].as_object().unwrap().keys().collect();
-    assert_eq!(props, ["dry_run"], "{schema}");
+    assert_eq!(props, ["dry_run", "kungfu"], "{schema}");
     let ty = &schema["properties"]["dry_run"]["type"];
     assert!(
         ty == "boolean" || ty.as_array().is_some_and(|a| a.contains(&json!("boolean"))),

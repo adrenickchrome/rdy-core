@@ -1893,7 +1893,7 @@ fn ui10_answer_params_add_elicit_and_keep_their_shapes() {
     );
 }
 
-// ---- kfu3: the undeclared `kungfu` argument (FW-MH.kungfu, D-Y18E1) ----
+// ---- kfu3: the `kungfu` argument (FW-MH.kungfu, D-Y18E1) ----
 
 use rdy_mcp::params::{Kungfu, parse_params_strict, take_kungfu};
 
@@ -2036,36 +2036,33 @@ fn kfu3_other_unknown_keys_keep_their_errors() {
     assert!(fix.starts_with("remove \"decision.kungfu\""), "{fix}");
 }
 
+/// D-EQ96Q: the schemas list the argument (`tool_listing`'s `ap74_t6_` pins say where). No
+/// schema or description gives a value, the schemas stay closed, and the parameter lists of the
+/// errors still leave the argument out.
 #[test]
 fn kfu3_schemas_and_parameter_lists_do_not_disclose_it() {
     let tools = listed_tools();
     assert_eq!(tools.len(), 65, "the registered tools");
-    for t in &tools {
-        let name = t["name"].as_str().unwrap();
-        let schema = &t["inputSchema"];
-        assert!(
-            !schema.to_string().contains("kungfu"),
-            "{name} schema mentions the argument"
+    let full = rdy_mcp::tool_listing::full_tools()
+        .iter()
+        .map(|t| rdy_mcp::tool_listing::help(&t.name).unwrap());
+    for t in tools.iter().cloned().chain(full) {
+        let text = t.to_string();
+        assert!(!text.contains("kf-"), "{text} holds a value");
+        assert_ne!(
+            t["inputSchema"]["additionalProperties"],
+            json!(true),
+            "{text}"
         );
+        // the property is the argument's one mention
+        let mut rest = t["inputSchema"].clone();
+        if let Some(properties) = rest["properties"].as_object_mut() {
+            properties.remove("kungfu");
+        }
+        assert!(!rest.to_string().contains("kungfu"), "{text}");
         assert!(
             !t["description"].as_str().unwrap_or("").contains("kungfu"),
-            "{name} description mentions the argument"
-        );
-        assert!(
-            schema["properties"].get("kungfu").is_none()
-                && schema["additionalProperties"] != json!(true),
-            "{name}"
-        );
-    }
-    // nor does full help (D-6XAC2): every tool's whole description and input schema
-    for t in rdy_mcp::tool_listing::full_tools() {
-        let help = rdy_mcp::tool_listing::help(&t.name).unwrap();
-        assert!(!help.to_string().contains("kungfu"), "{} full help", t.name);
-        assert!(
-            help["inputSchema"]["properties"].get("kungfu").is_none()
-                && help["inputSchema"]["additionalProperties"] != json!(true),
-            "{}",
-            t.name
+            "{text}"
         );
     }
     // the unknown-key fixes list the declared parameters only

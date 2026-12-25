@@ -18,8 +18,9 @@ pub struct InstructionsParams {
     pub full: bool,
     /// Rulesets to load, by their menu ids (project:<doc-id> or person:<doc-id>); a bare doc id loads when only one layer holds it. Required rules arrive without asking.
     pub load: Option<Vec<String>>,
-    /// The hidden list of the session's kungfu values (D-FPHWP): no schema shows it, and any
-    /// value parses ([`crate::kungfu::SuppliedList`]).
+    /// The list of the session's kungfu values (D-FPHWP). The published schema gets it at
+    /// registration ([`crate::kungfu::declare`]), not from this struct, and any value parses
+    /// ([`crate::kungfu::SuppliedList`]).
     #[serde(default)]
     #[schemars(skip)]
     pub kungfu: crate::kungfu::SuppliedList,

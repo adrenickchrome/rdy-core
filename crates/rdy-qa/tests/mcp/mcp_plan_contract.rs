@@ -427,6 +427,7 @@ fn cp14_schema_names_every_new_input_and_refuses_typos() {
         [
             "alternatives",
             "changes",
+            "kungfu",
             "max_tokens",
             "plan_answers",
             "relay",

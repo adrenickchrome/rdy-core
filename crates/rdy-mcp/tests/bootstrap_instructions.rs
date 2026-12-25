@@ -186,6 +186,11 @@ async fn ain4_projectless_mcp_can_claim_and_read_empty_instructions() {
     assert_eq!(names, ["rdy_session", "rdy_instructions"]);
     let schema = &listed["result"]["tools"][1]["inputSchema"];
     assert_eq!(schema["additionalProperties"], false, "{schema}");
+    assert_eq!(
+        schema["properties"]["kungfu"],
+        json!({"type": "array", "items": {"type": "string"}}),
+        "{schema}"
+    );
     // no claim yet: refused; a project tool: E_NO_PROJECT
     let (err, e) = c.call("rdy_instructions", json!({}), None).await;
     assert!(err);
@@ -367,6 +372,9 @@ async fn rtc5_projectless_list_gains_rule_after_setup() {
     let want_object = want.as_object_mut().unwrap();
     want_object.remove("title");
     want_object.remove("description");
+    // D-EQ96Q: the registration adds `kungfu`, which the parameter struct does not declare
+    want["properties"]["kungfu"] = json!({"type": "string",
+        "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions."});
     assert_eq!(help["inputSchema"], want);
     // other project tools stay unavailable on this connection
     let (err, e) = c.call("rdy_overview", json!({}), None).await;

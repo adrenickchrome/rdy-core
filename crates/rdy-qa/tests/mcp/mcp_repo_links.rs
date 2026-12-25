@@ -258,7 +258,7 @@ fn rpl30_links_schema_and_lists_agree() {
         .map(String::as_str)
         .collect();
     keys.sort();
-    assert_eq!(keys, ["alias", "op"]);
+    assert_eq!(keys, ["alias", "kungfu", "op"]);
     // the descriptions and long notes are full help's (D-6XAC2: the listing shows a caption)
     let links_help = c.tool_help("rdy_links");
     let desc = links_help["description"].as_str().unwrap();

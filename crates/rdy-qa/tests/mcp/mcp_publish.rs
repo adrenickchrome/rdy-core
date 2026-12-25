@@ -55,7 +55,7 @@ fn hpb15_no_role_can_override_profile_or_audience() {
         .map(String::as_str)
         .collect();
     props.sort();
-    assert_eq!(props, ["keep_latest", "site", "tag", "to"]);
+    assert_eq!(props, ["keep_latest", "kungfu", "site", "tag", "to"]);
     let mut required: Vec<&str> = schema["required"]
         .as_array()
         .unwrap()

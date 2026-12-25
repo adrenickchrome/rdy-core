@@ -21,7 +21,7 @@ use rdy_engine::instructions::{Caller, Layer, PersonHost, REMINDER, REMINDER_KEY
 use rdy_engine::kungfu::{self as table, Owner};
 use rdy_engine::kungfu_counts::{Case, MAX_OBSERVATIONS, Observation, Recorder};
 use rdy_engine::kungfu_session::{SessionRegistry, SessionValues, builtin_text};
-use rmcp::model::JsonObject;
+use rmcp::model::{JsonObject, Tool};
 use serde::de::{self, Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -34,6 +34,34 @@ const BOOTSTRAP: &str = "bootstrap";
 
 /// The tool whose `kungfu` is a list, read by its own parser.
 pub(crate) const INSTRUCTIONS_TOOL: &str = "rdy_instructions";
+
+/// The full help of the `kungfu` argument on a tool that a ruleset covers (D-EQ96Q). No help
+/// holds a value.
+pub const TOOL_ARGUMENT_HELP: &str =
+    "The kungfu value of the ruleset that covers this tool, from rdy_instructions.";
+
+/// The full help of the `kungfu` list of `rdy_instructions`.
+pub const INSTRUCTIONS_ARGUMENT_HELP: &str =
+    "The kungfu values you hold, one for each ruleset you loaded.";
+
+/// Adds `kungfu` to the input schema of a registered tool (D-EQ96Q): an optional list of strings
+/// on `rdy_instructions`, an optional string on every tool that a ruleset covers, and nothing on
+/// `rdy_session`. Only the published schema changes: [`Check::of`] still takes any value, and the
+/// parameter structs, which the parser and its refusals read, do not declare it.
+pub(crate) fn declare(tool: &mut Tool) {
+    let property = if tool.name == INSTRUCTIONS_TOOL {
+        json!({"type": "array", "items": {"type": "string"}, "description": INSTRUCTIONS_ARGUMENT_HELP})
+    } else if table::policy(&tool.name).is_some_and(|p| p.ruleset.is_some()) {
+        json!({"type": "string", "description": TOOL_ARGUMENT_HELP})
+    } else {
+        return;
+    };
+    let schema = Arc::make_mut(&mut tool.input_schema);
+    // a tool with no parameters of its own has no `properties`
+    if let Value::Object(properties) = schema.entry("properties").or_insert_with(|| json!({})) {
+        properties.insert("kungfu".into(), property);
+    }
+}
 
 /// The most bytes the advisory adds to a reply's compact JSON body, with its key and separators.
 pub const ADVISORY_BYTES: usize = 512;
@@ -108,7 +136,7 @@ impl Supplied {
     }
 }
 
-/// The values one `rdy_instructions` call supplies in its hidden `kungfu` list. A list of at most
+/// The values one `rdy_instructions` call supplies in its `kungfu` list. A list of at most
 /// [`MAX_SUPPLIED`] values of the value form, duplicates collapsed, is `Valid`. Anything else (a
 /// wrong type, a malformed element, a longer list) is `Invalid`: it keeps no element and counts as
 /// a supplied value that matches no ruleset. It never refuses the call.

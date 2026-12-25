@@ -25,7 +25,7 @@ pub const MAX_TOOL_NAME_BYTES: usize = 96;
 /// The parameters that four or more tools share (D-6XAC2). The listing gives them no
 /// description; `rdy:bootstrap` explains each once. `rdy_session`'s `profile` shares only the
 /// name, so it keeps [`SESSION_PROFILE_NOTE`].
-pub const SHARED_PARAMS: [&str; 21] = [
+pub const SHARED_PARAMS: [&str; 22] = [
     "answer",
     "brief",
     "card_hash",
@@ -34,6 +34,7 @@ pub const SHARED_PARAMS: [&str; 21] = [
     "id",
     "intent",
     "kind",
+    "kungfu",
     "landing",
     "max_tokens",
     "message",

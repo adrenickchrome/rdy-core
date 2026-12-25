@@ -108,7 +108,14 @@ fn pub9_check_inputs_are_strict_and_policy_is_not_authorization() {
     };
     assert_eq!(
         props,
-        ["against", "against_baseline", "profile", "release", "scope"]
+        [
+            "against",
+            "against_baseline",
+            "kungfu",
+            "profile",
+            "release",
+            "scope"
+        ]
     );
     assert_eq!(t["inputSchema"]["required"], json!(["profile"]));
 
@@ -399,7 +406,14 @@ fn drv6_tool_description_names_the_readable_review() {
     props.sort();
     assert_eq!(
         props,
-        ["against", "against_baseline", "profile", "release", "scope"]
+        [
+            "against",
+            "against_baseline",
+            "kungfu",
+            "profile",
+            "release",
+            "scope"
+        ]
     );
     assert_eq!(t["inputSchema"]["required"], json!(["profile"]));
 }

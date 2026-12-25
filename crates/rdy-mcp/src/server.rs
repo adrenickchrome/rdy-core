@@ -290,11 +290,16 @@ impl RdyServer {
         Arc::clone(&self.state.lock().unwrap_or_else(|p| p.into_inner()).agent)
     }
 
-    /// The sum of every family router, the server's one tool registry.
+    /// The sum of every family router, the server's one tool registry, each tool's input schema
+    /// with the `kungfu` argument it takes ([`kungfu::declare`]).
     fn router() -> ToolRouter<Self> {
-        Self::family_routers()
+        let mut router = Self::family_routers()
             .into_iter()
-            .fold(ToolRouter::new(), |a, b| a + b)
+            .fold(ToolRouter::new(), |a, b| a + b);
+        for route in router.map.values_mut() {
+            kungfu::declare(&mut route.attr);
+        }
+        router
     }
 
     /// Every registered tool's full metadata, in name order: what full help reads
