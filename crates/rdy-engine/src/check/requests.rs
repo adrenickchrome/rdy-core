@@ -162,14 +162,24 @@ pub(crate) fn holder(
         if !st.has_view(&change.view) {
             return Ok(None);
         }
-        let base = at_base(st, st.effective_base(&change.view))?;
+        let base_at = st.effective_base(&change.view);
+        let base = at_base(st, base_at)?;
         let included = st.included(&change.view);
-        let Some(at) = included.iter().position(|h| h == c) else {
+        if !included.contains(c) {
             // a change its view no longer includes reads on the view's base alone
             return Ok(Some(change_holder(st, &base, &[change], 0)));
-        };
+        }
         let mut changes = Vec::with_capacity(included.len());
+        let mut at = 0;
         for h in included.iter() {
+            // a source already in the base adds nothing ahead of the change, and would put
+            // its older text over the base's
+            if h != c && reader.landed_by_replay(h, base_at.as_ref())? {
+                continue;
+            }
+            if h == c {
+                at = changes.len();
+            }
             changes.push(reader.change(h)?);
         }
         return Ok(Some(change_holder(st, &base, &changes, at)));

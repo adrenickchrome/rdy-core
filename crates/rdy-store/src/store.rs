@@ -6332,11 +6332,7 @@ impl StoreReader {
 
     /// Whether `change` landed at or before landing `base` only through a replay: the landing
     /// it reads landed at does not carry it itself (D-NME32).
-    pub(crate) fn landed_by_replay(
-        &self,
-        change: &Hash,
-        base: Option<&Hash>,
-    ) -> Result<bool, StoreError> {
+    pub fn landed_by_replay(&self, change: &Hash, base: Option<&Hash>) -> Result<bool, StoreError> {
         let (Some(base), Some(l)) = (base, self.index().landing_of(change)?) else {
             return Ok(false);
         };

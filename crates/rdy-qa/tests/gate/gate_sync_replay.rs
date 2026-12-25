@@ -550,9 +550,10 @@ const READERS: [(&str, &str, Reads); 37] = [
 /// landing is on that chain (`skipped_change`); a root off canon and a view history walk all of
 /// the held payload. The deps of a write and the merge of a view read it too: a view's change
 /// that landed only through a replay at or before the view's base is in that base already
-/// (`landed_by_replay`).
+/// (`landed_by_replay`). The selection of a proposal, the plan of a view and its net tensions
+/// leave such a change out (`without_replayed`).
 const ADDED: [(&str, &str); 6] = [
-    ("crates/rdy-engine/src/gate.rs", "propose_relayed"),
+    ("crates/rdy-engine/src/gate.rs", "without_replayed"),
     ("crates/rdy-store/src/view.rs", "view_rebase_rechained"),
     ("crates/rdy-engine/src/history.rs", "writer_of"),
     ("crates/rdy-store/src/closure.rs", "held_spine"),
