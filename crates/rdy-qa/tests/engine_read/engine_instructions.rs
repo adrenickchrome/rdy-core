@@ -2082,3 +2082,411 @@ fn agi2_meta_and_projectless_hints_follow_connection_state() {
     let bad = at(&broken, true);
     assert!(projectless(&bad, &req(&[], false)).is_err());
 }
+
+/// A request that loads `load` and claims `profiles` (D-5HE10).
+fn claiming(load: &[&str], profiles: &[&str]) -> LoadRequest {
+    req(load, false).with_profiles(&strings(profiles)).unwrap()
+}
+
+/// The reply of `srcs` for a call that loads `load` and claims `profiles`.
+fn claim(srcs: &[(&Rdy, Layer)], load: &[&str], profiles: &[&str]) -> Reply {
+    let req = claiming(load, profiles);
+    let cs = srcs
+        .iter()
+        .map(|(r, l)| instructions::collect(&r.read(), l.clone(), &req).unwrap())
+        .collect();
+    instructions::merge(cs, &req).unwrap()
+}
+
+/// Each delivered row's id, in reply order.
+fn delivered_ids(reply: &Reply) -> Vec<String> {
+    reply.instructions.iter().map(|i| i.id.clone()).collect()
+}
+
+/// A landed project: the required `baseline`, and three optional rulesets. `review` holds one
+/// profile rule first and one rule with another selector; `coding` holds its profile rule last,
+/// beside another selector; `billing` names no profile.
+struct Profiles {
+    s: Src,
+    base: Vec<String>,
+    review: String,
+    review_ids: Vec<String>,
+    coding: String,
+    coding_ids: Vec<String>,
+}
+
+fn profile_sets() -> Profiles {
+    let mut s = source("Each agent reads the rules of its work");
+    let d = s.decision.clone();
+    let r = &mut s.r;
+    let (_, base) = ruleset(
+        r,
+        "w",
+        "baseline",
+        "Baseline",
+        Some(true),
+        None,
+        &[rule(&["act:write"], "Write small changes.")],
+        &d,
+    );
+    let (review, review_ids) = ruleset(
+        r,
+        "w",
+        "review",
+        "Review",
+        None,
+        Some("For reviewers."),
+        &[
+            rule(&["profile:reviewer"], "Read the whole diff."),
+            nested(&["act:review"], "State each finding."),
+        ],
+        &d,
+    );
+    let (coding, coding_ids) = ruleset(
+        r,
+        "w",
+        "coding",
+        "Coding",
+        None,
+        None,
+        &[
+            rule(&["area:tests"], "Name each test."),
+            rule(&["profile:coder", "act:write"], "Run the tests."),
+        ],
+        &d,
+    );
+    ruleset(
+        r,
+        "w",
+        "billing",
+        "Billing",
+        None,
+        None,
+        &[rule(&["area:billing"], "Bill in cents.")],
+        &d,
+    );
+    land(r, "w").unwrap();
+    Profiles {
+        s,
+        base,
+        review,
+        review_ids,
+        coding,
+        coding_ids,
+    }
+}
+
+/// One valued call of the project `s` with no meta project, claiming `profiles`.
+fn valued(
+    s: &Src,
+    load: &[&str],
+    profiles: &[&str],
+    values: &SessionValues,
+) -> instructions::Delivered {
+    let home = tempfile::tempdir().unwrap();
+    let host = at(&home.path().join("meta"), false);
+    let st = s.r.read();
+    let mut delivered = instructions::deliver_valued(
+        Some((&st, s.dir.path())),
+        &claiming(load, profiles),
+        &caller(),
+        Some(&host),
+        values,
+    )
+    .unwrap();
+    // the setup hint names this call's temporary home
+    delivered.reply.hint = None;
+    delivered
+}
+
+fn value_of<'a>(d: &'a instructions::Delivered, handle: &str) -> Option<&'a str> {
+    d.valued
+        .iter()
+        .find(|v| v.handle == handle)
+        .map(|v| v.value.as_str())
+}
+
+fn rows_of<'a>(d: &'a instructions::Delivered, handle: &str) -> Vec<&'a InstructionRow> {
+    d.reply
+        .instructions
+        .iter()
+        .filter(|r| r.ruleset == handle)
+        .collect()
+}
+
+fn stored_value_line(value: &str) -> String {
+    format!("\nKungfu: {value}. Pass this value when you load this ruleset again.\n")
+}
+
+#[test]
+fn ap74_t3_a_claimed_profile_delivers_the_whole_ruleset() {
+    let f = profile_sets();
+    for layer in [Layer::Project, Layer::Person] {
+        let srcs = [(&f.s.r, layer.clone())];
+        let r = claim(&srcs, &[], &["reviewer"]);
+        // every rule of the ruleset arrives, the one with another selector too
+        assert_eq!(
+            delivered_ids(&r),
+            [&f.base[..], &f.review_ids[..]].concat(),
+            "{layer}"
+        );
+        // the menu is the menu of a call with no claim
+        let plain = claim(&srcs, &[], &[]);
+        assert_eq!(r.menu, plain.menu, "{layer}");
+        // a name matches exactly, and a name that no ruleset has adds nothing
+        for other in ["Reviewer", "review", "reviewer2"] {
+            assert_eq!(claim(&srcs, &[], &[other]), plain, "{other}");
+        }
+        // a profile rule that is not the ruleset's first one takes it whole too
+        assert_eq!(
+            delivered_ids(&claim(&srcs, &[], &["coder"])),
+            [&f.base[..], &f.coding_ids[..]].concat(),
+            "{layer}"
+        );
+    }
+}
+
+#[test]
+fn ap74_t3_no_claim_delivers_what_it_does_today() {
+    let f = profile_sets();
+    let plain = deliver(&[(&f.s.r, Layer::Project)], &[]).unwrap();
+    // the required ruleset alone: a profile selector delivers nothing by itself
+    assert_eq!(delivered_ids(&plain), f.base);
+    for profiles in [&[][..], &["nobody"]] {
+        let r = claim(&[(&f.s.r, Layer::Project)], &[], profiles);
+        assert_eq!(
+            r.to_json().unwrap(),
+            plain.to_json().unwrap(),
+            "{profiles:?}"
+        );
+    }
+    // and so for a whole call, its value lines included
+    let values = SessionValues::ephemeral().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let host = at(&home.path().join("meta"), false);
+    let st = f.s.r.read();
+    let call = |load: &LoadRequest| {
+        instructions::deliver_valued(
+            Some((&st, f.s.dir.path())),
+            load,
+            &caller(),
+            Some(&host),
+            &values,
+        )
+        .unwrap()
+    };
+    let today = call(&req(&[], false));
+    for profiles in [&[][..], &["nobody"]] {
+        let got = call(&claiming(&[], profiles));
+        assert_eq!(got.valued, today.valued, "{profiles:?}");
+        assert_eq!(
+            got.reply.to_json().unwrap(),
+            today.reply.to_json().unwrap(),
+            "{profiles:?}"
+        );
+    }
+}
+
+#[test]
+fn ap74_t3_two_profiles_deliver_both() {
+    let f = profile_sets();
+    let srcs = [(&f.s.r, Layer::Project)];
+    let both = claim(&srcs, &[], &["reviewer", "coder"]);
+    assert_eq!(
+        delivered_ids(&both),
+        [&f.base[..], &f.review_ids[..], &f.coding_ids[..]].concat()
+    );
+    // order has no meaning, and duplicates collapse
+    let again = claim(&srcs, &[], &["coder", "reviewer", "coder"]);
+    assert_eq!(again.to_json().unwrap(), both.to_json().unwrap());
+    assert_eq!(
+        claiming(&[], &["coder", "reviewer", "coder"]),
+        claiming(&[], &["reviewer", "coder"])
+    );
+    assert_eq!(
+        claiming(&[], &["reviewer", "coder", "reviewer"]).profiles(),
+        ["coder", "reviewer"]
+    );
+}
+
+#[test]
+fn ap74_t3_a_required_or_loaded_profile_ruleset_arrives_once() {
+    let mut s = source("A rule arrives once");
+    let d = s.decision.clone();
+    let (must, must_ids) = ruleset(
+        &mut s.r,
+        "w",
+        "must",
+        "Must",
+        Some(true),
+        None,
+        &[
+            rule(&["profile:reviewer"], "Sign the review."),
+            rule(&["all"], "Keep it short."),
+        ],
+        &d,
+    );
+    let (maybe, maybe_ids) = ruleset(
+        &mut s.r,
+        "w",
+        "maybe",
+        "Maybe",
+        None,
+        None,
+        &[rule(&["profile:reviewer"], "Read the whole diff.")],
+        &d,
+    );
+    land(&mut s.r, "w").unwrap();
+    let values = SessionValues::ephemeral().unwrap();
+    // the required one is also claimed; the other is loaded and claimed
+    for load in [vec![p(&maybe)], vec![p(&maybe), p(&must), maybe.clone()]] {
+        let load: Vec<&str> = load.iter().map(String::as_str).collect();
+        let got = valued(&s, &load, &["reviewer"], &values);
+        let stored: Vec<String> = got
+            .reply
+            .instructions
+            .iter()
+            .filter(|i| i.layer != Layer::Rdy)
+            .map(|i| i.id.clone())
+            .collect();
+        assert_eq!(stored, [&must_ids[..], &maybe_ids[..]].concat(), "{load:?}");
+        for set in [p(&must), p(&maybe)] {
+            assert_eq!(got.valued.iter().filter(|v| v.handle == set).count(), 1);
+            let lines: usize = rows_of(&got, &set)
+                .iter()
+                .map(|r| r.text.matches("\nKungfu: ").count())
+                .sum();
+            assert_eq!(lines, 1, "{set}");
+        }
+    }
+}
+
+#[test]
+fn ap74_t3_a_profile_ruleset_has_its_kungfu_value() {
+    let f = profile_sets();
+    let values = SessionValues::ephemeral().unwrap();
+    let review = p(&f.review);
+    let got = valued(&f.s, &[], &["reviewer"], &values);
+    let value = value_of(&got, &review).expect("a value").to_string();
+    let rows = rows_of(&got, &review);
+    assert_eq!(rows.len(), 2);
+    assert!(!rows[0].text.contains("Kungfu: "), "{}", rows[0].text);
+    assert_eq!(
+        rows[1].text,
+        format!("State each finding.{}", stored_value_line(&value))
+    );
+    assert_eq!(value_of(&got, &p(&f.coding)), None);
+    // the value of the ruleset is the one that a load of it states
+    let loaded = valued(&f.s, &[&review], &[], &values);
+    assert_eq!(value_of(&loaded, &review), Some(value.as_str()));
+    assert_eq!(loaded.reply.instructions, got.reply.instructions);
+    // with no claim it has none
+    assert_eq!(value_of(&valued(&f.s, &[], &[], &values), &review), None);
+}
+
+#[test]
+fn ap74_t3_a_changed_rule_changes_the_value() {
+    let mut f = profile_sets();
+    let values = SessionValues::ephemeral().unwrap();
+    let review = p(&f.review);
+    let before = valued(&f.s, &[], &["reviewer"], &values);
+    let before = value_of(&before, &review).expect("a value").to_string();
+    // the rule that changes is the one that no claim selects by itself
+    write(
+        &mut f.s.r,
+        "w2",
+        json!([{"op": "update", "id": f.review_ids[1], "body": "State each finding once."}]),
+    )
+    .unwrap();
+    land(&mut f.s.r, "w2").unwrap();
+    let after = valued(&f.s, &[], &["reviewer"], &values);
+    let value = value_of(&after, &review).expect("a value");
+    assert_ne!(value, before);
+    assert_eq!(
+        rows_of(&after, &review)[1].text,
+        format!("State each finding once.{}", stored_value_line(value))
+    );
+}
+
+#[test]
+fn ap74_t3_the_menu_hints_name_the_profiles() {
+    let f = profile_sets();
+    for profiles in [&[][..], &["reviewer"]] {
+        let r = claim(&[(&f.s.r, Layer::Project)], &[], profiles);
+        let hints = |doc: &str| {
+            r.menu
+                .iter()
+                .find(|m| m.id == p(doc))
+                .unwrap()
+                .hints
+                .clone()
+        };
+        assert_eq!(hints(&f.review), ["profile:reviewer", "act:review"]);
+        assert_eq!(
+            hints(&f.coding),
+            ["area:tests", "profile:coder", "act:write"]
+        );
+    }
+}
+
+#[test]
+fn ap74_t3_seventeen_names_are_refused() {
+    const NAME_FIX: &str = "use 1 to 64 letters, digits, -, _ or ., with a letter or digit at each end; not none, work, canon, inflight, reaffirm-… or adopt-…";
+    let refused = |names: &[String]| {
+        let e = LoadRequest::default().with_profiles(names).unwrap_err();
+        (e.code.to_string(), e.message, e.fix)
+    };
+    let too_many = (
+        "E_LIMIT".to_string(),
+        "profile holds more than 16 names".to_string(),
+        "state at most 16 profiles".to_string(),
+    );
+    let mut names: Vec<String> = (0..16).map(|i| format!("p{i}")).collect();
+    assert_eq!(
+        LoadRequest::default()
+            .with_profiles(&names)
+            .unwrap()
+            .profiles()
+            .len(),
+        16
+    );
+    names.push("p16".into());
+    assert_eq!(refused(&names), too_many);
+    // the list is counted before any name is read, and before duplicates collapse
+    assert_eq!(refused(&vec!["none".to_string(); 17]), too_many);
+    let long = "a".repeat(65);
+    for bad in [
+        "",
+        "-a",
+        "a-",
+        "a b",
+        "profile:a",
+        "none",
+        "work",
+        "canon",
+        "inflight",
+        "reaffirm-x",
+        "adopt-x",
+        long.as_str(),
+    ] {
+        assert_eq!(
+            refused(&["reviewer".to_string(), bad.to_string()]),
+            (
+                "E_BAD_INPUT".to_string(),
+                format!("profile \"{bad}\" is not a profile name"),
+                NAME_FIX.to_string()
+            )
+        );
+    }
+    // a huge name is not echoed whole
+    let (code, message, _) = refused(&["a".repeat(100_000)]);
+    assert_eq!(code, "E_BAD_INPUT");
+    assert!(message.len() < 200, "{}", message.len());
+    for good in ["a", "Reviewer", "code_review.v2", &"a".repeat(64)] {
+        assert!(
+            LoadRequest::default()
+                .with_profiles(&[good.to_string()])
+                .is_ok()
+        );
+    }
+}

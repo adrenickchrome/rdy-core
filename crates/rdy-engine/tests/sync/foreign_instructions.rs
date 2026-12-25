@@ -391,6 +391,11 @@ impl PersonHost for Host {
 /// Writes a landed ruleset `name` with one instruction `body` (selector `all`) into `r`; its
 /// reason is a decision that the same write creates. Returns the instruction's id.
 fn local_rule(r: &mut Rdy, name: &str, body: &str) -> String {
+    local_rule_for(r, name, body, "all")
+}
+
+/// [`local_rule`] with the selector `selector`.
+fn local_rule_for(r: &mut Rdy, name: &str, body: &str, selector: &str) -> String {
     let w = write(
         r,
         name,
@@ -418,7 +423,7 @@ fn local_rule(r: &mut Rdy, name: &str, body: &str) -> String {
         r,
         name,
         json!([{"op": "create", "type": "instruction", "id": "$i", "parent": w.created["$d"],
-                "fields": {"applies_to": ["all"]}, "body": body,
+                "fields": {"applies_to": [selector]}, "body": body,
                 "links": {"decided_by": [{"target": d}]}}]),
     );
     land(r, name);
@@ -1290,4 +1295,105 @@ fn rpl22_a_revoked_link_leaves_out_an_erased_rule() {
             assert!(!all.contains("Erased rule."), "{what}: {all}");
         }
     }
+}
+
+/// D-5HE10: a claim takes a project or a person ruleset whole. In an organization, team or cited
+/// ruleset the profile selector is a menu hint only: sets are rdyhub's.
+#[test]
+fn ap74_t3_an_organization_or_cited_ruleset_is_not_delivered_by_profile() {
+    let org = repo(7);
+    let team = repo(8);
+    let lib = repo(9);
+    let mut fx = fixture(&[
+        ("org", org, "pf-AGNT1"),
+        ("ops", team, "pf-AGNT1"),
+        ("lib", lib, "pf-AGNT1"),
+    ]);
+    let profiled = |prefix: &str| {
+        let d = format!("d-{prefix}DC");
+        let why_id = format!("D-{prefix}WH");
+        let first = format!("ai-{prefix}01");
+        let second = format!("ai-{prefix}02");
+        vec![
+            doc(&d, &format!("{prefix} rules"), false),
+            why(&why_id, "Because."),
+            rule(
+                &first,
+                &d,
+                "For reviewers.",
+                &["profile:reviewer"],
+                false,
+                &why_id,
+            ),
+            rule(&second, &d, "On review.", &["act:review"], false, &why_id),
+        ]
+    };
+    let (o, t, c) = (profiled("GRP"), profiled("TEA"), profiled("KBX"));
+    let eo = fx.deliver("org", "o1", org, Some(ForeignSet::Organization), &refs(&o));
+    let et = fx.deliver(
+        "ops",
+        "t1",
+        team,
+        Some(ForeignSet::Team("platform".into())),
+        &refs(&t),
+    );
+    fx.deliver("lib", "c1", lib, None, &refs(&c));
+    fx.pin("org", &["ai-GRP01", "ai-GRP02"]);
+    fx.pin("ops", &["ai-TEA01", "ai-TEA02"]);
+    fx.pin("lib", &["ai-KBX01", "ai-KBX02"]);
+    fx.adopt(org, &eo.entry);
+    fx.adopt(team, &et.entry);
+    // the project's own ruleset shows that the claim is heard
+    let local = local_rule_for(&mut fx.r, "review", "Project review.", "profile:reviewer");
+
+    let values = rdy_engine::kungfu_session::SessionValues::ephemeral().unwrap();
+    let host = Host::none(fx._d.path());
+    let call = |load: &LoadRequest| {
+        instructions::deliver_valued(
+            Some((&fx.r.read(), fx.r.root())),
+            load,
+            &caller(),
+            Some(&host),
+            &values,
+        )
+        .unwrap()
+    };
+    let claim = LoadRequest::default()
+        .with_profiles(&["reviewer".to_string()])
+        .unwrap();
+    let got = call(&claim);
+    let stored: Vec<&str> = got
+        .reply
+        .instructions
+        .iter()
+        .filter(|i| i.layer != Layer::Rdy)
+        .map(|i| i.id.as_str())
+        .collect();
+    assert_eq!(stored, [local.as_str()]);
+    let foreign = [
+        "organization:org:d-GRPDC",
+        "team:platform:ops:d-TEADC",
+        "cited:lib:d-KBXDC",
+    ];
+    for handle in foreign {
+        let entry = got.reply.menu.iter().find(|m| m.id == handle).unwrap();
+        assert_eq!(entry.hints, ["profile:reviewer", "act:review"], "{handle}");
+        assert!(got.valued.iter().all(|v| v.handle != handle), "{handle}");
+    }
+    assert!(got.valued.iter().any(|v| v.layer == Layer::Project));
+    // a load by the menu id still brings the whole set ruleset, once
+    let loaded = call(
+        &LoadRequest::parse(&[foreign[0].to_string()])
+            .unwrap()
+            .with_profiles(&["reviewer".to_string()])
+            .unwrap(),
+    );
+    let ids = ids(&loaded.reply);
+    for id in ["ai-GRP01", "ai-GRP02", local.as_str()] {
+        assert_eq!(ids.iter().filter(|i| **i == id).count(), 1, "{id}: {ids:?}");
+    }
+    assert!(
+        !ids.contains(&"ai-TEA01") && !ids.contains(&"ai-KBX01"),
+        "{ids:?}"
+    );
 }

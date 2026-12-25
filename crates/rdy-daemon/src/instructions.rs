@@ -134,7 +134,13 @@ impl PersonReader {
         load: &LoadRequest,
         caller: &Caller,
     ) -> Result<Contribution, RdyError> {
-        let args = json!({"load": load.given(), "part": true});
+        let mut args = json!({"load": load.given(), "part": true});
+        // sent only when there are any: a daemon that knows no profiles serves a call with none,
+        // and its refusal of a call with some is that call's refusal
+        let profiles = load.profiles();
+        if !profiles.is_empty() {
+            args["profiles"] = json!(profiles);
+        }
         let session = json!({"actor": caller.actor, "run": caller.run});
         let asked = self.ask(meta, "read", session, "instructions", args, None)?;
         let part = asked.get("contribution").cloned().unwrap_or(Value::Null);

@@ -687,3 +687,127 @@ fn agi4_cli_full_matches_mcp_inside_and_outside_projects() {
         n_one
     );
 }
+
+#[test]
+fn ap74_t3_the_cli_takes_profiles() {
+    const SETS: &[Set] = &[
+        Set {
+            name: "review",
+            title: "Review",
+            required: false,
+            lead: None,
+            rules: &[
+                (&["profile:reviewer"], "Read the whole diff."),
+                (&["act:review"], "State each finding."),
+            ],
+        },
+        Set {
+            name: "coding",
+            title: "Coding",
+            required: false,
+            lead: None,
+            rules: &[(&["profile:coder"], "Run the tests.")],
+        },
+    ];
+    const MINE: &[Set] = &[Set {
+        name: "mine",
+        title: "Mine",
+        required: false,
+        lead: None,
+        rules: &[(&["profile:reviewer"], "Answer in British English.")],
+    }];
+    let w = World::new();
+    let (pd, md) = (w.project(), w.project());
+    let pa = author(pd.path(), "Each agent reads its own rules", SETS);
+    let ma = author(md.path(), "One spelling in every reply", MINE);
+    w.person(md.path());
+    let ids = |v: &Value| -> Vec<String> {
+        authored(v, "instructions")
+            .iter()
+            .map(|r| r["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let reviewer = [
+        pa.rules[0][0].clone(),
+        pa.rules[0][1].clone(),
+        ma.rules[0][0].clone(),
+    ];
+    // a direct run first, while no daemon holds a store: it opens both stores itself
+    let direct = ["--no-daemon", "instructions", "--profile", "reviewer"];
+    assert_eq!(ids(&ok_json(&w, pd.path(), &direct)), reviewer);
+    assert!(w.daemon_pid(pd.path()).is_none(), "no daemon was started");
+    assert!(ids(&ok_json(&w, pd.path(), &["instructions"])).is_empty());
+    let one = ok_json(&w, pd.path(), &["instructions", "--profile", "reviewer"]);
+    assert_eq!(ids(&one), reviewer, "{one}");
+    // repeated, one name each time
+    let two = [
+        "instructions",
+        "--profile",
+        "reviewer",
+        "--profile",
+        "coder",
+    ];
+    assert_eq!(
+        ids(&ok_json(&w, pd.path(), &two)),
+        [
+            pa.rules[0][0].clone(),
+            pa.rules[0][1].clone(),
+            pa.rules[1][0].clone(),
+            ma.rules[0][0].clone(),
+        ]
+    );
+    // the claim holds for its call alone
+    assert!(ids(&ok_json(&w, pd.path(), &["instructions"])).is_empty());
+    let t = ok_text(&w, pd.path(), &["instructions", "--profile", "reviewer"]);
+    assert!(t.contains("State each finding."), "{t}");
+    assert!(t.contains("hints: profile:reviewer, act:review"), "{t}");
+    let extra = w.rdy(pd.path(), &["instructions", "--profile", "a", "b"]);
+    assert_eq!(extra.status.code(), Some(2), "one name per --profile");
+
+    let many: Vec<String> = (0..17).map(|i| format!("p{i}")).collect();
+    let mut seventeen = vec!["instructions"];
+    for n in &many {
+        seventeen.extend(["--profile", n.as_str()]);
+    }
+    let (ok, e) = w.json(pd.path(), &seventeen);
+    assert!(!ok && e.to_string().contains("E_LIMIT"), "{e}");
+    assert!(
+        e.to_string().contains("profile holds more than 16 names"),
+        "{e}"
+    );
+    let (ok, e) = w.json(pd.path(), &["instructions", "--profile", "none"]);
+    assert!(!ok && e.to_string().contains("E_BAD_INPUT"), "{e}");
+    assert!(e.to_string().contains("is not a profile name"), "{e}");
+
+    // outside every project: the person's project answers
+    let outside = short_tempdir();
+    let out = json_at(
+        &w,
+        outside.path(),
+        &["instructions", "--profile", "reviewer"],
+    );
+    assert_eq!(ids(&out), [ma.rules[0][0].clone()], "{out}");
+    // with no rules project either, the CLI reads no project and still checks the names
+    let w2 = World::new();
+    let nowhere = short_tempdir();
+    json_at(
+        &w2,
+        nowhere.path(),
+        &["instructions", "--profile", "reviewer"],
+    );
+    let mut cmd = rdy_qa::fixtures::rdy_command();
+    cmd.args(["--json", "instructions", "--profile", "none"])
+        .env_remove("RDY_ACTOR")
+        .env_remove("RDY_RUN")
+        .env_remove("RDY_NO_DAEMON")
+        .envs(w2.env())
+        .current_dir(nowhere.path());
+    for name in w2.removed_env() {
+        cmd.env_remove(name);
+    }
+    let out = rdy_qa::fixtures::output_within(&mut cmd, std::time::Duration::from_secs(120))
+        .expect("rdy ran");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(err.contains("is not a profile name"), "{err}");
+}

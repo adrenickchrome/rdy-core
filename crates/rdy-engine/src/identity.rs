@@ -14,7 +14,8 @@ use rdy_model::actor::{is_name_byte, is_name_end};
 
 const ACTOR_FIX: &str =
     "use human:<name>, agent:<name>, agent:<handle>/<name> or ci:<repo_id>/<name>";
-const RUN_FIX: &str = "use 1 to 64 letters, digits, -, _ or ., with a letter or digit at each end; not none, work, canon, inflight, reaffirm-\u{2026} or adopt-\u{2026}";
+/// The fix of a name outside the run form, a claimed profile name included.
+pub(crate) const RUN_FIX: &str = "use 1 to 64 letters, digits, -, _ or ., with a letter or digit at each end; not none, work, canon, inflight, reaffirm-\u{2026} or adopt-\u{2026}";
 
 /// The fallback name when USER is absent or normalizes to nothing.
 const UNKNOWN: &str = "unknown";
