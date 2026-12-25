@@ -1352,6 +1352,123 @@ fn r7869_check_landing_passes_a_choosing_landing_and_its_replay() {
     pushed("holder-replay", "hub", tip, "push", replay);
 }
 
+/// FAC-1317: a project replays a local rewording onto hub canon, rewords the same paragraph
+/// again and pushes. The holder takes the push and passes its own check, whichever of the source
+/// change and its replay has the smaller hash.
+#[test]
+fn fac1317_a_push_of_an_edit_after_a_replay_passes_the_holder_check() {
+    use rdy_engine::sync_fetch::{self, HubState};
+    use rdy_engine::sync_replay::{self, PULLED, PullRequest};
+    use rdy_store::sync_state::{SyncCanon, SyncStep};
+    use rdy_store::take_batch::FetchTarget;
+    let _clock = rdy_engine::pin_clock(AT);
+    let canon = StreamPurpose::CanonHistory;
+    let mut seen = [false; 2];
+    for i in 0..64 {
+        let dir = tempfile::tempdir().unwrap();
+        let (pd, ld) = (dir.path().join("p"), dir.path().join("l"));
+        let at = |name: &str| dir.path().join(name);
+        let mut p = project(&pd);
+        let repo = repo_of(&p);
+        let w = doc(&mut p, "w0", "Canon", "The hub keeps one canon.");
+        let prose = w.created["$p"].clone();
+        let base = land(&mut p, "w0");
+        p.close().unwrap();
+        copy_dir(&pd, &ld);
+        let mut p = Rdy::open(&pd).unwrap();
+        doc(&mut p, "other", "Other", "The hub moved.");
+        let tip = land(&mut p, "other");
+        p.close().unwrap();
+
+        let mut l = Rdy::open(&ld).unwrap();
+        l.store_mut()
+            .write_sync(
+                "origin",
+                vec![SyncStep::Canon(SyncCanon {
+                    repo_id: repo,
+                    url: HUB_URL.into(),
+                    fetched: Some(base),
+                    applied: Some(base),
+                    held: None,
+                })],
+            )
+            .unwrap();
+        let reword = |body: String| json!([{"op": "update", "id": prose, "body": body}]);
+        let change_of =
+            |l: &Rdy, landing: Hash| l.store().reader().landing(&landing).unwrap().changes[0];
+        write_j(&mut l, "local", reword(format!("local {i}")));
+        let landing = land(&mut l, "local");
+        let source = change_of(&l, landing);
+        export(&pd, canon, tip, Some(base), &at("fetch"));
+        let target = FetchTarget {
+            remote: "origin".into(),
+            url: HUB_URL.into(),
+            purpose: canon,
+            root: tip,
+            view: None,
+        };
+        sync_fetch::fetch(&mut l, &files(&[&at("fetch")]), &target).unwrap();
+        let puller = Session {
+            actor: "human:puller".into(),
+            run: None,
+            role: Role::Writer,
+            kind: SessionKind::Human,
+        };
+        let out = sync_replay::pull(
+            &mut l,
+            &puller,
+            &PullRequest {
+                remote: "origin".into(),
+                hub: HubState {
+                    repo_id: Some(repo),
+                    canon: Some(tip),
+                },
+                take: false,
+                strict: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(out.status, PULLED, "{out:?}");
+        let replayed = l.store().reader().canon_head().unwrap().unwrap();
+        let replay = change_of(&l, replayed);
+        write_j(&mut l, "local", reword("reworded again".into()));
+        let head = land(&mut l, "local");
+        l.close().unwrap();
+
+        export(&pd, canon, tip, None, &at("hub"));
+        export(&ld, canon, head, Some(tip), &at("push"));
+        let hub = StoreHandle::create_holder(&at("holder"), repo).unwrap();
+        let seed = check(&hub.snapshot().unwrap(), &[&at("hub")]).unwrap();
+        assert_eq!(
+            hub.move_canon(&seed, CanonMove::Seed, None).unwrap(),
+            moved(tip)
+        );
+        drop(seed);
+        let s = hub.snapshot().unwrap();
+        let q = check(&s, &[&at("push")])
+            .unwrap_or_else(|e| panic!("source {source}, replay {replay}: {e:#?}"));
+        assert_eq!(
+            hub.move_canon(&q, CanonMove::Extend, Some(tip)).unwrap(),
+            moved(head)
+        );
+        drop((q, s));
+        hub.close().unwrap();
+        let raw = Rdy::open_holder(&at("holder")).unwrap();
+        raw.store()
+            .reader()
+            .check_holder()
+            .unwrap_or_else(|e| panic!("source {source}, replay {replay}: {e}"));
+        seen[usize::from(source < replay)] = true;
+        if seen == [true; 2] {
+            return;
+        }
+    }
+    panic!(
+        "64 tries never gave both hash orders: source smaller {}, source larger {}",
+        seen[1], seen[0]
+    );
+}
+
 /// What the engine's own evaluator gives for landing `l` on the published state of `r`.
 fn oracle(r: &Rdy, l: Hash, inputs: &CheckInputs) -> LandingCheck {
     let st = r.read();
