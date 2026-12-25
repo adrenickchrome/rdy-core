@@ -41,7 +41,22 @@
 //! On a stop, canon keeps the landings replayed so far. A new view `pull-<n>`, which the caller
 //! owns, gets the changes of L and of every later unpushed landing by the ordinary view replay
 //! (the caller is their author), never a removal's carrier change and never a change that holds
-//! removed content (D-3M81W). For each block of removed content such a change writes, the view
+//! removed content (D-3M81W).
+//!
+//! The view leaves out the acceptance change that a landing's own record names
+//! ([`landing_acceptance`]), or the replay of it that the landing holds after an earlier pull
+//! (D-HE3DQ). So each decision that the landing accepted is proposed again in the view, the
+//! approve card lists it, and the view's landing accepts it with a new acceptance change. An
+//! acceptance change that a person replayed by hand into the landed view, or that an older rdy
+//! copied into a `pull-<n>` view, is in that landing as an ordinary change, and stays.
+//!
+//! A later parked change to a block that the acceptance wrote has the acceptance's version as
+//! its base, which the view does not hold: it is a recorded conflict, and a person resolves it.
+//! Its dep on the acceptance counts as a dep on what the acceptance depends on, so it follows the
+//! change that made the block. A block that the view puts under a conflicted block is accepted
+//! when canon holds that parent or one of the changes creates it.
+//!
+//! For each block of removed content that a change of L or of a later landing writes, the view
 //! records a conflict that names the removal and holds no text, until the person writes the
 //! block there again (D-FNRXT, [`crate::sync_redaction::removal_conflicts`]). The reply lists
 //! each such block with the removal that removed it, and no text of it (`removed`).
@@ -58,8 +73,9 @@ use crate::landing_check::{CheckInputs, LandingCheck, PrevState, check_landing_o
 use crate::read_state::ReadState;
 use crate::readiness::Candidate;
 use crate::readiness::assessment::assess_wire;
-use crate::readiness::check::landing_acceptance;
+use crate::readiness::check::{landing_acceptance, replay_exempt};
 use crate::sync_fetch::HubState;
+use crate::views::replay::Remainder;
 use crate::views::{Eligibility, owner_of};
 use crate::{Rdy, Scope, Session};
 use rdy_model::assessment::{AssessedPolicy, AssessmentV2, PolicyRef, PolicyVerdict};
@@ -598,21 +614,38 @@ fn replay_one(
 /// without a removal's carrier change (D-HVZC9) and without a change that holds removed
 /// content (D-3M81W), whose blocks `removed` gains, each with its removal, and `marks` each
 /// with the removed version it writes, once per block (D-FNRXT: the view's conflicts).
+///
+/// It also leaves out each landing's acceptance change, or the replay of it that the landing
+/// holds (D-HE3DQ). The landing record names it ([`landing_acceptance`]). `left_out` gains each
+/// change left out so, with its deps, which keep the view's order. An acceptance change that
+/// holds removed content still gives its `removed` rows and marks.
 fn remainder_changes(
-    reader: &StoreReader,
+    st: &ReadState,
     landings: &[Hash],
     removed: &mut Vec<RemovedBlock>,
     marks: &mut Vec<crate::sync_redaction::RemovalMark>,
+    left_out: &mut HashMap<Hash, Vec<Hash>>,
 ) -> Result<Vec<Hash>, RdyError> {
+    let reader = st.reader();
     let mut out = vec![];
     let mut seen = HashSet::new();
     for l in landings {
-        for c in reader.landing(l)?.changes {
+        let record = reader.landing(l)?;
+        let acceptance = landing_acceptance(reader, &record)?;
+        for c in record.changes {
             if reader.redaction_for_carrier(&c)?.is_some() || !seen.insert(c) {
                 continue;
             }
             let blocks = crate::sync_redaction::removed_ops(reader, &c)?;
             if blocks.is_empty() {
+                // with an exemption that exempts nothing: `c` is the acceptance or a replay
+                if acceptance.is_some() {
+                    let change = reader.change(&c)?;
+                    if replay_exempt(st, &change, acceptance, |_| Ok(false))? {
+                        left_out.insert(c, change.deps);
+                        continue;
+                    }
+                }
                 out.push(c);
                 continue;
             }
@@ -637,12 +670,15 @@ fn remainder_changes(
 ///
 /// `eligible` holds the sources that the pull's published state reached before its canon moved
 /// (D-99CWC). The new view's state supplies the target only, never the source roots.
+/// `remainder` holds what [`remainder_changes`] left out.
+#[allow(clippy::too_many_arguments)]
 fn remainder_view(
     rdy: &mut Rdy,
     s: &Session,
     st: &ReadState,
     inputs: &CheckInputs,
     sources: &[Hash],
+    remainder: &Remainder,
     marks: &[crate::sync_redaction::RemovalMark],
     eligible: &mut Eligibility<'_>,
 ) -> Result<String, RdyError> {
@@ -660,6 +696,7 @@ fn remainder_view(
             &name,
             &head.head.to_string(),
             sources,
+            Some(remainder),
             &by,
             eligible,
         )?;
@@ -888,7 +925,14 @@ fn second_batch(
     let tip = rdy.store.canon_head()?;
     if !remainder.is_empty() {
         let mut marks = vec![];
-        let sources = remainder_changes(reader, &remainder, &mut out.removed, &mut marks)?;
+        let mut remainder_replay = Remainder::default();
+        let sources = remainder_changes(
+            st,
+            &remainder,
+            &mut out.removed,
+            &mut marks,
+            &mut remainder_replay.left_out,
+        )?;
         let eligible = eligible.ok_or_else(|| {
             RdyError::new(
                 crate::error::E_INTERNAL,
@@ -897,7 +941,14 @@ fn second_batch(
             )
         })?;
         out.view = Some(remainder_view(
-            rdy, s, st, inputs, &sources, &marks, eligible,
+            rdy,
+            s,
+            st,
+            inputs,
+            &sources,
+            &remainder_replay,
+            &marks,
+            eligible,
         )?);
     }
     let mut refs = vec![];
