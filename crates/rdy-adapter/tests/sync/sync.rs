@@ -288,6 +288,10 @@ pub(crate) const SCENARIOS: &[(&str, fn())] = &[
         r7869_check_landing_passes_a_choosing_landing_and_its_replay,
     ),
     (
+        "r7870_a_parked_landing_passes_the_hubs_check",
+        r7870_a_parked_landing_passes_the_hubs_check,
+    ),
+    (
         "pql_pushed_reads_equal_the_stored_reads_after_the_move",
         pql_pushed_reads_equal_the_stored_reads_after_the_move,
     ),
@@ -1467,6 +1471,174 @@ fn fac1317_a_push_of_an_edit_after_a_replay_passes_the_holder_check() {
         "64 tries never gave both hash orders: source smaller {}, source larger {}",
         seen[1], seen[0]
     );
+}
+
+/// A project `l` with one unpushed landing `source`, which accepted a decision in a stable
+/// doc, and a hub `p` that moved to `tip`.
+struct Parked {
+    dir: tempfile::TempDir,
+    repo: RepoId,
+    base: Hash,
+    tip: Hash,
+    source: Hash,
+    local: Rdy,
+    inputs: CheckInputs,
+}
+
+fn parked_setup() -> Parked {
+    use rdy_store::sync_state::{SyncCanon, SyncStep};
+    let dir = tempfile::tempdir().unwrap();
+    let (pd, ld) = (dir.path().join("p"), dir.path().join("l"));
+    let mut p = project(&pd);
+    let repo = repo_of(&p);
+    let w = write_j(
+        &mut p,
+        "seed",
+        json!([
+            {"op": "create", "type": "doc", "id": "$d", "fields": {"name": "spec", "title": "Spec", "doc_type": "overview", "lifecycle": "stable"}},
+            {"op": "create", "type": "section", "id": "$s", "parent": "$d", "fields": {"title": "Rules"}}
+        ]),
+    );
+    let section = w.created["$s"].clone();
+    land_stable(&mut p, "seed");
+    write_j(
+        &mut p,
+        "a",
+        json!([{"op": "create", "type": "claim", "parent": section, "body": "C holds."}]),
+    );
+    let base = land_stable(&mut p, "a");
+    p.close().unwrap();
+    copy_dir(&pd, &ld);
+
+    let mut p = Rdy::open(&pd).unwrap();
+    doc(&mut p, "other", "Other", "The hub moved.");
+    let tip = land(&mut p, "other");
+    p.close().unwrap();
+
+    let mut l = Rdy::open(&ld).unwrap();
+    l.store_mut()
+        .write_sync(
+            "origin",
+            vec![SyncStep::Canon(SyncCanon {
+                repo_id: repo,
+                url: HUB_URL.into(),
+                fetched: Some(base),
+                applied: Some(base),
+                held: None,
+            })],
+        )
+        .unwrap();
+    write_j(
+        &mut l,
+        "dec",
+        json!([{"op": "create", "type": "decision", "parent": section,
+            "fields": {"statement": "Finance approves refunds", "status": "proposed"}}]),
+    );
+    answer_items(&mut l, "dec");
+    let proposed = l
+        .propose(&session(Role::Writer), "dec", "dec", Some("test summary"))
+        .unwrap();
+    confirm_exceptions(&mut l);
+    let source: Hash = l
+        .land(&session(Role::Approver), &proposed.id)
+        .unwrap()
+        .parse()
+        .unwrap();
+    l.close().unwrap();
+    let inputs = inputs_of(&ld);
+    Parked {
+        local: Rdy::open(&ld).unwrap(),
+        dir,
+        repo,
+        base,
+        tip,
+        source,
+        inputs,
+    }
+}
+
+/// D-HE3DQ: the landing of a parked decision's view passes the check of a holder at the hub's
+/// tip, which never held the landing that the pull took off canon, and moves its canon.
+#[test]
+fn r7870_a_parked_landing_passes_the_hubs_check() {
+    use rdy_engine::sync_fetch::{self, HubState};
+    use rdy_engine::sync_replay::{self, PullRequest};
+    use rdy_store::take_batch::FetchTarget;
+    let _clock = rdy_engine::pin_clock(AT);
+    let Parked {
+        dir,
+        repo,
+        base,
+        tip,
+        source,
+        local: mut l,
+        inputs,
+    } = parked_setup();
+    let (pd, ld) = (dir.path().join("p"), dir.path().join("l"));
+    let at = |name: &str| dir.path().join(name);
+    let canon = StreamPurpose::CanonHistory;
+    export(&pd, canon, tip, Some(base), &at("fetch"));
+    let target = FetchTarget {
+        remote: "origin".into(),
+        url: HUB_URL.into(),
+        purpose: canon,
+        root: tip,
+        view: None,
+    };
+    sync_fetch::fetch(&mut l, &files(&[&at("fetch")]), &target).unwrap();
+    let puller = Session {
+        actor: "human:puller".into(),
+        run: None,
+        role: Role::Writer,
+        kind: SessionKind::Human,
+    };
+    let out = sync_replay::pull(
+        &mut l,
+        &puller,
+        &PullRequest {
+            remote: "origin".into(),
+            hub: HubState {
+                repo_id: Some(repo),
+                canon: Some(tip),
+            },
+            take: false,
+            strict: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(out.view.as_deref(), Some("pull-1"), "{out:?}");
+    answer_items(&mut l, "pull-1");
+    let proposed = l
+        .propose(&puller, "pull-1", "pull", Some("test summary"))
+        .unwrap();
+    confirm_exceptions(&mut l);
+    let landing: Hash = l
+        .land(&session(Role::Approver), &proposed.id)
+        .unwrap()
+        .parse()
+        .unwrap();
+    l.close().unwrap();
+    export(&ld, canon, landing, Some(tip), &at("push"));
+    export(&pd, canon, tip, None, &at("hub"));
+
+    let hub = StoreHandle::create_holder(&at("holder"), repo).unwrap();
+    let s0 = hub.snapshot().unwrap();
+    let seed = check(&s0, &[&at("hub")]).unwrap();
+    assert_eq!(
+        hub.move_canon(&seed, CanonMove::Seed, None).unwrap(),
+        moved(tip)
+    );
+    let s1 = hub.snapshot().unwrap();
+    assert!(s1.check_landing(source, &inputs).is_err(), "never held");
+    let q = check(&s1, &[&at("push")]).unwrap();
+    let pushed = pushed_check(&s1, &q, landing, &inputs).unwrap();
+    assert!(pushed.pass, "{pushed:#?}");
+    assert_eq!(
+        hub.move_canon(&q, CanonMove::Extend, Some(tip)).unwrap(),
+        moved(landing)
+    );
+    let held = hub.snapshot().unwrap();
+    assert!(held.check_landing(landing, &inputs).unwrap().pass);
 }
 
 /// What the engine's own evaluator gives for landing `l` on the published state of `r`.
