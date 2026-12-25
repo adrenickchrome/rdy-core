@@ -762,6 +762,7 @@ impl Store {
                 &producer,
                 &mut producers,
                 &deleter,
+                prev_head.as_ref(),
             )?;
             let rebase = crate::codec::item_new(
                 kinds::VIEW_OP,
@@ -1034,7 +1035,9 @@ impl Store {
     /// The conflicts a view's `remaining` changes have with canon's new `state`, on the blocks
     /// both they and the landing (`touched_l`) touch: none when they share no block, so the merge
     /// work is O(touched). `producer` reads a version's producer, and `producers` keeps the
-    /// answers across views; a read error fails the call.
+    /// answers across views; a read error fails the call. `prev_head` is canon's head before
+    /// this landing (`replayed_deps`).
+    #[allow(clippy::too_many_arguments)]
     fn rebase_conflicts(
         &self,
         state: &rdy_model::StateSnapshot,
@@ -1043,6 +1046,7 @@ impl Store {
         producer: &dyn Fn(&Hash) -> Result<Option<Hash>, StoreError>,
         producers: &mut HashMap<Hash, Option<Hash>>,
         deleter: &dyn Fn(&BlockId) -> Option<Hash>,
+        prev_head: Option<&Hash>,
     ) -> Result<Vec<Conflict>, StoreError> {
         if remaining.is_empty() {
             return Ok(vec![]);
@@ -1060,7 +1064,7 @@ impl Store {
         if isect.is_empty() {
             return Ok(vec![]);
         }
-        let input: Vec<MergeChange<'_>> = rest
+        let mut input: Vec<MergeChange<'_>> = rest
             .iter()
             .zip(remaining)
             .map(|(c, id)| MergeChange {
@@ -1070,6 +1074,13 @@ impl Store {
                 is_replay: c.is_replay_like(),
             })
             .collect();
+        // the index does not hold this landing yet: a replay that landed before it landed at or
+        // before the previous head. One that lands in it was not landed when the view's later
+        // changes were written, so their stored deps still name the source
+        let replayed = self.replayed_deps(prev_head, &input)?;
+        for (i, deps) in &replayed {
+            input[*i].deps = deps;
+        }
         // the merge asks only for canon's versions of `isect`: read them first, so a read error
         // fails here and is never read as "no producer"
         for v in isect.iter().filter_map(|b| state.blocks.get(b)) {

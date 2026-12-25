@@ -13,7 +13,8 @@ use rdy_model::{
     StateSnapshot, Tag, decision,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 /// The kind of one merge conflict (D-2QX9W): the words `merge_checked`'s refusals name.
@@ -267,6 +268,32 @@ impl PinAdoption {
     }
 }
 
+/// Whether change `from` of `input` already waits for change `on`, by its deps and the ones
+/// added so far (`added`, by position).
+fn waits_for(
+    input: &[MergeChange<'_>],
+    position: &HashMap<Hash, usize>,
+    added: &HashMap<usize, Vec<Hash>>,
+    from: usize,
+    on: usize,
+) -> bool {
+    let mut seen = HashSet::from([from]);
+    let mut next = vec![from];
+    while let Some(i) = next.pop() {
+        for dep in added.get(&i).map_or(input[i].deps, Vec::as_slice) {
+            if let Some(&j) = position.get(dep) {
+                if j == on {
+                    return true;
+                }
+                if seen.insert(j) {
+                    next.push(j);
+                }
+            }
+        }
+    }
+    false
+}
+
 impl StoreReader {
     /// The BLOCK version of the first delivered version (in FOREIGN object order) of `target`
     /// whose content and encoding are `pin`'s, from any delivery of `target`'s repo; `None` when
@@ -430,6 +457,79 @@ impl StoreReader {
             .0)
     }
 
+    /// The deps a merge of `input` onto the state of landing `at` reads where the stored deps
+    /// leave out a source that landed only through a replay (D-NME32): for each change that gains
+    /// one, its position in `input` and all its deps. The view still includes the source, so it
+    /// must merge before each change whose op has a base version the source produced, or creates
+    /// an id the source deleted. A dep that would close a cycle is not added. Nothing stored
+    /// changes. It reads the index only for a change that another one names in that way without
+    /// depending on it, so a damaged entry of any other change does not fail the merge.
+    pub fn replayed_deps(
+        &self,
+        at: Option<&Hash>,
+        input: &[MergeChange<'_>],
+    ) -> Result<Vec<(usize, Vec<Hash>)>, StoreError> {
+        if at.is_none() || input.len() < 2 {
+            return Ok(vec![]);
+        }
+        // the blocks two changes write: only there can one name another's version
+        let mut first: HashMap<&BlockId, usize> = HashMap::new();
+        let mut shared: HashSet<&BlockId> = HashSet::new();
+        for (i, c) in input.iter().enumerate() {
+            for op in c.ops {
+                if *first.entry(op.block_id()).or_insert(i) != i {
+                    shared.insert(op.block_id());
+                }
+            }
+        }
+        if shared.is_empty() {
+            return Ok(vec![]);
+        }
+        // the changes that produced each version of such a block, and that deleted it
+        let mut produced: HashMap<(&BlockId, Hash), Vec<usize>> = HashMap::new();
+        let mut deleted: HashMap<&BlockId, Vec<usize>> = HashMap::new();
+        for (i, c) in input.iter().enumerate() {
+            for op in c.ops.iter().filter(|op| shared.contains(op.block_id())) {
+                match op {
+                    Op::Create { block } | Op::Update { block, .. } => produced
+                        .entry((op.block_id(), block.version_hash()))
+                        .or_default()
+                        .push(i),
+                    Op::Delete { .. } => deleted.entry(op.block_id()).or_default().push(i),
+                }
+            }
+        }
+        let position: HashMap<Hash, usize> =
+            input.iter().enumerate().map(|(i, c)| (c.id, i)).collect();
+        // whether each change named so far is a source, read once
+        let mut sources: HashMap<usize, bool> = HashMap::new();
+        let mut deps: HashMap<usize, Vec<Hash>> = HashMap::new();
+        for (d, c) in input.iter().enumerate() {
+            for op in c.ops.iter().filter(|op| shared.contains(op.block_id())) {
+                let from = match op.base() {
+                    Some(base) => produced.get(&(op.block_id(), base)),
+                    None => deleted.get(op.block_id()),
+                };
+                for &s in from.into_iter().flatten() {
+                    let source = input[s].id;
+                    if s == d || deps.get(&d).map_or(c.deps, Vec::as_slice).contains(&source) {
+                        continue;
+                    }
+                    let replayed = match sources.entry(s) {
+                        Entry::Occupied(e) => *e.get(),
+                        Entry::Vacant(e) => *e.insert(self.landed_by_replay(&source, at)?),
+                    };
+                    if replayed && !waits_for(input, &position, &deps, s, d) {
+                        deps.entry(d)
+                            .or_insert_with(|| c.deps.to_vec())
+                            .push(source);
+                    }
+                }
+            }
+        }
+        Ok(deps.into_iter().collect())
+    }
+
     /// `merge_onto`, with each applied change's position in `changes` (see `merge_indexed`).
     fn merge_onto_indexed(
         &self,
@@ -437,7 +537,7 @@ impl StoreReader {
         base: &StateSnapshot,
         changes: &[Change],
     ) -> Result<(Merged, Vec<usize>), StoreError> {
-        let input: Vec<MergeChange<'_>> = changes
+        let mut input: Vec<MergeChange<'_>> = changes
             .iter()
             .map(|c| MergeChange {
                 id: c.id(),
@@ -446,6 +546,13 @@ impl StoreReader {
                 is_replay: c.is_replay_like(),
             })
             .collect();
+        let replayed = match deletions {
+            Deletions::AsOf(at) => self.replayed_deps(at.as_ref(), &input)?,
+            Deletions::Given(_) => vec![],
+        };
+        for (i, deps) in &replayed {
+            input[*i].deps = deps;
+        }
         let deleters = match deletions {
             Deletions::AsOf(at) => self.merge_deleters(
                 at.as_ref(),

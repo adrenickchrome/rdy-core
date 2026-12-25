@@ -410,7 +410,7 @@ impl ReadState {
         if let std::collections::hash_map::Entry::Vacant(slot) = bases.entry(entry.base) {
             slot.insert(self.reader().state_of(entry.base)?);
         }
-        let input: Vec<MergeChange<'_>> = entry
+        let mut input: Vec<MergeChange<'_>> = entry
             .included
             .iter()
             .zip(changes)
@@ -421,6 +421,10 @@ impl ReadState {
                 is_replay: c.is_replay_like(),
             })
             .collect();
+        let replayed = self.reader().replayed_deps(entry.base.as_ref(), &input)?;
+        for (i, deps) in &replayed {
+            input[*i].deps = deps;
+        }
         let deleters =
             self.reader()
                 .merge_deleters(entry.base.as_ref(), &bases[&entry.base], blocks)?;
