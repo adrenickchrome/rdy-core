@@ -2045,6 +2045,8 @@ impl<'a> SyncService<'a> {
         let reply = match reply {
             Ok(r) => r,
             Err(e) => {
+                // a code rdy does not know is named as the hub wrote it
+                let code = e.upstream_code.as_deref().unwrap_or(e.code);
                 let fix = if e.fix.is_empty() {
                     UPSTREAM_HELD_LOOKUP_FIX.to_string()
                 } else {
@@ -2054,7 +2056,7 @@ impl<'a> SyncService<'a> {
                     code: W_UPSTREAM_HELD_LOOKUP.to_string(),
                     message: UPSTREAM_HELD_LOOKUP_MESSAGE
                         .replace("<push>", &push)
-                        .replace("<code>", e.code),
+                        .replace("<code>", code),
                     fix,
                 }));
             }

@@ -4264,6 +4264,41 @@ fn r7858_an_unknown_rule_code_shows_the_read_members_only() {
     }
 }
 
+/// D-H67EN, D-VYRZC: the outcome step's error carries the hub's code as data for a lead code in
+/// no table, and only then: a known lead carries none, with an unknown issue code too. The error's
+/// own code stays core's, and the field is never serialized.
+#[test]
+fn r1298_the_outcome_step_carries_an_unknown_lead_code_as_data() {
+    let mut s = Server::start();
+    let hub = Hub::new(&s, &[], &[]);
+    let cx = hub.cx();
+    let mut outcome = |status: u16, code: &str, issues: Value| {
+        let body = json!({"code": code, "message": "m", "fix": "f", "issues": issues,
+            "request_id": "req_0042"});
+        err(served(&mut s, Reply::json(status, &body.to_string()), || {
+            hub.wire.outcome(&cx, PUSH)
+        })
+        .0)
+    };
+    let new_issue = json!([{"code": "E_HUB_OTHER_NEW", "message": "m", "fix": "f"}]);
+    for issues in [json!([]), new_issue.clone()] {
+        let e = outcome(409, "E_HUB_SOMETHING_NEW", issues);
+        assert_eq!(e.code, E_UPSTREAM_REFUSED);
+        assert_eq!(e.upstream_code.as_deref(), Some("E_HUB_SOMETHING_NEW"));
+        let sent = serde_json::to_value(&e).unwrap();
+        assert!(sent.get("upstream_code").is_none(), "{sent}");
+        let mut bare = e.clone();
+        bare.upstream_code = None;
+        assert_eq!(sent, serde_json::to_value(&bare).unwrap());
+    }
+    for issues in [json!([]), new_issue] {
+        let e = outcome(404, "E_HUB_NOT_FOUND", issues);
+        assert_eq!(e.code, "E_HUB_NOT_FOUND");
+        assert_eq!(e.upstream_code, None, "{e:?}");
+    }
+    assert_eq!(s.finish(), 0);
+}
+
 /// D-VYRZC: a clone by URL whose hub refuses with a code in no table shows the code and the
 /// hub's message and fix, over the real wire, and leaves an absent or empty target as it was.
 #[test]

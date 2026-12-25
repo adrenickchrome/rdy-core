@@ -1,3 +1,7 @@
 # RdyError carries two optional JSON payloads (`corrected`, `briefing`), boxed warnings, an
-# optional upstream HTTP status, an optional get cap and an optional retry delay: 200 bytes (the lint fires at the threshold).
-large-error-threshold = 201
+# optional upstream HTTP status, an optional get cap, an optional retry delay and an optional
+# unknown hub code: 216 bytes (the lint fires at the threshold).
+large-error-threshold = 217
+# An enum with an `RdyError` variant beside a small one: this lint fires over the threshold, and
+# its default is 200, so it is the size of `RdyError`.
+enum-variant-size-threshold = 216

@@ -1449,8 +1449,18 @@ fn r1263_an_unknown_code_keeps_the_bounds_and_the_token_scan() {
             ("one\ntwo".to_string(), "three\nfour".to_string()),
         ] {
             let e = err(state(&body(in_issue, &message, &fix)));
-            let code = if in_issue { e.issues[0].code } else { e.code };
-            assert_eq!(code, E_UPSTREAM_REFUSED, "issue {in_issue}: {e:?}");
+            let got = if in_issue {
+                let i = &e.issues[0];
+                (i.code, i.message.as_str(), i.fix.as_str())
+            } else {
+                (e.code, e.message.as_str(), e.fix.as_str())
+            };
+            let shown = format!("the hub refused the request with E_HUB_SOMETHING_NEW: {message}");
+            assert_eq!(
+                got,
+                (E_UPSTREAM_REFUSED, shown.as_str(), fix.as_str()),
+                "issue {in_issue}: {e:?}"
+            );
         }
     }
     assert_eq!(s.finish(), 0);
