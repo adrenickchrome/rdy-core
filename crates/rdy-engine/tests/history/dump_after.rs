@@ -1116,3 +1116,79 @@ fn hc4_a_project_file_that_grows_is_read_to_one_byte_past_the_limit() {
         assert_eq!(read, config_len + 16_777_217, "full {full_dump}");
     }
 }
+
+/// The names of `st`'s live store features.
+fn live_features(st: &ReadState) -> Vec<String> {
+    let f = st.reader().store_features().unwrap();
+    f.features.into_iter().map(|f| f.name).collect()
+}
+
+/// A project whose log holds no landing yet: its first one adds the `assessment` feature.
+fn unlanded(dir: &Path) -> Rdy {
+    let mut r = Rdy::init(dir, "rdy-standard").unwrap();
+    add(&mut r, 0, "body 0");
+    r
+}
+
+#[test]
+fn hc4_a_dump_of_a_state_before_a_features_first_use_loads() {
+    let d = tempfile::tempdir().unwrap();
+    let mut r = unlanded(&d.path().join("p"));
+    // the state is captured, then a landing adds a store feature, then the state is dumped
+    let st = r.read();
+    let before = live_features(&st);
+    land(&mut r);
+    assert_ne!(live_features(&st), before, "the landing adds a feature");
+    let out = d.path().join("full.rdydump");
+    let sum = st.dump(&out).unwrap();
+    assert_eq!(sum.end, st.seq());
+    load::load(&out, &d.path().join("loaded")).unwrap();
+    let copy = Rdy::open(&d.path().join("loaded")).unwrap();
+    assert_eq!(live_features(&copy.read()), before);
+    copy.fsck().unwrap();
+}
+
+#[test]
+fn hc4_an_increment_of_a_state_before_a_features_first_use_loads() {
+    let d = tempfile::tempdir().unwrap();
+    let mut r = unlanded(&d.path().join("p"));
+    let full = d.path().join("full.rdydump");
+    let prev = r.read().dump(&full).unwrap().chain_end();
+    add(&mut r, 1, "body 1");
+    let st = r.read();
+    let before = live_features(&st);
+    land(&mut r);
+    assert_ne!(live_features(&st), before, "the landing adds a feature");
+    let inc = d.path().join("inc.rdydump");
+    let first = st.dump_after(&prev, &inc).unwrap();
+    assert_eq!(first.end, st.seq());
+    // the next increment holds the first use and follows
+    let next = d.path().join("next.rdydump");
+    r.read().dump_after(&first.chain_end(), &next).unwrap();
+    for (n, chain) in [vec![&full, &inc], vec![&full, &inc, &next]]
+        .into_iter()
+        .enumerate()
+    {
+        let files: Vec<PathBuf> = chain.into_iter().cloned().collect();
+        let to = d.path().join(format!("loaded{n}"));
+        load::load_chain(&files, &to, None).unwrap();
+        Rdy::open(&to).unwrap().fsck().unwrap();
+    }
+}
+
+#[test]
+fn hc4_a_dump_of_a_state_after_a_features_first_use_names_it() {
+    let d = tempfile::tempdir().unwrap();
+    let mut r = unlanded(&d.path().join("p"));
+    let before = live_features(&r.read());
+    land(&mut r);
+    let st = r.read();
+    let after = live_features(&st);
+    assert_ne!(after, before, "the landing adds a feature");
+    let out = d.path().join("full.rdydump");
+    st.dump(&out).unwrap();
+    load::load(&out, &d.path().join("loaded")).unwrap();
+    let copy = Rdy::open(&d.path().join("loaded")).unwrap();
+    assert_eq!(live_features(&copy.read()), after);
+    copy.fsck().unwrap();
+}

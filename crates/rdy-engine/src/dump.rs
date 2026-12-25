@@ -517,9 +517,9 @@ fn repo_id_of(st: &ReadState) -> Result<RepoId, RdyError> {
         .ok_or_else(|| StoreError::Decode("the store has no meta/repo_id; run rdy fsck".into()))?)
 }
 
-/// The store of a dump of `st`: its feature manifest (the log's `meta/store_features`).
+/// The store of a dump of `st`: the feature manifest of the log up to the state's `seq`.
 fn store_of(st: &ReadState) -> Result<DumpStore, RdyError> {
-    Ok(DumpStore::Features(st.reader().store_features()?))
+    Ok(DumpStore::Features((*st.features).clone()))
 }
 
 /// The command `rdy dump` names in its texts.

@@ -5,7 +5,7 @@
 use crate::error::E_REDACTED_STATE;
 use crate::redaction::RedactInput;
 use crate::stream_take::take;
-use crate::{ProposalInfo, Rdy, Session, WriteRequest};
+use crate::{ProposalInfo, Rdy, ReadState, Session, WriteRequest};
 use rdy_model::{Hash, Role};
 use rdy_store::take_batch::UploadTarget;
 use serde_json::json;
@@ -139,36 +139,38 @@ fn ha12_a_project_dump_refuses_a_removal_that_lands_while_it_is_written() {
     assert_eq!(e.code, E_REDACTED_STATE, "{e:?}");
 }
 
+/// The upload of `r`'s tag `name`, written to `dir/file`.
+fn export(r: &Rdy, name: &str, dir: &Path, file: &str) -> (Vec<File>, UploadTarget) {
+    let (_, hash, tag) = r
+        .store()
+        .tags()
+        .unwrap()
+        .into_iter()
+        .find(|(n, _, _)| n == name)
+        .unwrap();
+    let mut bytes = vec![];
+    crate::stream_export::write(&r.read(), hash, &BTreeSet::new(), &mut bytes).unwrap();
+    let path = dir.join(file);
+    std::fs::write(&path, bytes).unwrap();
+    (
+        vec![File::open(&path).unwrap()],
+        UploadTarget {
+            tag: name.into(),
+            landing: tag.landing,
+        },
+    )
+}
+
 /// A holder that took `v1.0.0` of a project holding the secret, and the upload of that
 /// project's `v2.0.0`, which removes it.
 fn holder_and_removal(dir: &Path) -> (Rdy, Vec<File>, UploadTarget) {
     let (mut r, prop) = removable(&dir.join("src"));
-    let export = |r: &Rdy, name: &str, file: &str| -> (Vec<File>, UploadTarget) {
-        let (_, hash, tag) = r
-            .store()
-            .tags()
-            .unwrap()
-            .into_iter()
-            .find(|(n, _, _)| n == name)
-            .unwrap();
-        let mut bytes = vec![];
-        crate::stream_export::write(&r.read(), hash, &BTreeSet::new(), &mut bytes).unwrap();
-        let path = dir.join(file);
-        std::fs::write(&path, bytes).unwrap();
-        (
-            vec![File::open(&path).unwrap()],
-            UploadTarget {
-                tag: name.into(),
-                landing: tag.landing,
-            },
-        )
-    };
     let mut h = Rdy::create_holder(&dir.join("holder"), r.read().repo_id().unwrap()).unwrap();
-    let (v1, t1) = export(&r, "v1.0.0", "v1.rdysync");
+    let (v1, t1) = export(&r, "v1.0.0", dir, "v1.rdysync");
     take(&mut h, &v1, t1).unwrap();
     r.land(&approver(), &prop.id).unwrap();
     r.tag(&approver(), "v2.0.0", None, None).unwrap();
-    let (v2, t2) = export(&r, "v2.0.0", "v2.rdysync");
+    let (v2, t2) = export(&r, "v2.0.0", dir, "v2.rdysync");
     (h, v2, t2)
 }
 
@@ -214,6 +216,33 @@ fn ha12_a_holder_dump_refuses_a_removal_taken_while_it_is_written() {
         removed.get().is_some(),
         "the removal was taken during the dump"
     );
+}
+
+/// The names of `st`'s live store features.
+fn live_features(st: &ReadState) -> Vec<String> {
+    let f = st.reader().store_features().unwrap();
+    f.features.into_iter().map(|f| f.name).collect()
+}
+
+#[test]
+fn hc4_a_holder_dump_of_a_state_before_a_features_first_use_loads() {
+    let _clock = crate::pin_clock(1_000_000);
+    let d = tempfile::tempdir().unwrap();
+    let (r, _) = removable(&d.path().join("src"));
+    let (v1, t1) = export(&r, "v1.0.0", d.path(), "v1.rdysync");
+    let repo = r.read().repo_id().unwrap();
+    let mut h = Rdy::create_holder(&d.path().join("holder"), repo).unwrap();
+    // the state is captured, then a take adds a store feature, then the state is dumped
+    let st = h.read();
+    let before = live_features(&st);
+    take(&mut h, &v1, t1).unwrap();
+    assert_ne!(live_features(&st), before, "the take adds a feature");
+    let out = d.path().join("old.rdydump");
+    st.dump(&out).unwrap();
+    crate::load::load(&out, &d.path().join("loaded")).unwrap();
+    let copy = Rdy::open_holder(&d.path().join("loaded")).unwrap();
+    assert_eq!(live_features(&copy.read()), before);
+    copy.fsck().unwrap();
 }
 
 #[test]
