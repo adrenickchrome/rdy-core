@@ -305,7 +305,7 @@ impl Rdy {
         // the sources this state's own history reaches (D-99CWC)
         let mut sources = Eligibility::lazy(&st);
         let (prepared, replayed_list) =
-            replay_changes(&st, view, &head, &requested, &by, &mut sources)?;
+            replay_changes(&st, view, &head, &requested, None, &by, &mut sources)?;
         // 7. the one write, then publish and report
         drop(st);
         let (include, ids) = self.store.view_replay_prepared(view, &prepared, &by)?;
@@ -337,6 +337,34 @@ impl Rdy {
     }
 }
 
+/// Puts in place of each dep on a change of `left_out` that change's own deps, through any
+/// number of left-out changes.
+fn through(deps: &mut Vec<Hash>, left_out: &HashMap<Hash, Vec<Hash>>) {
+    if !deps.iter().any(|d| left_out.contains_key(d)) {
+        return;
+    }
+    let mut todo = std::mem::take(deps);
+    let mut seen = HashSet::new();
+    while let Some(d) = todo.pop() {
+        if !seen.insert(d) {
+            continue;
+        }
+        match left_out.get(&d) {
+            Some(more) => todo.extend(more),
+            None => deps.push(d),
+        }
+    }
+}
+
+/// What the replay of a pull's remainder into its `pull-<n>` view (D-QCE8M) does that a replay
+/// by hand does not.
+#[derive(Default)]
+pub(crate) struct Remainder {
+    /// Each change the pull keeps out of the sources, with its deps, whose order must still
+    /// hold (D-HE3DQ): a dep on one is a dep on what it depends on.
+    pub(crate) left_out: HashMap<Hash, Vec<Hash>>,
+}
+
 /// The new changes of a replay of `requested` (distinct sources) into `view` on `st`, whose
 /// head is `head`, by `by`: steps 3 to 6 of [`Rdy::view_replay`] (each source read once and
 /// bounded, the foreign pins, the order, the preview and the new changes, the parent rule and
@@ -347,11 +375,17 @@ impl Rdy {
 /// `sources` says which changes may be sources (D-99CWC). It is checked for each source before
 /// its contents are read, and a change it refuses is `E_NOT_FOUND`. It comes from the sources'
 /// state, which a pull captures before its canon moves; `st` is the target's.
+///
+/// `remainder` is given for a pull's remainder, and [`Rdy::view_replay`] passes none. It keeps
+/// the order across the changes left out ([`Remainder::left_out`]), and its parent rule also
+/// takes a conflicted parent that the target holds or that a source creates: the view records
+/// the conflict, and the parent is not lacking (D-EHC2C).
 pub(crate) fn replay_changes(
     st: &ReadState,
     view: &str,
     head: &str,
     requested: &[Hash],
+    remainder: Option<&Remainder>,
     by: &Provenance,
     sources_ok: &mut Eligibility<'_>,
 ) -> Result<Prepared, RdyError> {
@@ -388,6 +422,11 @@ pub(crate) fn replay_changes(
                 .ok_or_else(limit)?;
             sources.push((*c, change));
         }
+        if let Some(remainder) = remainder {
+            for (_, source) in &mut sources {
+                through(&mut source.deps, &remainder.left_out);
+            }
+        }
         // the foreign pins of every source, before anything is ordered or written: a source
         // another path carried here cannot bring a pin whose delivery this store lacks
         st.check_carried_pins(
@@ -423,7 +462,7 @@ pub(crate) fn replay_changes(
             Ok(order) => order,
             Err(_) => replay_order(&nodes)?,
         };
-        drop((nodes, with_parents, creator));
+        drop((nodes, with_parents));
         // 5. the preview and the new changes, in replay order
         let m = st.materialized(&Scope::View(view.to_string()))?;
         let target_conflicts = st.conflicts(&Scope::View(view.to_string()))?;
@@ -521,18 +560,22 @@ pub(crate) fn replay_changes(
             prepared.push(change);
         }
         // the parent rule, over the whole call: a parent the target holds clean once every
-        // replay is applied (the target's own, or one a selected source creates cleanly)
-        if let Some(p) = placed
-            .iter()
-            .find(|p| !matches!(preview.get(p), Slot::Clean(Some(_))))
-        {
+        // replay is applied (the target's own, or one a selected source creates cleanly). A
+        // pull's remainder also takes a conflicted one that the target holds or a source creates
+        let lacking = |p: &BlockId| match preview.get(p) {
+            Slot::Clean(version) => version.is_none(),
+            Slot::Conflicted => {
+                remainder.is_none() || ((preview.versions)(p).is_none() && !creator.contains_key(p))
+            }
+        };
+        if let Some(p) = placed.iter().find(|p| lacking(p)) {
             return Err(RdyError::new(
                 E_DEPS_MISSING,
                 format!("replay needs parent {p} in view {view:?}"),
                 "create the parent in the target view, then replay again",
             ));
         }
-        drop(placed);
+        drop((placed, creator));
         // 6. the candidate graph: no parent loop with what the view holds
         let moved = moved_blocks(st, &prepared)?;
         if !moved.is_empty() {
