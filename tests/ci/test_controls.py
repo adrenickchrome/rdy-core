@@ -2640,7 +2640,7 @@ class ReducedReleaseTools(unittest.TestCase):
 # test child that outlives the run never holds the bench). With a gate
 # directory it then tells the test it is inside (`ack`: the call's first word) and waits for the test's reply
 # (`go`: `ok` or `fail`), so a test holds a process inside the lock without a sleep. `flock` is util-linux
-# flock with the one form the step uses, `-x -w 600 9`, on the kernel lock (the Mac has no flock command): a
+# flock with the one form the step uses, `-x -w 3600 9`, on the kernel lock (the Mac has no flock command): a
 # holder that is not free tells the test it is waiting (`blocked`) and then waits. `FLOCK_RESULT=timeout`
 # stands in for the timeout: it exits 1 at once.
 BENCH_CARGO = r"""#!/usr/bin/env python3
@@ -2675,7 +2675,7 @@ with open(os.environ['FLOCK_LOG'], 'a') as log:
     log.write(json.dumps({'id': os.environ['BENCH_ID'], 'args': args}) + '\n')
 if os.environ.get('FLOCK_RESULT') == 'timeout':
     sys.exit(1)
-assert args == ['-x', '-w', '600', '9'], args
+assert args == ['-x', '-w', '3600', '9'], args
 try:
     fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
 except BlockingIOError:
@@ -2689,10 +2689,11 @@ BENCH_GUARD = 120  # seconds a test waits for a stand-in before it fails: no wai
 
 
 class BenchLock(unittest.TestCase):
-    """The bench job's lock. Its two steps run here in bash, against a temporary home and lock; only cargo and
-    flock are stand-ins."""
+    """The bench job's lock. Its two steps run here in bash, against a temporary lock folder in place of the
+    machine's; only cargo and flock are stand-ins."""
     LOCK_STEP = 'Bench lock path'
     HOLD_STEP = 'Release CLI and deep gate with perf, under the bench lock'
+    LOCK_FOLDER = '/var/lock'  # the machine's; a test puts its own folder in its place
 
     def setUp(self):
         self.doc = workflow('nightly.yml')
@@ -2728,14 +2729,16 @@ class BenchLock(unittest.TestCase):
     def names(self):
         return [step.get('name') for step in self.steps]
 
-    def home_with_lock_folder(self, name='home'):
-        home = self.root / name
-        (home / 'rdy-bench').mkdir(parents=True)
-        return home
+    def lock_folder(self, name='lock'):
+        folder = self.root / name
+        folder.mkdir()
+        return folder
 
-    def run_lock_step(self, home, env_file):
-        env = dict(os.environ, HOME=str(home), GITHUB_ENV=str(env_file))
-        return subprocess.run(['bash', '-e', '-c', self.step(self.LOCK_STEP)['run']], cwd=self.root, env=env,
+    def run_lock_step(self, folder, env_file):
+        run = self.step(self.LOCK_STEP)['run']
+        self.assertEqual(run.count(self.LOCK_FOLDER), 1, run)  # else the step would reach the machine's folder
+        env = dict(os.environ, GITHUB_ENV=str(env_file))
+        return subprocess.run(['bash', '-e', '-c', run.replace(self.LOCK_FOLDER, str(folder))], cwd=self.root, env=env,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
     def env_file_values(self, env_file):
@@ -2799,33 +2802,39 @@ class BenchLock(unittest.TestCase):
     def seen(self):
         return [(call['id'], call['args'][0]) for call in self.calls()]
 
-    def test_r69010_nightly_uses_original_home_bench_lock(self):
-        # the lock path is resolved before the scratch home replaces HOME, and nothing derives it again
+    def test_r69010_nightly_uses_the_build_wrapper_bench_lock(self):
+        # the lock path is fixed, not from HOME: the lock step names it and nothing derives it again
         names = self.names()
         self.assertLess(names.index(self.LOCK_STEP), names.index('Scratch home'))
         self.assertIn(self.HOLD_STEP, names)
         runs = {step.get('name'): step.get('run', '') for step in self.steps}
         self.assertEqual([name for name, run in runs.items() if 'rdy-bench' in run], [self.LOCK_STEP])
-        self.assertEqual([name for name, run in runs.items() if 'bench.flock' in run], [self.LOCK_STEP])
+        self.assertEqual([name for name, run in runs.items() if 'rdy-bench.lock' in run], [self.LOCK_STEP])
+        self.assertEqual([name for name, run in runs.items() if 'bench.flock' in run], [])
         self.assertEqual([name for name, run in runs.items() if 'RDY_BENCH_LOCK' in run],
                          [self.LOCK_STEP, self.HOLD_STEP])
+        self.assertNotIn('HOME', runs[self.LOCK_STEP])
         self.assertNotIn('HOME', runs[self.HOLD_STEP])
         self.assertNotIn('mkdir', runs[self.LOCK_STEP])  # a missing folder is refused, never created
+        self.assertIn(f'dir="{self.LOCK_FOLDER}"\n', runs[self.LOCK_STEP])
+        self.assertIn('lock="$dir/rdy-bench.lock"\n', runs[self.LOCK_STEP])
 
-        # the account's home is a link: the path is the canonical one, in the file the wrapper locks
-        real = self.home_with_lock_folder('real')
+        # as on the machine, the folder is a link; the path keeps the name the wrapper uses
+        real = self.lock_folder('real')
         link = self.root / 'link'
         os.symlink(real, link)
         env_file = self.root / 'github-env'
         env_file.write_text('')
         done = self.run_lock_step(link, env_file)
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
-        lock = real / 'rdy-bench' / 'bench.flock'
+        lock = link / 'rdy-bench.lock'
         self.assertEqual(env_file.read_text(), f'RDY_BENCH_LOCK={lock}\n')
+        self.assertEqual(list(real.iterdir()), [])  # an absent lock file is not created here
 
         # the scratch home step then replaces HOME for every later step; the lock path stays the first one
         scratch_step = self.step('Scratch home')
-        scratch_env = dict(os.environ, HOME=str(link), GITHUB_ENV=str(env_file), RUNNER_TEMP=str(self.root / 'runner'))
+        scratch_env = dict(os.environ, HOME=str(self.root / 'account'), GITHUB_ENV=str(env_file),
+                           RUNNER_TEMP=str(self.root / 'runner'))
         (self.root / 'runner').mkdir()
         done = subprocess.run(['bash', '-e', '-c', scratch_step['run']], cwd=self.root, env=scratch_env,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -2833,44 +2842,54 @@ class BenchLock(unittest.TestCase):
         values = self.env_file_values(env_file)
         self.assertEqual(values['HOME'], str(self.root / 'runner' / 'home'))
         self.assertEqual(values['RDY_BENCH_LOCK'], str(lock))
-        self.assertFalse((self.root / 'runner' / 'home' / 'rdy-bench').exists())
 
-        # the hold step, with the later HOME, locks that first file and opens no other
+        # the hold step, with the later HOME, creates the absent file, locks it and opens no other
         env = self.hold_env(values['RDY_BENCH_LOCK'], gate=None, HOME=values['HOME'])
         done = subprocess.run(['bash', '-e', '-c', self.step(self.HOLD_STEP)['run']], cwd=self.root, env=env,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertEqual(self.seen(), [('p1', 'build'), ('p1', 'qa')])
+        for call in self.calls():
+            self.assertTrue(call['lock_held'], call)
         self.assertEqual(sorted(path.name for path in (self.root / 'runner' / 'home').iterdir()), [])
-        self.assertEqual(sorted(path.name for path in (real / 'rdy-bench').iterdir()), ['bench.flock'])
+        self.assertEqual(sorted(path.name for path in real.iterdir()), ['rdy-bench.lock'])
+        self.assertTrue((real / 'rdy-bench.lock').is_file())
 
-        # a folder that is missing, a file, a relative HOME, or a lock path that is a folder: refused, with
-        # nothing written for later steps and nothing created
+        # an existing lock file that can be used is accepted, and left as it is
+        (real / 'rdy-bench.lock').write_text('marker')
+        inode = (real / 'rdy-bench.lock').stat().st_ino
+        env_file.write_text('')
+        done = self.run_lock_step(link, env_file)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(env_file.read_text(), f'RDY_BENCH_LOCK={lock}\n')
+        self.assertEqual((real / 'rdy-bench.lock').stat().st_ino, inode)
+        self.assertEqual((real / 'rdy-bench.lock').read_text(), 'marker')
+
+        # a folder that is missing, a file or not writable, or a lock path that is a folder or cannot be
+        # opened: refused, with nothing written for later steps and nothing created
         cases = {}
         cases['missing'] = self.root / 'no-folder'
-        cases['missing'].mkdir()
         cases['a file'] = self.root / 'file-folder'
-        (cases['a file']).mkdir()
-        (cases['a file'] / 'rdy-bench').write_text('not a folder')
-        cases['lock is a folder'] = self.home_with_lock_folder('lock-folder')
-        (cases['lock is a folder'] / 'rdy-bench' / 'bench.flock').mkdir()
+        cases['a file'].write_text('not a folder')
+        cases['lock is a folder'] = self.lock_folder('lock-folder')
+        (cases['lock is a folder'] / 'rdy-bench.lock').mkdir()
         if hasattr(os, 'geteuid') and os.geteuid() != 0:  # root writes anywhere
-            cases['not writable'] = self.home_with_lock_folder('read-only')
-            (cases['not writable'] / 'rdy-bench').chmod(0o500)
-            self.addCleanup((cases['not writable'] / 'rdy-bench').chmod, 0o700)
-        for label, home in cases.items():
+            cases['not writable'] = self.lock_folder('read-only')
+            cases['not writable'].chmod(0o500)
+            self.addCleanup(cases['not writable'].chmod, 0o700)
+            for label, mode in (('lock cannot be opened', 0), ('lock is read-only', 0o400),
+                                ('lock is write-only', 0o200)):
+                cases[label] = self.lock_folder(label.replace(' ', '-'))
+                (cases[label] / 'rdy-bench.lock').write_text('')
+                (cases[label] / 'rdy-bench.lock').chmod(mode)
+        for label, folder in cases.items():
             with self.subTest(refused=label):
                 empty = self.root / ('env-' + label.replace(' ', '-'))
                 empty.write_text('')
-                done = self.run_lock_step(home, empty)
+                done = self.run_lock_step(folder, empty)
                 self.assertNotEqual(done.returncode, 0, done.stdout)
                 self.assertEqual(empty.read_text(), '')
-        self.assertEqual(list((cases['missing']).iterdir()), [])
-        empty = self.root / 'env-relative'
-        empty.write_text('')
-        done = self.run_lock_step('relative/home', empty)
-        self.assertNotEqual(done.returncode, 0)
-        self.assertEqual(empty.read_text(), '')
+        self.assertFalse(cases['missing'].exists())
 
     def test_r69010_bench_lock_spans_build_perf_and_soak(self):
         # the shell that runs the release build and the whole deep invocation takes the lock first: one step,
@@ -2881,8 +2900,8 @@ class BenchLock(unittest.TestCase):
         self.assertEqual([line for line in lines if 'cargo' in line], [build + ' 9>&-', deep + ' 9>&-'])
         build, deep = build + ' 9>&-', deep + ' 9>&-'  # the shell holds the lock; a child does not carry it on
         take = [line for line in lines if line.startswith('flock ')]
-        self.assertEqual(take, ['flock -x -w 600 9 || { echo "the bench is busy: no exclusive lock on '
-                                '$RDY_BENCH_LOCK within 600 s"; exit 75; }'])
+        self.assertEqual(take, ['flock -x -w 3600 9 || { echo "the bench is busy: no exclusive lock on '
+                                '$RDY_BENCH_LOCK within 3600 s"; exit 75; }'])
         opened = [line for line in lines if line.startswith('exec ')]
         self.assertEqual(len(opened), 1)
         self.assertTrue(opened[0].startswith('exec 9<>"$RDY_BENCH_LOCK" ||'))  # read-write: no truncation
@@ -2893,7 +2912,7 @@ class BenchLock(unittest.TestCase):
         for line in (build, deep):  # a failing command fails the step: no `||`, no `&&` list, no `true`
             self.assertNotRegex(line, r'\|\||&&|;|\btrue\b')
         for word in ('9<&-', 'flock -u', 'flock -n', 'rm ', 'unlink', 'mv ', 'ln ', 'trap', 'continue-on-error',
-                     'bench.flock'):
+                     'rdy-bench.lock'):
             self.assertNotIn(word, run, word)
         # no other step of the job builds or runs the gate, so nothing measured runs outside the lock
         for step in self.steps:
@@ -2915,8 +2934,7 @@ class BenchLock(unittest.TestCase):
 
         # two processes: neither the build nor the deep gate of the second starts while the first holds the
         # lock; both start after its release
-        home = self.home_with_lock_folder()
-        lock = home / 'rdy-bench' / 'bench.flock'
+        lock = self.lock_folder() / 'rdy-bench.lock'
         lock.write_text('marker')
         inode = lock.stat().st_ino
         first = self.start_hold(lock, 'p1')
@@ -2945,11 +2963,10 @@ class BenchLock(unittest.TestCase):
         self.assertEqual(lock.stat().st_ino, inode)
         self.assertEqual(lock.read_text(), 'marker')
         self.assertEqual([json.loads(line)['args'] for line in self.flock_log.read_text().splitlines()],
-                         [['-x', '-w', '600', '9']] * 2)
+                         [['-x', '-w', '3600', '9']] * 2)
 
     def test_r69010_bench_lock_contention_and_failure_never_run_unlocked(self):
-        home = self.home_with_lock_folder()
-        lock = home / 'rdy-bench' / 'bench.flock'
+        lock = self.lock_folder() / 'rdy-bench.lock'
         lock.write_text('')
         inode = lock.stat().st_ino
 
@@ -2990,12 +3007,12 @@ class BenchLock(unittest.TestCase):
         self.assertIn('the bench is busy', out)
         self.assertEqual(self.calls(), [])
         self.assertEqual([json.loads(line)['args'] for line in self.flock_log.read_text().splitlines()],
-                         [['-x', '-w', '600', '9']])
+                         [['-x', '-w', '3600', '9']])
 
         # no lock path, a lock in a folder that does not exist, or a lock path that is a folder: nothing runs
         # and no lock file appears anywhere else
-        for label, path in (('unset', None), ('no folder', self.root / 'gone' / 'bench.flock'),
-                            ('a folder', home / 'rdy-bench')):
+        for label, path in (('unset', None), ('no folder', self.root / 'gone' / 'rdy-bench.lock'),
+                            ('a folder', lock.parent)):
             with self.subTest(refused=label):
                 self.flock_log.write_text('')
                 proc = self.start_hold(path, 'refused-' + label.replace(' ', '-'), gated=False)
@@ -3008,7 +3025,7 @@ class BenchLock(unittest.TestCase):
 
         # the same lock file through all of it
         self.assertEqual(lock.stat().st_ino, inode)
-        self.assertEqual(sorted(path.name for path in lock.parent.iterdir()), ['bench.flock'])
+        self.assertEqual(sorted(path.name for path in lock.parent.iterdir()), ['rdy-bench.lock'])
 
 
 if __name__ == '__main__':

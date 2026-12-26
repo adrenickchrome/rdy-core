@@ -340,21 +340,24 @@ jobs:
           test -x "$bin/rustup" || { echo "no rustup in $bin for $(id -un)"; exit 1; }
           echo "$bin" >> "$GITHUB_PATH"
       - name: Bench lock path
-        # The one bench lock, ~/rdy-bench/bench.flock of the runner account, the file the manual bench
-        # wrapper locks (a perf run exclusive, every other run shared). It is resolved here, before the
-        # scratch home below replaces HOME, and a later step never derives it again. The folder must exist
-        # and be usable: a missing one is refused, never replaced by a lock nobody else takes.
+        # The one bench lock, /var/lock/rdy-bench.lock, the file of the build wrapper on this machine, which
+        # takes it shared for each build or test command. It is on a tmpfs, so it is absent after a boot
+        # until a holder creates it: this step creates nothing, and the locked step below creates the file
+        # when absent. A folder that is missing or not usable, or a lock path that is not a file or cannot be
+        # read and written, is refused, never replaced by a lock nobody else takes.
         run: |
           set -eu
-          case "${HOME:-}" in /*) ;; *) echo "HOME is not an absolute path: ${HOME:-}"; exit 1;; esac
-          dir="$HOME/rdy-bench"
+          dir="/var/lock"
           if ! test -d "$dir" || ! test -w "$dir" || ! test -x "$dir"; then
             echo "no usable bench lock folder $dir for $(id -un)"
             exit 1
           fi
-          lock="$(cd "$dir" && pwd -P)/bench.flock"
-          case "$lock" in *[[:cntrl:]]*) echo "the bench lock path has a control character"; exit 1;; esac
+          lock="$dir/rdy-bench.lock"
           if test -e "$lock" && ! test -f "$lock"; then echo "$lock is not a file"; exit 1; fi
+          if test -e "$lock" && { ! test -r "$lock" || ! test -w "$lock"; }; then
+            echo "$lock cannot be read and written by $(id -un)"
+            exit 1
+          fi
           echo "RDY_BENCH_LOCK=$lock" >> "$GITHUB_ENV"
       - name: Scratch home
         # The build, the perf tier and the tests get an empty home; Cargo and rustup keep the runner
@@ -383,19 +386,19 @@ jobs:
         # measured work run in this one shell, which holds the bench lock exclusive from before the build
         # to the end of the soak: another build cannot disturb the measured work, and no step before this
         # one holds anything (a lock held by an earlier step is released when that step ends). The lock
-        # file is opened, never truncated, removed or replaced, so every holder locks the same inode.
-        # A wait of ten minutes without the lock, an unusable lock file, or a failing command fails the
-        # step with nothing run unlocked; the report upload below still runs. Only this shell holds the
-        # descriptor (each command runs with it closed, so a test child that outlives the gate never holds
-        # the bench). Closing it releases the lock when the shell exits, and the system releases it when
-        # the process ends.
+        # file is opened, created when absent, and never truncated, removed or replaced here, so every
+        # holder locks the same inode. A wait of 3600 s without the lock, an unusable lock file, or a
+        # failing command fails the step with nothing run unlocked; the report upload below still runs.
+        # Only this shell holds the descriptor (each command runs with it closed, so a test child that
+        # outlives the gate never holds the bench). Closing it releases the lock when the shell exits, and
+        # the system releases it when the process ends.
         env:
           CARGO_NET_OFFLINE: "true"
         run: |
           set -eu
           if [ -z "${RDY_BENCH_LOCK:-}" ]; then echo "no bench lock path: RDY_BENCH_LOCK is not set"; exit 1; fi
           exec 9<>"$RDY_BENCH_LOCK" || { echo "cannot open the bench lock $RDY_BENCH_LOCK"; exit 1; }
-          flock -x -w 600 9 || { echo "the bench is busy: no exclusive lock on $RDY_BENCH_LOCK within 600 s"; exit 75; }
+          flock -x -w 3600 9 || { echo "the bench is busy: no exclusive lock on $RDY_BENCH_LOCK within 3600 s"; exit 75; }
           cargo build --release --locked -p rdy-cli 9>&-
           cargo qa --deep --require-all 9>&-
       - name: Failing tests
