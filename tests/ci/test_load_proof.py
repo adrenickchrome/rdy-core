@@ -84,6 +84,35 @@ NEW_TEST = '''
 '''
 
 
+@contextlib.contextmanager
+def chdir(path):
+    """contextlib.chdir, which starts at Python 3.11."""
+    old = os.getcwd()
+    os.chdir(path)
+    try:
+        yield
+    finally:
+        os.chdir(old)
+
+
+class Load(unittest.TestCase):
+    def test_0_without_tomllib_the_script_reads_a_manifest_with_tomli(self):
+        parser = lp.tomllib  # the real parser: 3.11 and later have no tomli installed
+        fresh_spec = importlib.util.spec_from_file_location('load_proof_without_tomllib', SCRIPT)
+        fresh = importlib.util.module_from_spec(fresh_spec)
+        with mock.patch.dict(sys.modules, {'tomllib': None, 'tomli': parser}):
+            fresh_spec.loader.exec_module(fresh)
+        self.assertIs(fresh.tomllib, parser)
+        with tempfile.TemporaryDirectory() as tmp:
+            crate = pathlib.Path(tmp, 'crates/demo')
+            crate.mkdir(parents=True)
+            (crate / 'Cargo.toml').write_text(
+                '[package]\nname = "demo"\n[[test]]\nname = "own"\nharness = false\n')
+            with chdir(tmp):
+                self.assertEqual(fresh.unbuildable(),
+                                 {('demo', 'test:own'): 'the target has its own main'})
+
+
 class Pick(unittest.TestCase):
     def test_1_pick_names_the_changed_tests_in_diff_order(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -230,7 +259,7 @@ class Run(unittest.TestCase):
         env = {'CARGO': str(self.fake / 'cargo'), 'FAKE': str(self.fake)}
         with mock.patch.dict(os.environ, env), mock.patch.object(lp, 'clock', clock), \
                 mock.patch.object(lp, 'task_limit', task_limit), \
-                contextlib.chdir(self.fake), contextlib.redirect_stdout(out):
+                chdir(self.fake), contextlib.redirect_stdout(out):
             status = lp.main(['run', '\n'.join('demo lib ' + n for n in names)])
         return status, out.getvalue()
 

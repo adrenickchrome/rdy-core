@@ -1,4 +1,4 @@
-# The test-only parsers for tests/ci: PyYAML reads the workflows and the producers' YAML, and tomli reads the
+# The parsers for tests/ci and the load proof: PyYAML reads the workflows and the producers' YAML, and tomli reads the
 # manifests on Python 3.9 and 3.10 (3.11 and later have tomllib in the standard library). Producer runtime code
 # never imports either.
 # Source gates install them, hash-checked, into a fresh virtual environment without system site-packages:
