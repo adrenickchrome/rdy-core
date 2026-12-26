@@ -45,7 +45,9 @@ fn mparm1_every_tool_answers_a_wrong_typed_parameter_with_e_bad_input() {
             .as_object()
             .cloned()
             .unwrap_or_default();
-        let Some((param, schema)) = props.iter().next() else {
+        // `kungfu` takes any value and refuses none (D-EQ96Q): the tool's own parameters are the
+        // ones that a wrong type refuses
+        let Some((param, schema)) = props.iter().find(|(k, _)| *k != "kungfu") else {
             assert!(
                 NO_PARAMS.contains(&name.as_str()),
                 "{name} has no parameters but is not in NO_PARAMS"
@@ -206,7 +208,7 @@ fn hd7_every_tool_publishes_a_closed_schema() {
         .unwrap()
         .keys()
         .collect();
-    assert_eq!(keys, ["dry_run"]);
+    assert_eq!(keys, ["dry_run", "kungfu"]);
 }
 
 #[test]

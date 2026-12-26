@@ -7,41 +7,19 @@
 //! validators allocate only for a refusal, whose echo is bounded (`views::clip`).
 use crate::error::{E_BAD_INPUT, RdyError};
 
-pub use rdy_model::actor::{MAX_ACTOR_BYTES, MAX_NAME_BYTES, is_actor, is_name};
-use rdy_model::actor::{is_name_byte, is_name_end, plain};
-
-/// The most bytes in a run.
-pub const MAX_RUN_BYTES: usize = 64;
-
-/// Runs that name a scope or a reserved view, compared exactly (case-sensitive).
-const RESERVED_RUNS: [&str; 4] = ["none", "canon", "inflight", "work"];
-/// Every run beginning with one of these is reserved (re-affirmation and adopt views).
-const RESERVED_RUN_PREFIXES: [&str; 2] = ["reaffirm-", "adopt-"];
+pub use rdy_model::actor::{
+    MAX_ACTOR_BYTES, MAX_NAME_BYTES, MAX_RUN_BYTES, is_actor, is_name, is_run,
+};
+use rdy_model::actor::{is_name_byte, is_name_end};
 
 const ACTOR_FIX: &str =
     "use human:<name>, agent:<name>, agent:<handle>/<name> or ci:<repo_id>/<name>";
-const RUN_FIX: &str = "use 1 to 64 letters, digits, -, _ or ., with a letter or digit at each end; not none, work, canon, inflight, reaffirm-\u{2026} or adopt-\u{2026}";
+/// The fix of a name outside the run form, a claimed profile name included.
+pub(crate) const RUN_FIX: &str = "use 1 to 64 letters, digits, -, _ or ., with a letter or digit at each end; not none, work, canon, inflight, reaffirm-\u{2026} or adopt-\u{2026}";
 
 /// The fallback name when USER is absent or normalizes to nothing.
 const UNKNOWN: &str = "unknown";
 const HUMAN_PREFIX: &str = "human:";
-
-fn is_run_end(b: u8) -> bool {
-    b.is_ascii_alphanumeric()
-}
-
-fn is_run_byte(b: u8) -> bool {
-    is_run_end(b) || matches!(b, b'-' | b'_' | b'.')
-}
-
-/// A run: 1 to 64 bytes of letters, digits, `-`, `_` and `.`, with a letter or digit at each
-/// end; not exactly `none`, `canon`, `inflight` or `work`, and not beginning `reaffirm-` or
-/// `adopt-`.
-pub fn is_run(value: &str) -> bool {
-    plain(value, MAX_RUN_BYTES, is_run_end, is_run_byte)
-        && !RESERVED_RUNS.contains(&value)
-        && !RESERVED_RUN_PREFIXES.iter().any(|p| value.starts_with(p))
-}
 
 /// The refusal of `value` as an actor: its bounded echo, and the form as the fix.
 fn actor_refusal(value: &str) -> RdyError {

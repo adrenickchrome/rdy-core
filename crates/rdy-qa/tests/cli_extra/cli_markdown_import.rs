@@ -134,7 +134,7 @@ fn m4bc5_import_options_are_closed_and_keep_old_defaults() {
     let schema = &tool["inputSchema"];
     assert_eq!(
         keys(&schema["properties"]),
-        ["dir", "dry_run", "expected_source", "md", "view"]
+        ["dir", "dry_run", "expected_source", "kungfu", "md", "view"]
     );
     let mut required: Vec<&str> = schema["required"]
         .as_array()

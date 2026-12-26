@@ -12,7 +12,8 @@
 //!
 //! Who acts follows D-4PHYQ as on the project server: the first valid explicit claim, by
 //! `rdy_session` or by `_meta`, binds the connection, and the session settings (with the
-//! instructions read bit) live in the server's claims registry.
+//! instructions read bit and the claimed profiles, D-5HE10) live in the server's claims
+//! registry.
 //!
 //! The kungfu values (D-FPHWP) have no project secret here: the server uses the process's one
 //! ephemeral secret and keeps its sessions' delivery marks itself. A meta project that a later
@@ -23,7 +24,7 @@ use crate::kungfu::{self, Check};
 use crate::notify::NotifyHub;
 use crate::order::{Order, Ordered, Stamped};
 use crate::params::parse_params;
-use crate::server::{INSTRUCTIONS, RdyServer, pump_lines};
+use crate::server::{INSTRUCTIONS, pump_lines};
 use crate::tools::{self, InstructionsParams, RuleParams, SessionParams};
 use rdy_engine::instructions::{Caller, PersonHost};
 use rdy_engine::instructions_config::PersonPath;
@@ -79,20 +80,17 @@ impl ProjectlessServer {
     pub fn new(dir: &Path, host: Arc<dyn PersonHost>, hub: Arc<NotifyHub>) -> ProjectlessServer {
         // the kungfu owners are ready before the first call
         rdy_engine::kungfu::owners();
-        // the project server's own listing of the two tools: the same names, descriptions and
-        // closed input schemas
-        let tools: Vec<Tool> = RdyServer::session_router()
-            .list_all()
-            .into_iter()
-            .chain(RdyServer::agent_instructions_router().list_all())
-            .filter(|t| t.name == SESSION_TOOL || t.name == INSTRUCTIONS_TOOL)
-            .collect();
-        // the project router's own entry: the same name, description and closed input schema
-        let rule = RdyServer::rule_router()
-            .list_all()
-            .into_iter()
-            .find(|t| t.name == RULE_TOOL)
-            .expect("the project server lists rdy_rule");
+        // the project server's own registry entries: the same names, descriptions and closed
+        // input schemas
+        let registered = |name: &str| {
+            crate::tool_listing::full_tools()
+                .iter()
+                .find(|t| t.name == name)
+                .cloned()
+                .expect("the project server registers it")
+        };
+        let tools = vec![registered(SESSION_TOOL), registered(INSTRUCTIONS_TOOL)];
+        let rule = registered(RULE_TOOL);
         ProjectlessServer {
             state: Arc::new(Mutex::new(Projectless {
                 dir: dir.to_path_buf(),
@@ -176,7 +174,12 @@ fn session(
     asked: Option<&Asked>,
     p: SessionParams,
 ) -> Result<Value, RdyError> {
-    let (session, role, view) = tools::checked_session(&p, st.bound.as_ref(), asked)?;
+    let tools::Checked {
+        session,
+        role,
+        view,
+        profile,
+    } = tools::checked_session(&p, st.bound.as_ref(), asked)?;
     if p.areas.is_some() {
         return Err(rdy_engine::config_levels::missing_project(&st.dir));
     }
@@ -184,8 +187,13 @@ fn session(
     st.hub.claims().check_room(&key)?;
     let dedupe = asked.and_then(Asked::dedupe);
     st.hub.claims().save(&key, view.clone(), role, dedupe)?;
+    if let Some(list) = profile {
+        st.hub.claims().save_profile(&key, list);
+    }
+    let mut out = json!({"view": view, "role": p.role});
+    tools::add_profile(&mut out, &st.hub, &key);
     st.bound.get_or_insert(key);
-    Ok(json!({"view": view, "role": p.role}))
+    Ok(out)
 }
 
 /// `rdy_instructions` outside a project: the person layer alone, or an empty reply and the
@@ -203,12 +211,14 @@ fn instructions(
         run: key.1.clone(),
     };
     let values = SessionValues::ephemeral()?;
+    let profile = claims::call_profiles(st.hub.claims(), asked, &key);
     let (mut out, delivered) = tools::instructions_reply(
         None,
         Some(st.host.as_ref()),
         &caller,
         p.load,
         p.full,
+        &profile,
         &values,
     )?;
     let serving = delivered

@@ -15,6 +15,7 @@ use rdy_qa::mcp::{McpClient, Reply};
 use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::Barrier;
+use std::time::Duration;
 
 const PROJECT_SETS: &[Set] = &[Set {
     name: "baseline",
@@ -35,6 +36,11 @@ const META_SETS: &[Set] = &[Set {
 /// One instructions call of a direct run on the project at `dir`, as `agent:direct`: the
 /// project's store in this process, the person layer read by a direct reader in `w`'s home.
 fn direct(w: &World, dir: &Path) -> Value {
+    direct_for(w, dir, &LoadRequest::default())
+}
+
+/// [`direct`] for the request `load`.
+fn direct_for(w: &World, dir: &Path, load: &LoadRequest) -> Value {
     let (platform, env) = w.path_env();
     let host = PersonReader::direct(env!("CARGO_PKG_VERSION")).with_env(platform, env);
     let local = Local::open(dir).expect("open the project");
@@ -44,7 +50,7 @@ fn direct(w: &World, dir: &Path) -> Value {
     };
     let reply = instructions::deliver(
         Some((&local.read(), &local.root())),
-        &LoadRequest::default(),
+        load,
         &caller,
         Some(&host),
     )
@@ -486,4 +492,206 @@ fn ctl_instructions_err(w: &World, dir: &Path, args: Value) -> String {
         c.close();
         format!("{e:?}")
     })
+}
+
+/// An optional ruleset for reviewers: one profile rule and one rule with another selector.
+const PROFILE_SETS: &[Set] = &[Set {
+    name: "review",
+    title: "Review",
+    required: false,
+    lead: Some("For reviewers."),
+    rules: &[
+        (&["profile:reviewer"], "Read the whole diff."),
+        (&["act:review"], "State each finding."),
+    ],
+}];
+
+#[test]
+fn ap74_t3_the_person_layer_delivers_through_its_daemon() {
+    let w = World::new();
+    let (pd, md) = (w.project(), w.project());
+    let pa = author(pd.path(), "Small changes keep review cheap", PROJECT_SETS);
+    let ma = author(md.path(), "Each agent reads its own rules", PROFILE_SETS);
+    w.person(md.path());
+    // a project that no daemon serves, for the direct runs
+    let p3 = w.project();
+    let a3 = author(p3.path(), "Small changes keep review cheap", PROJECT_SETS);
+    let direct_claimed = [
+        row(&a3.rules[0][0], "project"),
+        row(&ma.rules[0][0], "person"),
+        row(&ma.rules[0][1], "person"),
+    ];
+    let plain = [row(&pa.rules[0][0], "project")];
+    let claimed = [
+        row(&pa.rules[0][0], "project"),
+        row(&ma.rules[0][0], "person"),
+        row(&ma.rules[0][1], "person"),
+    ];
+    let claim = LoadRequest::default()
+        .with_profiles(&["reviewer".to_string()])
+        .unwrap();
+    // a direct run opens the unused meta store itself
+    assert_eq!(rows(&direct_for(&w, p3.path(), &claim)), direct_claimed);
+    assert!(w.daemon_pid(md.path()).is_none(), "no daemon was started");
+
+    let mut mw = w.mcp(md.path());
+    session(&mut mw, "agent:meta", "m1", "writer");
+    let meta_pid = w.daemon_pid(md.path()).expect("meta's daemon");
+    // the private form, on meta's daemon
+    let v = ctl_instructions(
+        &w,
+        md.path(),
+        "agent:p",
+        "p1",
+        json!({"part": true, "profiles": ["reviewer"]}),
+    );
+    assert_eq!(rows(&v["contribution"]), claimed[1..], "{v}");
+    // the public form on the project's daemon, which sends the names on to meta's daemon
+    let v = ctl_instructions(
+        &w,
+        pd.path(),
+        "agent:p",
+        "p1",
+        json!({"profiles": ["reviewer"]}),
+    );
+    assert_eq!(rows(&v), claimed, "{v}");
+    let last = v["instructions"].as_array().unwrap().last().unwrap();
+    assert!(
+        last["text"].as_str().unwrap().contains("\nKungfu: kf-"),
+        "{last}"
+    );
+    let v = ctl_instructions(&w, pd.path(), "agent:p", "p1", json!({}));
+    assert_eq!(rows(&v), plain, "{v}");
+    // a direct run reads the held store through that daemon
+    assert_eq!(rows(&direct_for(&w, p3.path(), &claim)), direct_claimed);
+    // the names are checked before anything is read
+    let bad = ctl_instructions_err(&w, pd.path(), json!({"profiles": ["none"]}));
+    assert!(bad.contains("is not a profile name"), "{bad}");
+    let many: Vec<String> = (0..17).map(|i| format!("p{i}")).collect();
+    let bad = ctl_instructions_err(&w, pd.path(), json!({"profiles": many}));
+    assert!(bad.contains("profile holds more than 16 names"), "{bad}");
+    assert_eq!(w.daemon_pid(md.path()), Some(meta_pid));
+    mw.alive();
+}
+
+/// A daemon of a release before profiles, on the socket of `dir`: it answers the hello and the
+/// session, refuses an `instructions` request that holds a key it does not know, and answers the
+/// rest with an empty reply of the form asked for. It serves `connections` connections, one
+/// after another, and gives back the args of each `instructions` request.
+fn older_daemon(dir: &Path, connections: usize) -> std::thread::JoinHandle<Vec<Value>> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let run = RunDir::of_project(dir);
+    run.ensure().unwrap();
+    let (bound, ready) = std::sync::mpsc::channel();
+    let daemon = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let mut listener = rdy_daemon::sys::bind(&run.socket()).unwrap();
+            bound.send(()).unwrap();
+            let mut seen = vec![];
+            for _ in 0..connections {
+                // a guard, so that a client that never comes fails the test
+                let stream = tokio::time::timeout(Duration::from_secs(300), listener.accept())
+                    .await
+                    .expect("a client connects")
+                    .unwrap();
+                let mut stream = tokio::io::BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                let hello = json!({"status": "ready", "version": env!("CARGO_PKG_VERSION"),
+                    "build": "0123456789abcdef", "session": 1});
+                let hello = format!("{hello}\n");
+                stream.get_mut().write_all(hello.as_bytes()).await.unwrap();
+                loop {
+                    line.clear();
+                    if stream.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let request: Value = serde_json::from_str(&line).unwrap();
+                    let id = request["id"].clone();
+                    let reply = if request["op"] == "instructions" {
+                        let args = request["args"].clone();
+                        seen.push(args.clone());
+                        let unknown =
+                            args.as_object().unwrap().keys().find(|k| {
+                                !["load", "full", "part", "counts"].contains(&k.as_str())
+                            });
+                        match unknown {
+                            Some(key) => json!({"id": id, "error": {
+                                "code": "E_BAD_INPUT",
+                                "message": format!("instructions: unknown field {key:?}"),
+                                "fix": format!("remove {key:?}"),
+                            }}),
+                            None if args["part"] == json!(true) => json!({"id": id, "ok": {
+                                "contribution": {"layer": "person", "menu": [], "instructions": []}
+                            }}),
+                            None => json!({"id": id, "ok": {"instructions": [], "menu": []}}),
+                        }
+                    } else {
+                        json!({"id": id, "ok": {}})
+                    };
+                    let reply = format!("{reply}\n");
+                    stream.get_mut().write_all(reply.as_bytes()).await.unwrap();
+                }
+            }
+            seen
+        })
+    });
+    ready.recv().unwrap();
+    daemon
+}
+
+#[test]
+fn ap74_t3_no_profile_sends_no_new_key() {
+    let w = World::new();
+    let (pd, md) = (w.project(), w.project());
+    author(pd.path(), "Small changes keep review cheap", PROJECT_SETS);
+    w.person(md.path());
+    // a project's daemon to meta's
+    let meta = older_daemon(md.path(), 2);
+    for args in [json!({}), json!({"profiles": []})] {
+        ctl_instructions(&w, pd.path(), "agent:p", "p1", args);
+    }
+    let want = json!({"load": [], "part": true});
+    assert_eq!(meta.join().unwrap(), [want.clone(), want]);
+    // the CLI to its project's daemon
+    let held = w.project();
+    let daemon = older_daemon(held.path(), 2);
+    let (ok, v) = w.json(held.path(), &["instructions"]);
+    assert!(ok, "{v}");
+    let (ok, v) = w.json(held.path(), &["instructions", "--profile", "reviewer"]);
+    assert!(!ok, "{v}");
+    assert_eq!(
+        daemon.join().unwrap(),
+        [
+            json!({"load": null, "full": false}),
+            json!({"load": null, "full": false, "profiles": ["reviewer"]})
+        ]
+    );
+}
+
+#[test]
+fn ap74_t3_a_refusal_of_the_meta_daemon_is_shown() {
+    let w = World::new();
+    let (pd, md) = (w.project(), w.project());
+    let pa = author(pd.path(), "Small changes keep review cheap", PROJECT_SETS);
+    w.person(md.path());
+    let meta = older_daemon(md.path(), 2);
+    // with no claim the older daemon serves as before
+    let (ok, v) = w.json(pd.path(), &["instructions"]);
+    assert!(ok, "{v}");
+    assert_eq!(rows(&v), [row(&pa.rules[0][0], "project")], "{v}");
+    // with a claim its refusal is the call's: the profiles are never dropped
+    let (ok, e) = w.json(pd.path(), &["instructions", "--profile", "reviewer"]);
+    assert!(!ok, "{e}");
+    assert!(e.to_string().contains("E_BAD_INPUT"), "{e}");
+    assert!(
+        e.to_string()
+            .contains(r#"instructions: unknown field \"profiles\""#),
+        "{e}"
+    );
+    assert_eq!(meta.join().unwrap()[1]["profiles"], json!(["reviewer"]));
 }

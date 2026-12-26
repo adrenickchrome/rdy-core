@@ -128,6 +128,7 @@ pub(crate) enum RuleAct {
 #[derive(Clone)]
 pub(crate) struct RuleApproval {
     scope: RuleScope,
+    destination: Destination,
     reference: String,
     view: String,
     relay: Relay,
@@ -138,6 +139,7 @@ pub(crate) struct RuleApproval {
 #[derive(Clone)]
 pub(crate) struct RuleCardAnswer {
     scope: RuleScope,
+    destination: Destination,
     item: String,
     option: String,
     card_hash: String,
@@ -301,7 +303,7 @@ impl Rdy {
             return self.rule_cards_stop(person, &pref);
         }
         // the exact proposal of the checked request: its receipt and its change set, again
-        let content = lifecycle::stored_rule(&st, &a.view)?
+        let content = lifecycle::stored_rule(&st, a.destination, &a.view)?
             .filter(|rule| p.view == a.view && p.changes.first() == Some(&rule.first))
             .ok_or_else(|| lifecycle::changed(&a.view))?
             .content;
@@ -413,7 +415,7 @@ impl Rdy {
         a: &RuleCardAnswer,
     ) -> Result<RuleStep, RdyError> {
         let st = self.read();
-        let resolved = resolve_item(&st, &a.item)?;
+        let resolved = resolve_item(&st, a.destination, &a.item)?;
         if let Some(v) = recorded(&st, s, person, a, &resolved)? {
             return Ok(RuleStep::Stop(v));
         }
@@ -470,7 +472,7 @@ struct Resolved {
 /// The proposal and the verified request of item `item` (`P-x@n`, `defer:P-x@n`, `advice:P-x@n` or
 /// `<D-id>@<version>`). Anything that is not this flow's is the other-flow refusal: an item of
 /// another destination has no proposal here.
-fn resolve_item(st: &ReadState, item: &str) -> Result<Resolved, RdyError> {
+fn resolve_item(st: &ReadState, d: Destination, item: &str) -> Result<Resolved, RdyError> {
     let proposal = item
         .strip_prefix("defer:")
         .or_else(|| item.strip_prefix("advice:"))
@@ -484,13 +486,13 @@ fn resolve_item(st: &ReadState, item: &str) -> Result<Resolved, RdyError> {
             Err(e) => return Err(e),
         };
         let p = st.reader().proposal(&pref.version)?;
-        let rule = lifecycle::stored_rule(st, &p.view)?
+        let rule = lifecycle::stored_rule(st, d, &p.view)?
             .filter(|r| p.changes.first() == Some(&r.first))
             .ok_or_else(|| other_flow(item))?;
         return Ok(Resolved { rule, pref });
     }
     let id = item.split_once('@').map_or(item, |(id, _)| id);
-    let rule = lifecycle::rule_of_decision(st, id)?.ok_or_else(|| other_flow(item))?;
+    let rule = lifecycle::rule_of_decision(st, d, id)?.ok_or_else(|| other_flow(item))?;
     let pref = rule_proposal(st, &rule)?;
     Ok(Resolved { rule, pref })
 }
@@ -748,6 +750,7 @@ fn run_mutation(
     };
     let act = RuleAct::Approval(RuleApproval {
         scope,
+        destination: call.destination,
         reference: reference.clone(),
         view: view.clone(),
         relay_input: call.relay_input(m.relay(), Some(relay.evidence.session_ref.clone())),
@@ -864,6 +867,7 @@ fn run_answer(
         ));
     }
     let act = RuleAct::Answer(RuleCardAnswer {
+        destination: call.destination,
         scope: a.scope,
         item: a.item_ref.clone(),
         option: a.option.clone(),
@@ -873,11 +877,13 @@ fn run_answer(
     });
     let v = match run_rule_act(engine, agent, &call.session, &call.person, act) {
         Ok(v) => v,
-        Err(e) if e.code == E_PROPOSAL_NOT_READY => return Err(not_ready_answer(engine, a, e)),
+        Err(e) if e.code == E_PROPOSAL_NOT_READY => {
+            return Err(not_ready_answer(engine, call.destination, a, e));
+        }
         Err(e) => return Err(e),
     };
     let st = engine.read();
-    let Resolved { rule, pref } = resolve_item(&st, &a.item_ref)?;
+    let Resolved { rule, pref } = resolve_item(&st, call.destination, &a.item_ref)?;
     let project = project_info(&st)?;
     let proposal_ref = pref.to_string();
     let landing = match v.get(STOP).and_then(Value::as_str) {
@@ -939,9 +945,9 @@ fn run_answer(
 
 /// A card's approval of a version that is not ready now keeps its refusal and adds where it stands:
 /// the destination and the ref. The pending view stays.
-fn not_ready_answer(engine: &dyn Engine, a: &AnswerRule, e: RdyError) -> RdyError {
+fn not_ready_answer(engine: &dyn Engine, d: Destination, a: &AnswerRule, e: RdyError) -> RdyError {
     let st = engine.read();
-    let Ok(Resolved { rule, pref }) = resolve_item(&st, &a.item_ref) else {
+    let Ok(Resolved { rule, pref }) = resolve_item(&st, d, &a.item_ref) else {
         return e;
     };
     let Ok(project) = project_info(&st) else {

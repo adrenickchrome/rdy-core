@@ -723,7 +723,7 @@ pub fn dispatch_with(
             )?;
             sync::restore(cx.engine, &cx.engine.root(), &sync_who(cx), req)
         }
-        "instructions" => instructions(cx, parse(op, args, "{full?, load?, part?}")?),
+        "instructions" => instructions(cx, parse(op, args, "{full?, load?, profiles?, part?}")?),
         "links" => links(cx, parse(op, args, "{op?, alias?}")?),
         "hook" => hook::hook(cx, &args, run),
         _ => Err(RdyError::new(

@@ -16,8 +16,7 @@ use std::time::{Duration, Instant};
 const NO_SESSION_FIX: &str = "state rdy/actor and rdy/run in _meta, or call rdy_session with your actor, run and role, then resend the call";
 const MISMATCH: &str = "this stdio connection is bound to another actor or run";
 const MISMATCH_FIX: &str = "use the connection's actor and run, or open another stdio connection";
-const KEYS: &str =
-    "the parameters here are rdy/actor, rdy/dedupe, rdy/harness_session, rdy/role, rdy/run";
+const KEYS: &str = "the parameters here are rdy/actor, rdy/dedupe, rdy/harness_session, rdy/profile, rdy/role, rdy/run";
 
 /// The reply of a raw JSON-RPC response to `tools/call`.
 fn decode(v: &Value) -> Reply {
@@ -507,6 +506,7 @@ fn role_only(role: Role) -> Asked {
         role: Some(role),
         dedupe: None,
         harness_session: None,
+        profile: None,
     }
 }
 
@@ -600,6 +600,7 @@ fn ui5_role_override_is_local_to_one_concurrent_call() {
         role: Some(Role::Reviewer),
         dedupe: None,
         harness_session: None,
+        profile: None,
     });
     let started = inbox(&mut n, Some(&n_claim), json!({})).unwrap();
     assert_eq!(started["started"], json!(true), "{started}");
@@ -704,6 +705,7 @@ fn ui5_settings_expire_without_changing_the_connection_claim() {
         role: None,
         dedupe: None,
         harness_session: None,
+        profile: None,
     });
     assert_eq!(seen(&mut st, Some(&other)).unwrap_err().message, MISMATCH);
     // areas live with the inbox subscription, not the settings
@@ -728,6 +730,7 @@ fn ui5_settings_expire_without_changing_the_connection_claim() {
         role: None,
         dedupe: None,
         harness_session: None,
+        profile: None,
     });
     assert_eq!(
         seen(&mut st2, Some(&asked)).unwrap(),
@@ -777,6 +780,7 @@ fn ui5_settings_expire_without_changing_the_connection_claim() {
         role: None,
         dedupe: Some(true),
         harness_session: None,
+        profile: None,
     });
     assert_eq!(seen(&mut over, Some(&dedupe)).unwrap_err().code, "E_LIMIT");
     assert_eq!(over.bound, None);
@@ -811,6 +815,7 @@ fn ui5_dedupe_is_an_accepted_setting_not_a_read_transform() {
             role: None,
             dedupe,
             harness_session: None,
+            profile: None,
         })
     };
     seen(&mut st, Some(&with(Some(true)))).unwrap();
@@ -857,4 +862,179 @@ fn ui5_dedupe_is_an_accepted_setting_not_a_read_transform() {
         call_meta(&mut c, "rdy_read", json!({"id": id}), off).ok(),
         plain
     );
+}
+
+// ---- ap74 (D-5HE10): the claimed profiles of a session ----
+
+const NOT_A_PROFILE_FIX: &str = "use 1 to 64 letters, digits, -, _ or ., with a letter or digit at each end; not none, work, canon, inflight, reaffirm-\u{2026} or adopt-\u{2026}";
+
+fn profile_session(profile: Option<Value>) -> Value {
+    let mut args = json!({"actor": "agent:p", "run": "p1", "role": "writer"});
+    if let Some(p) = profile {
+        args["profile"] = p;
+    }
+    args
+}
+
+#[test]
+fn ap74_t4_a_call_without_profile_keeps_the_list() {
+    let (_dir, mut c) = stdio();
+    // no list claimed: the reply has no member
+    let s = c.call("rdy_session", profile_session(None)).ok();
+    assert!(s.get("profile").is_none(), "{s}");
+    let s = c
+        .call(
+            "rdy_session",
+            profile_session(Some(json!(["reviewer", "coder", "reviewer"]))),
+        )
+        .ok();
+    assert_eq!(s["profile"], json!(["coder", "reviewer"]), "{s}");
+    // absent and null keep it, as do the calls between
+    c.call("rdy_overview", json!({})).ok();
+    for args in [profile_session(None), profile_session(Some(Value::Null))] {
+        let s = c.call("rdy_session", args).ok();
+        assert_eq!(s["profile"], json!(["coder", "reviewer"]), "{s}");
+    }
+    // a new list replaces it
+    let s = c
+        .call("rdy_session", profile_session(Some(json!(["tester"]))))
+        .ok();
+    assert_eq!(s["profile"], json!(["tester"]), "{s}");
+}
+
+#[test]
+fn ap74_t4_an_empty_list_clears_it() {
+    let (_dir, mut c) = stdio();
+    c.call("rdy_session", profile_session(Some(json!(["reviewer"]))))
+        .ok();
+    let s = c.call("rdy_session", profile_session(Some(json!([])))).ok();
+    assert!(s.get("profile").is_none(), "{s}");
+    let s = c.call("rdy_session", profile_session(None)).ok();
+    assert!(s.get("profile").is_none(), "{s}");
+}
+
+#[test]
+fn ap74_t4_a_refused_name_changes_nothing() {
+    let (_dir, mut c) = stdio();
+    let c = &mut c;
+    c.call(
+        "rdy_session",
+        json!({"actor": "agent:p", "run": "p1", "role": "writer", "view": "kept",
+            "profile": ["reviewer"]}),
+    )
+    .ok();
+    let sixteen: Vec<String> = (0..16).map(|i| format!("p{i:02}")).collect();
+    let too_many = triple(
+        "E_LIMIT",
+        "profile holds more than 16 names",
+        "state at most 16 profiles",
+    );
+    let named = |name: &str| {
+        triple(
+            "E_BAD_INPUT",
+            &format!("profile {name:?} is not a profile name"),
+            NOT_A_PROFILE_FIX,
+        )
+    };
+    let bad: Vec<(Value, (String, String, String))> = vec![
+        (json!(["bad name"]), named("bad name")),
+        (json!(["coder", "none"]), named("none")),
+        (json!(["a:b"]), named("a:b")),
+        (json!([""]), named("")),
+        // the count is of the list as it is given, before duplicates collapse
+        (json!(vec!["reviewer"; 17]), too_many.clone()),
+    ];
+    for (list, want) in &bad {
+        // as an argument: the role and the view of the refused call do not apply
+        let r = c.call(
+            "rdy_session",
+            json!({"actor": "agent:p", "run": "p1", "role": "reader", "view": "other",
+                "profile": list}),
+        );
+        assert_eq!(&refusal(r), want, "{list}");
+        // in `_meta`, on a call and on a resource read
+        let meta = json!({"rdy/profile": list});
+        let r = call_meta(c, "rdy_write", folder("nothing"), meta.clone());
+        assert_eq!(&refusal(r), want, "{list}");
+        let r = request(
+            c,
+            "resources/read",
+            json!({"uri": "rdy://project", "_meta": meta}),
+        );
+        assert_eq!(r["error"]["data"]["message"], json!(want.1), "{r}");
+    }
+    // the wrong type, as each carrier words it
+    let r = c.call("rdy_session", profile_session(Some(json!("coder"))));
+    assert_eq!(refusal(r).0, "E_BAD_INPUT");
+    for wrong in [json!("coder"), json!([1]), Value::Null] {
+        let r = call_meta(
+            c,
+            "rdy_write",
+            folder("nothing"),
+            json!({"rdy/profile": wrong}),
+        );
+        let (code, message, _) = refusal(r);
+        assert_eq!(code, "E_BAD_INPUT", "{wrong}");
+        assert!(message.contains("rdy/profile"), "{wrong}: {message}");
+    }
+    // nothing changed: the view, the list and the writer role
+    let w = c.call("rdy_write", folder("kept-folder")).ok();
+    assert!(w["change"].is_string(), "{w}");
+    let s = c
+        .call(
+            "rdy_session",
+            json!({"actor": "agent:p", "run": "p1", "view": "kept"}),
+        )
+        .ok();
+    assert_eq!(s["profile"], json!(["reviewer"]), "{s}");
+    let ov = c.call("rdy_overview", json!({})).ok();
+    assert_eq!(ov["session"]["view"], "kept", "{ov}");
+    // sixteen names are a list
+    let s = c
+        .call("rdy_session", profile_session(Some(json!(sixteen.clone()))))
+        .ok();
+    assert_eq!(s["profile"], json!(sixteen), "{s}");
+}
+
+#[test]
+fn ap74_t4_a_profile_grants_no_permission() {
+    let (_dir, mut c) = stdio();
+    let names = json!(["writer", "reviewer", "approver"]);
+    let reader = |profile: Value| {
+        json!({"actor": "agent:p", "run": "p1", "role": "reader", "view": "canon",
+            "profile": profile})
+    };
+    let refused = |c: &mut McpClient| {
+        [
+            refusal(c.call("rdy_write", folder("no"))),
+            refusal(c.call("rdy_review_next", json!({"kind": "tension"}))),
+            refusal(call_meta(
+                c,
+                "rdy_write",
+                folder("no"),
+                json!({"rdy/role": "approver"}),
+            )),
+        ]
+    };
+    c.call("rdy_session", reader(json!([]))).ok();
+    let without = refused(&mut c);
+    assert_eq!(without[0].0, "E_PERMISSION");
+    assert_eq!(without[1].0, "E_PERMISSION");
+    assert_eq!(without[2].0, "E_PERMISSION");
+    let s = c.call("rdy_session", reader(names.clone())).ok();
+    assert_eq!(
+        (s["role"].as_str(), s["view"].as_str()),
+        (Some("reader"), Some("canon"))
+    );
+    assert_eq!(refused(&mut c), without);
+    let meta = json!({"rdy/profile": names});
+    let r = call_meta(&mut c, "rdy_write", folder("no"), meta);
+    assert_eq!(refusal(r), without[0]);
+    // canon stays a reader's view only
+    let r = c.call(
+        "rdy_session",
+        json!({"actor": "agent:p", "run": "p1", "role": "writer", "view": "canon",
+            "profile": ["writer"]}),
+    );
+    assert_eq!(refusal(r).0, "E_RESERVED_VIEW");
 }

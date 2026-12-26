@@ -291,13 +291,13 @@ PUSH_VALUE = {
 # is its target, and its limit is at least that line, so a slow but healthy run finishes.
 JOB_LINES = {
     ('gate.yml', 'linux'): 'gate', ('gate.yml', 'macos'): 'gate', ('gate.yml', 'windows'): 'gate',
+    ('release-build.yml', 'build-mac'): 'candidate_build',
+    ('release-build.yml', 'build-linux'): 'candidate_build',
+    ('release-build.yml', 'build-windows'): 'candidate_build',
+    ('release-build.yml', 'checker-mac'): 'candidate_build',
+    ('release-build.yml', 'checker-linux'): 'candidate_build',
+    ('release-build.yml', 'checker-windows'): 'candidate_build',
     ('release-candidate.yml', 'check'): 'candidate_check',
-    ('release-candidate.yml', 'build-mac'): 'candidate_build',
-    ('release-candidate.yml', 'build-linux'): 'candidate_build',
-    ('release-candidate.yml', 'build-windows'): 'candidate_build',
-    ('release-candidate.yml', 'checker-mac'): 'candidate_build',
-    ('release-candidate.yml', 'checker-linux'): 'candidate_build',
-    ('release-candidate.yml', 'checker-windows'): 'candidate_build',
     ('release-candidate.yml', 'assemble'): 'manifest',
     ('release-candidate.yml', 'budget'): 'budget',
     ('release-candidate.yml', 'sign'): 'sign',
@@ -388,7 +388,7 @@ class HardStops(unittest.TestCase):
     def test_job_limits_are_hang_guards_at_or_above_their_lines(self):
         lines = budget_file()['lines']
         seen = set()
-        for name in ('gate.yml', 'release-candidate.yml'):
+        for name in ('gate.yml', 'release-build.yml', 'release-candidate.yml'):
             for job_id, job in workflow(name)['jobs'].items():
                 with self.subTest(workflow=name, job=job_id):
                     if (name, job_id) in NO_BUDGET_LINE:
@@ -410,12 +410,15 @@ class HardStops(unittest.TestCase):
         # The longest path of job limits is longer than the target, so the target never stops a healthy run;
         # the budget job alone reports a release over the ceiling, and no job limit is a budget verdict.
         candidate = workflow('release-candidate.yml')
-        path = longest_path(workflow('gate.yml')) + longest_path(candidate, skip=('publish',))
+        # the gate and the builds start together on the push of S; the candidate run follows both
+        first = max(longest_path(workflow('gate.yml')), longest_path(workflow('release-build.yml')))
+        path = first + longest_path(candidate, skip=('publish',))
         self.assertGreater(path, RELEASE_GATE_CEILING_SECONDS)
-        # check, the slowest build, assemble, budget, sign, the slowest install: the candidate's longest path over
-        # the jobs that have a budget line. The publish job runs after all of them and has no line.
-        self.assertEqual(longest_path(candidate, skip=('publish',)), 60 + 3000 + 60 + 60 + 60 + 1800)
-        self.assertEqual(longest_path(candidate), 60 + 3000 + 60 + 60 + 60 + 1800 + 15 * 60)
+        self.assertEqual(longest_path(workflow('release-build.yml')), 3000)
+        # check, assemble, budget, sign, the slowest install: the candidate's longest path over the jobs that
+        # have a budget line. The publish job runs after all of them and has no line.
+        self.assertEqual(longest_path(candidate, skip=('publish',)), 60 + 60 + 60 + 60 + 1800)
+        self.assertEqual(longest_path(candidate), 60 + 60 + 60 + 60 + 1800 + 15 * 60)
 
     def test_every_gate_run_has_the_release_tier_and_a_clock_inside_its_hang_guard(self):
         gate_line = budget_file()['lines']['gate']
@@ -512,7 +515,8 @@ class HardStops(unittest.TestCase):
         guarded = ['release/gate-budget.json', 'crates/rdy-qa/gate-allowances.json', 'tests/ci/test_gate_budget.py',
                    'scripts/release/gate_budget.py', 'crates/rdy-qa/src/bin/qa-gate.rs',
                    'crates/rdy-qa/src/gate_steps.rs', '.github/workflows/gate.yml',
-                   '.github/workflows/release-candidate.yml', '.github/workflows/budget-guard.yml']
+                   '.github/workflows/release-build.yml', '.github/workflows/release-candidate.yml',
+                   '.github/workflows/budget-guard.yml']
         self.assertEqual(list(on), ['push'])
         self.assertEqual(on['push'], {'paths': guarded})
         job = doc['jobs']['guard']
@@ -544,6 +548,10 @@ class TimedClient(FakeClient):
         FakeClient.__init__(self, runs)
         self.attempts = attempts
         self.read = []
+        self.artifacts = {}
+
+    def run_artifacts(self, run_id):
+        return list(self.artifacts.get(run_id, []))
 
     def attempt_job_times(self, run_id, attempt):
         self.read.append((run_id, attempt))
@@ -552,12 +560,13 @@ class TimedClient(FakeClient):
                 for n, row in enumerate(self.attempts[(run_id, attempt)], 1)]
 
 
-def release(gate=(), security=(), candidate=()):
+def release(gate=(), security=(), candidate=(), build=()):
     """Runs of one release; each entry is (run id, [the job list of each attempt]) or (run id, [...], {the
     listed() fields of the run, such as its head SHA}). A run is at S unless it names another SHA."""
     runs, attempts = {}, {}
     for workflow_file, branch, entries in (('gate.yml', 'rel/' + V, gate), ('security.yml', 'rel/' + V, security),
-                                           ('release-candidate.yml', 'candidate/v' + V, candidate)):
+                                           ('release-candidate.yml', 'candidate/v' + V, candidate),
+                                           ('release-build.yml', 'rel/' + V, build)):
         rows = []
         for entry in entries:
             run_id, tries, fields = entry if len(entry) == 3 else entry + ({},)
@@ -635,6 +644,7 @@ class GateTime(unittest.TestCase):
         self.assertEqual([(r['workflow'], r['run_id'], r['attempt']) for r in record['runs']],
                          [('gate.yml', 1, 1), ('security.yml', 2, 1), ('release-candidate.yml', 3, 1)])
         self.assertEqual(client.queries, [('gate.yml', {'branch': 'rel/' + V}), ('security.yml', {'branch': 'rel/' + V}),
+                                          ('release-build.yml', {'branch': 'rel/' + V}),
                                           ('release-candidate.yml', {'branch': 'candidate/v' + V})])
 
     def test_r6201_single_pass_ignores_failed_attempts(self):
@@ -1054,6 +1064,7 @@ class GateTime(unittest.TestCase):
         self.assertEqual(sorted(client.read), [(12, 1), (13, 1), (14, 1)])
         # the listing is read as before: every run of each branch, and GitHub does not filter by SHA
         self.assertEqual(client.queries, [('gate.yml', {'branch': 'rel/' + V}), ('security.yml', {'branch': 'rel/' + V}),
+                                          ('release-build.yml', {'branch': 'rel/' + V}),
                                           ('release-candidate.yml', {'branch': 'candidate/v' + V})])
         # with no run at S, nothing counts, every run is listed as excluded, and with no gate pass the
         # measurement is incomplete
@@ -1238,6 +1249,266 @@ class R690gReplay(unittest.TestCase):
         self.assertEqual(self.lines(final), {'gate': 878, 'candidate_check': 14, 'candidate_build': 1079,
                                              'manifest': 16, 'budget': 13, 'sign': 31, 'install_check': 31})
         self.assertEqual((final['state'], final['missing_evidence']), ('over_target', []))
+
+
+# ---------------------------------------------------------------------------------------------
+# The build run beside the gate (release-build.yml)
+# ---------------------------------------------------------------------------------------------
+
+BUILD_RUN = 5
+# (output prefix, job name, artifact name without its attempt), in the order of the outputs
+SIX = tuple((kind + '_' + short, name(target), prefix + target)
+            for kind, name, prefix in (('build', build, 'rdy-candidate-'), ('checker', checker, 'rdy-checker-'))
+            for short, target in (('mac', MAC_T), ('linux', LINUX_T), ('windows', WINDOWS_T)))
+NO_BUILD_RUN = 'no build run passed at ' + S
+
+
+def uploaded(key, attempt, number=None, expired=False):
+    """The artifact that job `key` uploaded in `attempt`; its id names the attempt and the job."""
+    place = [row[0] for row in SIX].index(key)
+    number = 100 * attempt + place + 1 if number is None else number
+    return GITHUB.ArtifactFact(artifact_id=number, name=SIX[place][2] + '-a' + str(attempt), size=10,
+                               digest='%064x' % number, expired=expired, run_id=BUILD_RUN, repository_id=REPO_ID,
+                               head_repository_id=REPO_ID, head_sha=S, sha256=None)
+
+
+def all_passed(start=0):
+    """An attempt that ran and passed all six jobs."""
+    return [named(name, start, start + 500) for _, name, _ in SIX]
+
+
+def build_client(tries=None, artifacts=None, **fields):
+    tries = [all_passed()] if tries is None else tries
+    client = release(build=[(BUILD_RUN, tries, fields)])
+    client.artifacts[BUILD_RUN] = [uploaded(key, 1) for key, _, _ in SIX] if artifacts is None else artifacts
+    return client
+
+
+def outputs(attempt, chosen):
+    """The step outputs for a build run of `attempt` whose job `key` is taken from attempt chosen[key]."""
+    text = 'build_run_id=' + str(BUILD_RUN) + '\nbuild_run_attempt=' + str(attempt) + '\n'
+    for key, _, _ in SIX:
+        fact = uploaded(key, chosen.get(key, 1))
+        text += key + '_id=' + str(fact.artifact_id) + '\n' + key + '_digest=' + fact.digest + '\n'
+    return text
+
+
+class ap74_t1_BuildRun(unittest.TestCase):
+    """`build-run`: the run whose artifacts the candidate signs, and the id and digest of each."""
+
+    def run_build_run(self, client):
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder) / 'output'
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                status = BUDGET.main(['build-run', '--version', V, '--commit', S, '--github-output', str(output)],
+                                     environ={}, client=client)
+            return status, stderr.getvalue(), output.read_text() if output.exists() else None
+
+    def refused(self, reason, client):
+        self.assertEqual(self.run_build_run(client), (1, 'gate budget: ' + reason + '\n', None))
+
+    def test_ap74_t1_no_candidate_without_a_passing_build_run(self):
+        self.assertEqual(self.run_build_run(build_client()), (0, '', outputs(1, {})))
+        self.refused(NO_BUILD_RUN, release())
+        for fields in ({'conclusion': 'failure'}, {'status': 'in_progress', 'conclusion': None}, {'sha': OTHER}):
+            with self.subTest(fields=fields):
+                self.refused(NO_BUILD_RUN, build_client(**fields))
+        client = build_client()
+        client.runs['release-build.yml'] = [listed(BUILD_RUN, branch='main', workflow='release-build.yml')]
+        self.refused(NO_BUILD_RUN, client)
+        # the check job runs it, and every later job waits on the check job
+        jobs = workflow('release-candidate.yml')['jobs']
+        step = [step for step in jobs['check']['steps'] if step.get('id') == 'build']
+        self.assertEqual(len(step), 1)
+        self.assertNotIn('if', step[0])
+        self.assertNotIn('continue-on-error', step[0])
+        self.assertIn('scripts/release/gate_budget.py build-run', step[0]['run'])
+        for name in ('assemble', 'sign', 'install-mac', 'install-linux', 'install-windows', 'publish'):
+            needs = jobs[name]['needs']
+            self.assertIn('check', needs, name)
+        self.assertEqual(jobs['assemble']['needs'], ['check'])
+        self.assertNotIn('if', jobs['assemble'])
+
+    def test_ap74_t1_a_dispatched_build_run_is_no_evidence(self):
+        self.refused(NO_BUILD_RUN, build_client(event='workflow_dispatch'))
+        client = build_client()
+        # a newer dispatched run at S changes nothing: the push run stays the evidence
+        client.runs['release-build.yml'].append(
+            listed(BUILD_RUN + 1, event='workflow_dispatch', workflow='release-build.yml'))
+        self.assertEqual(self.run_build_run(client), (0, '', outputs(1, {})))
+        self.assertEqual(client.queries, [('release-build.yml', {'branch': 'rel/' + V, 'event': 'push', 'head_sha': S,
+                                                                'status': 'success'})])
+        self.assertEqual(client.read, [(BUILD_RUN, 1)])
+
+    def test_ap74_t1_a_rerun_of_one_failed_build_takes_each_newest_pass(self):
+        # attempt 1 failed the Windows build and its checker; the rerun of the failed jobs copied the other four
+        first = [named(name, 0, 500, 'failure' if 'windows' in name else 'success') for _, name, _ in SIX]
+        second = [named(name, 1000, 1500) if 'windows' in name else copied(name, 0, 500, 1000) for _, name, _ in SIX]
+        later = ('build_windows', 'checker_windows')
+        artifacts = [uploaded(key, 1) for key, _, _ in SIX if key not in later] + [uploaded(key, 2) for key in later]
+        client = build_client([first, second], artifacts)
+        self.assertEqual(self.run_build_run(client), (0, '', outputs(2, dict.fromkeys(later, 2))))
+
+    def test_ap74_t1_a_rerun_of_all_builds_takes_the_new_attempt(self):
+        artifacts = [uploaded(key, attempt) for attempt in (1, 2) for key, _, _ in SIX]
+        client = build_client([all_passed(), all_passed(1000)], artifacts)
+        self.assertEqual(self.run_build_run(client), (0, '', outputs(2, {key: 2 for key, _, _ in SIX})))
+
+    def test_ap74_t1_a_missing_or_double_artifact_is_refused(self):
+        good = [uploaded(key, 1) for key, _, _ in SIX]
+        for place, (key, job_name, prefix) in enumerate(SIX):
+            name = prefix + '-a1'
+            without = good[:place] + good[place + 1:]
+            with self.subTest(job=key):
+                self.refused('build run 5 has no artifact ' + name, build_client(artifacts=without))
+                self.refused('build run 5 has more than one artifact ' + name,
+                             build_client(artifacts=good + [uploaded(key, 1, number=900)]))
+                self.refused('the artifact ' + name + ' of build run 5 has expired',
+                             build_client(artifacts=without + [uploaded(key, 1, expired=True)]))
+                # a job that no attempt ran and passed has no artifact, whatever bears its name
+                for conclusion in ('failure', 'skipped', 'cancelled'):
+                    attempt = all_passed()
+                    attempt[place] = named(job_name, 0, 500, conclusion)
+                    self.refused('no attempt of build run 5 ran and passed ' + job_name, build_client([attempt]))
+                attempt = all_passed()
+                del attempt[place]
+                self.refused('no attempt of build run 5 ran and passed ' + job_name, build_client([attempt]))
+        # the newest pass decides: its missing artifact never falls back to an older attempt's
+        artifacts = [uploaded(key, attempt) for attempt in (1, 2) for key, _, _ in SIX
+                     if (key, attempt) != ('build_mac', 2)]
+        self.refused('build run 5 has no artifact ' + SIX[0][2] + '-a2',
+                     build_client([all_passed(), all_passed(1000)], artifacts))
+
+
+# The job records of release 0.73.0 at S d0b20296 as GitHub keeps them: gate run 51669603270 and candidate run
+# 51675192423, attempt 1 each, on 2026-12-24. Each job is (name, queued, started, ended).
+V73, S73 = '0.73.0', 'd0b202965986f2ddc0f0e698504cb62ab52e6f37'
+GATE73, CANDIDATE73, BUILD73 = 51669603270, 51675192423, 51675192000
+GATE73_JOBS = [
+    ('Release gate (x86_64-pc-windows-msvc)', '21:24:36', '21:24:37', '21:42:59'),
+    ('Release gate (x86_64-unknown-linux-gnu)', '21:24:36', '21:24:37', '21:36:46'),
+    ('Release gate (aarch64-apple-darwin)', '21:24:36', '21:24:37', '21:36:26'),
+]
+CANDIDATE73_JOBS = [
+    ('Candidate source and version', '22:05:08', '22:05:10', '22:05:16'),
+    ('Install checker (aarch64-apple-darwin)', '22:05:16', '22:05:19', '22:15:25'),
+    ('Native candidate (x86_64-pc-windows-msvc)', '22:05:16', '22:05:18', '22:23:57'),
+    ('Install checker (x86_64-unknown-linux-gnu)', '22:05:16', '22:05:21', '22:12:57'),
+    ('Native candidate (x86_64-unknown-linux-gnu)', '22:05:16', '22:05:23', '22:17:04'),
+    ('Install checker (x86_64-pc-windows-msvc)', '22:05:16', '22:05:18', '22:23:02'),
+    ('Native candidate (aarch64-apple-darwin)', '22:05:16', '22:05:20', '22:18:11'),
+    ('Candidate manifest', '22:23:57', '22:23:59', '22:24:13'),
+    ('Release gate budget', '22:24:13', '22:24:14', '22:24:27'),
+    ('Sign SHA256SUMS', '22:24:27', '22:24:30', '22:24:46'),
+    ('Native install (x86_64-pc-windows-msvc)', '22:24:46', '22:24:48', '22:25:12'),
+    ('Native install (x86_64-unknown-linux-gnu)', '22:24:46', '22:24:53', '22:25:10'),
+    ('Native install (aarch64-apple-darwin)', '22:24:46', '22:24:48', '22:25:08'),
+    ('Publish release', '22:25:12', '22:25:15', '22:25:55'),
+]
+
+
+def built_in_73(name):
+    return name.startswith(('Native candidate (', 'Install checker ('))
+
+
+def times73(jobs, earlier=0):
+    """The job tuples of `jobs`, each `earlier` seconds before its recorded time."""
+    def when(clock):
+        return BUDGET.utc_text(BUDGET.utc_seconds('2026-12-24T' + clock + 'Z') - earlier)
+    return [('completed', 'success', when(queued), when(started), when(ended), 7, name)
+            for name, queued, started, ended in jobs]
+
+
+def replay73(candidate_jobs, build_jobs=None):
+    runs = {'gate.yml': [listed(GATE73, sha=S73, branch='rel/' + V73)],
+            'release-candidate.yml': [listed(CANDIDATE73, sha=S73, branch='candidate/v' + V73,
+                                             workflow='release-candidate.yml')]}
+    attempts = {(GATE73, 1): times73(GATE73_JOBS), (CANDIDATE73, 1): candidate_jobs}
+    if build_jobs is not None:
+        runs['release-build.yml'] = [listed(BUILD73, sha=S73, branch='rel/' + V73, workflow='release-build.yml')]
+        attempts[(BUILD73, 1)] = build_jobs
+    return TimedClient(runs, attempts)
+
+
+class ap74_t1_GateTime(unittest.TestCase):
+    def check73(self, client):
+        return BUDGET.check(client, V73, S73, budget_file(),
+                            (RELEASE_GATE_TARGET_SECONDS, RELEASE_GATE_CEILING_SECONDS), '1800', '2700',
+                            BUDGET.utc_seconds('2026-12-24T22:30:00Z'), candidate=(CANDIDATE73, 1), final=True)
+
+    def check(self, client, candidate=None):
+        return BUDGET.check(client, V, S, budget_file(),
+                            (RELEASE_GATE_TARGET_SECONDS, RELEASE_GATE_CEILING_SECONDS), '1800', '2700', T0 + 7200,
+                            candidate=candidate)
+
+    @staticmethod
+    def lines(record):
+        return {line['line']: line['selected_seconds'] for line in record['lines']}
+
+    def test_ap74_t1_the_0730_times_side_by_side_are_under_the_target(self):
+        # the builds moved to the gate's start: they were queued at 22:05:16, the gate's jobs at 21:24:36
+        earlier = BUDGET.utc_seconds('2026-12-24T22:05:16Z') - BUDGET.utc_seconds('2026-12-24T21:24:36Z')
+        moved = times73([row for row in CANDIDATE73_JOBS if built_in_73(row[0])], earlier)
+        rest = times73([row for row in CANDIDATE73_JOBS if not built_in_73(row[0])])
+        record = self.check73(replay73(rest, moved))
+        self.assertEqual((record['timing_complete'], record['missing_evidence'], record['state']),
+                         (True, [], 'on_target'))
+        lines = self.lines(record)
+        self.assertEqual((lines['gate'], lines['candidate_build']), (1102, 1119))
+        # the gate and the builds count once together (1,120 s from the gate's first second to the Windows
+        # build's last), then the check, manifest, budget, sign, the slowest install and the publish job
+        self.assertEqual(record['total_seconds'], 1120 + 6 + 14 + 13 + 16 + 24 + 40)
+        self.assertEqual(record['build_run'], {'run_id': BUILD73, 'attempt': 1})
+
+    def test_ap74_t1_a_rerun_of_a_failed_build_counts_once(self):
+        gate = [named('Release gate', 0, 1100)]
+        first = [named(build(MAC_T), 0, 700), named(build(LINUX_T), 0, 600), named(build(WINDOWS_T), 0, 650, 'failure'),
+                 named(checker(MAC_T), 0, 500), named(checker(LINUX_T), 0, 500), named(checker(WINDOWS_T), 0, 500)]
+        second = [copied(row[6], BUDGET.utc_seconds(row[3]) - T0, BUDGET.utc_seconds(row[4]) - T0, 900)
+                  for row in first]
+        second[2] = named(build(WINDOWS_T), 900, 1500)
+        candidate = [named(CHECK_JOB, 1500, 1510), named(MANIFEST_JOB, 1510, 1525), named(BUDGET_JOB, 1525, 1535)]
+        client = release(gate=[(1, [gate])], build=[(2, [first, second])], candidate=[(3, [candidate])])
+        record = self.check(client, candidate=(3, 1))
+        self.assertEqual((record['timing_complete'], record['state']), (True, 'on_target'))
+        # 0 to 1,500 s once over the gate and the two build attempts, then the candidate jobs and the allowances
+        self.assertEqual(record['total_seconds'], 1500 + 10 + 15 + 10 + 240)
+        self.assertEqual(self.lines(record)['candidate_build'], 700 + 600)
+        self.assertEqual(record['build_run'], {'run_id': 2, 'attempt': 2})
+        picked = sorted((j['name'], j['attempt']) for j in record['selected_jobs']
+                        if j['workflow'] == 'release-build.yml')
+        self.assertEqual(picked, sorted([(build(MAC_T), 1), (build(LINUX_T), 1), (build(WINDOWS_T), 2)]
+                                        + [(checker(t), 1) for t in TARGETS]))
+        # the failed attempt is waste, never a part of the pass
+        self.assertEqual(record['retry_seconds'], 1500 + 10 + 15 + 10)
+        self.assertIn('; builds: run 2 attempt 2.', BUDGET.table(record))
+        # before a candidate run exists, the estimate already holds the build run
+        record = self.check(release(gate=[(1, [gate])], build=[(2, [first, second])]))
+        self.assertEqual((record['total_seconds'], record['candidate_run']), (1500 + 240, None))
+
+    def test_ap74_t1_an_earlier_release_is_still_measured(self):
+        # 0.73.0 ran its builds in the candidate run and has no build run: its recorded final count stands
+        record = self.check73(replay73(times73(CANDIDATE73_JOBS)))
+        self.assertEqual((record['total_seconds'], record['state'], record['timing_complete']),
+                         (2334, 'over_target', True))
+        self.assertEqual((record['missing_evidence'], record['build_run']), ([], None))
+        self.assertEqual(self.lines(record)['candidate_build'], 1119)
+        self.assertNotIn('builds:', BUDGET.table(record))
+        # a candidate run that ran no build needs the build run: without it the pass is not measured
+        rest = times73([row for row in CANDIDATE73_JOBS if not built_in_73(row[0])])
+        record = self.check73(replay73(rest))
+        self.assertEqual((record['timing_complete'], record['state'], record['pass']), (False, None, None))
+        self.assertEqual(record['missing_evidence'], [{'workflow': 'release-build.yml', 'job': None,
+                                                       'reason': 'no build run passed at the release commit'}])
+
+    def test_ap74_t1_the_guard_watches_the_new_file(self):
+        doc = workflow('budget-guard.yml')
+        on = doc.get('on', doc.get(True))
+        path = '.github/workflows/release-build.yml'
+        self.assertIn(path, on['push']['paths'])
+        run = doc['jobs']['guard']['steps'][-1]['run']
+        self.assertIn(path, re.search(r'guarded=\(([^)]*)\)', run).group(1).split())
 
 
 class CheckCommand(unittest.TestCase):

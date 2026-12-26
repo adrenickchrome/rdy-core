@@ -1215,11 +1215,11 @@ pub const UPSTREAM_TRANSPORT_MESSAGE: &str = "the hub request failed";
 /// The fix of `E_UPSTREAM_TRANSPORT`.
 pub const UPSTREAM_TRANSPORT_FIX: &str =
     "check the install address, network and CA setting, then try again";
-/// rdy's own message of `E_UPSTREAM_REFUSED`. For a hub code rdy does not know, the message goes
-/// on with `with <code>: <the hub's message>` (D-VYRZC).
+/// rdy's own message of `E_UPSTREAM_REFUSED`. For a hub code rdy does not know that comes with
+/// the hub's words, the message goes on with `with <code>: <the hub's message>` (D-VYRZC).
 pub const UPSTREAM_REFUSED_MESSAGE: &str = "the hub refused the request";
-/// rdy's own fix of `E_UPSTREAM_REFUSED`. For a hub code rdy does not know, the fix is the hub's
-/// instead (D-VYRZC).
+/// rdy's own fix of `E_UPSTREAM_REFUSED`. For a hub code rdy does not know that comes with the
+/// hub's words, the fix is the hub's instead (D-VYRZC).
 pub const UPSTREAM_REFUSED_FIX: &str = "check the account's access on the hub before trying again";
 /// The message of `E_UPSTREAM_UNCERTAIN`.
 pub const UPSTREAM_UNCERTAIN_MESSAGE: &str = "the hub request may have completed";

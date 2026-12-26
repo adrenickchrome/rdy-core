@@ -9,7 +9,7 @@ use rdy_mcp::bootstrap::{ProjectlessServer, serve_projectless};
 use rdy_mcp::notify::NotifyHub;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -54,9 +54,14 @@ struct Conn {
 
 impl Conn {
     async fn start(dir: &Path, home: &Path) -> Conn {
+        Conn::serve(dir, Arc::new(Home(home.into()))).await
+    }
+
+    /// A connection to a projectless server in `dir` that reads the person layer through `host`.
+    async fn serve(dir: &Path, host: Arc<dyn PersonHost>) -> Conn {
         let (client, end) = tokio::io::duplex(1 << 16);
         let (sr, sw) = tokio::io::split(end);
-        let server = ProjectlessServer::new(dir, Arc::new(Home(home.into())), NotifyHub::new());
+        let server = ProjectlessServer::new(dir, host, NotifyHub::new());
         tokio::spawn(serve_projectless(server, sr, sw));
         let (r, w) = tokio::io::split(client);
         let mut c = Conn {
@@ -181,6 +186,11 @@ async fn ain4_projectless_mcp_can_claim_and_read_empty_instructions() {
     assert_eq!(names, ["rdy_session", "rdy_instructions"]);
     let schema = &listed["result"]["tools"][1]["inputSchema"];
     assert_eq!(schema["additionalProperties"], false, "{schema}");
+    assert_eq!(
+        schema["properties"]["kungfu"],
+        json!({"type": "array", "items": {"type": "string"}}),
+        "{schema}"
+    );
     // no claim yet: refused; a project tool: E_NO_PROJECT
     let (err, e) = c.call("rdy_instructions", json!({}), None).await;
     assert!(err);
@@ -362,6 +372,9 @@ async fn rtc5_projectless_list_gains_rule_after_setup() {
     let want_object = want.as_object_mut().unwrap();
     want_object.remove("title");
     want_object.remove("description");
+    // D-EQ96Q: the registration adds `kungfu`, which the parameter struct does not declare
+    want["properties"]["kungfu"] = json!({"type": "string",
+        "description": "The kungfu value of the ruleset that covers this tool, from rdy_instructions."});
     assert_eq!(help["inputSchema"], want);
     // other project tools stay unavailable on this connection
     let (err, e) = c.call("rdy_overview", json!({}), None).await;
@@ -459,4 +472,89 @@ async fn agi3_projectless_session_then_builtin_instructions() {
         let (err, e) = c.call("rdy_instructions", bad, None).await;
         assert!(err, "{e}");
     }
+}
+
+/// A [`Home`] that records the profiles each read of the person layer claims.
+struct Claimed {
+    home: Home,
+    seen: Arc<Mutex<Vec<Vec<String>>>>,
+}
+
+impl PersonHost for Claimed {
+    fn locate(&self) -> Result<PersonSource, RdyError> {
+        self.home.locate()
+    }
+
+    fn fetch(
+        &self,
+        meta: &Path,
+        load: &LoadRequest,
+        caller: &Caller,
+    ) -> Result<Contribution, RdyError> {
+        let claimed = load.profiles().into_iter().map(str::to_string).collect();
+        self.seen.lock().unwrap().push(claimed);
+        self.home.fetch(meta, load, caller)
+    }
+}
+
+/// D-5HE10: outside a project the claimed profiles are saved, replaced and cleared as on the
+/// project server, and they reach the person layer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ap74_t4_http_and_projectless_claims_work() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let meta = home.path().join(".rdy").join("meta");
+    std::fs::create_dir_all(&meta).unwrap();
+    drop(Rdy::init(&meta, "rdy-standard").unwrap());
+    let seen = Arc::new(Mutex::new(vec![]));
+    let host = Claimed {
+        home: Home(home.path().into()),
+        seen: Arc::clone(&seen),
+    };
+    let mut c = Conn::serve(dir.path(), Arc::new(host)).await;
+    let session = |profile: Value| {
+        let mut args = json!({"actor": "agent:p", "run": "p1", "role": "reader"});
+        if !profile.is_null() {
+            args["profile"] = profile;
+        }
+        args
+    };
+    // the profiles that the last read of the person layer claimed
+    let claimed = |seen: &Mutex<Vec<Vec<String>>>| seen.lock().unwrap().pop().unwrap();
+    let with = json!({"view": "p1", "role": "reader", "profile": ["a", "b"]});
+    let (err, s) = c
+        .call("rdy_session", session(json!(["b", "a", "b"])), None)
+        .await;
+    assert!(!err, "{s}");
+    assert_eq!(s, with);
+    let (err, v) = c.call("rdy_instructions", json!({}), None).await;
+    assert!(!err, "{v}");
+    assert_eq!(claimed(&seen), ["a", "b"]);
+    // `_meta` holds for its call alone
+    let one = json!({"rdy/profile": ["c"]});
+    let (err, v) = c.call("rdy_instructions", json!({}), Some(one)).await;
+    assert!(!err, "{v}");
+    assert_eq!(claimed(&seen), ["c"]);
+    c.call("rdy_instructions", json!({}), None).await;
+    assert_eq!(claimed(&seen), ["a", "b"]);
+    // no list keeps it; a refused call changes nothing
+    let (_, s) = c.call("rdy_session", session(Value::Null), None).await;
+    assert_eq!(s, with);
+    let (err, e) = c
+        .call("rdy_session", session(json!(["adopt-x"])), None)
+        .await;
+    assert!(err);
+    assert_eq!(e["message"], "profile \"adopt-x\" is not a profile name");
+    let mut areas = session(json!(["z"]));
+    areas["areas"] = json!([]);
+    let (err, e) = c.call("rdy_session", areas, None).await;
+    assert!(err);
+    assert_eq!(e["code"], "E_NO_PROJECT", "{e}");
+    let (_, s) = c.call("rdy_session", session(Value::Null), None).await;
+    assert_eq!(s, with);
+    // an empty list clears it
+    let (_, s) = c.call("rdy_session", session(json!([])), None).await;
+    assert_eq!(s, json!({"view": "p1", "role": "reader"}));
+    c.call("rdy_instructions", json!({}), None).await;
+    assert!(claimed(&seen).is_empty());
 }

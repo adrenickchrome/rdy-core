@@ -9,9 +9,12 @@
 //!
 //! A ruleset is a doc with instructions under it. Its menu entry gives the doc's title, the
 //! text of its first prose block (its lead), its layer, whether it is required, the estimated
-//! tokens of its bodies and its selectors as hints. A hint never selects a rule.
+//! tokens of its bodies and its selectors as hints. A hint never selects a rule, except that a
+//! `profile:<name>` selector of a claimed profile takes its project or person ruleset whole
+//! (D-5HE10).
 use crate::embedded_guide;
 use crate::error::{E_BAD_INPUT, E_INTERNAL, E_IO, E_LIMIT, E_NOT_FOUND, E_VALIDATION, RdyError};
+use crate::identity::{RUN_FIX, is_run};
 use crate::instructions_config::{PersonPath, PersonSource, resolve_person_from_env};
 use crate::kungfu;
 use crate::kungfu_session::{RulesetText, SessionValues};
@@ -42,6 +45,8 @@ pub const BAD_LOAD_FIX: &str = "call rdy_instructions and pass ids from its menu
 pub const NOT_FOUND_FIX: &str = "call rdy_instructions and load an id from its menu";
 /// The fix of a bare load id that more than one layer holds.
 pub const AMBIGUOUS_FIX: &str = "use the layer-qualified id from the rdy_instructions menu";
+/// The most profile names one call claims.
+const MAX_PROFILES: usize = 16;
 
 /// The work and reply bounds of one call. [`BOUNDS`] holds the numbers every call uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -187,12 +192,13 @@ pub struct LoadId {
     pub given: String,
 }
 
-/// The load ids of one call, without duplicates, in first-occurrence order, and whether the call
-/// asks for every built-in ruleset (`full`).
+/// The load ids of one call, without duplicates, in first-occurrence order, whether the call
+/// asks for every built-in ruleset (`full`), and the profiles its caller claims (D-5HE10).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LoadRequest {
     ids: Vec<LoadId>,
     full: bool,
+    profiles: BTreeSet<String>,
 }
 
 impl LoadRequest {
@@ -225,7 +231,49 @@ impl LoadRequest {
         Ok(LoadRequest {
             ids: out,
             full: false,
+            profiles: BTreeSet::new(),
         })
+    }
+
+    /// This request with the claimed profiles `names`; duplicates collapse. Their count is
+    /// checked first (`E_LIMIT`), then each one's form, that of a run name (`E_BAD_INPUT`).
+    pub fn with_profiles(mut self, names: &[String]) -> Result<LoadRequest, RdyError> {
+        if names.len() > MAX_PROFILES {
+            return Err(RdyError::new(
+                E_LIMIT,
+                format!("profile holds more than {MAX_PROFILES} names"),
+                format!("state at most {MAX_PROFILES} profiles"),
+            ));
+        }
+        if let Some(bad) = names.iter().find(|n| !is_run(n)) {
+            return Err(RdyError::new(
+                E_BAD_INPUT,
+                format!(
+                    "profile {:?} is not a profile name",
+                    crate::views::clip(bad)
+                ),
+                RUN_FIX,
+            ));
+        }
+        self.profiles = names.iter().cloned().collect();
+        Ok(self)
+    }
+
+    /// The claimed profiles, sorted: what a host sends to another source, which checks them
+    /// again.
+    pub fn profiles(&self) -> Vec<&str> {
+        self.profiles.iter().map(String::as_str).collect()
+    }
+
+    /// Whether a claimed profile takes a ruleset of `layer` with these selectors whole: only a
+    /// project or a person ruleset, by a selector `profile:<name>` of a claimed name. In the
+    /// other layers such a selector is a menu hint only (D-5HE10).
+    fn claims<'a>(&self, layer: &Layer, mut selectors: impl Iterator<Item = &'a str>) -> bool {
+        matches!(layer, Layer::Project | Layer::Person)
+            && selectors.any(|s| {
+                s.strip_prefix("profile:")
+                    .is_some_and(|n| self.profiles.contains(n))
+            })
     }
 
     /// This request with `full` set: every built-in ruleset arrives whole. Stored sources are
@@ -319,7 +367,7 @@ fn builtin_name(n: &str) -> bool {
 
 /// The layer and link alias a handle's qualifier names: `project`, `person`, `cited:<alias>`,
 /// `organization:<alias>` or `team:<name>:<alias>`. An alias holds no colon, so a team name may.
-fn parse_qualifier(q: &str) -> Option<(Layer, Option<String>)> {
+pub(crate) fn parse_qualifier(q: &str) -> Option<(Layer, Option<String>)> {
     match q {
         "project" => return Some((Layer::Project, None)),
         "person" => return Some((Layer::Person, None)),
@@ -552,10 +600,11 @@ pub fn collect(
 
 /// The contribution of the source `state` as layer `layer`: its canon (never a view, D-A8N0E),
 /// walked once in doc order. The menu lists every ruleset. The rows are, in doc order, every
-/// instruction of a required doc or of a ruleset `load` names in this layer, and every
-/// instruction whose selectors hold `all`. Each delivered instruction must pass the read schema
-/// and name decisions as its reasons (`E_VALIDATION`, labelled with the source). Every count is
-/// checked before anything is copied (`E_LIMIT`). A store refusal stays the refusal.
+/// instruction of a required doc, of a ruleset `load` names in this layer or of one that a
+/// claimed profile of `load` takes whole, and every instruction whose selectors hold `all`. Each
+/// delivered instruction must pass the read schema and name decisions as its reasons
+/// (`E_VALIDATION`, labelled with the source). Every count is checked before anything is copied
+/// (`E_LIMIT`). A store refusal stays the refusal.
 pub fn collect_with(
     state: &ReadState,
     layer: Layer,
@@ -577,7 +626,9 @@ pub fn collect_with(
     for set in &sets {
         let id = handle(&layer, &set.doc.id);
         let required = set.doc.fields.get(REQUIRED_FIELD) == Some(&FieldValue::Bool(true));
-        let whole = required || load.names(&layer, None, &set.doc.id);
+        let whole = required
+            || load.names(&layer, None, &set.doc.id)
+            || load.claims(&layer, set.rules.iter().flat_map(|r| selectors(r)));
         let mut bytes: u64 = 0;
         let mut hints: Vec<Cow<str>> = vec![];
         let mut seen = BTreeSet::new();
@@ -1587,7 +1638,8 @@ pub fn deliver_valued(
 /// [`crate::kungfu::stored_line`]. A ruleset is complete when the reply holds it whole: required,
 /// loaded, or (a built-in one) asked for by `full`, with every row of a cited ruleset there. A
 /// partial ruleset, a menu entry, a standalone cited group and a built-in ruleset that owns no
-/// tool get no value and no line. The whole reply, lines included, is bounded (`E_LIMIT`).
+/// tool get no value and no line. A project or person ruleset that a claimed profile takes is
+/// complete too. The whole reply, lines included, is bounded (`E_LIMIT`).
 pub fn deliver_valued_with(
     project: Option<(&ReadState, &Path)>,
     load: &LoadRequest,
@@ -1641,6 +1693,7 @@ fn add_values(
                         _ => handle_link(layer, &entry.id),
                     };
                     doc_of_handle(&entry.id).is_some_and(|doc| load.names(layer, link, &doc))
+                        || load.claims(layer, entry.hints.iter().map(String::as_str))
                 }
             };
         if !whole {

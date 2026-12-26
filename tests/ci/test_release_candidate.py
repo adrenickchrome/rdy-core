@@ -47,6 +47,7 @@ import test_release_guide as guide_tests  # noqa: E402
 REHEARSE = load('rehearse')
 ControllerError = CANDIDATE.ControllerError
 WORKFLOW = (ROOT / '.github/workflows/release-candidate.yml').read_text()
+BUILD_WORKFLOW = ROOT / '.github/workflows/release-build.yml'
 # The sign job of release-candidate.yml as it was at the base of the publish change (50902361), by its text.
 BASE_SIGN_JOB_SHA256 = '1e9fe2aee1b9ef7a2a9f7c25797690503b4effe6bbd4ba841c51d54675b785e2'
 
@@ -57,6 +58,9 @@ V = '0.42.0'
 S = 'a' * 40
 RUN_ID = 9001
 ATTEMPT = 2
+# the release-build.yml run whose artifacts the assembly takes, and the gate.yml run whose counts it records
+BUILD_RUN_ID = 8001
+GATE_RUN_ID = 7001
 
 # The candidate's build (`candidate.py build`): rdy, then rdy-qa's two release tools without the `qa`
 # feature, in the same target.
@@ -155,14 +159,46 @@ FAST_GATE = {'passed': 200, 'failed': 0, 'ignored': 4, 'prerequisite_skipped': 0
 
 
 def build_receipt(for_target, archive_bytes, **change):
-    receipt = {'schema': 1, 'repository': 'adrenickchrome/rdy-core', 'version': V, 'commit': S,
-               'target': for_target, 'run_id': RUN_ID, 'run_attempt': ATTEMPT,
+    receipt = {'schema': 2, 'repository': 'adrenickchrome/rdy-core', 'version': V, 'commit': S,
+               'target': for_target, 'run_id': BUILD_RUN_ID, 'run_attempt': ATTEMPT,
                'archive': {'name': CANDIDATE.archive_name(V, for_target), 'sha256': sha(archive_bytes),
                            'size': len(archive_bytes)},
-               'fast_gate': dict(FAST_GATE), 'host_paths': 0,
+               'host_paths': 0,
                'sources': [{'name': 'imbl-7.0.2.crate', 'sha256': 'b' * 64, 'size': 155700}]}
     receipt.update(change)
     return receipt
+
+
+def build_jobs():
+    """The text of each job of release-build.yml, by job id."""
+    return workflow_jobs(BUILD_WORKFLOW.read_text())
+
+
+def gate_counts(folder, targets, counts=None):
+    """One fast-gate.json per target under `folder`, as the assembly job downloads them: target -> file."""
+    files = {}
+    for target in targets:
+        path = Path(folder) / 'gate' / target / 'fast-gate.json'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(plain_json(FAST_GATE if counts is None else counts[target]))
+        files[target] = path
+    return files
+
+
+def checker_download(checker):
+    """The install job's download of its checker: by the id the check job chose, out of the build run."""
+    return ('          artifact-ids: ${{ needs.check.outputs.' + checker.replace('-', '_') + '_id }}\n'
+            '          run-id: ${{ needs.check.outputs.build_run_id }}\n'
+            '          github-token: ${{ github.token }}\n'
+            '          path: ${{ runner.temp }}/checker\n'
+            '          merge-multiple: true\n'
+            '          digest-mismatch: error\n')
+
+
+def release_runs(folder, targets):
+    """The arguments of `assemble` that name the gate run and the build run."""
+    return {'gate_run_id': GATE_RUN_ID, 'build_run_id': BUILD_RUN_ID, 'build_run_attempt': ATTEMPT,
+            'fast_gates': gate_counts(folder, targets)}
 
 
 def plain_json(value):
@@ -214,7 +250,7 @@ class Fixture(unittest.TestCase):
     def assemble(self, inputs, out=None):
         out = out or self.tmp / 'candidate'
         return CANDIDATE.assemble(inputs, version=V, commit=S, run_id=RUN_ID, run_attempt=ATTEMPT,
-                                  out=out), out
+                                  out=out, **release_runs(self.tmp, (MAC, LINUX))), out
 
 
 class rsig4_Candidate(Fixture):
@@ -290,9 +326,9 @@ class rsig4_Candidate(Fixture):
 
         # the build receipt keeps S
         archive = self.archives[LINUX]
-        receipt = CANDIDATE.build_receipt(version=V, commit=good, target=LINUX, run_id=RUN_ID,
+        receipt = CANDIDATE.build_receipt(version=V, commit=good, target=LINUX, run_id=BUILD_RUN_ID,
                                           run_attempt=ATTEMPT, archive_name=CANDIDATE.archive_name(V, LINUX),
-                                          archive_bytes=archive, fast_gate=dict(FAST_GATE), sources=[])
+                                          archive_bytes=archive, sources=[])
         self.assertEqual(receipt['commit'], good)
         self.assertEqual(receipt['archive'], {'name': CANDIDATE.archive_name(V, LINUX),
                                               'sha256': sha(archive), 'size': len(archive)})
@@ -359,9 +395,9 @@ class rsig4_Candidate(Fixture):
                 ({'archive': {'name': CANDIDATE.archive_name(V, MAC), 'sha256': sha(archive), 'size': 1}},
                  'the aarch64-apple-darwin archive does not match its build receipt'),
                 ({'host_paths': 1}, 'the aarch64-apple-darwin build receipt does not match host_paths'),
-                ({'fast_gate': dict(FAST_GATE, prerequisite_skipped=1)},
-                 'the aarch64-apple-darwin fast gate did not pass with every prerequisite'),
-                ({'fast_gate': dict(FAST_GATE, passed=1.0)}, 'evidence holds a float'),
+                # the counts are the gate run's, never a build's
+                ({'fast_gate': dict(FAST_GATE)}, "unknown field 'fast_gate'"),
+                ({'schema': 1}, 'the aarch64-apple-darwin build receipt does not match schema'),
                 ({'archived': True}, "unknown field 'archived'; did you mean 'archive'?"),
                 ({'zzz': 1}, "unknown field 'zzz'")]:
             receipt = build_receipt(MAC, archive, **change)
@@ -465,9 +501,8 @@ class rsig4_Candidate(Fixture):
         self.assertEqual(str(caught.exception), "duplicate field 'pass'")
 
         jobs = workflow_jobs(WORKFLOW)
-        self.assertEqual(sorted(jobs), ['assemble', 'budget', 'build-linux', 'build-mac', 'build-windows', 'check',
-                                        'checker-linux', 'checker-mac', 'checker-windows',
-                                        'install-linux', 'install-mac', 'install-windows', 'publish', 'sign'])
+        self.assertEqual(sorted(jobs), ['assemble', 'budget', 'check', 'install-linux', 'install-mac',
+                                        'install-windows', 'publish', 'sign'])
         self.assertIn('\npermissions: {}\n', WORKFLOW)
         self.assertNotIn('continue-on-error', WORKFLOW)
         # The one publisher App secret, its key, is named once, in the publish job only (its own pin is below).
@@ -482,35 +517,32 @@ class rsig4_Candidate(Fixture):
                 self.assertNotIn('always()', str(block), job)
         self.assertNotIn('actions: write', WORKFLOW)
         self.assertRegex(WORKFLOW, r'push:\n    tags: \["candidate/v\*"\]\n')
-        for line in WORKFLOW.splitlines():
-            if line.strip().startswith('- uses:') or line.strip().startswith('uses:'):
-                self.assertRegex(line, r'uses: [\w./-]+@[0-9a-f]{40} # v')
-        # The build jobs run no test (plan Task 1): each reads its target's counts from the gate.yml run that
-        # the check job found at S, and builds from git archive within its 12-minute line; 50 minutes is its
-        # hang guard, not a budget verdict.
+        built = BUILD_WORKFLOW.read_text()
+        self.assertNotIn('continue-on-error', built)
+        for text in (WORKFLOW, built):
+            for line in text.splitlines():
+                if line.strip().startswith('- uses:') or line.strip().startswith('uses:'):
+                    self.assertRegex(line, r'uses: [\w./-]+@[0-9a-f]{40} # v')
+        # The build jobs run no test (plan Task 1): they build from git archive on the push of S, beside the gate,
+        # and need nothing of another run; 50 minutes is the hang guard, not a budget verdict.
+        builds = build_jobs()
         for name, runner in (('build-mac', 'macos-26'), ('build-linux', 'ubuntu-26.04')):
-            job = jobs[name]
+            job = builds[name]
             self.assertIn('    runs-on: ' + runner + '\n', job)
             self.assertIn('    timeout-minutes: 50\n', job)
-            self.assertIn('    needs: check\n', job)
-            self.assertIn('    permissions:\n      actions: read\n      contents: read\n    outputs:', job)
-            self.assertIn('candidate.py check-ref', job)
-            self.assertIn('fetch-depth: 0', job)
-            self.assertIn('candidate.py build', job)
-            self.assertIn('--fast-gate "$RUNNER_TEMP/gate/fast-gate.json"', job)
+            self.assertIn('    permissions:\n      contents: read\n    env:\n', job)
+            self.assertIn('candidate.py build-version', job)
+            self.assertIn('candidate.py build ', job)
             self.assertIn('persist-credentials: false', job)
             self.assertIn('rustup toolchain install 1.99.0 --profile minimal\n', job)
             target = MAC if name == 'build-mac' else LINUX
             self.assertIn('--target ' + target, job)
             self.assertIn('name: rdy-candidate-' + target + '-a${{ github.run_attempt }}', job)
             self.assertIn('if-no-files-found: error', job)
-            self.assertIn('artifact_id: ${{ steps.upload.outputs.artifact-id }}', job)
-            self.assertIn('artifact_digest: ${{ steps.upload.outputs.artifact-digest }}', job)
-        windows = jobs['build-windows']
+        windows = builds['build-windows']
         self.assertIn('    runs-on: windows-2025\n', windows)
         self.assertIn('    timeout-minutes: 50\n', windows)
-        self.assertIn('    needs: check\n', windows)
-        self.assertIn('    permissions:\n      actions: read\n      contents: read\n    outputs:', windows)
+        self.assertIn('    permissions:\n      contents: read\n    env:\n', windows)
         self.assertIn('actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0', windows)
         self.assertIn('python-version: "3.13"', windows)
         self.assertIn('rustup toolchain install 1.99.0 --profile minimal\n', windows)
@@ -518,39 +550,47 @@ class rsig4_Candidate(Fixture):
             self.assertNotIn(word, windows, word)
         self.assertEqual(windows.count('shell: pwsh'), windows.count('        run:'))
         self.assertIn('--target x86_64-pc-windows-msvc', windows)
-        self.assertIn('--fast-gate "$env:RUNNER_TEMP\\gate\\fast-gate.json"', windows)
         self.assertIn('persist-credentials: false', windows)
-        self.assertIn('fetch-depth: 0', windows)
         self.assertIn('name: rdy-candidate-x86_64-pc-windows-msvc-a${{ github.run_attempt }}', windows)
         self.assertIn('if-no-files-found: error', windows)
-        self.assertIn('artifact_id: ${{ steps.upload.outputs.artifact-id }}', windows)
-        self.assertIn('artifact_digest: ${{ steps.upload.outputs.artifact-digest }}', windows)
-        for name, target in (('build-mac', MAC), ('build-linux', LINUX), ('build-windows', WINDOWS)):
-            job = jobs[name]
+        for name in ('build-mac', 'build-linux', 'build-windows'):
+            job = builds[name]
             # No test, gate, lint or qa report step is left in a build job.
             for word in ('cargo qa', 'windows_gate', 'windows_report', 'gate-counts', 'clippy', 'rustfmt',
                          'setup-node', 'qa-report', 'Test parser', 'diff --exit-code', 'if: failure()'):
                 self.assertNotIn(word, job, (name, word))
-            # The counts come from the gate run the check job found, by name, with a digest check.
-            download = job.index('uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2')
-            step = job[download:job.index('      - name: Build from git archive', download)]
-            self.assertIn('name: fast-gate-' + target + '\n', step)
-            self.assertIn('run-id: ${{ needs.check.outputs.gate_run_id }}\n', step)
-            self.assertIn('github-token: ${{ github.token }}\n', step)
-            self.assertIn('path: ${{ runner.temp }}/gate\n', step)
-            self.assertIn('digest-mismatch: error\n', step)
-            self.assertLess(job.index('candidate.py check-ref'), download)
-            self.assertLess(download, job.index('candidate.py build'))
-            self.assertEqual(job.count('id: upload'), 1)
+            # No tag and no main commit exist at the push, and the gate has not passed: nothing is read of either.
+            for word in ('check-ref', 'fast-gate', '--fast-gate', 'download-artifact'):
+                self.assertNotIn(word, job, (name, word))
+            self.assertLess(job.index('candidate.py build-version'), job.index('candidate.py build '))
         assemble = jobs['assemble']
-        self.assertIn('    needs: [check, build-mac, build-windows, build-linux]\n', assemble)
+        self.assertIn('    needs: [check]\n', assemble)
         self.assertIn('    timeout-minutes: 1\n', assemble)
-        self.assertIn('    permissions:\n      contents: read\n', assemble)
+        self.assertIn('    permissions:\n      actions: read\n      contents: read\n', assemble)
         self.assertEqual(assemble.count('skip-decompress: true'), 3)
-        self.assertEqual(assemble.count('digest-mismatch: error'), 3)
-        self.assertIn('artifact-ids: ${{ needs.build-mac.outputs.artifact_id }}', assemble)
-        self.assertIn('artifact-ids: ${{ needs.build-windows.outputs.artifact_id }}', assemble)
-        self.assertIn('artifact-ids: ${{ needs.build-linux.outputs.artifact_id }}', assemble)
+        self.assertEqual(assemble.count('digest-mismatch: error'), 6)
+        # each build by the id the check job chose, out of the build run, with the digest check
+        for name, target in (('mac', MAC), ('windows', WINDOWS), ('linux', LINUX)):
+            step = ('          artifact-ids: ${{ needs.check.outputs.build_' + name + '_id }}\n'
+                    '          run-id: ${{ needs.check.outputs.build_run_id }}\n'
+                    '          github-token: ${{ github.token }}\n'
+                    '          path: ${{ runner.temp }}/in/' + target + '\n'
+                    '          skip-decompress: true\n'
+                    '          digest-mismatch: error\n')
+            self.assertIn(step, assemble)
+            self.assertIn('${{ needs.check.outputs.build_' + name + '_digest }}', assemble)
+            # the gate run's counts of the target, by name out of that run
+            counts = ('          name: fast-gate-' + target + '\n'
+                      '          run-id: ${{ needs.check.outputs.gate_run_id }}\n'
+                      '          github-token: ${{ github.token }}\n'
+                      '          path: ${{ runner.temp }}/gate/' + target + '\n'
+                      '          digest-mismatch: error\n')
+            self.assertIn(counts, assemble)
+            self.assertIn('--fast-gate "' + target + '=$RUNNER_TEMP/gate/' + target + '/fast-gate.json"', assemble)
+        self.assertEqual(assemble.count('download-artifact@'), 6)
+        for argument in ('--gate-run-id "$GATE_RUN_ID"', '--build-run-id "$BUILD_RUN_ID"',
+                         '--build-run-attempt "$BUILD_RUN_ATTEMPT"'):
+            self.assertIn(argument, assemble)
         self.assertIn('candidate.py assemble', assemble)
         self.assertIn('--source "$GITHUB_WORKSPACE"', assemble)
         self.assertIn('--input "x86_64-pc-windows-msvc=', assemble)
@@ -560,6 +600,12 @@ class rsig4_Candidate(Fixture):
         self.assertIn('    permissions:\n      actions: read\n      contents: read\n', check)
         self.assertIn('candidate.py check-ref', check)
         self.assertIn('gate_run_id: ${{ steps.gate.outputs.gate_run_id }}\n', check)
+        for output in ['build_run_id', 'build_run_attempt'] + [
+                kind + '_' + name + '_' + what for kind in ('build', 'checker') for name in ('mac', 'linux', 'windows')
+                for what in ('id', 'digest')]:
+            self.assertIn('      ' + output + ': ${{ steps.build.outputs.' + output + ' }}\n', check)
+        self.assertIn('scripts/release/gate_budget.py build-run --version "$VERSION" --commit "$COMMIT"', check)
+        self.assertLess(check.index('gate_budget.py gate-run'), check.index('gate_budget.py build-run'))
         self.assertIn('scripts/release/gate_budget.py gate-run --version "$VERSION" --commit "$COMMIT"', check)
         self.assertIn('GITHUB_TOKEN: ${{ github.token }}\n', check)
         self.assertLess(check.index('candidate.py check-ref'), check.index('gate_budget.py gate-run'))
@@ -574,7 +620,7 @@ class rsig4_Candidate(Fixture):
         self.assertEqual(list(jobs)[-1], 'publish')
         publish = jobs['publish']
         others = [job for job in jobs if job != 'publish']
-        self.assertEqual(len(others), 13)
+        self.assertEqual(len(others), 7)
         needs = re.search(r'^    needs: \[(.*)\]$', publish, re.M).group(1).split(', ')
         self.assertEqual(sorted(needs), sorted(others))
         # an explicit success check on each of them, and never a cancelled run: a skipped or failed job stops it
@@ -640,8 +686,8 @@ class rsig4_Candidate(Fixture):
         self.assertIn('    environment: release-sign-ci\n', jobs['sign'])
 
     def test_r6201_failed_job_rerun_keeps_earlier_receipts(self):
-        # A rerun of the failed jobs on the Release 1 path (three targets, schema 2): the macOS build passed in
-        # attempt 1 and was copied, Linux built again in attempt 2 and Windows in attempt 3, where the assembly ran.
+        # A rerun of the failed jobs of the build run on the Release 1 path (three targets, schema 3): the macOS
+        # build passed in attempt 1 and was copied, Linux built again in attempt 2 and Windows in attempt 3.
         self.archives = {t: release_archive(t, preview=False) for t in (MAC, WINDOWS, LINUX)}
         source = self.tmp / 'source'
         source.mkdir()
@@ -661,13 +707,15 @@ class rsig4_Candidate(Fixture):
                 self.archives[which] = data
 
         def assemble(inputs, out):
-            return CANDIDATE.assemble(inputs, version=V, commit=S, run_id=RUN_ID, run_attempt=3, out=out,
-                                      source=source)
+            runs = dict(release_runs(self.tmp, (MAC, WINDOWS, LINUX)), build_run_attempt=3)
+            return CANDIDATE.assemble(inputs, version=V, commit=S, run_id=RUN_ID, run_attempt=1, out=out,
+                                      source=source, **runs)
 
         attempts = {MAC: 1, WINDOWS: 3, LINUX: 2}
         record = assemble({t: input_for(t, a) for t, a in attempts.items()}, self.tmp / 'candidate')
         # the candidate keeps the assembly attempt; each build artifact keeps the attempt that built it
-        self.assertEqual((record['schema'], record['run_id'], record['run_attempt']), (2, RUN_ID, 3))
+        self.assertEqual((record['schema'], record['run_id'], record['run_attempt'], record['build_run_id']),
+                         (3, RUN_ID, 1, BUILD_RUN_ID))
         self.assertEqual([(b['target'], b['artifact']['id'], b['artifact']['name']) for b in record['builds']],
                          [(MAC, 100, 'rdy-candidate-' + MAC + '-a1'), (WINDOWS, 300, 'rdy-candidate-' + WINDOWS + '-a3'),
                           (LINUX, 200, 'rdy-candidate-' + LINUX + '-a2')])
@@ -685,7 +733,7 @@ class rsig4_Candidate(Fixture):
             self.assertEqual(str(caught.exception), reason)
 
         refused(MAC, 'the aarch64-apple-darwin build receipt does not match commit', commit='b' * 40)
-        refused(LINUX, 'the x86_64-unknown-linux-gnu build receipt does not match run_id', run_id=RUN_ID + 1)
+        refused(LINUX, 'the x86_64-unknown-linux-gnu build receipt does not match run_id', run_id=BUILD_RUN_ID + 1)
         refused(MAC, 'the aarch64-apple-darwin build receipt does not match target', target=LINUX)
         refused(WINDOWS, 'the x86_64-pc-windows-msvc build receipt does not match run_attempt', attempt=4)
         refused(LINUX, 'the x86_64-unknown-linux-gnu build receipt does not match run_attempt', attempt=-1)
@@ -695,20 +743,17 @@ class rsig4_Candidate(Fixture):
                              if p.is_dir()))
 
     def test_r6201_native_guards_are_thirty_minutes(self):
+        builds = build_jobs()
         jobs = workflow_jobs(WORKFLOW)
         for name, target, runner in (('build-mac', MAC, 'macos-26'), ('build-linux', LINUX, 'ubuntu-26.04'),
                                      ('build-windows', WINDOWS, 'windows-2025')):
             with self.subTest(job=name):
-                job = jobs[name]
+                job = builds[name]
                 self.assertIn('    name: Native candidate (' + target + ')\n', job)
                 self.assertIn('    runs-on: ' + runner + '\n', job)
                 self.assertIn('    timeout-minutes: 50\n', job)
-                # the existing required status and fast-gate checks stay
-                self.assertIn('    needs: check\n', job)
-                self.assertIn('candidate.py check-ref', job)
-                self.assertIn('name: fast-gate-' + target + '\n', job)
-                self.assertIn('run-id: ${{ needs.check.outputs.gate_run_id }}\n', job)
-                self.assertIn('digest-mismatch: error\n', job)
+                # the builds wait for no job: the gate's counts and the tag come later
+                self.assertNotIn('needs:', job)
                 # the install checker is built in its own job, beside this one (r64012 pins it there)
                 self.assertNotIn('qa-release-install', job)
                 self.assertEqual(job.count('path: ${{ runner.temp }}/candidate-out\n'), 1)
@@ -720,15 +765,15 @@ class rsig4_Candidate(Fixture):
                 self.assertIn('    name: Native install (' + target + ')\n', job)
                 self.assertIn('    runs-on: ' + runner + '\n', job)
                 self.assertIn('    timeout-minutes: 30\n', job)
-                self.assertIn('    needs: [check, ' + build + ', assemble, sign]\n', job)
+                self.assertIn('    needs: [check, assemble, sign]\n', job)
                 self.assertIn("    if: ${{ !cancelled() && needs.sign.result == 'success' }}\n", job)
-                self.assertIn('    permissions:\n      contents: read\n', job)
+                self.assertIn('    permissions:\n      actions: read\n      contents: read\n', job)
                 self.assertNotIn('environment:', job)
                 # the signed candidate, its signature and the checker, each by artifact id with a digest check
                 self.assertEqual(job.count('digest-mismatch: error'), 3)
                 self.assertIn('artifact-ids: ${{ needs.assemble.outputs.artifact_id }}', job)
                 self.assertIn('artifact-ids: ${{ needs.sign.outputs.signature_artifact_id }}', job)
-                self.assertIn('artifact-ids: ${{ needs.' + build + '.outputs.checker_artifact_id }}', job)
+                self.assertIn(checker_download(build), job)
                 self.assertIn('rdy-' + ('$env:VERSION' if target == WINDOWS else '$VERSION') + '-' + target + '.tar.gz',
                               job)
                 if target == WINDOWS:
@@ -745,25 +790,22 @@ class rsig4_Candidate(Fixture):
 
     def test_r64012_the_checker_builds_beside_the_candidate(self):
         # The install checker is built in its own job per target, beside the archive builds: it never shares
-        # a job with a candidate build, and the manifest and the signature never wait for it.
-        jobs = workflow_jobs(WORKFLOW)
-        self.assertEqual(sorted(jobs), sorted(['assemble', 'budget', 'build-linux', 'build-mac', 'build-windows',
-                                               'check', 'install-linux', 'install-mac', 'install-windows', 'sign',
-                                               'checker-linux', 'checker-mac', 'checker-windows', 'publish']))
+        # a job with a candidate build.
+        jobs = build_jobs()
+        self.assertEqual(sorted(jobs), sorted(['build-linux', 'build-mac', 'build-windows', 'checker-linux',
+                                               'checker-mac', 'checker-windows']))
         for name, target, runner, binary in (('checker-mac', MAC, 'macos-26', 'qa-release-install'),
                                              ('checker-linux', LINUX, 'ubuntu-26.04', 'qa-release-install'),
                                              ('checker-windows', WINDOWS, 'windows-2025', 'qa-release-install.exe')):
             with self.subTest(job=name):
                 job = jobs[name]
                 self.assertIn('    name: Install checker (' + target + ')\n', job)
-                self.assertIn('    needs: check\n', job)
+                self.assertNotIn('needs:', job)
                 self.assertIn('    runs-on: ' + runner + '\n', job)
                 self.assertIn('    # a hang guard, not a budget verdict: the budget job measures the time\n'
                               '    timeout-minutes: 50\n', job)
-                self.assertIn('    permissions:\n      contents: read\n    outputs:', job)
-                self.assertIn('    outputs:\n      checker_artifact_id: ${{ steps.checker.outputs.artifact-id }}\n',
-                              job)
-                self.assertIn('ref: ${{ needs.check.outputs.commit }}\n', job)
+                self.assertIn('    permissions:\n      contents: read\n    env:\n', job)
+                self.assertIn('ref: ${{ github.sha }}\n', job)
                 self.assertIn('persist-credentials: false', job)
                 self.assertIn('rustup toolchain install 1.99.0 --profile minimal\n', job)
                 # the gate profile since r690g (its own pin below): the checker sets no signed byte
@@ -772,10 +814,8 @@ class rsig4_Candidate(Fixture):
                 self.assertIn('path: target/gate/' + binary + '\n', job)
                 self.assertIn('if-no-files-found: error', job)
                 self.assertIn('retention-days: 90', job)
-                self.assertEqual(job.count('id: checker\n'), 1)
-                self.assertLess(job.index('qa-release-install'), job.index('id: checker'))
                 for env in ('CARGO_PROFILE_DEV_DEBUG: "0"', 'CARGO_PROFILE_TEST_DEBUG: "0"', 'CARGO_INCREMENTAL: "0"',
-                            'COMMIT: ${{ needs.check.outputs.commit }}'):
+                            'COMMIT: ${{ github.sha }}'):
                     self.assertIn('      ' + env + '\n', job)
                 # no candidate step, no candidate output, no token, no download
                 for word in ('candidate.py', 'candidate-out', 'id-token', 'download-artifact', 'actions: read',
@@ -791,10 +831,11 @@ class rsig4_Candidate(Fixture):
             with self.subTest(job=name):
                 self.assertNotIn('qa-release-install', jobs[name])
                 self.assertNotIn('checker', jobs[name])
-        # the manifest and the signature never wait on a checker: the candidate is unchanged
-        self.assertIn('    needs: [check, build-mac, build-windows, build-linux]\n', jobs['assemble'])
-        self.assertNotIn('checker', jobs['assemble'])
-        self.assertNotIn('checker', jobs['sign'])
+        # the manifest and the signature never take a checker: the candidate is unchanged
+        candidate = workflow_jobs(WORKFLOW)
+        self.assertIn('    needs: [check]\n', candidate['assemble'])
+        self.assertNotIn('checker', candidate['assemble'])
+        self.assertNotIn('checker', candidate['sign'])
 
     def test_r64012_installs_take_their_targets_checker(self):
         jobs = workflow_jobs(WORKFLOW)
@@ -802,8 +843,8 @@ class rsig4_Candidate(Fixture):
                               ('install-windows', 'checker-windows')):
             with self.subTest(job=name):
                 job = jobs[name]
-                self.assertIn('    needs: [check, ' + checker + ', assemble, sign]\n', job)
-                self.assertIn('artifact-ids: ${{ needs.' + checker + '.outputs.checker_artifact_id }}', job)
+                self.assertIn('    needs: [check, assemble, sign]\n', job)
+                self.assertIn(checker_download(checker), job)
                 self.assertNotIn('build-', job)
                 self.assertIn("    if: ${{ !cancelled() && needs.sign.result == 'success' }}\n", job)
                 self.assertEqual(job.count('digest-mismatch: error'), 3)
@@ -814,7 +855,7 @@ class rsig4_Candidate(Fixture):
         # The unsigned install checker builds in the gate profile: the release profile with less optimisation
         # and debug assertions and overflow checks on. It sets no byte of the signed archives, it is still
         # built from S on the target's own runner, and the install jobs run every check as before.
-        jobs = workflow_jobs(WORKFLOW)
+        jobs = dict(workflow_jobs(WORKFLOW), **build_jobs())
         for name, binary in (('checker-mac', 'qa-release-install'), ('checker-linux', 'qa-release-install'),
                              ('checker-windows', 'qa-release-install.exe')):
             with self.subTest(job=name):
@@ -826,7 +867,7 @@ class rsig4_Candidate(Fixture):
                 for word in ('--release', 'target/release', 'actions/cache', 'sccache', 'RUSTC_WRAPPER',
                              'CARGO_TARGET_DIR', 'download-artifact'):
                     self.assertNotIn(word, job, word)
-                self.assertIn('ref: ${{ needs.check.outputs.commit }}\n', job)
+                self.assertIn('ref: ${{ github.sha }}\n', job)
         # the gate profile is the release profile with every check the tests run under
         self.assertIsNotNone(tomllib, TOML_MISSING)
         profile = tomllib.loads((ROOT / 'Cargo.toml').read_text())['profile']['gate']
@@ -854,7 +895,8 @@ class rsig4_Candidate(Fixture):
         self.assertNotIn('continue-on-error', windows)
         for name, checker in (('install-mac', 'checker-mac'), ('install-linux', 'checker-linux'),
                               ('install-windows', 'checker-windows')):
-            self.assertIn('    needs: [check, ' + checker + ', assemble, sign]\n', jobs[name])
+            self.assertIn('    needs: [check, assemble, sign]\n', jobs[name])
+            self.assertIn(checker_download(checker), jobs[name])
             self.assertIn("    if: ${{ !cancelled() && needs.sign.result == 'success' }}\n", jobs[name])
 
     def test_r6506_candidate_and_proof_share_the_install_script(self):
@@ -1011,9 +1053,7 @@ class agi6_Candidate(Fixture):
                exe, str(tools), exe)))
         if target == LINUX:
             self.fake_qemu(bin_dir)
-        gate = self.tmp / 'fast-gate.json'
-        gate.write_bytes(plain_json(FAST_GATE))
-        return bin_dir, gate, log
+        return bin_dir, log
 
     def fake_qemu(self, bin_dir):
         """A `qemu-x86_64` that logs its arguments and answers as the packaged rdy would: `--version` runs
@@ -1057,7 +1097,7 @@ class agi6_Candidate(Fixture):
             '    sys.exit(64)\n'
             % (str(self.tmp / 'qemu-calls.jsonl'), getattr(self, 'qemu_mode', 'ok'), reply, freeze['dump_format'])))
 
-    def build(self, repo, commit, bin_dir, gate, target=LINUX, path=None):
+    def build(self, repo, commit, bin_dir, target=LINUX, path=None):
         home = self.tmp / 'build-home'
         home.mkdir(exist_ok=True)
         env = dict(os.environ, PATH=str(bin_dir) + os.pathsep + (os.environ['PATH'] if path is None else path),
@@ -1065,7 +1105,7 @@ class agi6_Candidate(Fixture):
         env['USERPROFILE' if target == WINDOWS else 'HOME'] = str(home)
         if target == LINUX and getattr(self, 'sysroot', True):
             env['RELEASE_BASELINE_SYSROOT'] = str(self.baseline_sysroot())
-        return CANDIDATE.build(repo, commit, V, target, self.tmp / 'work', self.tmp / 'out', gate, RUN_ID, ATTEMPT,
+        return CANDIDATE.build(repo, commit, V, target, self.tmp / 'work', self.tmp / 'out', BUILD_RUN_ID, ATTEMPT,
                                env=env)
 
     def test_relc1_windows_guide_example_path_is_not_a_host_path(self):
@@ -1169,7 +1209,7 @@ class agi6_Candidate(Fixture):
         raw = guide_tests.valid_bundle(V)
         reply = guide_tests.reply_of(json.loads(raw))
         repo, commit = self.source_commit(raw)
-        bin_dir, gate, log = self.toolchain(reply, reply, WINDOWS)
+        bin_dir, log = self.toolchain(reply, reply, WINDOWS)
         # This host's paths are POSIX paths; the Windows runner's are Windows paths, which the
         # remap check admits by their drive. Here the check admits this host's paths as well.
         flags = []
@@ -1182,7 +1222,7 @@ class agi6_Candidate(Fixture):
         import unittest.mock as mock
         with mock.patch.object(CANDIDATE, 'WINDOWS_PATH_RE', re.compile(r'(?:[A-Za-z]:[\\/]|/)[^\s=\x00-\x1f]+')), \
                 mock.patch.object(CANDIDATE, 'remap_flags', remember):
-            receipt = self.build(repo, commit, bin_dir, gate, WINDOWS)
+            receipt = self.build(repo, commit, bin_dir, WINDOWS)
         name = CANDIDATE.release_archive_name(V, WINDOWS)
         self.assertEqual(name, 'rdy-' + V + '-x86_64-pc-windows-msvc.tar.gz')
         self.assertEqual(log.read_text(), 'package\n')
@@ -1201,22 +1241,21 @@ class agi6_Candidate(Fixture):
             marked = guide_tests.reply_of(json.loads(raw))
             for stale in ('tools', 'bin'):
                 shutil.rmtree(str(self.tmp / stale), True)
-            for stale in ('fast-gate.json', 'steps.log'):
-                (self.tmp / stale).unlink()
+            (self.tmp / 'steps.log').unlink()
             with mock.patch.object(CANDIDATE, 'WINDOWS_PATH_RE', re.compile(r'(?:[A-Za-z]:[\\/]|/)[^\s=\x00-\x1f]+')), \
                     mock.patch.object(CANDIDATE, 'check_packaged_guide', lambda *a, **k: None):
-                bin_dir, gate, log = self.toolchain(reply, marked, WINDOWS)
+                bin_dir, log = self.toolchain(reply, marked, WINDOWS)
                 packaged = self.tmp / 'tools' / 'packaged-rdy'
                 packaged.write_bytes(packaged.read_bytes() + b'\n# ' + leak)
                 with self.assertRaises(ControllerError) as caught:
-                    self.build(repo, commit, bin_dir, gate, WINDOWS)
+                    self.build(repo, commit, bin_dir, WINDOWS)
             self.assertEqual(str(caught.exception), 'the ' + WINDOWS + ' binary holds 1 host path')
             shutil.rmtree(str(self.tmp / 'work'), True)
             shutil.rmtree(str(self.tmp / 'out'), True)
 
-    def refused(self, repo, commit, bin_dir, gate, text):
+    def refused(self, repo, commit, bin_dir, text):
         with self.assertRaises(ControllerError) as caught:
-            self.build(repo, commit, bin_dir, gate)
+            self.build(repo, commit, bin_dir)
         self.assertEqual(str(caught.exception), text)
         self.assertFalse((self.tmp / 'out').exists(), 'a failed comparison leaves no archive and no receipt')
 
@@ -1227,14 +1266,14 @@ class agi6_Candidate(Fixture):
         locked = json.loads(json.dumps(reply))
         locked['instructions'][1]['locked'] = False
         repo, commit = self.source_commit(raw)
-        bin_dir, gate, log = self.toolchain(reply, locked)
-        self.refused(repo, commit, bin_dir, gate, guide_tests.Agi6Binary.DIFFERS[:-1])
+        bin_dir, log = self.toolchain(reply, locked)
+        self.refused(repo, commit, bin_dir, guide_tests.Agi6Binary.DIFFERS[:-1])
         self.assertEqual(log.read_text(), 'package\n', 'the check follows packaging')
         for entry in self.tmp.iterdir():
             shutil.rmtree(entry) if entry.is_dir() else entry.unlink()
         repo, commit = self.source_commit(raw)
-        bin_dir, gate, log = self.toolchain(reply, reply)
-        receipt = self.build(repo, commit, bin_dir, gate)
+        bin_dir, log = self.toolchain(reply, reply)
+        receipt = self.build(repo, commit, bin_dir)
         # The guide of S passed, then the receipt names S and the checked archive by its digest.
         self.assertEqual(log.read_text(), 'package\n')
         name = CANDIDATE.release_archive_name(V, LINUX)
@@ -1254,8 +1293,8 @@ class agi6_Candidate(Fixture):
         raw = guide_tests.valid_bundle(V)
         reply = guide_tests.reply_of(json.loads(raw))
         repo, commit = self.source_commit(raw, sample=sample)
-        bin_dir, gate, log = self.toolchain(reply, reply)
-        return repo, commit, bin_dir, gate
+        bin_dir, log = self.toolchain(reply, reply)
+        return repo, commit, bin_dir
 
     def baseline_sysroot(self):
         """A stand-in for the plain amd64 sysroot the workflow extracts: only its loader is checked."""
@@ -1269,7 +1308,7 @@ class agi6_Candidate(Fixture):
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
     def test_r5904_baseline_check_runs_packaged_bytes(self):
-        repo, commit, bin_dir, gate = self.fresh()
+        repo, commit, bin_dir = self.fresh()
         events = []
         real_receipt = CANDIDATE.build_receipt
         real_rmtree = shutil.rmtree
@@ -1286,7 +1325,7 @@ class agi6_Candidate(Fixture):
         import unittest.mock as mock
         with mock.patch.object(CANDIDATE, 'build_receipt', receipt), \
                 mock.patch.object(CANDIDATE.shutil, 'rmtree', rmtree):
-            self.build(repo, commit, bin_dir, gate)
+            self.build(repo, commit, bin_dir)
         calls = self.qemu_calls()
         binary = str(work / 'guide-check' / 'rdy')
         prefix = ['-L', str(self.tmp / 'baseline-root'), '-cpu', self.MASK, binary]
@@ -1312,13 +1351,13 @@ class agi6_Candidate(Fixture):
         self.assertFalse((work / 'guide-check').exists())
 
     def test_r5904_baseline_check_runs_only_for_linux(self):
-        repo, commit, bin_dir, gate = self.fresh()
+        repo, commit, bin_dir = self.fresh()
         (bin_dir / 'qemu-x86_64').unlink()
         raw = guide_tests.valid_bundle(V)
         import unittest.mock as mock
         with mock.patch.object(CANDIDATE, 'check_packaged_guide', lambda *a, **k: None), \
                 mock.patch.object(CANDIDATE, 'check_baseline_cpu') as baseline:
-            self.build(repo, commit, bin_dir, gate, MAC)
+            self.build(repo, commit, bin_dir, MAC)
         baseline.assert_not_called()
 
     def test_r5904_sigill_and_missing_emulator_refuse_receipt(self):
@@ -1331,7 +1370,7 @@ class agi6_Candidate(Fixture):
         for mode, reason in cases:
             with self.subTest(mode=mode):
                 self.sysroot = mode != 'missing sysroot'
-                repo, commit, bin_dir, gate = self.fresh(mode if mode in ('signal', 'nonzero', 'version', 'sleep')
+                repo, commit, bin_dir = self.fresh(mode if mode in ('signal', 'nonzero', 'version', 'sleep')
                                                          else 'ok', sample=mode != 'missing sample')
                 path = None
                 if mode == 'missing emulator':
@@ -1342,7 +1381,7 @@ class agi6_Candidate(Fixture):
                     path = str(python)
                 with mock.patch.object(CANDIDATE, 'HELPER_DEADLINE', 2 if mode == 'sleep' else CANDIDATE.HELPER_DEADLINE):
                     with self.assertRaises(ControllerError) as caught:
-                        self.build(repo, commit, bin_dir, gate, path=path)
+                        self.build(repo, commit, bin_dir, path=path)
                 self.assertEqual(str(caught.exception), reason)
                 self.assertFalse((self.tmp / 'out').exists(), 'no receipt and no candidate archive')
                 self.assertFalse((self.tmp / 'work' / 'guide-check').exists(), 'cleanup runs on failure too')
@@ -1352,8 +1391,8 @@ class agi6_Candidate(Fixture):
         raw = guide_tests.valid_bundle(V)
         reply = guide_tests.reply_of(json.loads(raw))
         repo, commit = self.source_commit(raw)
-        bin_dir, gate, _ = self.toolchain(reply, reply)
-        self.build(repo, commit, bin_dir, gate)
+        bin_dir, _ = self.toolchain(reply, reply)
+        self.build(repo, commit, bin_dir)
         calls = [json.loads(line) for line in (self.tmp / 'cargo-calls.jsonl').read_text().splitlines()]
         self.assertEqual(calls, [['fetch', '--locked']] + REDUCED_BUILD)
 
@@ -1362,8 +1401,8 @@ class agi6_Candidate(Fixture):
         raw = guide_tests.valid_bundle(V)
         reply = guide_tests.reply_of(json.loads(raw))
         repo, commit = self.source_commit(raw)
-        bin_dir, gate, log = self.toolchain(reply, reply)
-        self.build(repo, commit, bin_dir, gate)
+        bin_dir, log = self.toolchain(reply, reply)
+        self.build(repo, commit, bin_dir)
         calls = [json.loads(line) for line in (self.tmp / 'cargo-calls.jsonl').read_text().splitlines()]
         self.assertEqual(calls, [['fetch', '--locked']] + REDUCED_BUILD)
         for call in calls[1:]:
@@ -1499,7 +1538,7 @@ class agi6_Candidate(Fixture):
         path = self.tmp / 'cargo-seen.jsonl'
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
-    def clean_build(self, repo, commit, bin_dir, gate):
+    def clean_build(self, repo, commit, bin_dir):
         """`build` as the hosted runner calls it, in an environment with no compiler cache or wrapper. The
         release gate runs these controls offline (CARGO_NET_OFFLINE=true); a hosted candidate job is not,
         and `build` itself goes offline only after the locked fetch, so the fixture drops the parent's
@@ -1511,7 +1550,7 @@ class agi6_Candidate(Fixture):
         env.update(PATH=str(bin_dir) + os.pathsep + os.environ['PATH'], HOME=str(home),
                    CARGO_HOME=str(home / 'cargo'), RUSTUP_HOME=str(home / 'rustup'),
                    RELEASE_BASELINE_SYSROOT=str(self.baseline_sysroot()))
-        return CANDIDATE.build(repo, commit, V, LINUX, self.tmp / 'work', self.tmp / 'out', gate, RUN_ID, ATTEMPT,
+        return CANDIDATE.build(repo, commit, V, LINUX, self.tmp / 'work', self.tmp / 'out', BUILD_RUN_ID, ATTEMPT,
                                env=env)
 
     def demo_commit(self, repo, lib, script, when, bundle=None):
@@ -1535,13 +1574,13 @@ class agi6_Candidate(Fixture):
         raw = guide_tests.valid_bundle(V)
         reply = guide_tests.reply_of(json.loads(raw))
         repo, commit = self.source_commit(raw)
-        bin_dir, gate, log = self.toolchain(reply, reply)
+        bin_dir, log = self.toolchain(reply, reply)
         self.observing_cargo(bin_dir)
         work, out = self.tmp / 'work', self.tmp / 'out'
 
         def refused(reason):
             with self.assertRaises(ControllerError) as caught:
-                self.clean_build(repo, commit, bin_dir, gate)
+                self.clean_build(repo, commit, bin_dir)
             self.assertEqual(str(caught.exception), reason)
             self.assertEqual(self.seen(), [], 'a refused build runs no cargo')
 
@@ -1559,7 +1598,7 @@ class agi6_Candidate(Fixture):
         self.assertFalse(work.exists())
         out.rmdir()
 
-        receipt = self.clean_build(repo, commit, bin_dir, gate)
+        receipt = self.clean_build(repo, commit, bin_dir)
         seen = self.seen()
         calls = [json.loads(line) for line in (self.tmp / 'cargo-calls.jsonl').read_text().splitlines()]
         # the same locked commands and release profile as before: no new step, flag, profile or feature
@@ -1586,16 +1625,16 @@ class agi6_Candidate(Fixture):
 
         # The candidate path has no compiled-output restore or compiler cache: no cache action, wrapper or
         # outside target in the workflow, and no wrapper or target directory in the Cargo config of S.
-        jobs = workflow_jobs(WORKFLOW)
+        jobs = build_jobs()
         for word in ('actions/cache', 'sccache', 'RUSTC_WRAPPER', 'rustc-wrapper', 'CARGO_TARGET_DIR',
                      'CARGO_BUILD_TARGET_DIR', 'target-dir', 'restore-keys'):
             self.assertNotIn(word, WORKFLOW, word)
+            self.assertNotIn(word, BUILD_WORKFLOW.read_text(), word)
         for name in ('build-mac', 'build-linux', 'build-windows'):
             with self.subTest(job=name):
                 job = jobs[name]
-                # one download only: the fast-gate counts of the gate run at S, never a build output
-                self.assertEqual(job.count('download-artifact@'), 1)
-                self.assertIn('name: fast-gate-', job)
+                # no download at all: no build output and nothing of another run
+                self.assertEqual(job.count('download-artifact@'), 0)
                 self.assertEqual(job.count('candidate.py build '), 1)
                 self.assertIn('--work "' if name != 'build-windows' else '--work "$env:', job)
                 for word in ('--profile gate', '--release', 'cargo build', 'cargo test', 'cargo qa', 'gate-target'):
@@ -1615,9 +1654,9 @@ class agi6_Candidate(Fixture):
         repo, _ = self.source_commit(raw_a)
         lib_a, script_a = b'pub const X: u8 = 1;\n', b'fn main() {}\n'
         commit_a = self.demo_commit(repo, lib_a, script_a, '2026-06-01T12:00:00Z')
-        bin_dir, gate, _ = self.toolchain(reply_a, reply_a)
+        bin_dir, _ = self.toolchain(reply_a, reply_a)
         self.observing_cargo(bin_dir)
-        receipt_a = self.clean_build(repo, commit_a, bin_dir, gate)
+        receipt_a = self.clean_build(repo, commit_a, bin_dir)
         seen_a = self.seen()
         self.assertEqual(seen_a[1]['source']['crates/demo/src/lib.rs'][0], sha(lib_a))
         self.assertTrue((self.tmp / 'work' / 'target' / 'release' / 'rdy').is_file())
@@ -1637,9 +1676,9 @@ class agi6_Candidate(Fixture):
         # a binary that still answers A's guide (an output kept from A) never gets a receipt at S
         self.tmp = root / 'stale'
         self.tmp.mkdir()
-        bin_dir, gate, _ = self.toolchain(reply_a, reply_a)
+        bin_dir, _ = self.toolchain(reply_a, reply_a)
         with self.assertRaises(ControllerError) as caught:
-            self.clean_build(repo, commit_s, bin_dir, gate)
+            self.clean_build(repo, commit_s, bin_dir)
         self.assertEqual(str(caught.exception), guide_tests.Agi6Binary.DIFFERS[:-1])
         self.assertFalse((self.tmp / 'out').exists())
 
@@ -1647,9 +1686,9 @@ class agi6_Candidate(Fixture):
         self.tmp = root / 's'
         self.tmp.mkdir()
         reply_s = guide_tests.reply_of(json.loads(raw_s))
-        bin_dir, gate, _ = self.toolchain(reply_s, reply_s)
+        bin_dir, _ = self.toolchain(reply_s, reply_s)
         self.observing_cargo(bin_dir)
-        receipt_s = self.clean_build(repo, commit_s, bin_dir, gate)
+        receipt_s = self.clean_build(repo, commit_s, bin_dir)
         seen_s = self.seen()
         self.assertIsNone(seen_s[0]['entries'])
         when = int(subprocess.run(['git', '-C', str(repo), 'show', '-s', '--format=%ct', commit_s], check=True,
@@ -1670,7 +1709,7 @@ class agi6_Candidate(Fixture):
         # A's outputs are still there, and S's build is refused in A's folder rather than reusing them
         self.assertTrue(Path(work_a, 'target', 'release', 'rdy').is_file())
         with self.assertRaises(ControllerError) as caught:
-            CANDIDATE.build(repo, commit_s, V, LINUX, Path(work_a), self.tmp / 'out-again', gate, RUN_ID, ATTEMPT,
+            CANDIDATE.build(repo, commit_s, V, LINUX, Path(work_a), self.tmp / 'out-again', BUILD_RUN_ID, ATTEMPT,
                             env=dict(os.environ, PATH=str(bin_dir) + os.pathsep + os.environ['PATH']))
         self.assertEqual(str(caught.exception), 'the output directory already exists')
 
@@ -1678,24 +1717,24 @@ class agi6_Candidate(Fixture):
         raw = guide_tests.valid_bundle(V)
         reply = guide_tests.reply_of(json.loads(raw))
         repo, commit = self.source_commit(raw, b'0' * 64 + b'\n')
-        bin_dir, gate, _ = self.toolchain(reply, reply)
-        self.refused(repo, commit, bin_dir, gate, 'embedded guide: release/agent-guide.json does not match '
+        bin_dir, _ = self.toolchain(reply, reply)
+        self.refused(repo, commit, bin_dir, 'embedded guide: release/agent-guide.json does not match '
                      'release/agent-guide.sha256; ' + guide_tests.FIX)
 
     def test_agi6_a_commit_with_no_guide_issues_no_receipt(self):
         raw = guide_tests.valid_bundle(V)
         reply = guide_tests.reply_of(json.loads(raw))
         repo, commit = self.source_commit(None)
-        bin_dir, gate, _ = self.toolchain(reply, reply)
-        self.refused(repo, commit, bin_dir, gate,
+        bin_dir, _ = self.toolchain(reply, reply)
+        self.refused(repo, commit, bin_dir,
                      'embedded guide: missing release/agent-guide.json; ' + guide_tests.FIX)
 
     def test_kfu1_a_commit_with_no_table_issues_no_receipt(self):
         raw = guide_tests.valid_bundle(V)
         reply = guide_tests.reply_of(json.loads(raw))
         repo, commit = self.source_commit(raw, table=False)
-        bin_dir, gate, _ = self.toolchain(reply, reply)
-        self.refused(repo, commit, bin_dir, gate, 'kungfu catalogue: invalid table')
+        bin_dir, _ = self.toolchain(reply, reply)
+        self.refused(repo, commit, bin_dir, 'kungfu catalogue: invalid table')
 
     def test_kfu1_the_table_comes_from_the_commit(self):
         # The candidate reads the table of S, not the one beside the script.
@@ -1711,8 +1750,136 @@ class agi6_Candidate(Fixture):
         tool_table.write_text(json.dumps(moved))
         git(repo, 'add', 'crates')
         commit = commit_version(repo, V, 'moved a tool')
-        bin_dir, gate, _ = self.toolchain(reply, reply)
-        self.refused(repo, commit, bin_dir, gate, guide_tests.Agi6Binary.DIFFERS[:-1])
+        bin_dir, _ = self.toolchain(reply, reply)
+        self.refused(repo, commit, bin_dir, guide_tests.Agi6Binary.DIFFERS[:-1])
+
+
+class ap74_t1_Builds(unittest.TestCase):
+    """release-build.yml: the release builds start with the gate, on the push of S, on GitHub's own runners."""
+
+    TARGETS = (('mac', MAC, 'macos-26'), ('linux', LINUX, 'ubuntu-26.04'), ('windows', WINDOWS, 'windows-2025'))
+    JOBS = ['build-linux', 'build-mac', 'build-windows', 'checker-linux', 'checker-mac', 'checker-windows']
+
+    def doc(self, path=BUILD_WORKFLOW):
+        import yaml  # test-only, hash-pinned in tests/ci/requirements-release-producers.txt
+        doc = yaml.safe_load(path.read_text())
+        doc['on'] = doc.pop(True, doc.get('on'))  # PyYAML reads the key `on` as True
+        return doc
+
+    def test_ap74_t1_the_builds_start_with_the_gate(self):
+        doc = self.doc()
+        self.assertEqual(doc['on'], {'push': {'branches': ['rel/**']}, 'workflow_dispatch': None})
+        gate = self.doc(ROOT / '.github/workflows/gate.yml')
+        self.assertEqual(doc['on']['push'], gate['on']['push'], 'one push of S starts both')
+        self.assertEqual(sorted(doc['jobs']), self.JOBS)
+        # its own lane per ref, and a running build is never cancelled
+        self.assertEqual(doc['concurrency'], {'group': 'rdy-core-build-${{ github.ref }}',
+                                              'cancel-in-progress': False})
+        self.assertNotIn(doc['concurrency']['group'], (gate['concurrency']['group'],))
+        for short, target, runner in self.TARGETS:
+            for kind, name, artifact in (('build', 'Native candidate', 'rdy-candidate-'),
+                                         ('checker', 'Install checker', 'rdy-checker-')):
+                with self.subTest(job=kind + '-' + short):
+                    job = doc['jobs'][kind + '-' + short]
+                    self.assertEqual((job['name'], job['runs-on'], job['timeout-minutes']),
+                                     (name + ' (' + target + ')', runner, 50))
+                    self.assertNotIn('needs', job)
+                    self.assertNotIn('if', job)
+                    upload = job['steps'][-1]
+                    self.assertTrue(upload['uses'].startswith('actions/upload-artifact@'))
+                    self.assertEqual(upload['with']['name'], artifact + target + '-a${{ github.run_attempt }}')
+                    self.assertEqual(upload['with']['retention-days'], 90)
+        # the candidate run builds nothing: every job that builds is in the new file
+        candidate = self.doc(ROOT / '.github/workflows/release-candidate.yml')
+        self.assertEqual(sorted(set(candidate['jobs']) & set(self.JOBS)), [])
+        for job in candidate['jobs'].values():
+            self.assertNotIn('cargo ', json.dumps(job))
+
+    def test_ap74_t1_every_build_job_is_github_hosted(self):
+        doc = self.doc()
+        # no input, so no expression and no person can move a build to another machine
+        self.assertIsNone(doc['on']['workflow_dispatch'])
+        text = BUILD_WORKFLOW.read_text()
+        for word in ('inputs.', 'self-hosted', 'rdy-gate', 'rdy-core-gate', 'vars.', 'uses: ./'):
+            self.assertNotIn(word, text, word)
+        hosted = ('macos-26', 'ubuntu-26.04', 'windows-2025')
+        for name, job in doc['jobs'].items():
+            with self.subTest(job=name):
+                self.assertIn(job['runs-on'], hosted)
+                self.assertNotIn('container', job)
+                self.assertNotIn('uses', job)
+
+    def test_ap74_t1_the_builds_hold_no_secret_and_no_identity_token(self):
+        doc = self.doc()
+        self.assertEqual(doc['permissions'], {})
+        text = BUILD_WORKFLOW.read_text()
+        for word in ('secrets.', 'secrets:', 'id-token', 'github.token', 'GITHUB_TOKEN', 'GH_TOKEN', 'environment:',
+                     ': write', 'actions: read', 'download-artifact', 'actions/cache', 'pull_request'):
+            self.assertNotIn(word, text, word)
+        for name, job in doc['jobs'].items():
+            with self.subTest(job=name):
+                self.assertEqual(job['permissions'], {'contents': 'read'})
+                self.assertNotIn('environment', job)
+                self.assertNotIn('secrets', job)
+                checkout = [step for step in job['steps'] if str(step.get('uses', '')).startswith('actions/checkout@')]
+                self.assertEqual([step['with']['persist-credentials'] for step in checkout], [False])
+
+    def test_ap74_t1_a_version_that_is_not_the_branch_is_refused(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        repo = tmp / 'repo'
+        repo.mkdir()
+        git(repo, 'init', '-q', '-b', 'main')
+        commit = commit_version(repo, V, 'release')
+
+        def refused(reason, ref, event='push', commit=commit):
+            with self.assertRaises(ControllerError) as caught:
+                CANDIDATE.build_version(repo, commit, ref, event)
+            self.assertEqual(str(caught.exception), reason)
+
+        self.assertEqual(CANDIDATE.build_version(repo, commit, 'refs/heads/rel/' + V, 'push'), V)
+        refused('Cargo version 0.42.0 at the commit is not 0.43.0', 'refs/heads/rel/0.43.0')
+        for ref in ('refs/heads/rel/test-1', 'refs/heads/main', 'refs/heads/rel/' + V + '/x', 'rel/' + V,
+                    'refs/tags/candidate/v' + V):
+            refused('the ref is not refs/heads/rel/<V>', ref)
+        refused('the event is not push or workflow_dispatch', 'refs/heads/rel/' + V, 'pull_request')
+        refused('the commit is not a full 40-hex SHA', 'refs/heads/rel/' + V, commit=commit[:12])
+        refused('the Cargo version at the commit is unreadable', 'refs/heads/rel/' + V, commit='b' * 40)
+        # a dispatch builds the Cargo version, whatever branch it runs on
+        for ref in ('refs/heads/main', 'refs/heads/rel/0.43.0'):
+            self.assertEqual(CANDIDATE.build_version(repo, commit, ref, 'workflow_dispatch'), V)
+        # the command writes the version that the build step takes
+        output = tmp / 'output'
+        done = subprocess.run([sys.executable, '-B', str(ROOT / 'scripts/release/candidate.py'), 'build-version',
+                               '--repo', str(repo), '--commit', commit, '--ref', 'refs/heads/rel/' + V,
+                               '--event', 'push', '--github-output', str(output)], capture_output=True, text=True)
+        self.assertEqual((done.returncode, done.stderr), (0, ''))
+        self.assertEqual(output.read_text(), 'version=' + V + '\n')
+        done = subprocess.run([sys.executable, '-B', str(ROOT / 'scripts/release/candidate.py'), 'build-version',
+                               '--repo', str(repo), '--commit', commit, '--ref', 'refs/heads/rel/0.43.0',
+                               '--event', 'push'], capture_output=True, text=True)
+        self.assertEqual((done.returncode, done.stderr),
+                         (1, 'release controller: Cargo version 0.42.0 at the commit is not 0.43.0\n'))
+        # each of the three builds checks it before anything compiles, and takes the version from that step
+        for name, job in self.doc()['jobs'].items():
+            if not name.startswith('build-'):
+                continue
+            with self.subTest(job=name):
+                steps = job['steps']
+                check = [n for n, step in enumerate(steps) if 'candidate.py build-version' in step.get('run', '')]
+                self.assertEqual(len(check), 1)
+                step = steps[check[0]]
+                self.assertEqual(step['id'], 'version')
+                self.assertNotIn('if', step)
+                self.assertEqual(step['env'], {'BUILD_REF': '${{ github.ref }}',
+                                               'BUILD_EVENT': '${{ github.event_name }}'})
+                for argument in ('--ref', '--event', '--commit', '--github-output'):
+                    self.assertIn(argument, step['run'])
+                self.assertFalse(any('cargo ' in earlier.get('run', '') or 'rustup ' in earlier.get('run', '')
+                                     for earlier in steps[:check[0]]))
+                built = [later for later in steps[check[0] + 1:] if 'candidate.py build ' in later.get('run', '')]
+                self.assertEqual(built[0]['env'], {'VERSION': '${{ steps.version.outputs.version }}'})
+                self.assertEqual(job['env']['COMMIT'], '${{ github.sha }}')
 
 
 class FakeSigner:

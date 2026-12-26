@@ -24,6 +24,7 @@ fn try_session(
             view: None,
             areas: None,
             harness_session: None,
+            profile: None,
         },
     )
 }

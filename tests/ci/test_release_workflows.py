@@ -22,7 +22,8 @@ ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / '.github/workflows'
 NOTIFY_PATH = WORKFLOWS / 'core-release-notify.yml'
 NOTIFY = NOTIFY_PATH.read_text()
-RELEASE_FILES = ('release-candidate.yml', 'release-sign.yml', 'release.yml', 'core-release-notify.yml')
+RELEASE_FILES = ('release-build.yml', 'release-candidate.yml', 'release-sign.yml', 'release.yml',
+                 'core-release-notify.yml')
 REPOSITORY_ID = 1403751388
 FULL_NAME = 'adrenickchrome/rdy-core'
 SHA40 = r'[0-9a-f]{40}'
@@ -325,7 +326,7 @@ class Boundaries(unittest.TestCase):
             self.assertNotIn('pull_request', text_of(name), name)
 
     def test_r5904_baseline_check_is_required_on_linux(self):
-        jobs = jobs_of(text_of('release-candidate.yml'))
+        jobs = jobs_of(text_of('release-build.yml'))
         linux = jobs['build-linux']
         step = linux[linux.index('      - name: Baseline x86-64 emulator\n'):]
         step = step[:step.index('\n      - ', 10)]
@@ -339,7 +340,7 @@ class Boundaries(unittest.TestCase):
         self.assertNotIn('continue-on-error', step)
         self.assertNotIn('|| true', step)
         # installed before the build step, which runs the check inside candidate.py
-        self.assertLess(linux.index('qemu-user'), linux.index('candidate.py build'))
+        self.assertLess(linux.index('qemu-user'), linux.index('candidate.py build --repo'))
         self.assertIn('--target x86_64-unknown-linux-gnu', linux)
         for other in ('build-mac', 'build-windows'):
             self.assertNotIn('qemu', jobs[other], other)

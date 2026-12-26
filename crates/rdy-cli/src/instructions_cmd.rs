@@ -1,6 +1,7 @@
-//! `rdy instructions [--load <id>...]` (ain5, D-8X04F, D-YQPB6, D-A8N0E): the CLI fallback of
-//! `rdy_instructions`. It gives the shared reply unchanged: the required instructions of the
-//! project and the person layer in full, the rulesets it loads, and the menu. With no project
+//! `rdy instructions [--load <id>...] [--profile <name>]` (ain5, D-8X04F, D-YQPB6, D-A8N0E,
+//! D-5HE10): the CLI fallback of `rdy_instructions`. It gives the shared reply unchanged: the
+//! required instructions of the project and the person layer in full, the rulesets it loads or
+//! a claimed profile takes, and the menu. With no project
 //! and no working-copy pointer, it and `rdy mcp` select the meta project, or, with no meta
 //! project either, run with no project at all ([`select`]).
 use crate::conn::{Env, VERSION, call, find_project, session_env};
@@ -24,6 +25,10 @@ pub(crate) struct InstructionsArgs {
     /// Required rules arrive without it.
     #[arg(long, num_args = 1.., value_name = "ID")]
     load: Vec<String>,
+    /// A profile of this agent, such as reviewer: each project or person ruleset with a matching
+    /// profile:<name> selector arrives in full, for this call. Repeat it for more, up to 16.
+    #[arg(long, value_name = "NAME")]
+    profile: Vec<String>,
     /// Give every built-in rdy ruleset whole. Required rules of every layer still arrive; stored
     /// optional rulesets still need --load.
     #[arg(long)]
@@ -115,9 +120,14 @@ pub(crate) fn run(
     let full = a.full;
     let load = (!a.load.is_empty()).then_some(a.load);
     let v = if projectless {
-        outside(env, load, full)?
+        outside(env, load, full, &a.profile)?
     } else {
-        call(env, "instructions", json!({"load": load, "full": full}))?
+        let mut args = json!({"load": load, "full": full});
+        // sent only when there are any, as the daemon's reader of the person layer does
+        if !a.profile.is_empty() {
+            args["profiles"] = json!(a.profile);
+        }
+        call(env, "instructions", args)?
     };
     // the reply carries the user config's warnings; the others of this project go to stderr,
     // as every command prints them
@@ -141,14 +151,21 @@ pub(crate) fn run(
 /// The reply outside every project, with no meta project to serve: the person layer through
 /// this process's reader, asked as this process's actor and run. Its value lines use this
 /// process's own secret, as a projectless server's do; the CLI takes no value and counts none.
-fn outside(env: &Env, load: Option<Vec<String>>, full: bool) -> Result<Value, ErrorReply> {
+fn outside(
+    env: &Env,
+    load: Option<Vec<String>>,
+    full: bool,
+    profiles: &[String],
+) -> Result<Value, ErrorReply> {
     let (actor, run) = session_env()?;
     let actor = match actor {
         Some(a) => a,
         None => rdy_engine::human_actor_for_env(&env.project)?,
     };
     let caller = Caller { actor, run };
-    let load = LoadRequest::parse(&load.unwrap_or_default())?.with_full(full);
+    let load = LoadRequest::parse(&load.unwrap_or_default())?
+        .with_full(full)
+        .with_profiles(profiles)?;
     let host = person_reader(env.no_daemon);
     // no project holds a secret here: the process's own, as the projectless server's (D-FPHWP)
     let values = rdy_engine::kungfu_session::SessionValues::ephemeral()?;

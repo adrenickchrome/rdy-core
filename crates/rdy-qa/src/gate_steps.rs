@@ -3687,6 +3687,7 @@ not json
     const ADDED_AFTER_SPLIT: &[&str] = &[
         "cli_hooks::r700h_completion_policy_is_child_local: test",
         "cli_hooks_native::r700h_completion_watchdog_kills_descendants: test",
+        "cli_instructions::ap74_t3_the_cli_takes_profiles: test",
         "cli_query_language::qly5_cli_scope_defaults_and_explicit_scopes_match_the_contract: test",
         "cli_query_language::qly5_existing_flags_and_positional_identity_stay_equal: test",
         "cli_query_language::qly5_four_query_goldens_hold_exact_bytes: test",

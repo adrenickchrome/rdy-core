@@ -11,14 +11,14 @@ function over those facts. A failed read exits 1 with `release advance: <reason>
 included, exits 0.
 
 The stages, in order. The first one that is not done gives the next action:
-  published > rel > gate > security > candidate > publish
+  published > rel > gate > build > security > candidate > publish
 
 The next action is one of:
   none            the release is published
   hand            a hand step: `push rel/<V> at S`, by the founder or the controller App; never the workflow
   wait            a run is not finished, or has not started
   hold            something failed; the reason names the run or the job
-  push-candidate  gate and security passed and the tag candidate/v<V> is absent: `push` may create it at S
+  push-candidate  gate, build and security passed and the tag candidate/v<V> is absent: `push` may create it at S
 
 The candidate run publishes the release in its own last job (`Publish release`); `publish` waits on that job.
 
@@ -54,10 +54,11 @@ REPOSITORY_RE = re.compile(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+')
 CALLER_WORKFLOWS = ('release.yml', 'release-evidence.yml', 'release-approval.yml')
 ELIGIBILITY_PATH = 'scripts/release/eligibility.py'
 GATE_WORKFLOW = 'gate.yml'
+BUILD_WORKFLOW = 'release-build.yml'
 CANDIDATE_WORKFLOW = 'release-candidate.yml'
 PUBLISH_JOB = 'Publish release'   # the last job of release-candidate.yml, by its `name:`
 
-STAGES = ('published', 'rel', 'gate', 'security', 'candidate', 'publish')
+STAGES = ('published', 'rel', 'gate', 'build', 'security', 'candidate', 'publish')
 
 
 class Failure(Exception):
@@ -213,11 +214,18 @@ def _stage_steps(facts):
                     {'kind': 'hand', 'text': 'push rel/' + version + ' at ' + sha})
         return _row('rel', 'done', 'rel/' + version + ' is at ' + facts['rel_head']), None
 
-    def gate():
-        run = facts['gate']
+    def pushed(name):
+        # the gate run and the build run both start on the push of S to rel/<V>
+        run = facts[name]
         if run is None:
-            return _row('gate', 'wait', 'no gate push run at S yet'), {'kind': 'wait'}
-        return _run_stage('gate', run, 'gate', {'run_id': run['run_id']})
+            return _row(name, 'wait', 'no ' + name + ' push run at S yet'), {'kind': 'wait'}
+        return _run_stage(name, run, name, {'run_id': run['run_id']})
+
+    def gate():
+        return pushed('gate')
+
+    def build():
+        return pushed('build')
 
     def security():
         state, detail = _security_state(facts)
@@ -261,7 +269,7 @@ def _stage_steps(facts):
             detail = label + ' is ' + str(job['status'])
         return _row('publish', 'wait', detail, run_id=run['run_id']), {'kind': 'wait'}
 
-    return (rel, gate, security, candidate, publish)
+    return (rel, gate, build, security, candidate, publish)
 
 
 def decide(facts):
@@ -478,13 +486,18 @@ def read_facts(api, show, main_head, version_input):
     pin = read_pin({name: show(main_head, '.github/workflows/' + name) for name in CALLER_WORKFLOWS})
     required, events = read_security_policy(show(pin, ELIGIBILITY_PATH))
 
-    gate = None
-    if rel_head:
-        gate = _newest([run for run in api.runs(GATE_WORKFLOW, event='push', branch='rel/' + version, head_sha=sha)
-                        if run['event'] == 'push' and run['head_sha'] == sha
-                        and run['head_branch'] == 'rel/' + version])
-        gate = gate and {'run_id': gate['id'], 'attempt': gate['attempt'], 'status': gate['status'],
-                         'conclusion': gate['conclusion']}
+    def pushed_run(workflow):
+        """The newest run of `workflow` that a push of S to rel/<V> started, or None."""
+        if not rel_head:
+            return None
+        run = _newest([run for run in api.runs(workflow, event='push', branch='rel/' + version, head_sha=sha)
+                       if run['event'] == 'push' and run['head_sha'] == sha
+                       and run['head_branch'] == 'rel/' + version])
+        return run and {'run_id': run['id'], 'attempt': run['attempt'], 'status': run['status'],
+                        'conclusion': run['conclusion']}
+
+    gate = pushed_run(GATE_WORKFLOW)
+    build = pushed_run(BUILD_WORKFLOW)
 
     security = {}
     for path in sorted(set(required.values())):
@@ -520,7 +533,7 @@ def read_facts(api, show, main_head, version_input):
 
     release = api.release('v' + version)
     return {'version': version, 'main_head': main_head, 'sha': sha, 'release': release, 'rel_head': rel_head,
-            'gate': gate, 'trust': {'pin': pin, 'required': required, 'events': events},
+            'gate': gate, 'build': build, 'trust': {'pin': pin, 'required': required, 'events': events},
             'security': security, 'candidate_tag': candidate_tag, 'candidate': candidate}
 
 

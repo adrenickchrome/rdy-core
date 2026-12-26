@@ -260,7 +260,10 @@ fn rf12_trace_is_registered_as_an_epoch_guarded_read() {
     let props = trace["inputSchema"]["properties"].as_object().unwrap();
     let mut keys: Vec<&str> = props.keys().map(String::as_str).collect();
     keys.sort();
-    assert_eq!(keys, ["depth", "detail", "id", "max_tokens", "scope"]);
+    assert_eq!(
+        keys,
+        ["depth", "detail", "id", "kungfu", "max_tokens", "scope"]
+    );
     assert_eq!(trace["inputSchema"]["required"], json!(["id"]));
     for banned in [
         "page",

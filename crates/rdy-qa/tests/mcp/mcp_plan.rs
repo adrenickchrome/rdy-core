@@ -338,6 +338,7 @@ fn cp11_mcp_plan_reads_and_answers_with_exact_schema() {
         [
             "answers",
             "decision",
+            "kungfu",
             "landing",
             "max_tokens",
             "page",

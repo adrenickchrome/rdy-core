@@ -402,8 +402,8 @@ pub const ERROR_ROWS: &[(&str, &str, &str)] = &[
     ),
     (
         E_UPSTREAM_REFUSED,
-        "the hub refused the request; for a code rdy does not know, the message names the hub's code and quotes the hub's message",
-        "check the account's access on the hub before trying again; for a code rdy does not know, the hub's fix",
+        "the hub refused the request; for a code rdy does not know that comes with the hub's words, the message names the hub's code and quotes the hub's message",
+        "check the account's access on the hub before trying again; for a code rdy does not know that comes with the hub's words, the hub's fix",
     ),
     (
         E_UPSTREAM_UNCERTAIN,
