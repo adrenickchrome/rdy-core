@@ -7,8 +7,11 @@ use crate::common;
 
 use crate::redaction_fixture;
 
+use rdy_engine::answer::AnswerRequest;
+use rdy_engine::answer::relay::RelayInput;
 use rdy_engine::check::api::{ReviewRequest, run_review};
-use rdy_engine::plan::{PlanAnswerInput, PlanQuery};
+use rdy_engine::pending::{CARD_MAX_TOKENS, ItemKind, PendingQuery};
+use rdy_engine::plan::{PlanAnswerInput, PlanQuery, ProposePlanRequest};
 use rdy_engine::tensions::TensionKind;
 use rdy_engine::views::{ReplayResult, replay_order_for_tests};
 use rdy_engine::*;
@@ -2577,4 +2580,420 @@ fn ok4_a_dump_chain_crosses_a_first_use() {
         )
     );
     assert!(!to.join(".rdy").exists());
+}
+
+// ---- fac1398 (D-NV9BT): no change lands on one that canon holds only as a replay ----
+
+fn propose(r: &mut Rdy, view: &str, changes: Option<&[Hash]>) -> Result<ProposalInfo, RdyError> {
+    r.propose_plan(
+        &human(),
+        ProposePlanRequest {
+            view,
+            title: "fac1398",
+            changes: changes
+                .map(|c| c.iter().map(ToString::to_string).collect::<Vec<_>>())
+                .as_deref(),
+            summary: Some(common::TEST_SUMMARY),
+            alternatives: None,
+            plan_answers: &[],
+        },
+    )
+}
+
+/// Lands version `p` and checks canon's chain rules.
+fn land_checked(r: &mut Rdy, p: &ProposalInfo) -> Hash {
+    common::confirm_exceptions(r, &founder(), p);
+    let l = r
+        .land(&founder(), &p.id)
+        .unwrap_or_else(|e| panic!("land {}: {e}", p.r#ref))
+        .parse()
+        .unwrap();
+    canon_chain_rules(r).unwrap_or_else(|e| panic!("after landing {}: {e}", p.r#ref));
+    l
+}
+
+/// The refusal that a propose of `view` gets, and writes nothing. A propose that takes the
+/// selection lands it, so that the failure names what the landing does to canon.
+fn refused(r: &mut Rdy, view: &str, changes: Option<&[Hash]>) -> RdyError {
+    let before = (
+        log_state(r),
+        included(r, view),
+        r.read().view_head(view).map(|h| h.head),
+    );
+    match propose(r, view, changes) {
+        Ok(p) => {
+            let l = land_checked(r, &p);
+            panic!("propose took {view:?} as {} and it landed as {l}", p.r#ref)
+        }
+        Err(e) => {
+            let after = (
+                log_state(r),
+                included(r, view),
+                r.read().view_head(view).map(|h| h.head),
+            );
+            assert_eq!(after, before, "a refused propose writes nothing: {e}");
+            e
+        }
+    }
+}
+
+/// The whole refusal of D-NV9BT: `want` is each named change with the text of its issue, in the
+/// order of the fix line.
+fn assert_replay_refusal(e: &RdyError, want: &[(Hash, String)]) {
+    assert_eq!(e.code, E_DEPS_MISSING, "{e:?}");
+    assert_eq!(
+        e.message,
+        format!(
+            "{} changes build on a change that canon holds only as a replay",
+            want.len()
+        )
+    );
+    let shorts = want
+        .iter()
+        .map(|w| w.0.short())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let ids = want
+        .iter()
+        .map(|w| w.0.to_string())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(
+        e.fix,
+        format!(
+            "replay {shorts} into a new view, then propose that view: rdy view new <name>, then rdy view replay <name> {ids} (MCP: rdy_view with op create, then op replay)"
+        )
+    );
+    let got: Vec<(&str, &str, &str, bool)> = e
+        .issues
+        .iter()
+        .map(|i| {
+            (
+                i.code,
+                i.message.as_str(),
+                i.fix.as_str(),
+                i.block.is_none(),
+            )
+        })
+        .collect();
+    let fixes: Vec<String> = want
+        .iter()
+        .map(|w| format!("replay {} into a new view", w.0.short()))
+        .collect();
+    let want: Vec<(&str, &str, &str, bool)> = want
+        .iter()
+        .zip(&fixes)
+        .map(|(w, f)| (E_DEPS_MISSING, w.1.as_str(), f.as_str(), true))
+        .collect();
+    assert_eq!(got, want);
+}
+
+/// The issue of `c`, which depends on `dep`, held by canon only as `replay`.
+fn on_replay(c: Hash, dep: Hash, replay: Hash) -> (Hash, String) {
+    let text = format!(
+        "{} depends on {}, which canon holds only as its replay {}",
+        c.short(),
+        dep.short(),
+        replay.short()
+    );
+    (c, text)
+}
+
+/// The issue of `c`, which builds on the named change `dep`.
+fn on_named(c: Hash, dep: Hash) -> (Hash, String) {
+    let text = format!(
+        "{} depends on {}, which needs a replay",
+        c.short(),
+        dep.short()
+    );
+    (c, text)
+}
+
+/// Replays `sources` into a new view `b` and lands it: their replays.
+fn replay_and_land(r: &mut Rdy, sources: &[Hash]) -> Vec<Hash> {
+    new_view(r, &human(), "b");
+    let res = replay(r, &human(), "b", sources);
+    let p = propose(r, "b", None).unwrap();
+    land_checked(r, &p);
+    sources.iter().map(|s| new_of(&res, s)).collect()
+}
+
+/// The way on, as the refusal's own fix line gives it: the ids of its command, replayed together
+/// into a new view `n`, proposed and landed.
+fn way_on(r: &mut Rdy, e: &RdyError) -> Hash {
+    let ids = e
+        .fix
+        .split_once("rdy view replay <name> ")
+        .and_then(|(_, rest)| rest.split_once(" (MCP"))
+        .unwrap_or_else(|| panic!("no replay command in {:?}", e.fix))
+        .0;
+    let sources: Vec<Hash> = ids.split(' ').map(h).collect();
+    new_view(r, &human(), "n");
+    replay(r, &human(), "n", &sources);
+    let p = propose(r, "n", None).unwrap_or_else(|e| panic!("propose n: {e:?}"));
+    land_checked(r, &p)
+}
+
+/// View `a` writes x twice (C, then D on C), and view `b` replays C and lands: (C, D, C').
+fn d_on_a_replayed_c() -> (P, Hash, Hash, Hash) {
+    let mut p = project();
+    let r = &mut p.r;
+    let c = update(r, &human(), "a", &p.x, "x in a");
+    let d = update(r, &human(), "a", &p.x, "x again");
+    assert_eq!(change(r, &d).deps, [c]);
+    let replayed = replay_and_land(r, &[c])[0];
+    (p, c, d, replayed)
+}
+
+#[test]
+fn fac1398_t1_propose_refuses_a_change_built_on_a_replayed_change() {
+    let (mut p, c, d, replayed) = d_on_a_replayed_c();
+    let e = refused(&mut p.r, "a", None);
+    assert_replay_refusal(&e, &[on_replay(d, c, replayed)]);
+    canon_chain_rules(&p.r).unwrap();
+}
+
+#[test]
+fn fac1398_t2_every_change_that_builds_on_one_is_named() {
+    let mut p = project();
+    let r = &mut p.r;
+    let c1 = update(r, &human(), "a", &p.x, "x in a");
+    let c2 = update(r, &human(), "a", &p.y, "y in a");
+    let d = update(r, &human(), "a", &p.x, "x again");
+    let e_ = update(r, &human(), "a", &p.x, "x a third time");
+    let f = update(r, &human(), "a", &p.x, "x a fourth time");
+    // G builds on F, which is named, and directly on the replayed C2
+    let g = h(&write(
+        r,
+        &human(),
+        "a",
+        json!([
+            {"op": "update", "id": p.x, "body": "x with y"},
+            {"op": "update", "id": p.y, "body": "y with x"}
+        ]),
+    )
+    .change);
+    assert_eq!(change(r, &e_).deps, [d]);
+    assert_eq!(change(r, &f).deps, [e_]);
+    assert_eq!(sorted(change(r, &g).deps), sorted(vec![f, c2]));
+    let replays = replay_and_land(r, &[c1, c2]);
+    let e = refused(r, "a", None);
+    assert_replay_refusal(
+        &e,
+        &[
+            on_replay(d, c1, replays[0]),
+            on_named(e_, d),
+            on_named(f, e_),
+            on_replay(g, c2, replays[1]),
+        ],
+    );
+}
+
+#[test]
+fn fac1398_t3_the_way_on_lands_the_named_changes() {
+    let mut p = project();
+    let r = &mut p.r;
+    let c = update(r, &human(), "a", &p.x, "x in a");
+    let d = update(r, &human(), "a", &p.x, "x again");
+    let e_ = update(r, &human(), "a", &p.x, "x a third time");
+    let replayed = replay_and_land(r, &[c])[0];
+    let e = refused(r, "a", None);
+    assert_replay_refusal(&e, &[on_replay(d, c, replayed), on_named(e_, d)]);
+    let l = way_on(r, &e);
+    assert_eq!(r.store().landing_of(&d).unwrap(), Some(l));
+    assert_eq!(r.store().landing_of(&e_).unwrap(), Some(l));
+    assert_eq!(canon_version(r, &p.x), version(r, "a", &p.x));
+}
+
+#[test]
+fn fac1398_t4_a_waiting_version_is_refused_at_approve_and_land() {
+    let mut p = project();
+    let r = &mut p.r;
+    let c = update(r, &human(), "a", &p.x, "x in a");
+    let d = update(r, &human(), "a", &p.x, "x again");
+    new_view(r, &human(), "b");
+    let replayed = new_of(&replay(r, &human(), "b", &[c]), &c);
+    // D alone cannot wait: until the replay lands, C is an ordinary miss, and after it propose
+    // refuses D
+    let alone = propose(r, "a", Some(&[d])).unwrap_err();
+    assert_eq!(
+        (alone.code, alone.message.as_str()),
+        (
+            E_DEPS_MISSING,
+            "the proposal is not closed under dependencies: 1 missing"
+        )
+    );
+    let waiting = propose(r, "a", Some(&[c, d])).unwrap();
+    let b = propose(r, "b", None).unwrap();
+    land_checked(r, &b);
+    let want = [on_replay(d, c, replayed)];
+    // the queue does not judge it: the list of readiness checks is closed
+    let queue = r
+        .read()
+        .pending(&PendingQuery {
+            person: HUMAN.into(),
+            session_ref: None,
+            max_tokens: CARD_MAX_TOKENS,
+        })
+        .unwrap();
+    let card = queue
+        .items
+        .iter()
+        .find(|i| i.kind == ItemKind::Approve && i.r#ref == waiting.r#ref)
+        .unwrap_or_else(|| panic!("no approve card: {:?}", queue.not_ready))
+        .card_hash
+        .clone();
+    let before = log_state(r);
+    let e = r.land(&founder(), &waiting.id).unwrap_err();
+    assert_replay_refusal(&e, &want);
+    assert_eq!(log_state(r), before, "land");
+    for (option, shown) in [
+        ("approve", None),
+        ("approve", Some(card.clone())),
+        ("approve", Some(Hash::of(b"another card").to_string())),
+    ] {
+        let e = r
+            .answer(
+                &founder(),
+                HUMAN,
+                AnswerRequest {
+                    r#ref: waiting.r#ref.clone(),
+                    option: option.into(),
+                    card_hash: shown.clone(),
+                    note: None,
+                    relay: RelayInput::default(),
+                    brief: None,
+                },
+            )
+            .unwrap_err();
+        assert_replay_refusal(&e, &want);
+        assert_eq!(log_state(r), before, "{option} {shown:?}");
+    }
+    let e = r.land_by_policy(&agent("r1"), &waiting.id).unwrap_err();
+    assert_replay_refusal(&e, &want);
+    assert_eq!(log_state(r), before, "policy");
+    canon_chain_rules(r).unwrap();
+}
+
+#[test]
+fn fac1398_t5_a_replayed_change_alone_is_no_refusal() {
+    let mut p = project();
+    let r = &mut p.r;
+    let c = update(r, &human(), "a", &p.x, "x in a");
+    let other = update(r, &human(), "a", &p.y, "y in a");
+    new_view(r, &human(), "only");
+    r.view_include(&human(), "only", &[c.to_string()]).unwrap();
+    replay_and_land(r, &[c]);
+    // every change of "only" reads landed: the landing of its version refuses it
+    let prop = propose(r, "only", None).unwrap();
+    let before = log_state(r);
+    let only = r.land(&founder(), &prop.id).unwrap_err();
+    assert_eq!(only.code, E_ALREADY_LANDED, "{only:?}");
+    assert_eq!(log_state(r), before);
+    let prop = propose(r, "a", None).unwrap();
+    let carried = r.read().reader().proposal(&h(&prop.id)).unwrap().changes;
+    assert_eq!(carried, [other]);
+    let l = land_checked(r, &prop);
+    assert_eq!(r.store().landing_of(&other).unwrap(), Some(l));
+}
+
+#[test]
+fn fac1398_t6_a_selection_is_judged_by_what_it_names() {
+    let (mut p, c, d, replayed) = d_on_a_replayed_c();
+    let r = &mut p.r;
+    let other = update(r, &human(), "a", &p.y, "y in a");
+    let e = refused(r, "a", Some(&[d]));
+    assert_replay_refusal(&e, &[on_replay(d, c, replayed)]);
+    let prop = propose(r, "a", Some(&[other])).unwrap();
+    let l = land_checked(r, &prop);
+    assert_eq!(r.store().landing_of(&other).unwrap(), Some(l));
+    assert_eq!(r.store().landing_of(&d).unwrap(), None);
+}
+
+#[test]
+fn fac1398_t7_the_way_on_over_a_block_canon_changed() {
+    let (mut p, c, d, replayed) = d_on_a_replayed_c();
+    let r = &mut p.r;
+    update(r, &human(), "k", &p.x, "x in k");
+    let k = propose(r, "k", None).unwrap();
+    land_checked(r, &k);
+    let e = refused(r, "a", None);
+    assert_replay_refusal(&e, &[on_replay(d, c, replayed)]);
+    new_view(r, &human(), "n");
+    replay(r, &human(), "n", &[d]);
+    let conflicts = view_conflicts(r, "n");
+    assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+    let base = conflicts[0].base.unwrap().to_string();
+    write(
+        r,
+        &human(),
+        "n",
+        json!([{"op": "update", "id": p.x, "base": base, "body": "x settled"}]),
+    );
+    let prop = propose(r, "n", None).unwrap_or_else(|e| panic!("propose n: {e:?}"));
+    let l = land_checked(r, &prop);
+    assert_eq!(r.store().landing_of(&d).unwrap(), Some(l));
+    assert_eq!(canon_version(r, &p.x), version(r, "n", &p.x));
+}
+
+#[test]
+fn fac1398_t8_the_view_keeps_its_changes_and_text() {
+    let (mut p, c, d, replayed) = d_on_a_replayed_c();
+    let r = &mut p.r;
+    let text = version(r, "a", &p.x);
+    let lb = r.store().landing_of(&replayed).unwrap().unwrap();
+    let e = refused(r, "a", None);
+    let shows = |r: &Rdy| {
+        assert_eq!(included(r, "a"), [c, d]);
+        assert_eq!(version(r, "a", &p.x), text);
+        assert_eq!(r.store().landing_of(&c).unwrap(), Some(lb));
+    };
+    shows(r);
+    assert_eq!(r.store().landing_of(&d).unwrap(), None);
+    let l = way_on(r, &e);
+    shows(r);
+    assert_eq!(r.store().landing_of(&d).unwrap(), Some(l));
+}
+
+#[test]
+fn fac1398_t9_a_pinned_view_gets_the_replay_refusal() {
+    let (mut p, source, replayed) = x_replayed_and_landed(0, true);
+    let r = &mut p.r;
+    let next = update(r, &human(), "a", &p.x, "x again");
+    assert_eq!(change(r, &next).deps, [source]);
+    let e = refused(r, "a", None);
+    assert_replay_refusal(&e, &[on_replay(next, source, replayed)]);
+    let l = way_on(r, &e);
+    assert_eq!(r.store().landing_of(&next).unwrap(), Some(l));
+
+    // a subset whose new block sits under a doc that the replayed change created, which the
+    // view's base does not hold: the parent rule does not ask for that change either
+    let mut p = project();
+    let r = &mut p.r;
+    r.view_create(&human(), "a", None, true).unwrap();
+    let made = write(
+        r,
+        &human(),
+        "a",
+        json!([
+            {"op": "create", "type": "folder", "id": "$g", "fields": {"name": "more"}},
+            {"op": "create", "type": "doc", "id": "$two", "parent": "$g", "fields": {"name": "two", "title": "Two", "doc_type": "page"}}
+        ]),
+    );
+    let creator = h(&made.change);
+    let replayed = replay_and_land(r, &[creator])[0];
+    let two = made.created["$two"].clone();
+    let child = h(&write(
+        r,
+        &human(),
+        "a",
+        json!([
+            {"op": "update", "id": two, "fields": {"title": "Two again"}},
+            {"op": "create", "type": "prose", "parent": two, "body": "Under two."}
+        ]),
+    )
+    .change);
+    assert_eq!(change(r, &child).deps, [creator]);
+    let e = refused(r, "a", Some(&[child]));
+    assert_replay_refusal(&e, &[on_replay(child, creator, replayed)]);
 }

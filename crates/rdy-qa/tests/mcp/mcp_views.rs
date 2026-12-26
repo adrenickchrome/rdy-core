@@ -397,3 +397,85 @@ fn cf1_rdy_view_resolve_takes_the_landed_side_of_a_frozen_conflict() {
     let show = b.call("rdy_view", json!({"op": "show", "view": "b"})).ok();
     assert_eq!(show["conflicts"], json!([]), "{show}");
 }
+
+/// FAC-1398 (D-NV9BT): rdy_propose refuses a change built on a replayed change, and the ids of
+/// its fix line, replayed over rdy_view into a new view, propose and land.
+#[test]
+fn fac1398_t10_the_fix_line_of_rdy_propose_is_the_way_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut r = Rdy::init(dir.path(), "rdy-standard").unwrap();
+    let (_doc, _section, claim) = seed_doc(&mut r, "seed");
+    land(&mut r, "seed").unwrap();
+    let author =
+        Session::agent("agent:a".into(), Some("ra".into()), rdy_model::Role::Writer).unwrap();
+    let mut update = |body: &str| {
+        r.write(
+            &author,
+            WriteRequest {
+                view: "ra".into(),
+                ops: serde_json::from_value(json!([{"op": "update", "id": claim, "body": body}]))
+                    .unwrap(),
+                justification: None,
+                message: body.into(),
+            },
+        )
+        .unwrap()
+        .change
+    };
+    let c = update("first");
+    let d = update("second");
+    r.view_create(&writer(), "b", None, false).unwrap();
+    r.view_replay(&writer(), "b", std::slice::from_ref(&c))
+        .unwrap();
+    land(&mut r, "b").unwrap();
+    r.close().unwrap();
+
+    let mut a = McpClient::start_capturing(dir.path(), &[]);
+    session(&mut a, "agent:a", "ra");
+    let refused = match a.call("rdy_propose", json!({"title": "t"})) {
+        rdy_qa::mcp::Reply::ToolError(e) => e,
+        other => panic!("rdy_propose took a change built on a replayed change: {other:?}"),
+    };
+    assert_eq!(refused["code"], "E_DEPS_MISSING", "{refused}");
+    let ids: Vec<&str> = refused["fix"]
+        .as_str()
+        .unwrap()
+        .split_once("rdy view replay <name> ")
+        .and_then(|(_, rest)| rest.split_once(" (MCP: rdy_view with op create, then op replay)"))
+        .unwrap_or_else(|| panic!("no replay command: {refused}"))
+        .0
+        .split(' ')
+        .collect();
+    assert_eq!(ids, [d.as_str()]);
+    a.call("rdy_view", json!({"op": "create", "name": "n"}))
+        .ok();
+    a.call(
+        "rdy_view",
+        json!({"op": "replay", "view": "n", "changes": ids}),
+    )
+    .ok();
+    let p = a
+        .call(
+            "rdy_propose",
+            json!({"view": "n", "title": "t", "summary": rdy_qa::intake::TEST_SUMMARY}),
+        )
+        .ok();
+    let proposal = p["ref"].as_str().unwrap().to_string();
+    a.finish(std::time::Duration::from_secs(60));
+
+    let mut r = Rdy::open(dir.path()).unwrap();
+    let l = r.land(&approver(), &proposal).unwrap();
+    let landed = r.store().landing_of(&d.parse().unwrap()).unwrap();
+    assert_eq!(landed, Some(l.parse().unwrap()));
+    let reader = r.store().reader();
+    let chain: Vec<_> = reader
+        .tag_chain(&reader.canon_head().unwrap().unwrap())
+        .unwrap()
+        .into_iter()
+        .map(|(h, l)| (h, std::sync::Arc::new(l)))
+        .collect();
+    rdy_store::check_holder::chain_rules("canon", &chain, &mut |_, c| {
+        reader.change(c).map(|c| Some(std::sync::Arc::new(c)))
+    })
+    .unwrap();
+}
