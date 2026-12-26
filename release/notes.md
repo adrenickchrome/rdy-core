@@ -1,6 +1,6 @@
 **Your intent, ready for anyone who needs it.** rdy stores what you intend and decided, and gives it to whoever needs it in a form they can use: a docs site for people, briefings and instructions for agents. Before an agent writes, rdy shows it what governs the change and what depends on it. After the write, rdy shows what the change affected. Nothing joins the accepted design until a person approves it.
 
-rdy 0.73.0 is a fix release for people who share a project through a hub. A push that a hub rule refuses now reads as refused, with the hub's message and fix. A pull now replays a landing that records a decision in a stable doc. It also replays a landing that chose an alternative, and `rdy fsck` passes after it. A pull can still set changes aside in a `pull-<n>` view: see Fixes for the limits. The store and dump formats and the store features do not change, so you do not need to dump and load. This release keeps the compatibility promise of Release 1. See "About Release 1" below.
+rdy 0.74.0 adds agent profiles. A rule for one kind of agent, such as a reviewer, arrives in full when the agent states that profile. `rdy_rule` can save such a rule in one call. The tool schemas now list `kungfu`. The store and dump formats and the store features do not change, so you do not need to dump and load. Restart running daemons after you upgrade: see Changes. This release keeps the compatibility promise of Release 1. See "About Release 1" below.
 
 ## What you get
 
@@ -29,26 +29,26 @@ To install from the archive instead:
 **macOS (Apple silicon):**
 
 ```sh
-curl -LO https://github.com/adrenickchrome/rdy-core/releases/download/v0.73.0/rdy-0.73.0-aarch64-apple-darwin.tar.gz
-tar -xzf rdy-0.73.0-aarch64-apple-darwin.tar.gz
-mkdir -p ~/.local/bin && mv rdy-0.73.0-aarch64-apple-darwin/rdy ~/.local/bin/
+curl -LO https://github.com/adrenickchrome/rdy-core/releases/download/v0.74.0/rdy-0.74.0-aarch64-apple-darwin.tar.gz
+tar -xzf rdy-0.74.0-aarch64-apple-darwin.tar.gz
+mkdir -p ~/.local/bin && mv rdy-0.74.0-aarch64-apple-darwin/rdy ~/.local/bin/
 ```
 
 **Linux (x86_64):**
 
 ```sh
-curl -LO https://github.com/adrenickchrome/rdy-core/releases/download/v0.73.0/rdy-0.73.0-x86_64-unknown-linux-gnu.tar.gz
-tar -xzf rdy-0.73.0-x86_64-unknown-linux-gnu.tar.gz
-mkdir -p ~/.local/bin && mv rdy-0.73.0-x86_64-unknown-linux-gnu/rdy ~/.local/bin/
+curl -LO https://github.com/adrenickchrome/rdy-core/releases/download/v0.74.0/rdy-0.74.0-x86_64-unknown-linux-gnu.tar.gz
+tar -xzf rdy-0.74.0-x86_64-unknown-linux-gnu.tar.gz
+mkdir -p ~/.local/bin && mv rdy-0.74.0-x86_64-unknown-linux-gnu/rdy ~/.local/bin/
 ```
 
 **Windows (x86_64), in PowerShell:**
 
 ```powershell
-Invoke-WebRequest -OutFile rdy-0.73.0-x86_64-pc-windows-msvc.tar.gz https://github.com/adrenickchrome/rdy-core/releases/download/v0.73.0/rdy-0.73.0-x86_64-pc-windows-msvc.tar.gz
-tar.exe -xzf rdy-0.73.0-x86_64-pc-windows-msvc.tar.gz
+Invoke-WebRequest -OutFile rdy-0.74.0-x86_64-pc-windows-msvc.tar.gz https://github.com/adrenickchrome/rdy-core/releases/download/v0.74.0/rdy-0.74.0-x86_64-pc-windows-msvc.tar.gz
+tar.exe -xzf rdy-0.74.0-x86_64-pc-windows-msvc.tar.gz
 New-Item -ItemType Directory -Force "$HOME\.local\bin" | Out-Null
-Move-Item -Force rdy-0.73.0-x86_64-pc-windows-msvc\rdy.exe "$HOME\.local\bin\"
+Move-Item -Force rdy-0.74.0-x86_64-pc-windows-msvc\rdy.exe "$HOME\.local\bin\"
 ```
 
 On macOS and Linux, if `~/.local/bin` is not on your PATH, add `export PATH="$HOME/.local/bin:$PATH"` to your shell profile. On Windows, add `$HOME\.local\bin` to your PATH. Then check:
@@ -57,7 +57,7 @@ On macOS and Linux, if `~/.local/bin` is not on your PATH, add `export PATH="$HO
 rdy --version
 ```
 
-It prints `rdy 0.73.0`.
+It prints `rdy 0.74.0`.
 
 On macOS, if you downloaded the archive in a browser instead of with curl, macOS may block the binary. Run `xattr -d com.apple.quarantine ~/.local/bin/rdy` once.
 
@@ -77,7 +77,7 @@ Each installer checks the release signature and the archive's SHA-256 before it 
 
 ## Release key
 
-This release is signed by rdy's machine release key, the same key that signed 0.46.0, 0.47.0, 0.48.0, 0.49.0, 0.50.0, 0.51.0, 0.52.0, 0.53.0, 0.54.0, 0.55.0, 0.56.0, 0.57.0, 0.60.0, 0.61.0, 0.62.0, 0.63.0, 0.64.0, 0.65.0, 0.66.0, 0.67.0, 0.68.0, 0.69.0, 0.70.0, 0.71.0 and 0.72.0. To check the signature of your download, follow "Verify the download" in the README. The allowed-signers line for v0.73.0:
+This release is signed by rdy's machine release key, the same key that signed 0.46.0, 0.47.0, 0.48.0, 0.49.0, 0.50.0, 0.51.0, 0.52.0, 0.53.0, 0.54.0, 0.55.0, 0.56.0, 0.57.0, 0.60.0, 0.61.0, 0.62.0, 0.63.0, 0.64.0, 0.65.0, 0.66.0, 0.67.0, 0.68.0, 0.69.0, 0.70.0, 0.71.0, 0.72.0 and 0.73.0. To check the signature of your download, follow "Verify the download" in the README. The allowed-signers line for v0.74.0:
 
 ```text
 rdy-release namespaces="rdy-release-v1" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIUyk+U70yjuD/Ixg86ti9BBo0Kc/NL0ps3KAOAIVC/8
@@ -85,7 +85,7 @@ rdy-release namespaces="rdy-release-v1" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIUy
 
 Fingerprint: `SHA256:Tj8hfra0U07asaeSZkt1b5e1HGJ+w8vMzLrn+G6/+/M`.
 
-Compare this line and fingerprint with the ones in the README at v0.73.0. Use the key only when both match.
+Compare this line and fingerprint with the ones in the README at v0.74.0. Use the key only when both match.
 
 ## Try it: your first project
 
@@ -161,33 +161,60 @@ Compare this line and fingerprint with the ones in the README at v0.73.0. Use th
 
    The site keeps running after `rdy site` exits. To stop it, close your agent's session first: quit the agent, or end the `rdy mcp` process that your client started. `rdy mcp` ends when its standard input closes. Then run `rdy serve --stop` in the project folder. An `rdy mcp` that is still open logs `E_DAEMON_GONE`. `rdy serve --stop` prints `stopped`, or `no daemon running` when none was running. Your meta project has its own daemon, which starts at the agent's first `rdy_instructions` call. Stop it with `rdy serve --stop --project <path>`. Use the path that `rdy setup` printed when it created the project. By default, the path is `.rdy/meta` in your home folder, such as `~/.rdy/meta`.
 
-## What changed since 0.72.0
+## What changed since 0.73.0
+
+### New features
+
+- **Agent profiles.** Some rules are for one kind of agent, such as a reviewer. Put such a rule in a ruleset that is not required, with the selector `profile:<name>`. An agent states its profiles with `profile` on `rdy_session`, or with `rdy/profile` in `_meta`. `rdy/profile` holds for that call only, so send it on the `rdy_instructions` call. At the CLI, pass `rdy instructions --profile <name>`.
+- **What arrives.** `rdy_instructions` delivers each project or person ruleset with a matching selector in full, with the required rules. All rules of that ruleset arrive. The menu's `hints` show the profile names.
+- **Names.** A name has 1 to 64 letters, digits, `-`, `_` or `.`, with a letter or digit at each end. It cannot be `none`, `work`, `canon` or `inflight`, or start with `reaffirm-` or `adopt-`. A session states at most 16 names.
+- **How long a saved list lasts.** rdy drops it after one hour with no MCP call from that actor and run. A daemon exit or restart drops it too. The agent sees no refusal and no warning, and its next `rdy_instructions` holds no profile rules. State the profiles again with `rdy_session`, then call `rdy_instructions`.
+- **What a profile does not do.** It grants no permission. It does not deliver organization, team or cited rulesets. It covers no edit and no command, so it gives no coverage warning.
+
+For example, say to your agent: "Write a rule for reviewers: run the tests before you give a verdict." The agent saves it with one call:
+
+```text
+rdy_rule {"scope": "project", "op": "add", "ruleset": "Reviewer", "applies_to": ["profile:reviewer"],
+          "text": "Run the tests before you give a verdict.",
+          "why": "A verdict rests on a test run.",
+          "evidence": "Write a rule for reviewers: run the tests before you give a verdict."}
+```
+
+A review agent then calls `rdy_session` with `profile: ["reviewer"]`, and then `rdy_instructions`. The reply holds the `Reviewer` ruleset in full.
+
+- **`rdy_rule` creates a named ruleset.** On `op: "add"`, a `ruleset` name that does not exist creates that ruleset, not required, with the rule. The scope's default name, "My rules" or "Project rules", creates the required default instead. Before, rdy refused with `E_NOT_FOUND`. Check the name, because a typo makes a second ruleset. With no `applies_to`, the rule reaches every task. The reply's `rule.ruleset_required` says whether the ruleset is required. A name that is the key or path of a doc still finds that doc. An unknown id or nested path is still `E_NOT_FOUND`, and so is an unknown ruleset on `edit`.
 
 ### Changes
 
-- **Upgrade to 0.73.0.** You need no step of your own for the store. Store format 19, dump format 4 and the store features stay as in rdy 0.72.0. You do not need to dump and load. rdy 0.73.0 opens a 0.72.0 store as it is, and loads every earlier dump. The agent guide's text changes, so the rulesets whose text changed get new kungfu values. After the upgrade, each agent calls `rdy_instructions` again for its current values.
+- **Upgrade to 0.74.0.** You need no step of your own for the store. Store format 19, dump format 4 and the store features stay as in rdy 0.73.0. You do not need to dump and load. rdy 0.74.0 opens a 0.73.0 store as it is, and loads every earlier dump, except one with the first-use fault below. The agent guide's text changes, so the rulesets whose text changed get new kungfu values. After the upgrade, each agent calls `rdy_instructions` again for its current values.
+- **Restart running daemons after the upgrade, the meta project's too.** Run `rdy serve --stop` in each project. For the meta project, run `rdy serve --stop --project <meta path>`.
+- **From 0.72.0.** After a pull that met a choice between alternatives, use only rdy 0.73.0 or later on that project folder. A hub that checks landings with rdy 0.72.0 or older can refuse a landing that your pull replayed.
 
-**After a pull that met a choice between alternatives, use only rdy 0.73.0 or later on that project folder.** rdy 0.72.0 still opens a store that rdy 0.73.0 wrote. But its `rdy fsck` fails there, and it refuses to load a dump of that project. This holds when the pull replayed the choice, and when it set the choice aside in a `pull-<n>` view.
+- **Update rdy on every machine that works in the project before a required ruleset gets a profile rule.** What an older rdy that reads the project does depends on the ruleset. With the rule in a ruleset that is not required, `rdy instructions` leaves the rule out and gives no warning. With the rule in a required ruleset, `rdy instructions` fails with `E_VALIDATION` and the words "invalid selector profile:". It then gives no rules at all. Update that rdy to 0.74.0. Put a profile rule in a named ruleset. With no `ruleset`, a profile rule goes into the default ruleset. That one is required, so the rule reaches every agent, with no warning. Do not send `rdy/profile`, or `profile` on `rdy_session`, to an older rdy, because it refuses the call with `E_BAD_INPUT`.
 
-- **For programs that embed rdy.** `readiness::Candidate` gains the field `acceptance`. `check::landing_projection` gains the argument `acceptance`.
+- **The tool schemas list `kungfu`.** A client that checks arguments against the schema refused the call that rdy's own rules show. Now each tool that a ruleset value covers lists `kungfu` as an optional string. `rdy_instructions` lists it as an optional list, and `rdy_session` lists none. A missing or wrong value still never stops a call.
+
+- **For programs that embed rdy.** `RdyError` gains the field `upstream_code`, and `RuleInfo` gains `ruleset_required`. In `rdy-mcp`, `SessionParams`, `Claim`, `Asked::Options` and `Settings` gain `profile`. A program that builds or matches one of these in full must add the field.
 
 ### Fixes
 
-- **A push that a hub rule refuses is reported as refused.** Before, rdy said `E_UPSTREAM_UNCERTAIN`: the push may have completed. Now rdy shows the hub's code, message and fix, and a request id to quote to the operator. The write reads as refused, and rdy removes the pending write. rdy knows five more hub codes: `E_HUB_FORCE_BLOCKED`, `E_HUB_PUSH_RESTRICTED`, `E_HUB_APPROVAL_NEEDED`, `E_HUB_APPROVAL_UNVERIFIED` and `E_HUB_REQUEST_AMBIGUOUS`. Other hub refusals whose entries have no `severity` or `block` now read as refusals too, also on reads. For a hub code that rdy does not know, rdy says only that the hub refused the request.
-- **A pull replays a landing that records a decision in a stable doc.** Before, the pull stopped with `E_BRIEF_REQUIRED` and moved the changes to a `pull-<n>` view. Now the pull replays the landing, also a landing that you made with rdy 0.72.0. A `pull-<n>` view that holds a decision now proposes and lands in your project.
-- **A pull replays a landing that chose an alternative.** Before, the pull set the landing aside with `E_ALT_DECISION`, and `rdy fsck` then failed. Now the pull replays it, in a stable or a draft doc, and `rdy fsck` passes after it.
+- **rdy shows the hub's words for a code that it does not know.** Before, rdy said only that the hub refused the request. Now `rdy publish`, `rdy push`, `rdy pull` and a clone by URL give `E_UPSTREAM_REFUSED` with `the hub refused the request with <code>: <the hub's message>`, and the hub's fix. Sign-in and the key commands do not change.
 
-**What these fixes do not cover:**
+- **The held-push warning names the hub's code.** A pull can fail to read the outcome of a held push. When the hub's code is one that rdy does not know, `W_UPSTREAM_HELD_LOOKUP` now shows that code, not `E_UPSTREAM_REFUSED`.
 
-- A pull still moves changes to a `pull-<n>` view for other causes. Examples are a conflict with the hub, another gate failure, removed content, `--strict` and `reviews.require_up_to_date`.
-- A pull can still move a landing that a policy approved to a `pull-<n>` view. Propose that view and have a person approve it.
-- A hub that checks landings with its own rdy can refuse a landed `pull-<n>` view that holds a decision.
-- A push still reads as `E_UPSTREAM_UNCERTAIN` when rdy cannot prove that the hub refused it, for example after a lost connection. An ambiguous landing request can read this way: see Known issues.
-- While the hub runs an older rdy, these three fixes work with rdy 0.73.0 on your machine. A hub that checks landings with an older rdy can still refuse a landing that your pull replayed.
+- **A parked landing proposes its decisions again.** A pull can set a landing that accepted a decision aside in a `pull-<n>` view. The view now holds your changes without rdy's acceptance change. Each decision that the landing accepted is proposed again, and the approve card lists it, with each decision that it replaced. Its landing gives a new decided date. A later parked change to a block that the acceptance wrote becomes a conflict that you resolve. For an edit of the accepted decision itself, exclude the edit, land the view, then write the edit again. Before, a pull also failed as a whole for a parked block under a parent in conflict. Now that block goes into the view. A view that an older rdy parked does not change.
+
+- **A new clone completes after a replayed landing.** A pull can replay your landing, and a push then sends it. After that, `rdy clone` with rdy up to 0.73.0 never completed the history of the new clone. `rdy pull` and `rdy fsck` failed in it with `E_IO` and the words "as the landing of change". The hub and older clones were never damaged. For a stuck clone, update rdy first, then run `rdy reindex`, then `rdy pull`. `rdy pull` alone fails, and rdy does not repair the clone by itself. A new clone with rdy 0.74.0 also works.
+
+- **An edit after a replay names the replayed change.** After a pull replayed your landing, or after a `rdy_view` replay whose view landed, your next edit of the same block could depend on the change from before the replay. A hub can refuse a landing with such a change, or fail to render the project. A change that already holds the wrong dependency keeps it.
+
+- **A dump taken during a first use loads.** A dump taken while another write used a store feature for the first time could not be loaded. The load refused it with `E_DUMP`, `dump metadata does not match its header`. Such a file from an older rdy is still refused: take a new dump. The dump format stays 4.
 
 ### Project and build
 
-- **Tests.** Changes to the tests and the test report do not change how rdy behaves.
+- **A new contract.** The folder `crates/rdy-qa/fixtures/contracts/` gains `rdy-0740-v1.json`.
+- **Release builds run beside the gate.** The release builds and the install checkers have a workflow of their own, which starts with the gate.
+- **Tests.** Changes to the tests do not change how rdy behaves.
 
 ## Feedback
 
@@ -255,7 +282,7 @@ This is early. Tell us what worked and what did not: https://github.com/adrenick
   - A pull reply does not list the warnings about removals that a publication does not cover. `rdy status` and `rdy_overview` show them in `uncovered_warnings`.
   - A pull can still move a landing that a policy approved to a `pull-<n>` view. Propose that view and have a person approve it.
   - With a hub that sends no code, message and fix for each entry, an ambiguous landing request can still read as `E_UPSTREAM_UNCERTAIN`. If a second push gives the same error, look on the hub for more than one open landing request that matches your push.
-  - A hub that checks landings with its own rdy can refuse a landed `pull-<n>` view that holds a decision.
+  - A hub that checks landings with its own rdy can refuse a landed `pull-<n>` view that holds a decision that an older rdy parked. The same holds for an acceptance change that you replayed by hand into a view that a pull then parks.
 - Forks at a tag:
   - When the last sync of the folder fails after a fork is in place, the fork returns `E_IO` but leaves a complete project there. A retry then gives `E_ALREADY_EXISTS`. Check the project with `rdy fsck`, or remove the folder and fork again.
   - In a fork, a search in the scope of a proposal, by its full hash, can read a correction made after the tag.
@@ -367,13 +394,21 @@ This is early. Tell us what worked and what did not: https://github.com/adrenick
   - rdy 0.71.0 and older take no root lock.
   - The fix text of `E_LOCKED` for a load names `rdy serve --stop`. When someone removed or replaced `.rdy`, that command does not find the old daemon. Close the agent sessions of the project instead.
 - A process that is killed during an index rebuild after an upgrade can leave the next open with no record of the acknowledged writes.
+- Sessions that share one connection share an actor and run, so they share profiles and kungfu values. A second session that states another actor or run on that connection is refused with `this stdio connection is bound to another actor or run`. Use one connection for each agent.
+- A claimed profile name that matches no ruleset gives no warning. When a ruleset does not arrive, check the name: names must match exactly.
+- Two requests can create the same new ruleset name at the same moment. rdy refuses one with `E_VALIDATION` (`E_PATH_CLASH`), and its fix says to rename the doc. Do not rename it, because that makes a second ruleset. Close the view that the refusal names in `corrected.view`: `rdy_view` with `op: "close"`, or `rdy view close` at the CLI. `rdy_view` with `op: "list"` also shows it. Then save the rule again with a new `session_ref` (at the CLI, `--session`). While that view is open, the rule stops as not ready, and that stop leaves a second view open. Close that one too. A repeat with the same `session_ref` is refused again.
+- A ruleset with no rule left is refused by its title, as "not a ruleset", and the fix says to use another name. Pass its short name instead, such as `code-reviewer` for "Code Reviewer". For the default ruleset, pass no `ruleset`, or `my-rules` or `project-rules`. After one add, the title works again.
+- Two titles that shorten to the same name share one ruleset, with no sign, such as "C++ reviewer" and "C# reviewer". Check the ruleset in the reply. Give titles that differ in the letters a to z or in digits.
+- A parked landing that chose between alternatives loses its "not chosen" options when the `pull-<n>` view lands. The approve card shows no `Considered options` line. The original landing keeps them.
+- Another view replays your change with `rdy_view`, and that view lands. New in rdy 0.74.0: your next write of that block in the source view can then show a blocking `edit_collision`. It is false, because the other side is your own landed change, and it refuses no landing. The hint says to write the block again, but that does not clear it.
+- A pull can fail as a whole with `E_DEPS_MISSING` when the parent of a parked block is not in the view, such as a doc that the hub deleted.
 
 ## Third-party source (MPL-2.0)
 
 rdy is licensed MIT OR Apache-2.0. The binaries also contain two libraries under the [Mozilla Public License 2.0](https://www.mozilla.org/MPL/2.0/): `imbl` 7.0.2 and `imbl-sized-chunks` 0.2.0. This release attaches the exact source code of each, as its crates.io crate file. Each SHA-256 matches rdy's `Cargo.lock` at this release:
 
-- [imbl-7.0.2.crate](https://github.com/adrenickchrome/rdy-core/releases/download/v0.73.0/imbl-7.0.2.crate) — SHA-256: `46bad832b9b463ed9398b8506488cc2e3b897a9d44f13af115f382aac71f4fec`
-- [imbl-sized-chunks-0.2.0.crate](https://github.com/adrenickchrome/rdy-core/releases/download/v0.73.0/imbl-sized-chunks-0.2.0.crate) — SHA-256: `2a0813be332553f857953298749fa19549e8b61b80589757c29b4e2a804fa9c6`
+- [imbl-7.0.2.crate](https://github.com/adrenickchrome/rdy-core/releases/download/v0.74.0/imbl-7.0.2.crate) — SHA-256: `46bad832b9b463ed9398b8506488cc2e3b897a9d44f13af115f382aac71f4fec`
+- [imbl-sized-chunks-0.2.0.crate](https://github.com/adrenickchrome/rdy-core/releases/download/v0.74.0/imbl-sized-chunks-0.2.0.crate) — SHA-256: `2a0813be332553f857953298749fa19549e8b61b80589757c29b4e2a804fa9c6`
 
 Each archive's `THIRD-PARTY-NOTICES.txt` gives the license of every library in the binary.
 
@@ -432,11 +467,11 @@ cd '/path/to/download' &&
 'printf' '%s\n' 'rdy-release namespaces="rdy-release-v1" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIUyk+U70yjuD/Ixg86ti9BBo0Kc/NL0ps3KAOAIVC/8' > '/path/to/download/release-allowed-signers' &&
 'ssh-keygen' '-Y' 'verify' '-f' 'release-allowed-signers' '-I' 'rdy-release' '-n' 'rdy-release-v1' '-s' 'SHA256SUMS.sig' < '/path/to/download/SHA256SUMS' &&
 'shasum' '-a' '256' '-c' '--ignore-missing' 'SHA256SUMS' &&
-'mkdir' '/path/to/unpack' '/path/to/rdy-0.73.0' &&
-'tar' '-xzf' '/path/to/download/rdy-0.73.0-aarch64-apple-darwin.tar.gz' '-C' '/path/to/unpack' &&
-'mkdir' '-p' '/path/to/rdy-0.73.0/bin' &&
-'install' '-m' '755' '/path/to/unpack/rdy-0.73.0-aarch64-apple-darwin/rdy' '/path/to/rdy-0.73.0/bin/rdy' &&
-'/path/to/rdy-0.73.0/bin/rdy' '--version'
+'mkdir' '/path/to/unpack' '/path/to/rdy-0.74.0' &&
+'tar' '-xzf' '/path/to/download/rdy-0.74.0-aarch64-apple-darwin.tar.gz' '-C' '/path/to/unpack' &&
+'mkdir' '-p' '/path/to/rdy-0.74.0/bin' &&
+'install' '-m' '755' '/path/to/unpack/rdy-0.74.0-aarch64-apple-darwin/rdy' '/path/to/rdy-0.74.0/bin/rdy' &&
+'/path/to/rdy-0.74.0/bin/rdy' '--version'
 ```
 
 On Linux amd64:
@@ -446,11 +481,11 @@ cd '/path/to/download' &&
 'printf' '%s\n' 'rdy-release namespaces="rdy-release-v1" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIUyk+U70yjuD/Ixg86ti9BBo0Kc/NL0ps3KAOAIVC/8' > '/path/to/download/release-allowed-signers' &&
 'ssh-keygen' '-Y' 'verify' '-f' 'release-allowed-signers' '-I' 'rdy-release' '-n' 'rdy-release-v1' '-s' 'SHA256SUMS.sig' < '/path/to/download/SHA256SUMS' &&
 'sha256sum' '-c' '--ignore-missing' 'SHA256SUMS' &&
-'mkdir' '/path/to/unpack' '/path/to/rdy-0.73.0' &&
-'tar' '-xzf' '/path/to/download/rdy-0.73.0-x86_64-unknown-linux-gnu.tar.gz' '-C' '/path/to/unpack' &&
-'mkdir' '-p' '/path/to/rdy-0.73.0/bin' &&
-'install' '-m' '755' '/path/to/unpack/rdy-0.73.0-x86_64-unknown-linux-gnu/rdy' '/path/to/rdy-0.73.0/bin/rdy' &&
-'/path/to/rdy-0.73.0/bin/rdy' '--version'
+'mkdir' '/path/to/unpack' '/path/to/rdy-0.74.0' &&
+'tar' '-xzf' '/path/to/download/rdy-0.74.0-x86_64-unknown-linux-gnu.tar.gz' '-C' '/path/to/unpack' &&
+'mkdir' '-p' '/path/to/rdy-0.74.0/bin' &&
+'install' '-m' '755' '/path/to/unpack/rdy-0.74.0-x86_64-unknown-linux-gnu/rdy' '/path/to/rdy-0.74.0/bin/rdy' &&
+'/path/to/rdy-0.74.0/bin/rdy' '--version'
 ```
 
 On Windows amd64, in PowerShell:
@@ -463,16 +498,16 @@ $s = [IO.File]::Open('C:\path\to\download\release-allowed-signers', [IO.FileMode
 & 'cmd.exe' '/d' '/c' 'ssh-keygen.exe -Y verify -f release-allowed-signers -I rdy-release -n rdy-release-v1 -s SHA256SUMS.sig < SHA256SUMS'
 if ($LASTEXITCODE -ne 0) { throw 'a step failed' }
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $n = 0; foreach ($line in [IO.File]::ReadAllLines('C:\path\to\download\SHA256SUMS')) { $want = $line.Substring(0, 64); $name = $line.Substring(66); $file = [IO.Path]::Combine('C:\path\to\download', $name); if (Test-Path -LiteralPath $file) { $got = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLower(); if ($got -cne $want) { throw ($name + ': FAILED') }; [Console]::Out.Write($name + ': OK' + [char]10); $n++ } }; if ($n -eq 0) { throw 'no archive was checked' }
-foreach ($dir in @('C:\path\to\unpack', 'C:\path\to\rdy-0.73.0')) { if (Test-Path -LiteralPath $dir) { throw ($dir + ' exists') }; [void][IO.Directory]::CreateDirectory($dir) }
-& (Join-Path $env:SystemRoot 'System32\tar.exe') '-xzf' 'C:\path\to\download\rdy-0.73.0-x86_64-pc-windows-msvc.tar.gz' '-C' 'C:\path\to\unpack'
+foreach ($dir in @('C:\path\to\unpack', 'C:\path\to\rdy-0.74.0')) { if (Test-Path -LiteralPath $dir) { throw ($dir + ' exists') }; [void][IO.Directory]::CreateDirectory($dir) }
+& (Join-Path $env:SystemRoot 'System32\tar.exe') '-xzf' 'C:\path\to\download\rdy-0.74.0-x86_64-pc-windows-msvc.tar.gz' '-C' 'C:\path\to\unpack'
 if ($LASTEXITCODE -ne 0) { throw 'a step failed' }
-[void][IO.Directory]::CreateDirectory('C:\path\to\rdy-0.73.0\bin')
-[IO.File]::Copy('C:\path\to\unpack\rdy-0.73.0-x86_64-pc-windows-msvc\rdy.exe', 'C:\path\to\rdy-0.73.0\bin\rdy.exe')
-& 'C:\path\to\rdy-0.73.0\bin\rdy.exe' '--version'
+[void][IO.Directory]::CreateDirectory('C:\path\to\rdy-0.74.0\bin')
+[IO.File]::Copy('C:\path\to\unpack\rdy-0.74.0-x86_64-pc-windows-msvc\rdy.exe', 'C:\path\to\rdy-0.74.0\bin\rdy.exe')
+& 'C:\path\to\rdy-0.74.0\bin\rdy.exe' '--version'
 if ($LASTEXITCODE -ne 0) { throw 'a step failed' }
 }
 # Add the version's bin directory to PATH in this session:
-# $env:Path = 'C:\path\to\rdy-0.73.0\bin;' + $env:Path
+# $env:Path = 'C:\path\to\rdy-0.74.0\bin;' + $env:Path
 # rdy needs SSH_AUTH_SOCK, even when ssh works without it. Set it to the agent pipe:
 # $env:SSH_AUTH_SOCK = '\\.\pipe\openssh-ssh-agent'
 ```
@@ -486,16 +521,16 @@ cd '/path/to/download' &&
 'printf' '%s\n' 'rdy-release namespaces="rdy-release-v1" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIUyk+U70yjuD/Ixg86ti9BBo0Kc/NL0ps3KAOAIVC/8' > '/path/to/download/release-allowed-signers' &&
 'ssh-keygen' '-Y' 'verify' '-f' 'release-allowed-signers' '-I' 'rdy-release' '-n' 'rdy-release-v1' '-s' 'SHA256SUMS.sig' < '/path/to/download/SHA256SUMS' &&
 'shasum' '-a' '256' '-c' '--ignore-missing' 'SHA256SUMS' &&
-'xattr' '-d' 'com.apple.quarantine' '/path/to/download/rdy-0.73.0-aarch64-apple-darwin.tar.gz' &&
-'mkdir' '/path/to/unpack' '/path/to/rdy-0.73.0' &&
-'tar' '-xzf' '/path/to/download/rdy-0.73.0-aarch64-apple-darwin.tar.gz' '-C' '/path/to/unpack' &&
-'mkdir' '-p' '/path/to/rdy-0.73.0/bin' &&
-'install' '-m' '755' '/path/to/unpack/rdy-0.73.0-aarch64-apple-darwin/rdy' '/path/to/rdy-0.73.0/bin/rdy' &&
-'/path/to/rdy-0.73.0/bin/rdy' '--version'
+'xattr' '-d' 'com.apple.quarantine' '/path/to/download/rdy-0.74.0-aarch64-apple-darwin.tar.gz' &&
+'mkdir' '/path/to/unpack' '/path/to/rdy-0.74.0' &&
+'tar' '-xzf' '/path/to/download/rdy-0.74.0-aarch64-apple-darwin.tar.gz' '-C' '/path/to/unpack' &&
+'mkdir' '-p' '/path/to/rdy-0.74.0/bin' &&
+'install' '-m' '755' '/path/to/unpack/rdy-0.74.0-aarch64-apple-darwin/rdy' '/path/to/rdy-0.74.0/bin/rdy' &&
+'/path/to/rdy-0.74.0/bin/rdy' '--version'
 ```
 
 Add the version's bin directory to PATH in this shell.
-Replace `<version-prefix>` with the version prefix, such as `/path/to/rdy-0.73.0`:
+Replace `<version-prefix>` with the version prefix, such as `/path/to/rdy-0.74.0`:
 
 ```sh
 export PATH="<version-prefix>/bin:$PATH"
