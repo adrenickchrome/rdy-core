@@ -95,7 +95,9 @@ pub const E_HAS_DEPENDENTS: &str = "E_HAS_DEPENDENTS";
 pub const E_HISTORY_PENDING: &str = "E_HISTORY_PENDING";
 /// A read omits history behind an incomplete history's frontier (D-GGTYA).
 pub const W_HISTORY_PENDING: &str = "W_HISTORY_PENDING";
-/// A subset leaves out changes its members depend on (each one is an issue).
+/// A change depends on one that is not there (each one is an issue): a subset or an include
+/// leaves it out, or a replay or a port needs a parent. It also refuses a proposal, an approval
+/// and a landing of changes that build on a change canon holds only as a replay (D-NV9BT).
 pub const E_DEPS_MISSING: &str = "E_DEPS_MISSING";
 /// The version being landed carries conflicts it has not resolved (each one is an issue).
 pub const E_CONFLICT_UNRESOLVED: &str = "E_CONFLICT_UNRESOLVED";

@@ -37,7 +37,9 @@
 //!   no card of the ref has the hash given: `E_PROPOSAL_MOVED` for an `approve` item,
 //!   `E_ITEM_MOVED` for the others. For an `approve` item the landing's freshness check runs
 //!   first (D-WQVGT, RULING F1): its `E_PROPOSAL_MOVED` passes through with its `corrected`
-//!   (the fresh card, `{"card": ...}`, or the fresh readiness issues and no card).
+//!   (the fresh card, `{"card": ...}`, or the fresh readiness issues and no card). An approval
+//!   of a version that builds on a change canon holds only as a replay gets that
+//!   `E_DEPS_MISSING` instead, and no fresh card is written (D-NV9BT).
 //! - The option is one of the item's option ids, or `E_BAD_INPUT`.
 //! - The item's required policy role (O10, under the live policy) holds `person`, or
 //!   `E_PERMISSION`, `<person> is not in the policy role <role> for <ref>` (D-TF78H). A Later
@@ -78,7 +80,7 @@ pub mod relay;
 pub mod resolve;
 pub mod verdict;
 
-use crate::error::{E_BAD_INPUT, E_ITEM_MOVED, E_PROPOSAL_MOVED, RdyError};
+use crate::error::{E_BAD_INPUT, E_DEPS_MISSING, E_ITEM_MOVED, E_PROPOSAL_MOVED, RdyError};
 use crate::gate::{
     LandInfo, landed_as, latest_version, moved, proposal_not_ready, resolve_in, withdrawn,
     withdrawn_error,
@@ -157,6 +159,13 @@ enum Pick<'a> {
     Id(&'a str),
     /// The item's recommended option.
     Recommended,
+}
+
+impl Pick<'_> {
+    /// Whether the answer can approve: `approve` itself, or the recommended option.
+    fn approves(&self) -> bool {
+        matches!(self, Pick::Id("approve") | Pick::Recommended)
+    }
 }
 
 /// What the first half of an answer did: an act other than an approval, written; or an
@@ -466,6 +475,7 @@ impl Rdy {
     ) -> Result<Bound, RdyError> {
         // a relayed answer names its card, but for a rule's own confirmation, which showed none
         let needs_card = by.relay.is_some() && !by.rule.as_ref().is_some_and(RuleContext::no_card);
+        let approving = pick.approves();
         match bind(&self.read(), person, r, shown, needs_card, pick)? {
             Binding::Bound(b) => {
                 if let Some(rule) = &by.rule {
@@ -474,9 +484,11 @@ impl Rdy {
                 Ok(*b)
             }
             // RULING F1: the person saw another card of the approval; when the landing's
-            // freshness check fails, its refusal (with the fresh card) passes through
+            // freshness check fails, its refusal (with the fresh card) passes through. An
+            // approval also gets the refusal of D-NV9BT here
             Binding::ShownMoved(e) => Err(match self.check_fresh(r) {
                 Err(f) if f.code == E_PROPOSAL_MOVED => f,
+                Err(f) if approving && f.code == E_DEPS_MISSING => f,
                 _ => e,
             }),
         }
@@ -833,7 +845,7 @@ fn bind(
     relayed: bool,
     pick: Pick<'_>,
 ) -> Result<Binding, RdyError> {
-    let approving = matches!(pick, Pick::Id("approve") | Pick::Recommended);
+    let approving = pick.approves();
     let Found {
         item,
         card_hash,

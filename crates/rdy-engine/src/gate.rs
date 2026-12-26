@@ -684,7 +684,8 @@ pub(crate) fn landed_as(st: &ReadState, p: &Proposal) -> Result<Option<Hash>, Rd
 
 /// `changes`, a view's, without those that read landed only through a replay (D-NME32), in
 /// order, and whether one of them has not landed: what a proposal of them carries, and what the
-/// view's plan and its net tensions judge.
+/// view's plan and its net tensions judge. A change left out here stays a dependency of the
+/// changes that name it, and [`replay_only_deps`] refuses them.
 pub(crate) fn without_replayed(
     st: &ReadState,
     changes: &[Hash],
@@ -708,6 +709,178 @@ pub(crate) fn without_replayed(
 /// that landing carries (D-NME32): the landing does not carry `c` itself.
 fn through_replay(st: &ReadState, c: &Hash, landing: &Hash) -> Result<bool, RdyError> {
     Ok(!st.reader().landing(landing)?.changes.contains(c))
+}
+
+/// D-NV9BT: the refusal of `changes`, a selection or a version, when one of them builds on a
+/// change that canon holds only as a replay. Canon's chain holds the replay and not the change,
+/// so a landing of the dependent would break the chain rules.
+///
+/// It takes the changes that [`without_replayed`] keeps and that have not landed. It names each
+/// one with a dependency that is not among the kept and that reads landed only through a replay,
+/// then each one that builds on a named one, to any depth. It lists them in dependency order,
+/// which is an order to replay them in. None when it names no change. It reads only.
+pub(crate) fn replay_only_deps(
+    st: &ReadState,
+    changes: &[Hash],
+) -> Result<Option<RdyError>, RdyError> {
+    let (kept, _) = without_replayed(st, changes)?;
+    let in_kept: BTreeSet<Hash> = kept.iter().copied().collect();
+    // each kept change that has not landed, with its deps
+    let mut open: Vec<(Hash, Vec<Hash>)> = vec![];
+    // a named change -> why it is named
+    let mut why: BTreeMap<Hash, String> = BTreeMap::new();
+    for c in &kept {
+        if st.reader().landing_of(c)?.is_some() {
+            continue;
+        }
+        let deps = st.reader().change(c)?.deps;
+        for dep in &deps {
+            if in_kept.contains(dep) {
+                continue;
+            }
+            if let Some(l) = replayed_at(st, dep)? {
+                let replay = replay_carried(st, &l, dep)?;
+                why.insert(
+                    *c,
+                    format!(
+                        "{} depends on {}, which canon holds only as its replay {}",
+                        c.short(),
+                        dep.short(),
+                        replay.short()
+                    ),
+                );
+                break;
+            }
+        }
+        open.push((*c, deps));
+    }
+    if why.is_empty() {
+        return Ok(None);
+    }
+    // the changes that build on a named one, until a pass names none
+    loop {
+        let before = why.len();
+        for (c, deps) in &open {
+            if !why.contains_key(c)
+                && let Some(dep) = deps.iter().find(|d| why.contains_key(d))
+            {
+                let text = format!(
+                    "{} depends on {}, which needs a replay",
+                    c.short(),
+                    dep.short()
+                );
+                why.insert(*c, text);
+            }
+        }
+        if why.len() == before {
+            break;
+        }
+    }
+    // dependency order: each named change after the named changes it depends on
+    let mut left: Vec<&(Hash, Vec<Hash>)> =
+        open.iter().filter(|(c, _)| why.contains_key(c)).collect();
+    let mut named: Vec<Hash> = Vec::with_capacity(left.len());
+    while !left.is_empty() {
+        let waiting: BTreeSet<Hash> = left.iter().map(|(c, _)| *c).collect();
+        let before = left.len();
+        left.retain(|(c, deps)| {
+            let ready = !deps.iter().any(|d| waiting.contains(d));
+            if ready {
+                named.push(*c);
+            }
+            !ready
+        });
+        if left.len() == before {
+            // no change depends on itself through others: its hash covers its deps
+            break;
+        }
+    }
+    let shorts = named.iter().map(Hash::short).collect::<Vec<_>>().join(", ");
+    let ids = named
+        .iter()
+        .map(Hash::to_string)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut e = RdyError::new(
+        E_DEPS_MISSING,
+        format!(
+            "{} changes build on a change that canon holds only as a replay",
+            named.len()
+        ),
+        format!(
+            "replay {shorts} into a new view, then propose that view: rdy view new <name>, then rdy view replay <name> {ids} (MCP: rdy_view with op create, then op replay)"
+        ),
+    );
+    e.issues = named
+        .iter()
+        .filter_map(|c| {
+            Some(Issue {
+                severity: Severity::Error,
+                code: E_DEPS_MISSING,
+                block: None,
+                message: why.remove(c)?,
+                fix: format!("replay {} into a new view", c.short()),
+            })
+        })
+        .collect();
+    Ok(Some(e))
+}
+
+/// The change that landing `landing` carries and whose `links.replayed_from` chain reaches
+/// `source`, at any depth. The caller has found that `source` reads landed at `landing` through
+/// a replay.
+fn replay_carried(st: &ReadState, landing: &Hash, source: &Hash) -> Result<Hash, RdyError> {
+    for carried in st.reader().landing(landing)?.changes {
+        let mut seen = BTreeSet::new();
+        let mut next = st.reader().change(&carried)?.links.replayed_from;
+        while let Some(from) = next {
+            if from == *source {
+                return Ok(carried);
+            }
+            if !seen.insert(from) {
+                break;
+            }
+            next = match st.reader().change(&from) {
+                Ok(c) => c.links.replayed_from,
+                Err(
+                    rdy_store::StoreError::NotFound(_) | rdy_store::StoreError::Redacted { .. },
+                ) => None,
+                Err(e) => return Err(e.into()),
+            };
+        }
+    }
+    Err(RdyError::new(
+        E_INTERNAL,
+        format!(
+            "landing {} carries no replay of {}",
+            landing.short(),
+            source.short()
+        ),
+        "rebuild the index with rdy reindex",
+    ))
+}
+
+/// Whether change `c` of `sub` depends on `dep`, which reads landed only through a replay: the
+/// refusal of [`replay_only_deps`] covers it, and "add it to the proposal" cannot help.
+fn dep_left_to_replay(
+    st: &ReadState,
+    sub: &[(Hash, Change)],
+    c: &Hash,
+    dep: &Hash,
+) -> Result<bool, RdyError> {
+    if !sub.iter().any(|(h, x)| h == c && x.deps.contains(dep)) {
+        return Ok(false);
+    }
+    Ok(replayed_at(st, dep)?.is_some())
+}
+
+/// The landing at which change `c` reads landed only through a replay ([`through_replay`]);
+/// None for a change that has not landed or that its landing carries itself.
+fn replayed_at(st: &ReadState, c: &Hash) -> Result<Option<Hash>, RdyError> {
+    match st.reader().landing_of(c)? {
+        Some(l) if through_replay(st, c, &l)? => Ok(Some(l)),
+        _ => Ok(None),
+    }
 }
 
 /// Whether proposal version `version` (`p`) is withdrawn (D-K0SS1): its view is closed now, or
@@ -3091,7 +3264,9 @@ impl Rdy {
         let changes = changes_of(&st, &ids)?;
         linked_alts(&st, view, alternative.as_ref(), &ids, &changes)?;
         // closure: each dep is proposed with its dependent or landed in the view's base (the
-        // landings at or before the base are collected once, when a dep first needs them)
+        // landings at or before the base are collected once, when a dep first needs them). A dep
+        // that canon holds only as a replay is no miss here, in the base or not: no proposal
+        // carries it, and the check after this one refuses its dependents (D-NV9BT)
         let base = st.effective_base(view);
         let set: BTreeSet<&Hash> = ids.iter().collect();
         let mut based: Option<BTreeSet<Hash>> = None;
@@ -3103,6 +3278,7 @@ impl Rdy {
                     continue;
                 }
                 let in_base = match st.reader().landing_of(dep)? {
+                    Some(l) if through_replay(&st, dep, &l)? => true,
                     Some(l) => {
                         if based.is_none() {
                             based = Some(landings_through(&st, base)?);
@@ -3138,6 +3314,7 @@ impl Rdy {
                 for (c, block, p) in parents {
                     if let Some(k) = by.get(&p)
                         && !missing.iter().any(|(x, d, _)| *x == c && d == k)
+                        && !dep_left_to_replay(&st, &sub, &c, k)?
                     {
                         missing.push((
                             c,
@@ -3181,6 +3358,11 @@ impl Rdy {
                     fix: format!("include {}", d.short()),
                 })
                 .collect();
+            return Err(e);
+        }
+        // D-NV9BT: after the ordinary misses, so the list of changes to replay is complete, and
+        // before anything is written
+        if let Some(e) = replay_only_deps(&st, &ids)? {
             return Err(e);
         }
         let conflicts = conflict_infos(&st, &st.conflicts(&Scope::View(view.to_string()))?)?;
@@ -3832,14 +4014,19 @@ impl Rdy {
     /// (`answer::bind`). A failed check writes what its refusal says (a fresh assessment, RULING
     /// F1) and nothing else. A version that is not the latest, or whose base moved under
     /// `reviews.require_up_to_date`, gets no fresh card (F1's limit): Ok, and the caller's own
-    /// refusal stands.
+    /// refusal stands. A latest version that [`replay_only_deps`] refuses gets that refusal
+    /// (D-NV9BT), and nothing is written.
     pub(crate) fn check_fresh(&mut self, proposal: &str) -> Result<(), RdyError> {
         let st = self.read();
         let pref = resolve_in(&st, proposal)?;
         let p = st.reader().proposal(&pref.version)?;
-        if latest_version(&st, &pref.stable)? != pref.version
-            || Self::check_base_moved(&st, &pref, &p, &LandOptions::default()).is_err()
-        {
+        if latest_version(&st, &pref.stable)? != pref.version {
+            return Ok(());
+        }
+        if let Some(e) = replay_only_deps(&st, &p.changes)? {
+            return Err(e);
+        }
+        if Self::check_base_moved(&st, &pref, &p, &LandOptions::default()).is_err() {
             return Ok(());
         }
         self.fresh_assessment(&st, &pref, &p, Lander::Approver)
@@ -3906,7 +4093,9 @@ impl Rdy {
 
     /// [`Rdy::prepare_landing`] by `lander`. [`Lander::Policy`] takes O14's session checks in
     /// place of the approver's role, adds O16's draft check to freshness, and after the holds
-    /// reads the stored verdict (O14) and the lander's actor (O6).
+    /// reads the stored verdict (O14) and the lander's actor (O6). For every lander, a version
+    /// that [`replay_only_deps`] refuses is refused before the freshness checks, and nothing
+    /// is written (D-NV9BT).
     pub(crate) fn prepare_landing_as(
         &mut self,
         s: &Session,
@@ -3980,6 +4169,11 @@ impl Rdy {
         // this before the alternative checks (R1)
         if withdrawn(&st, &pid, &p)? {
             return Err(withdrawn_error(&pref, &p.view));
+        }
+        // D-NV9BT: a version that waited while a replay landed. Before the freshness checks,
+        // which would answer that the version moved and could write a fresh assessment
+        if let Some(e) = replay_only_deps(&st, &p.changes)? {
+            return Err(e);
         }
         // altg1: the set is re-checked at approval, before the base check, so a set an earlier
         // landing chose is reported as such

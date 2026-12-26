@@ -3685,6 +3685,8 @@ fn pqt_pushed_tags_refuse_a_moved_version_and_another_snapshot() {
 /// A project whose canon breaks the chain rules (ISSUE-7907): view `v` writes `c`, then `d` on
 /// top of it, and view `w` replays `c` alone and lands it (`t1`). `v` then lands `d` (`t2`),
 /// which depends on `c`, and no landing carries `c`. Two good chains stand on `t1` beside it.
+/// The engine refuses to propose or land `d` since D-NV9BT, and a store written before can still
+/// hold such a landing, so `t2` is written through the store, which checks no dependency.
 struct Broken {
     dir: tempfile::TempDir,
     repo: RepoId,
@@ -3732,8 +3734,25 @@ fn broken() -> Broken {
     copy_dir(&at("p"), &at("k"));
 
     let mut p = Rdy::open(&at("p")).unwrap();
-    let t2 = land(&mut p, "v");
     let (c, d): (Hash, Hash) = (c.parse().unwrap(), d.parse().unwrap());
+    let by = session(Role::Approver).provenance();
+    let store = p.store_mut();
+    let version = store
+        .propose_changes("v", "v", Some("test summary"), by.clone(), vec![d], None)
+        .unwrap();
+    let t2 = store
+        .land_atomic(LandRequest {
+            proposal: version,
+            accept: None,
+            approver: by,
+            alt: None,
+            relay: None,
+            evidence: None,
+            assessment: None,
+        })
+        .unwrap()
+        .landing;
+    p.invalidate();
     {
         let reader = p.store().reader();
         assert_eq!(reader.landing(&t2).unwrap().changes, [d]);
