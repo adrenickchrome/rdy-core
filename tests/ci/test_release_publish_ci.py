@@ -34,6 +34,7 @@ REPO = 'adrenickchrome/rdy-core'
 TOKEN = 'gh' + 's_' + 'Zq9' + 'x' * 5 + 'Lm2' + 'T' * 5 + 'r8' + 'k' * 4 + 'W3' + 'vB' * 4 + 'n7' + 'c' * 3 + 'D4yJ'  # built so the source holds no token shape
 RELEASE_ID = 7001
 RUN_ID = 4242
+GATE_RUN_ID, BUILD_RUN_ID = 4240, 4241
 API = 'api.github.com'
 UPLOADS = 'uploads.github.com'
 CRATES = {'imbl-7.0.2.crate': b'the imbl crate bytes\n', 'imbl-sized-chunks-0.2.0.crate': b'the sized chunks bytes\n'}
@@ -108,8 +109,9 @@ class Fixture(unittest.TestCase):
         (folder / 'SHA256SUMS').write_bytes(manifest)
         sources = [{'name': n, 'sha256': sha(d), 'size': len(d)} for n, d in sorted(CRATES.items())]
         self.record = {
-            'schema': 2, 'repository': REPO, 'ref': 'refs/tags/candidate/v' + V, 'version': V, 'commit': self.commit,
-            'run_id': RUN_ID, 'run_attempt': 1, 'manifest_sha256': sha(manifest), 'artifacts': files,
+            'schema': 3, 'repository': REPO, 'ref': 'refs/tags/candidate/v' + V, 'version': V, 'commit': self.commit,
+            'run_id': RUN_ID, 'run_attempt': 1, 'gate_run_id': GATE_RUN_ID, 'build_run_id': BUILD_RUN_ID,
+            'manifest_sha256': sha(manifest), 'artifacts': files,
             'builds': [{'target': t, 'artifact': {'id': 10 + i, 'name': 'a', 'digest': 'sha256:' + 'c' * 64, 'size': 1},
                         'receipt_sha256': 'd' * 64,
                         'fast_gate': {'passed': 5, 'failed': 0, 'ignored': 0, 'prerequisite_skipped': 0},

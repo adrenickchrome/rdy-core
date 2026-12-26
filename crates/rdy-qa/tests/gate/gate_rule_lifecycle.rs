@@ -459,11 +459,11 @@ fn rtc2_named_ruleset_keeps_required_and_selector_semantics() {
     );
     let e = prepare(
         &mut r,
-        json!({"scope": "project", "op": "add", "text": "x", "why": "w", "evidence": "e", "ruleset": "nowhere"}),
+        json!({"scope": "project", "op": "add", "text": "x", "why": "w", "evidence": "e", "ruleset": "no/where"}),
     )
     .unwrap_err();
     assert_eq!(e.code, E_NOT_FOUND, "{e}");
-    assert_eq!(e.message, "rule target nowhere was not found");
+    assert_eq!(e.message, "rule target no/where was not found");
     assert_eq!(
         e.fix,
         "read the selected project and use an existing instruction or ruleset"
@@ -1513,4 +1513,544 @@ fn rtc8_a_removed_rule_said_again_lands() {
     confirm_exceptions(&mut r, &approver(), reference);
     let e = r.land(&approver(), version).unwrap_err();
     assert_eq!(e.code, "E_PROPOSAL_NOT_READY", "{e}");
+}
+
+// ---- a ruleset on first use (D-5HE10, D-RBM78) ----
+
+/// An add of `text` to the ruleset `ruleset`, as a request of chat `chat`.
+fn add_to(ruleset: &str, text: &str, chat: &str) -> Value {
+    json!({"scope": "project", "op": "add", "text": text, "why": "They asked.",
+           "evidence": "yes, keep it", "session_ref": chat, "ruleset": ruleset})
+}
+
+/// The ids of the docs in canon, in order.
+fn docs(r: &Rdy) -> Vec<String> {
+    let m = r.read().materialized(&Scope::Canon).unwrap();
+    let mut out: Vec<String> = m
+        .iter()
+        .filter(|b| b.block_type == "doc")
+        .map(|b| b.id.to_string())
+        .collect();
+    out.sort();
+    out
+}
+
+/// The refusal of request `v`, which writes nothing.
+fn refused_unwritten(dir: &Path, r: &mut Rdy, v: Value) -> RdyError {
+    let before = state_of(dir, r);
+    let e = prepare(r, v.clone()).expect_err(&v.to_string());
+    assert_eq!(state_of(dir, r), before, "{v}: {e}");
+    e
+}
+
+/// Lands `ops` and returns the ids they created.
+fn seed(r: &mut Rdy, view: &str, ops: Value) -> std::collections::BTreeMap<String, String> {
+    let w = write(r, view, ops).unwrap_or_else(|e| panic!("{view}: {e}"));
+    land(r, view).unwrap_or_else(|e| panic!("land {view}: {e}"));
+    w.created.into_iter().collect()
+}
+
+#[test]
+fn ap74_t5_the_second_rule_joins_the_same_ruleset() {
+    let (_dir, mut r) = project();
+    let mut first = add_to("Code Reviewer", "Read the tests first.", "c1");
+    first["applies_to"] = json!(["profile:reviewer"]);
+    let one = prepare(&mut r, first).unwrap();
+    land_prepared(&mut r, &one);
+
+    // the ruleset: title as given, name and key from the slug, draft, and one rule
+    let doc = doc_at(&r, &Scope::Canon, "code-reviewer");
+    let id = doc.id.to_string();
+    assert_eq!(one.rule.ruleset, id);
+    assert_eq!(doc.parent, None);
+    assert_eq!(text_field(&doc, "title"), "Code Reviewer");
+    assert_eq!(text_field(&doc, "name"), "code-reviewer");
+    assert_eq!(text_field(&doc, "key"), "code-reviewer");
+    assert_eq!(text_field(&doc, "lifecycle"), "draft");
+    assert_eq!(
+        selectors(&block(&r, &Scope::Canon, &one.rule.id)),
+        ["profile:reviewer"]
+    );
+    let version = version_of(&r, &Scope::Canon, &id);
+
+    // the title again, the name, the handle, other spacing and case, and the id
+    let names = [
+        "Code Reviewer",
+        "code-reviewer",
+        "project:Code Reviewer",
+        "CODE   reviewer!",
+        id.as_str(),
+    ];
+    for (n, name) in names.into_iter().enumerate() {
+        let p = prepare(&mut r, add_to(name, &format!("Rule {n}."), "c2"))
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(p.rule.ruleset, id, "{name}");
+        land_prepared(&mut r, &p);
+    }
+    assert_eq!(docs(&r), std::slice::from_ref(&id));
+    assert_eq!(version_of(&r, &Scope::Canon, &id), version);
+
+    // a title longer than a key, and one whose slug repeats a separator, are found again too
+    for title in [
+        "Rules for the people who review the frontend",
+        "Rules for the people who review the backend",
+        "Docs - and words",
+    ] {
+        let p = prepare(&mut r, add_to(title, &format!("{title}: one."), "c3"))
+            .unwrap_or_else(|e| panic!("{title}: {e}"));
+        land_prepared(&mut r, &p);
+        let q = prepare(&mut r, add_to(title, &format!("{title}: two."), "c4"))
+            .unwrap_or_else(|e| panic!("{title}: {e}"));
+        assert_eq!(q.rule.ruleset, p.rule.ruleset, "{title}");
+        land_prepared(&mut r, &q);
+    }
+    assert_eq!(docs(&r).len(), 4);
+}
+
+#[test]
+fn ap74_t5_the_new_ruleset_is_not_required() {
+    let (_dir, mut r) = project();
+    let p = prepare(&mut r, add_to("Reviewer", "Read the diff twice.", "c1")).unwrap();
+    assert!(!p.rule.ruleset_required);
+    land_prepared(&mut r, &p);
+    let doc = doc_at(&r, &Scope::Canon, "reviewer");
+    assert!(!doc.fields.contains_key("required"), "{:?}", doc.fields);
+    // with no applies_to the selector stays `all`
+    assert_eq!(selectors(&block(&r, &Scope::Canon, &p.rule.id)), ["all"]);
+    let (_, menu) = delivered(&r);
+    assert_eq!(menu.len(), 1);
+    assert!(!menu[0].1, "{menu:?}");
+    let sections: Vec<String> = children(&r, &Scope::Canon, &doc.id)
+        .iter()
+        .filter(|b| b.block_type == "section")
+        .map(|b| text_field(b, "title"))
+        .collect();
+    assert_eq!(sections, ["Summary", "Goals", "Non-goals", "Context"]);
+
+    // the default ruleset says it is required, on an add, an edit and a remove
+    let d = added(&mut r, "Keep commits small.");
+    assert!(d.rule.ruleset_required);
+    let e = prepare(&mut r, edit(&d.rule.id, "Keep every commit small.")).unwrap();
+    assert!(e.rule.ruleset_required);
+    let e = prepare(&mut r, remove(&p.rule.id)).unwrap();
+    assert!(!e.rule.ruleset_required);
+    assert_eq!(e.rule.ruleset, doc.id.to_string());
+}
+
+#[test]
+fn ap74_t5_an_unknown_id_or_nested_path_is_not_found() {
+    let (dir, mut r) = project();
+    seed(
+        &mut r,
+        "seed",
+        json!([{"op": "create", "type": "folder", "fields": {"name": "team", "title": "Team"}}]),
+    );
+    for (given, shown) in [
+        ("d-00000", "d-00000"),
+        ("team/reviewer", "team/reviewer"),
+        ("No Such/Reviewer", "No Such/Reviewer"),
+        ("project:no/where", "no/where"),
+    ] {
+        let e = refused_unwritten(dir.path(), &mut r, add_to(given, "A rule.", "c1"));
+        assert_eq!(e.code, E_NOT_FOUND, "{given}: {e}");
+        assert_eq!(e.message, format!("rule target {shown} was not found"));
+        assert_eq!(
+            e.fix,
+            "read the selected project and use an existing instruction or ruleset"
+        );
+    }
+}
+
+#[test]
+fn ap74_t5_an_edit_does_not_create_a_ruleset() {
+    let (dir, mut r) = project();
+    let first = added(&mut r, "Run the tests.");
+    for name in ["Reviewer", "Code Reviewer"] {
+        let mut v = edit(&first.rule.id, "Run all the tests.");
+        v["ruleset"] = json!(name);
+        let e = refused_unwritten(dir.path(), &mut r, v);
+        assert_eq!(e.code, E_NOT_FOUND, "{name}: {e}");
+        assert_eq!(e.message, format!("rule target {name} was not found"));
+    }
+}
+
+#[test]
+fn ap74_t5_a_name_with_no_letter_or_digit_is_refused() {
+    let (dir, mut r) = project();
+    // the last three slug to a name that no doc can have
+    for name in [
+        "!!!",
+        "---",
+        "...",
+        " ? ",
+        "\u{65e5}\u{672c}",
+        "___",
+        "Index",
+        "_reviewer",
+    ] {
+        let e = refused_unwritten(dir.path(), &mut r, add_to(name, "A rule.", "c1"));
+        assert_eq!(e.code, E_BAD_INPUT, "{name}: {e}");
+        assert_eq!(e.message, format!("\"{name}\" cannot name a ruleset"));
+        assert_eq!(e.fix, "use a name with a letter or digit and no \"/\"");
+    }
+}
+
+#[test]
+fn ap74_t5_a_name_that_is_a_folder_is_refused() {
+    let (dir, mut r) = project();
+    let made = seed(
+        &mut r,
+        "seed",
+        json!([{"op": "create", "type": "folder", "id": "$f",
+                "fields": {"name": "code-reviewer", "title": "Reviews"}}]),
+    );
+    let folder = made["$f"].clone();
+    let e = refused_unwritten(dir.path(), &mut r, add_to("Code Reviewer", "A rule.", "c1"));
+    assert_eq!(e.code, E_BAD_INPUT, "{e}");
+    assert_eq!(
+        e.message,
+        format!("\"Code Reviewer\" is the name of {folder}, which is not a ruleset")
+    );
+    assert_eq!(e.fix, "use another ruleset name");
+    // the folder's own path is found first, as for any ruleset
+    let e = refused_unwritten(dir.path(), &mut r, add_to("code-reviewer", "A rule.", "c1"));
+    assert_eq!(e.code, E_BAD_INPUT, "{e}");
+    assert_eq!(
+        e.message,
+        format!("rule target {folder} is a folder, not doc")
+    );
+}
+
+#[test]
+fn ap74_t5_a_name_of_an_ordinary_doc_is_refused_and_named() {
+    let (dir, mut r) = project();
+    let made = seed(
+        &mut r,
+        "seed",
+        json!([
+            {"op": "create", "type": "doc", "id": "$d",
+             "fields": {"name": "code-reviewer", "key": "cr-notes", "title": "Notes", "doc_type": "page"}},
+            {"op": "create", "type": "section", "parent": "$d", "fields": {"title": "S"}},
+            {"op": "create", "type": "doc", "id": "$r",
+             "fields": {"name": "release-notes", "key": "rn", "title": "Release", "doc_type": "page"}},
+            {"op": "create", "type": "section", "id": "$s", "parent": "$r", "fields": {"title": "S"}},
+            {"op": "create", "type": "folder", "id": "$f", "fields": {"name": "team", "title": "Team"}},
+            {"op": "create", "type": "doc", "id": "$n", "parent": "$f",
+             "fields": {"name": "security", "title": "Security", "doc_type": "page"}}
+        ]),
+    );
+    let doc = made["$d"].clone();
+    let e = refused_unwritten(dir.path(), &mut r, add_to("Code Reviewer", "A rule.", "c1"));
+    assert_eq!(e.code, E_BAD_INPUT, "{e}");
+    assert_eq!(
+        e.message,
+        format!("\"Code Reviewer\" is the name of {doc}, which is not a ruleset")
+    );
+    assert_eq!(e.fix, "use another ruleset name");
+
+    // an instruction deep in a doc makes it a ruleset: its slug finds it
+    let reason = r
+        .decide(
+            &writer(),
+            "deep",
+            rdy_engine::DecisionInput {
+                statement: "Keep release notes.".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .created["$decision"]
+        .clone();
+    for parent in [&made["$s"], &made["$n"]] {
+        write(
+            &mut r,
+            "deep",
+            json!([{"op": "create", "type": "instruction", "parent": parent,
+                    "fields": {"applies_to": ["all"]}, "body": format!("Deep in {parent}."),
+                    "links": {"decided_by": [{"target": reason}]}}]),
+        )
+        .unwrap();
+    }
+    land(&mut r, "deep").unwrap();
+    let p = prepare(&mut r, add_to("Release Notes", "Name the change.", "c2")).unwrap();
+    assert_eq!(p.rule.ruleset, made["$r"]);
+
+    // the slug reads top-level docs only: a ruleset in a folder is another one
+    let p = prepare(&mut r, add_to("Security!", "Read the diff.", "c3")).unwrap();
+    assert_ne!(p.rule.ruleset, made["$n"]);
+}
+
+#[test]
+fn ap74_t5_a_key_or_path_of_an_ordinary_doc_still_finds_it() {
+    let (_dir, mut r) = project();
+    let made = seed(
+        &mut r,
+        "seed",
+        json!([
+            {"op": "create", "type": "doc", "id": "$a",
+             "fields": {"name": "review-notes", "key": "cr-notes", "title": "A", "doc_type": "page"}},
+            {"op": "create", "type": "doc", "id": "$b",
+             "fields": {"name": "reviewer", "key": "other", "title": "B", "doc_type": "page"}}
+        ]),
+    );
+    // by key, by path, and by a path in another case: neither doc holds an instruction
+    let mut last = None;
+    for (name, want) in [
+        ("cr-notes", "$a"),
+        ("review-notes", "$a"),
+        ("Reviewer", "$b"),
+    ] {
+        let p = prepare(&mut r, add_to(name, &format!("A rule for {name}."), "c1"))
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(p.rule.ruleset, made[want], "{name}");
+        last = Some(p);
+    }
+    land_prepared(&mut r, &last.unwrap());
+    let mut want = vec![made["$a"].clone(), made["$b"].clone()];
+    want.sort();
+    assert_eq!(docs(&r), want, "no ruleset was created");
+}
+
+#[test]
+fn ap74_t5_a_repeated_request_creates_nothing_twice() {
+    let (dir, mut r) = project();
+    let v = add_to("Reviewer", "Read the tests first.", "c1");
+    // a call that stops between its write and its proposal is taken up, not written again
+    with_rule_fault_for_tests(RuleFault::StopAfterDraft, || prepare(&mut r, v.clone()))
+        .unwrap_err();
+    let one = prepare(&mut r, v.clone()).unwrap_or_else(|e| panic!("{e}"));
+    assert!(matches!(one.state, PreparedState::Proposed { .. }));
+    assert_eq!(r.read().included(&one.view).len(), 1);
+    let before = state_of(dir.path(), &r);
+    let again = prepare(&mut r, v.clone()).unwrap();
+    assert_eq!((&again.view, &again.rule), (&one.view, &one.rule));
+    assert_eq!(again.state, one.state);
+    assert_eq!(state_of(dir.path(), &r), before);
+
+    land_prepared(&mut r, &one);
+    let landed = prepare(&mut r, v).unwrap();
+    assert!(matches!(landed.state, PreparedState::Landed { .. }));
+    assert_eq!(landed.rule, one.rule);
+    assert_eq!(docs(&r), std::slice::from_ref(&one.rule.ruleset));
+    let doc = BlockId::parse(&one.rule.ruleset).unwrap();
+    let rules = children(&r, &Scope::Canon, &doc)
+        .iter()
+        .filter(|b| b.block_type == "instruction")
+        .count();
+    assert_eq!(rules, 1);
+
+    // the title is as given, spaces and all, and a repeat still knows its own doc
+    let padded = add_to("  Release Manager ", "Name the version.", "c2");
+    let two = prepare(&mut r, padded.clone()).unwrap();
+    assert_eq!(prepare(&mut r, padded).unwrap().rule, two.rule);
+    land_prepared(&mut r, &two);
+    let doc = doc_at(&r, &Scope::Canon, "release-manager");
+    assert_eq!(text_field(&doc, "title"), "  Release Manager ");
+}
+
+#[test]
+fn ap74_t5_two_sessions_that_create_one_name_leave_one_ruleset() {
+    let (_dir, mut r) = project();
+    let other = agent("agent:b", Some("r2"));
+    let second = |r: &mut Rdy, chat: &str| {
+        let q = req(add_to("Reviewer", "The second rule.", chat));
+        r.rule_prepare(
+            &RuleCaller {
+                session: &other,
+                person: "human:qa",
+                surface: "mcp",
+                destination: Destination::Project,
+            },
+            RuleMutation::of(&q).unwrap(),
+        )
+    };
+    // both are written before either lands: each creates the doc
+    let a = prepare(&mut r, add_to("Reviewer", "The first rule.", "c1")).unwrap();
+    let b = second(&mut r, "c1").unwrap();
+    assert_ne!(a.rule.ruleset, b.rule.ruleset);
+    land_prepared(&mut r, &a);
+    let PreparedState::Proposed { version, .. } = &b.state else {
+        panic!("{:?} is not proposed", b.state);
+    };
+    let e = r.land(&approver(), version).unwrap_err();
+    assert_eq!(e.code, "E_VALIDATION", "{e}");
+    assert!(
+        e.issues.iter().any(|i| i.code == "E_PATH_CLASH"),
+        "{e} {:?}",
+        e.issues
+    );
+    assert_eq!(docs(&r), std::slice::from_ref(&a.rule.ruleset), "{e}");
+
+    // the loser closes its view and says it again: it joins the ruleset that landed
+    r.view_close(&other, std::slice::from_ref(&b.view), "lost the first use")
+        .unwrap();
+    let again = second(&mut r, "c2").unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(again.rule.ruleset, a.rule.ruleset);
+    land_prepared(&mut r, &again);
+    assert_eq!(docs(&r), std::slice::from_ref(&a.rule.ruleset));
+}
+
+// ---- ap74: an add that names the default ruleset, and a handle of another layer ----
+
+/// An add of `text` in the scope that goes with `d`, into `ruleset` when one is named.
+fn add_in(d: Destination, ruleset: Option<&str>, text: &str, chat: &str) -> Value {
+    let mut v = add(text);
+    if d == Destination::Meta {
+        v["scope"] = json!("person");
+    }
+    if let Some(name) = ruleset {
+        v["ruleset"] = json!(name);
+    }
+    v["session_ref"] = json!(chat);
+    v
+}
+
+/// That add, landed.
+fn landed_in(
+    r: &mut Rdy,
+    d: Destination,
+    ruleset: Option<&str>,
+    text: &str,
+    chat: &str,
+) -> Prepared {
+    let p = prepare_in(r, d, add_in(d, ruleset, text, chat))
+        .unwrap_or_else(|e| panic!("{ruleset:?}: {e}"));
+    land_prepared(r, &p);
+    p
+}
+
+/// The rule of `p` sits in the default ruleset at `path`, with its fixed `title`, and no other
+/// doc exists.
+fn assert_default(r: &Rdy, p: &Prepared, path: &str, title: &str) {
+    assert!(p.rule.ruleset_required, "{:?}", p.rule);
+    let doc = doc_at(r, &Scope::Canon, path);
+    assert_eq!(p.rule.ruleset, doc.id.to_string());
+    assert_eq!(doc.parent, None);
+    assert_eq!(text_field(&doc, "title"), title);
+    assert_eq!(text_field(&doc, "name"), path);
+    assert_eq!(text_field(&doc, "key"), path);
+    assert_eq!(text_field(&doc, "lifecycle"), "draft");
+    assert_eq!(doc.fields.get("required"), Some(&FieldValue::Bool(true)));
+    assert_eq!(docs(r), std::slice::from_ref(&p.rule.ruleset));
+}
+
+/// An add that names the default by `given` creates it, and the next add with none joins it.
+fn names_the_default(d: Destination, given: &str, path: &str, title: &str) {
+    let (_dir, mut r) = project();
+    let first = landed_in(&mut r, d, Some(given), "Keep commits small.", "c1");
+    assert_default(&r, &first, path, title);
+    let next = landed_in(&mut r, d, None, "Run the tests.", "c2");
+    assert_eq!(next.rule.ruleset, first.rule.ruleset, "{given}");
+    assert_default(&r, &next, path, title);
+}
+
+#[test]
+fn ap74_t7_my_rules_by_name_is_the_required_default() {
+    names_the_default(Destination::Meta, "My rules", "my-rules", "My rules");
+}
+
+#[test]
+fn ap74_t7_project_rules_by_name_is_the_required_default() {
+    let title = "Project rules";
+    names_the_default(Destination::Project, title, "project-rules", title);
+}
+
+#[test]
+fn ap74_t7_every_spelling_of_the_default_gets_the_fixed_title() {
+    for given in ["my-rules", "MY RULES"] {
+        names_the_default(Destination::Meta, given, "my-rules", "My rules");
+    }
+}
+
+#[test]
+fn ap74_t7_the_other_scopes_default_is_an_ordinary_name() {
+    for (d, given, name, default) in [
+        (
+            Destination::Project,
+            "My rules",
+            "my-rules",
+            "project-rules",
+        ),
+        (
+            Destination::Meta,
+            "Project rules",
+            "project-rules",
+            "my-rules",
+        ),
+    ] {
+        let (_dir, mut r) = project();
+        let first = landed_in(&mut r, d, Some(given), "Keep commits small.", "c1");
+        assert!(!first.rule.ruleset_required, "{given}");
+        let doc = doc_at(&r, &Scope::Canon, name);
+        assert_eq!(first.rule.ruleset, doc.id.to_string());
+        assert!(!doc.fields.contains_key("required"), "{:?}", doc.fields);
+        let next = landed_in(&mut r, d, None, "Run the tests.", "c2");
+        assert!(next.rule.ruleset_required, "{given}");
+        let created = doc_at(&r, &Scope::Canon, default).id.to_string();
+        assert_eq!(next.rule.ruleset, created);
+    }
+}
+
+#[test]
+fn ap74_t7_a_repeated_add_of_the_default_creates_nothing_twice() {
+    let (dir, mut r) = project();
+    let d = Destination::Meta;
+    let v = add_in(d, Some("MY RULES"), "Keep commits small.", "c1");
+    let stop = RuleFault::StopAfterDraft;
+    with_rule_fault_for_tests(stop, || prepare_in(&mut r, d, v.clone())).unwrap_err();
+    let one = prepare_in(&mut r, d, v.clone()).unwrap_or_else(|e| panic!("{e}"));
+    assert!(matches!(one.state, PreparedState::Proposed { .. }));
+    assert_eq!(r.read().included(&one.view).len(), 1);
+    let before = state_of(dir.path(), &r);
+    let again = prepare_in(&mut r, d, v.clone()).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!((&again.view, &again.rule), (&one.view, &one.rule));
+    assert_eq!(state_of(dir.path(), &r), before);
+    land_prepared(&mut r, &one);
+    let landed = prepare_in(&mut r, d, v).unwrap_or_else(|e| panic!("{e}"));
+    assert!(matches!(landed.state, PreparedState::Landed { .. }));
+    assert_eq!(landed.rule, one.rule);
+    assert_default(&r, &landed, "my-rules", "My rules");
+}
+
+#[test]
+fn ap74_t7_a_key_held_elsewhere_refuses_the_default_by_name() {
+    let (dir, mut r) = project();
+    seed(
+        &mut r,
+        "seed",
+        json!([{"op": "create", "type": "doc", "fields":
+                {"name": "notes", "key": "project-rules", "title": "Notes", "doc_type": "page"}}]),
+    );
+    let before = docs(&r);
+    let v = add_to("PROJECT RULES", "A rule.", "c1");
+    let e = refused_unwritten(dir.path(), &mut r, v);
+    assert_eq!(e.code, E_BAD_INPUT, "{e}");
+    assert_eq!(
+        e.message,
+        "default ruleset project-rules is not a draft required ruleset"
+    );
+    assert_eq!(docs(&r), before, "no second doc");
+}
+
+#[test]
+fn ap74_t7_a_handle_of_another_layer_is_outside_and_a_colon_title_is_not() {
+    let (_dir, mut r) = project();
+    // the request is refused as it is read, so it reaches no store
+    for given in [
+        "cited:lib:d-00000",
+        "organization:org:d-00000",
+        "team:core:org:d-00000",
+    ] {
+        let e = parse_request(&add_to(given, "A rule.", "c1")).expect_err(given);
+        assert_eq!(e.code, E_BAD_INPUT, "{given}: {e}");
+        let message = format!("ruleset {given} is outside the selected scope");
+        assert_eq!(e.message, message);
+        assert_eq!(e.fix, "use a ruleset in the selected project");
+    }
+    let v = add_to("Review: API", "Version every route.", "c2");
+    let p = prepare(&mut r, v).unwrap_or_else(|e| panic!("{e}"));
+    land_prepared(&mut r, &p);
+    let doc = doc_at(&r, &Scope::Canon, "review-api");
+    assert_eq!(text_field(&doc, "title"), "Review: API");
+    assert_eq!(p.rule.ruleset, doc.id.to_string());
 }

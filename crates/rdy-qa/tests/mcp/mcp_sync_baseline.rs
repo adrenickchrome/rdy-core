@@ -78,7 +78,7 @@ fn scc7_baseline_ruleset_is_publish_warn_and_clone_stays_project_ops() {
         .map(String::as_str)
         .collect();
     props.sort();
-    assert_eq!(props, ["out", "profile", "scope"]);
+    assert_eq!(props, ["kungfu", "out", "profile", "scope"]);
     assert_eq!(schema["required"], json!(["profile", "scope"]));
     // the description and the long note are full help's (D-6XAC2: the listing shows a caption)
     let help = c.tool_help("rdy_publication_baseline");

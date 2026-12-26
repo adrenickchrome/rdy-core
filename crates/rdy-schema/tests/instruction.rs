@@ -343,3 +343,147 @@ fn r65013_path_and_command_selectors_validate() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// ap74 (D-5HE10): the `profile:<name>` selector, its name in the form of a run name
+// ---------------------------------------------------------------------------------------------
+
+/// The fix of an invalid selector, written out here so that the test owns it.
+const PROFILE_SELECTOR_FIX: &str = "use all, area:<name>, type:<name>, act:<write|decide|propose|relay|review|publish|redact>, path:<glob>, command:<words>, or profile:<name>";
+
+/// The `(code, message, fix)` of each issue of an instruction with the one selector `selector`.
+fn selector_issues(selector: &str) -> Vec<(&'static str, String, String)> {
+    let mut i = block("ai-AAAAA", "instruction", Some("d-D0C11"));
+    i.body = "Run the tests.".into();
+    i.fields.insert(
+        "applies_to".into(),
+        FieldValue::List(vec![FieldValue::Str(selector.into())]),
+    );
+    i.links.insert(
+        "decided_by".into(),
+        vec![rdy_model::Link {
+            target: BlockId::parse("D-AAAAA").unwrap(),
+            part: None,
+        }],
+    );
+    validate_block(&standard(), &i, Some(&doc()))
+        .into_iter()
+        .map(|i| (i.code, i.message, i.fix))
+        .collect()
+}
+
+/// Names in the run form: the ends, the bytes, the longest, and words next to the reserved ones.
+fn good_names() -> Vec<String> {
+    let mut out: Vec<String> = [
+        "reviewer",
+        "Reviewer",
+        "a",
+        "0",
+        "9z",
+        "coding-agent",
+        "a_b",
+        "a.b",
+        "a..b",
+        "None",
+        "Work",
+        "nones",
+        "working",
+        "canon-2",
+        "inflight_1",
+        "reaffirm",
+        "adopt",
+        "adoption-1",
+    ]
+    .map(String::from)
+    .to_vec();
+    out.push("a".repeat(64));
+    out
+}
+
+/// Names outside the run form.
+fn bad_names() -> Vec<String> {
+    let mut out: Vec<String> = [
+        "",
+        " ",
+        "a b",
+        " reviewer",
+        "reviewer ",
+        "a:b",
+        ":a",
+        "-a",
+        "a-",
+        "-",
+        "_a",
+        "a_",
+        ".a",
+        "a.",
+        "a/b",
+        "a+b",
+        "rev\u{e9}",
+        "none",
+        "work",
+        "canon",
+        "inflight",
+        "reaffirm-x",
+        "reaffirm-",
+        "adopt-x",
+        "adopt-",
+    ]
+    .map(String::from)
+    .to_vec();
+    out.push("a".repeat(65));
+    out
+}
+
+#[test]
+fn ap74_t2_a_profile_selector_is_valid() {
+    use rdy_schema::instruction::selector_ok;
+    for name in good_names() {
+        let s = format!("profile:{name}");
+        assert!(selector_ok(&s), "{s:?}");
+        assert_eq!(selector_issues(&s), vec![], "{s:?}");
+    }
+}
+
+#[test]
+fn ap74_t2_a_bad_profile_name_is_refused() {
+    use rdy_schema::instruction::selector_ok;
+    let mut refused: Vec<String> = bad_names()
+        .iter()
+        .map(|name| format!("profile:{name}"))
+        .collect();
+    refused.extend(["profile", "Profile:reviewer"].map(String::from));
+    for s in refused {
+        assert!(!selector_ok(&s), "{s:?}");
+        assert_eq!(
+            selector_issues(&s),
+            vec![(
+                "E_VALIDATION",
+                format!("instruction ai-AAAAA has invalid selector {s}"),
+                PROFILE_SELECTOR_FIX.to_string()
+            )],
+            "{s:?}"
+        );
+    }
+}
+
+#[test]
+fn ap74_t2_the_run_form_is_unchanged() {
+    use rdy_model::actor::{MAX_RUN_BYTES, is_run};
+    assert_eq!(MAX_RUN_BYTES, 64);
+    for name in good_names() {
+        assert!(is_run(&name), "{name:?}");
+    }
+    for name in bad_names() {
+        assert!(!is_run(&name), "{name:?}");
+    }
+    // every ASCII byte, inside and at each end
+    for b in 0u8..128 {
+        let c = char::from(b);
+        let end = c.is_ascii_alphanumeric();
+        let inner = end || matches!(c, '-' | '_' | '.');
+        assert_eq!(is_run(&format!("a{c}a")), inner, "inside {c:?}");
+        assert_eq!(is_run(&format!("{c}a")), end, "first {c:?}");
+        assert_eq!(is_run(&format!("a{c}")), end, "last {c:?}");
+    }
+}

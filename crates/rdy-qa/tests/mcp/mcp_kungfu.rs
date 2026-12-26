@@ -1473,6 +1473,7 @@ fn kfu4_kungfu_marks_cannot_exhaust_functional_settings() {
         role: None,
         dedupe: Some(true),
         harness_session: None,
+        profile: None,
     });
     let out = claims::call(&mut other, Some(&asked), "rdy_tags", |_| Ok(json!({})));
     assert!(out.is_ok(), "{out:?}");
@@ -2509,5 +2510,175 @@ mod nightly {
                 rules,
             })
             .collect()
+    }
+}
+
+// ------------------------------------------------------------------- ap74: the published schemas
+
+/// The check a strict client, such as Hermes, makes before it sends a call: every argument is a
+/// property of the tool's published schema and has its type, and every required one is there.
+pub(crate) fn strict(tools: &[Value], tool: &str, args: &Value) -> Result<(), String> {
+    let schema = &tools
+        .iter()
+        .find(|t| t["name"] == tool)
+        .ok_or_else(|| format!("{tool} is not listed"))?["inputSchema"];
+    let is = |v: &Value, s: &Value| match s["type"].as_str() {
+        Some("string") => v.is_string(),
+        Some("array") => v.as_array().is_some_and(|a| {
+            a.iter()
+                .all(|x| s["items"]["type"] != "string" || x.is_string())
+        }),
+        Some("boolean") => v.is_boolean(),
+        Some("integer") => v.is_i64() || v.is_u64(),
+        _ => false,
+    };
+    assert_eq!(schema["additionalProperties"], false, "{tool} is closed");
+    let args = args.as_object().expect("arguments are an object");
+    for (name, v) in args {
+        match schema["properties"].get(name) {
+            None => return Err(format!("{tool}: unknown argument {name}")),
+            Some(s) if !is(v, s) => return Err(format!("{tool}: {name} is not {s}")),
+            Some(_) => {}
+        }
+    }
+    let missing = schema["required"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|r| !args.contains_key(r.as_str().unwrap_or_default()));
+    missing.map_or(Ok(()), |r| Err(format!("{tool}: {r} is missing")))
+}
+
+/// Every string inside `v`, joined.
+fn texts(v: &Value, out: &mut String) {
+    match v {
+        Value::String(s) => {
+            out.push_str(s);
+            out.push('\n');
+        }
+        Value::Array(a) => a.iter().for_each(|x| texts(x, out)),
+        Value::Object(m) => m.values().for_each(|x| texts(x, out)),
+        _ => {}
+    }
+}
+
+/// The text between `from` and the next `to` of `text`.
+fn between<'a>(text: &'a str, from: &str, to: &str) -> &'a str {
+    let (_, rest) = text
+        .split_once(from)
+        .unwrap_or_else(|| panic!("no {from}: {text}"));
+    rest.split_once(to)
+        .unwrap_or_else(|| panic!("no {to}: {rest}"))
+        .0
+}
+
+#[test]
+fn ap74_t6_a_strict_client_can_make_the_bootstrap_call() {
+    let w = World::new();
+    let pd = w.project();
+    let mut c = in_session(&w, pd.path(), "agent:strict", "s1");
+    let tools = c.tools();
+    strict(&tools, "rdy_instructions", &json!({})).unwrap();
+    let first = c.call("rdy_instructions", json!({})).ok();
+    let mut text = String::new();
+    texts(&first["instructions"], &mut text);
+    // the call form, as the delivered bootstrap shows it
+    let form = between(&text, "`rdy_instructions {", "}`");
+    let value = between(&text, "pass kungfu: \"", "\"");
+    let mut args = serde_json::Map::new();
+    for part in form.split("], ") {
+        match part.split_once(':').expect("name: value").0 {
+            "load" => args.insert("load".into(), json!(["rdy:write"])),
+            "kungfu" => args.insert("kungfu".into(), json!([value])),
+            other => panic!("an argument this test does not know: {other}"),
+        };
+    }
+    assert_eq!(args.len(), 2, "{form}");
+    let args = Value::Object(args);
+    strict(&tools, "rdy_instructions", &args).unwrap();
+    let second = c.call("rdy_instructions", args).ok();
+    assert_eq!(advisories(&second), Vec::<Value>::new(), "{second}");
+    // and the line that ends the bootstrap: every tool it names takes the value
+    let named: Vec<&str> = between(&text, &format!("\"{value}\". Tools: "), ".")
+        .split(", ")
+        .collect();
+    for tool in &named {
+        let properties = &tools.iter().find(|t| t["name"] == *tool).expect(tool)["inputSchema"];
+        assert_eq!(
+            properties["properties"]["kungfu"],
+            json!({"type": "string"}),
+            "{tool}"
+        );
+    }
+    assert!(
+        !named.is_empty() && !named.contains(&"rdy_session"),
+        "{named:?}"
+    );
+    let tool = "rdy_overview";
+    assert!(named.contains(&tool), "{named:?}");
+    let args = json!({"kungfu": value});
+    strict(&tools, tool, &args).unwrap();
+    let body = body(c.call(tool, args));
+    assert_eq!(advisories(&body), Vec::<Value>::new(), "{body}");
+}
+
+/// What the server does with a value did not change with the schemas: it never stops a call.
+#[test]
+fn ap74_t6_a_missing_wrong_or_mistyped_value_still_only_warns() {
+    let w = World::new();
+    let pd = w.project();
+    let ruleset = kungfu::policy("rdy_tags")
+        .and_then(|p| p.ruleset)
+        .expect("a covered tool");
+    let cases = [
+        (json!({}), NOT_LOADED),
+        (json!({"kungfu": STALE}), WRONG),
+        (json!({"kungfu": 7}), WRONG),
+        (json!({"kungfu": null}), WRONG),
+        (json!({"kungfu": [STALE]}), WRONG),
+        (json!({"kungfu": {"value": STALE}}), WRONG),
+    ];
+    // a session of its own for each case: the warning comes once per ruleset in a session
+    for (i, (args, message)) in cases.into_iter().enumerate() {
+        let mut c = in_session(&w, pd.path(), "agent:warn", &format!("r{i}"));
+        let v = c.call("rdy_tags", args.clone()).ok();
+        assert_eq!(advisories(&v), [warning(message, ruleset)], "{args}: {v}");
+    }
+    // the list of `rdy_instructions`, mistyped
+    for (i, held) in [json!(STALE), json!(5), json!(null), json!([7])]
+        .into_iter()
+        .enumerate()
+    {
+        let mut c = in_session(&w, pd.path(), "agent:list", &format!("r{i}"));
+        let r = c.call("rdy_instructions", json!({"kungfu": held}));
+        assert!(r.is_ok(), "{held}: {r:?}");
+    }
+}
+
+#[test]
+fn ap74_t6_another_unknown_argument_is_still_refused() {
+    let w = World::new();
+    let pd = w.project();
+    let mut c = in_session(&w, pd.path(), "agent:unknown", "u1");
+    for (tool, args) in [
+        ("rdy_tags", json!({"kungfoo": "x"})),
+        ("rdy_tags", json!({"Kungfu": "x", "kungfu": STALE})),
+        (
+            "rdy_instructions",
+            json!({"kungfoo": [STALE], "kungfu": [STALE]}),
+        ),
+        (
+            "rdy_session",
+            json!({"actor": "agent:unknown", "kungfoo": "x"}),
+        ),
+    ] {
+        let e = body(c.call(tool, args.clone()));
+        assert_eq!(e["code"], "E_BAD_INPUT", "{tool} {args}: {e}");
+        assert!(
+            e["message"].as_str().unwrap().contains("unknown parameter"),
+            "{e}"
+        );
+        // the error's list of parameters does not change
+        assert!(!e["fix"].as_str().unwrap().contains("kungfu"), "{e}");
     }
 }

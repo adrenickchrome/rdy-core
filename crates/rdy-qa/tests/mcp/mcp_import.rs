@@ -39,7 +39,7 @@ fn ui6_import_tool_has_the_exact_closed_schema() {
     keys.sort_unstable();
     assert_eq!(
         keys,
-        ["dir", "dry_run", "expected_source", "md", "view"],
+        ["dir", "dry_run", "expected_source", "kungfu", "md", "view"],
         "no hidden relay key"
     );
     // the description and the notes are full help's (D-6XAC2: the listing shows a caption)

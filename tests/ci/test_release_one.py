@@ -4,6 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -15,6 +16,7 @@ import test_release_candidate as base  # noqa: E402
 CANDIDATE = base.CANDIDATE
 ControllerError = base.ControllerError
 V, S, RUN_ID, ATTEMPT = base.V, base.S, base.RUN_ID, base.ATTEMPT
+BUILD_RUN_ID, GATE_RUN_ID = base.BUILD_RUN_ID, base.GATE_RUN_ID
 MAC, WIN, LINUX = CANDIDATE.RELEASE_TARGETS
 SAMPLE = b'a bounded synthetic stand-in for the frozen sample dump\n'
 sha = base.sha
@@ -68,10 +70,11 @@ class Release(unittest.TestCase):
     def inputs(self):
         return {t: self.build_input(t) for t in CANDIDATE.RELEASE_TARGETS}
 
-    def assemble(self, inputs=None, out=None, source=None):
+    def assemble(self, inputs=None, out=None, source=None, **runs):
         out = out or self.tmp / 'candidate'
+        runs = dict(base.release_runs(self.tmp, CANDIDATE.RELEASE_TARGETS), **runs)
         return CANDIDATE.assemble(inputs or self.inputs(), version=V, commit=S, run_id=RUN_ID,
-                                  run_attempt=ATTEMPT, out=out, source=source or self.source), out
+                                  run_attempt=ATTEMPT, out=out, source=source or self.source, **runs), out
 
     def refused(self, reason, **kw):
         out = self.tmp / ('out-' + str(len(list(self.tmp.iterdir()))))
@@ -92,7 +95,7 @@ class relc1_Candidate(Release):
         self.assertEqual((out / 'tally.rdydump').read_bytes(), SAMPLE)
         for target in (MAC, WIN, LINUX):
             self.assertEqual((out / name_of(target)).read_bytes(), self.archives[target])
-        self.assertEqual(record['schema'], 2)
+        self.assertEqual(record['schema'], 3)
         self.assertEqual([a['name'] for a in record['artifacts']], names)
         self.assertEqual(record['manifest_sha256'], sha(manifest.encode()))
         self.assertEqual(record['sample'], {'name': 'tally.rdydump', 'source': 'samples/tally/tally.rdydump',
@@ -111,7 +114,7 @@ class relc1_Candidate(Release):
         manifest = ''.join(sha(self.archives[t]) + '  ' + name_of(t) + '\n' for t in (MAC, WIN, LINUX))
         self.assertEqual((out / 'SHA256SUMS').read_bytes(), manifest.encode())
         self.assertEqual(sorted(p.name for p in out.iterdir()), sorted(names + ['SHA256SUMS', 'candidate.json']))
-        self.assertEqual(record['schema'], 2)
+        self.assertEqual(record['schema'], 3)
         self.assertNotIn('sample', record)
         self.assertEqual([a['name'] for a in record['artifacts']], names)
         self.assertEqual(CANDIDATE.load_release_candidate((out / 'candidate.json').read_bytes()), record)
@@ -181,9 +184,9 @@ class relc1_Candidate(Release):
         self.refused('the ' + WIN + ' build receipt does not match commit',
                      inputs=dict(good, **{WIN: self.build_input(WIN, receipt=receipt_of(
                          WIN, self.archives[WIN], commit='b' * 40))}))
-        self.refused('the ' + WIN + ' fast gate did not pass with every prerequisite',
+        self.refused("unknown field 'fast_gate'",
                      inputs=dict(good, **{WIN: self.build_input(WIN, receipt=receipt_of(
-                         WIN, self.archives[WIN], fast_gate=dict(base.FAST_GATE, prerequisite_skipped=1)))}))
+                         WIN, self.archives[WIN], fast_gate=dict(base.FAST_GATE)))}))
 
     def test_relc1_candidate_refuses_a_second_copy_of_an_output(self):
         self.assemble()
@@ -195,7 +198,7 @@ class relc1_Candidate(Release):
         record = CANDIDATE.assemble({MAC: base.Fixture.build_input(self.hist(), MAC),
                                      LINUX: base.Fixture.build_input(self.hist(), LINUX)},
                                     version=V, commit=S, run_id=RUN_ID, run_attempt=ATTEMPT,
-                                    out=self.tmp / 'historical')
+                                    out=self.tmp / 'historical', **base.release_runs(self.tmp, (MAC, LINUX)))
         self.assertEqual(record['schema'], 1)
         self.assertEqual(len(record['artifacts']), 2)
 
@@ -206,6 +209,96 @@ class relc1_Candidate(Release):
         shim.tmp = self.tmp
         shim.archives = {MAC: base.release_archive(MAC), LINUX: base.release_archive(LINUX)}
         return shim
+
+
+class ap74_t1_Assembly(Release):
+    """The assembly takes the builds of the build run and the counts of the gate run."""
+
+    def test_ap74_t1_assembly_refuses_a_receipt_of_another_run(self):
+        good = self.inputs()
+        # the candidate run's own id, another run, or an attempt the build run has not made is no build of it
+        for target in (MAC, WIN, LINUX):
+            for change, key in (({'run_id': RUN_ID}, 'run_id'), ({'run_id': BUILD_RUN_ID + 1}, 'run_id'),
+                                ({'run_attempt': ATTEMPT + 1}, 'run_attempt')):
+                with self.subTest(target=target, change=change):
+                    receipt = receipt_of(target, self.archives[target], **change)
+                    self.refused('the ' + target + ' build receipt does not match ' + key,
+                                 inputs=dict(good, **{target: self.build_input(target, receipt=receipt)}))
+        # the bound is the build run's attempt, not the candidate run's
+        late = {t: self.build_input(t, receipt=receipt_of(t, self.archives[t], run_attempt=5))
+                for t in CANDIDATE.RELEASE_TARGETS}
+        record, _ = self.assemble(inputs=late, build_run_attempt=5)
+        self.assertEqual((record['run_attempt'], [b['artifact']['name'] for b in record['builds']]),
+                         (ATTEMPT, ['rdy-candidate-' + t + '-a5' for t in (MAC, WIN, LINUX)]))
+
+    def test_ap74_t1_assembly_refuses_missing_or_failed_gate_counts(self):
+        good = base.gate_counts(self.tmp, CANDIDATE.RELEASE_TARGETS)
+        failed = self.tmp / 'failed.json'
+        for target in (MAC, WIN, LINUX):
+            missing = {t: f for t, f in good.items() if t != target}
+            self.refused('the candidate needs exactly the aarch64-apple-darwin, x86_64-pc-windows-msvc and '
+                         'x86_64-unknown-linux-gnu fast gate counts', fast_gates=missing)
+            self.refused('the ' + target + ' fast gate counts are missing',
+                         fast_gates=dict(good, **{target: self.tmp / 'absent.json'}))
+            for change, reason in (
+                    ({'failed': 1}, 'did not pass with every prerequisite'),
+                    ({'passed': 0}, 'did not pass with every prerequisite'),
+                    ({'prerequisite_skipped': 1}, 'did not pass with every prerequisite')):
+                failed.write_bytes(base.plain_json(dict(base.FAST_GATE, **change)))
+                self.refused('the ' + target + ' fast gate ' + reason, fast_gates=dict(good, **{target: failed}))
+            for data, reason in ((base.plain_json(dict(base.FAST_GATE, passed=1.0)), 'evidence holds a float'),
+                                 (b'{', 'evidence is not JSON'),
+                                 (b' ' * (CANDIDATE.RECORD_MAX + 1), 'evidence is larger than 65536 bytes')):
+                failed.write_bytes(data)
+                self.refused(reason, fast_gates=dict(good, **{target: failed}))
+        # a link is not a downloaded count file
+        link = self.tmp / 'link.json'
+        link.symlink_to(good[MAC])
+        self.refused('the ' + MAC + ' fast gate counts are missing', fast_gates=dict(good, **{MAC: link}))
+        # the counts are checked before anything is written: not even the output folder is made
+        made = []
+        real = CANDIDATE.assemble_into
+        import unittest.mock as mock
+        with mock.patch.object(CANDIDATE, 'assemble_into', lambda *a, **k: made.append(1) or real(*a, **k)):
+            failed.write_bytes(base.plain_json(dict(base.FAST_GATE, failed=1)))
+            self.refused('the ' + LINUX + ' fast gate did not pass with every prerequisite',
+                         fast_gates=dict(good, **{LINUX: failed}))
+        self.assertEqual(made, [])
+        for bad in ({'gate_run_id': 0}, {'build_run_id': 0}, {'build_run_attempt': True}):
+            self.refused('the gate run, the build run and its attempt are not positive integers', **bad)
+
+    def test_ap74_t1_the_record_names_both_runs(self):
+        counts = {t: dict(base.FAST_GATE, passed=100 + n) for n, t in enumerate(CANDIDATE.RELEASE_TARGETS)}
+        record, out = self.assemble(fast_gates=base.gate_counts(self.tmp / 'own', CANDIDATE.RELEASE_TARGETS, counts))
+        self.assertEqual((record['schema'], record['run_id'], record['gate_run_id'], record['build_run_id']),
+                         (3, RUN_ID, GATE_RUN_ID, BUILD_RUN_ID))
+        # each build keeps its target's counts of the gate run
+        self.assertEqual({b['target']: b['fast_gate'] for b in record['builds']}, counts)
+        raw = (out / 'candidate.json').read_bytes()
+        self.assertEqual(CANDIDATE.load_release_candidate(raw), record)
+
+        def refused(value, reason='the candidate record is malformed'):
+            with self.assertRaises(ControllerError) as caught:
+                CANDIDATE.load_release_candidate(CANDIDATE.canonical(value))
+            self.assertEqual(str(caught.exception), reason)
+
+        refused(dict(record, schema=2))
+        for key in ('gate_run_id', 'build_run_id'):
+            refused({k: v for k, v in record.items() if k != key}, "missing field '" + key + "'")
+            for value in (0, True, '8001', None):
+                refused(dict(record, **{key: value}))
+        # the command takes the same facts
+        files = base.gate_counts(self.tmp / 'own', CANDIDATE.RELEASE_TARGETS, counts)
+        argv = ['assemble', '--version', V, '--commit', S, '--run-id', str(RUN_ID), '--run-attempt', str(ATTEMPT),
+                '--gate-run-id', str(GATE_RUN_ID), '--build-run-id', str(BUILD_RUN_ID), '--build-run-attempt',
+                str(ATTEMPT), '--source', str(self.source), '--out', str(self.tmp / 'cli')]
+        for target, (folder, ident, digest) in self.inputs().items():
+            argv += ['--input', target + '=' + str(folder) + ',' + str(ident) + ',' + digest,
+                     '--fast-gate', target + '=' + str(files[target])]
+        done = subprocess.run([sys.executable, '-B', str(base.ROOT / 'scripts/release/candidate.py')] + argv,
+                              capture_output=True)
+        self.assertEqual((done.returncode, done.stderr), (0, b''))
+        self.assertEqual((self.tmp / 'cli' / 'candidate.json').read_bytes(), raw)
 
 
 class relc1_Windows(Release):

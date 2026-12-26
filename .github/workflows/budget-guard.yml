@@ -12,6 +12,7 @@ on:
       - crates/rdy-qa/src/bin/qa-gate.rs
       - crates/rdy-qa/src/gate_steps.rs
       - .github/workflows/gate.yml
+      - .github/workflows/release-build.yml
       - .github/workflows/release-candidate.yml
       - .github/workflows/budget-guard.yml
 permissions: {}
@@ -39,7 +40,8 @@ jobs:
           set -euo pipefail
           guarded=(release/gate-budget.json crates/rdy-qa/gate-allowances.json tests/ci/test_gate_budget.py
             scripts/release/gate_budget.py crates/rdy-qa/src/bin/qa-gate.rs crates/rdy-qa/src/gate_steps.rs
-            .github/workflows/gate.yml .github/workflows/release-candidate.yml .github/workflows/budget-guard.yml)
+            .github/workflows/gate.yml .github/workflows/release-build.yml .github/workflows/release-candidate.yml
+            .github/workflows/budget-guard.yml)
           # A new branch has no "before": compare with where it left main.
           if [ -z "$BEFORE" ] || [ "$BEFORE" = 0000000000000000000000000000000000000000 ] \
               || ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then

@@ -26,6 +26,8 @@ pub struct SessionParams {
     pub areas: Option<Vec<String>>,
     /// The harness session id the rules hook printed: rdy pairs it with this actor and run, so a compaction retires the session's rules.
     pub harness_session: Option<String>,
+    /// The profiles of this agent, such as reviewer: each ruleset with a matching profile:<name> selector arrives in full from rdy_instructions. [] clears them.
+    pub profile: Option<Vec<String>>,
 }
 
 /// The levels of the tree `rdy_overview` returns when the call names no `depth` (D-S033V).
@@ -55,15 +57,24 @@ fn writer() -> String {
 pub(crate) const MCP_HUMAN_CLAIM_FIX: &str =
     "claim your own agent: actor, and relay the person's words with rdy_answer";
 
+/// What [`checked_session`] accepts: the session, its role and its view, and the profiles the
+/// arguments claim (D-5HE10), `None` when they name none.
+pub(crate) struct Checked {
+    pub session: Session,
+    pub role: Role,
+    pub view: String,
+    pub profile: Option<Vec<String>>,
+}
+
 /// The checks of `rdy_session`'s arguments, in order, before anything changes: the role, the
-/// view's form, the agent claim (D-ME2C0), the claim against the call's `_meta` and the
-/// connection's (D-4PHYQ), and canon as a reader's view only (ses1). The session, its role and
-/// its view. The projectless server ([`crate::bootstrap`]) runs the same checks.
+/// harness session, the profile names (D-5HE10), the view's form, the agent claim (D-ME2C0),
+/// the claim against the call's `_meta` and the connection's (D-4PHYQ), and canon as a reader's
+/// view only (ses1). The projectless server ([`crate::bootstrap`]) runs the same checks.
 pub(crate) fn checked_session(
     p: &SessionParams,
     bound: Option<&crate::claims::Key>,
     stated: Option<&crate::claims::Asked>,
-) -> Result<(Session, Role, String), RdyError> {
+) -> Result<Checked, RdyError> {
     checked_session_with(p, bound, stated, crate::claims::mismatch)
 }
 
@@ -74,12 +85,17 @@ pub(crate) fn checked_session_with(
     bound: Option<&crate::claims::Key>,
     stated: Option<&crate::claims::Asked>,
     mismatch: fn() -> RdyError,
-) -> Result<(Session, Role, String), RdyError> {
+) -> Result<Checked, RdyError> {
     let role = crate::claims::parse_role(&p.role)?;
     // D-CDC9J: the harness session's form, before anything changes
     if let Some(id) = &p.harness_session {
         rdy_engine::kungfu_session::check_harness_session(id)?;
     }
+    let profile = p
+        .profile
+        .as_deref()
+        .map(crate::claims::parse_profiles)
+        .transpose()?;
     // D-CQMA4: the views of re-affirmation and adopt cards' landings are private
     if let Some(v) = p
         .view
@@ -109,7 +125,12 @@ pub(crate) fn checked_session_with(
             "pick another view name; only a reader session may use canon",
         ));
     }
-    Ok((session, role, view))
+    Ok(Checked {
+        session,
+        role,
+        view,
+        profile,
+    })
 }
 
 pub fn rdy_session(st: &mut McpState, p: SessionParams) -> Result<Value, RdyError> {
@@ -123,8 +144,12 @@ pub fn rdy_session(st: &mut McpState, p: SessionParams) -> Result<Value, RdyErro
     } else {
         crate::claims::mismatch
     };
-    let (session, role, view) =
-        checked_session_with(&p, st.bound.as_ref(), st.claim.as_ref(), mismatch)?;
+    let Checked {
+        session,
+        role,
+        view,
+        profile,
+    } = checked_session_with(&p, st.bound.as_ref(), st.claim.as_ref(), mismatch)?;
     let key = (session.actor.clone(), session.run.clone());
     // the configured person is resolved before anything changes: a refusal (an unreadable config,
     // an actor outside the form) leaves the earlier session, view and subscription as they were
@@ -139,6 +164,10 @@ pub fn rdy_session(st: &mut McpState, p: SessionParams) -> Result<Value, RdyErro
     // the connection to them: `claims::call`)
     let dedupe = st.claim.as_ref().and_then(crate::claims::Asked::dedupe);
     hub.claims().save(&key, view.clone(), role, dedupe)?;
+    // D-5HE10: a call without `profile` keeps the saved list; a changed one owes the reminder
+    if let Some(list) = profile {
+        hub.claims().save_profile(&key, list);
+    }
     // D-CDC9J: the harness session stated here or in the call's `_meta` pairs with the session
     let stated = st
         .claim
@@ -162,6 +191,7 @@ pub fn rdy_session(st: &mut McpState, p: SessionParams) -> Result<Value, RdyErro
     let mut out = json!({
         "view": st.view, "role": p.role, "areas": sub.areas, "propose": propose,
     });
+    add_profile(&mut out, &hub, &key);
     // s-4A488: what waits for the person, so the agent checks the queue at session start. The
     // count never hides a snoozed item; a queue that cannot be read does not fail the session.
     let query = PendingQuery {
@@ -195,6 +225,18 @@ pub fn rdy_session(st: &mut McpState, p: SessionParams) -> Result<Value, RdyErro
         }
     }
     Ok(out)
+}
+
+/// Puts the profiles saved for `key` on `rdy_session`'s reply, when the list is not empty.
+pub(crate) fn add_profile(
+    out: &mut Value,
+    hub: &crate::notify::NotifyHub,
+    key: &crate::claims::Key,
+) {
+    let saved = hub.claims().get(key).map(|s| s.profile).unwrap_or_default();
+    if !saved.is_empty() {
+        out["profile"] = json!(saved);
+    }
 }
 
 /// The tokens of the build warning (D-CCC6E) the reply of `rdy_session` is about to carry. A

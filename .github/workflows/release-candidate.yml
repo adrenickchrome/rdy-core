@@ -1,19 +1,19 @@
-# Build one immutable Release 1 candidate from refs/tags/candidate/v<V> at commit S. The check job finds the
-# gate.yml run that passed on a push of S to rel/<V>. Each native job (macOS arm64, Windows amd64, Linux amd64)
-# runs no test: it downloads that run's fast-gate counts for its target, builds from `git archive S` in a new
-# workspace with path remaps, packages with qa-release-package and refuses a binary that holds a host
-# path. The assembly job downloads each build by artifact id, checks its artifact digest, rehashes
-# every file, reads the frozen sample from S when samples/tally/ exists (it is optional for now) and writes
-# SHA256SUMS over exactly the three archives and that sample. The budget job estimates one gate pass of this
-# release against release/gate-budget.json and opens or updates an issue when it is over the target or the
-# ceiling; its result never stops the signature. The sign job then signs that SHA256SUMS once, after the source
-# check and the assembly passed, with the release key in AWS KMS through OIDC (environment release-sign-ci).
-# Each native install job then installs the signed archive of its target with the install checker that its
-# checker job built beside the builds, on the target's own runner; a failed install leaves the final timing
-# report incomplete and never retracts the signature. The publish job then makes the release from those bytes,
-# once every job has passed (environment release, the publisher App token). Nothing here writes code or a ref
-# to the repository; only the budget job may open an issue and only the publish job holds a secret. A reserved
-# or released version never builds again.
+# Assemble, sign, install and publish one immutable Release 1 candidate from refs/tags/candidate/v<V> at
+# commit S. The builds are not made here: release-build.yml made them on the push of S to rel/<V>, beside the
+# gate. The check job finds the gate.yml run and the release-build.yml run that passed on that push, and the id
+# and digest of each of the six build and checker artifacts. The assembly job checks the gate run's fast-gate
+# counts of the three targets before it writes anything, downloads each build by artifact id from the build
+# run, checks its artifact digest, rehashes every file, reads the frozen sample from S when samples/tally/
+# exists (it is optional for now) and writes SHA256SUMS over exactly the three archives and that sample. The
+# budget job estimates one gate pass of this release against release/gate-budget.json and opens or updates an
+# issue when it is over the target or the ceiling; its result never stops the signature. The sign job then
+# signs that SHA256SUMS once, after the source check and the assembly passed, with the release key in AWS KMS
+# through OIDC (environment release-sign-ci). Each native install job then installs the signed archive of its
+# target with the install checker of the build run, on the target's own runner; a failed install leaves the
+# final timing report incomplete and never retracts the signature. The publish job then makes the release from
+# those bytes, once every job has passed (environment release, the publisher App token). Nothing here writes
+# code or a ref to the repository; only the budget job may open an issue and only the publish job holds a
+# secret. A reserved or released version is never assembled or signed again.
 name: release-candidate
 on:
   push:
@@ -34,6 +34,20 @@ jobs:
       version: ${{ steps.check.outputs.version }}
       commit: ${{ steps.check.outputs.commit }}
       gate_run_id: ${{ steps.gate.outputs.gate_run_id }}
+      build_run_id: ${{ steps.build.outputs.build_run_id }}
+      build_run_attempt: ${{ steps.build.outputs.build_run_attempt }}
+      build_mac_id: ${{ steps.build.outputs.build_mac_id }}
+      build_mac_digest: ${{ steps.build.outputs.build_mac_digest }}
+      build_linux_id: ${{ steps.build.outputs.build_linux_id }}
+      build_linux_digest: ${{ steps.build.outputs.build_linux_digest }}
+      build_windows_id: ${{ steps.build.outputs.build_windows_id }}
+      build_windows_digest: ${{ steps.build.outputs.build_windows_digest }}
+      checker_mac_id: ${{ steps.build.outputs.checker_mac_id }}
+      checker_mac_digest: ${{ steps.build.outputs.checker_mac_digest }}
+      checker_linux_id: ${{ steps.build.outputs.checker_linux_id }}
+      checker_linux_digest: ${{ steps.build.outputs.checker_linux_digest }}
+      checker_windows_id: ${{ steps.build.outputs.checker_windows_id }}
+      checker_windows_digest: ${{ steps.build.outputs.checker_windows_digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -49,7 +63,7 @@ jobs:
           --ref "$CANDIDATE_REF" --sha "$CANDIDATE_SHA" --main refs/remotes/origin/main
           --github-output "$GITHUB_OUTPUT"
       - name: A gate run passed at S
-        # The newest gate.yml run that passed on a push of S to rel/<V>. No candidate builds without one.
+        # The newest gate.yml run that passed on a push of S to rel/<V>. No candidate is assembled without one.
         id: gate
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -58,389 +72,106 @@ jobs:
         run: >-
           python3 -B scripts/release/gate_budget.py gate-run --version "$VERSION" --commit "$COMMIT"
           --github-output "$GITHUB_OUTPUT"
-  build-mac:
-    name: Native candidate (aarch64-apple-darwin)
-    needs: check
-    runs-on: macos-26
-    # a hang guard, not a budget verdict: the budget job measures the time
-    timeout-minutes: 50
-    permissions:
-      actions: read
-      contents: read
-    outputs:
-      artifact_id: ${{ steps.upload.outputs.artifact-id }}
-      artifact_digest: ${{ steps.upload.outputs.artifact-digest }}
-    env:
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_PROFILE_TEST_DEBUG: "0"
-      CARGO_INCREMENTAL: "0"
-      COMMIT: ${{ needs.check.outputs.commit }}
-      VERSION: ${{ needs.check.outputs.version }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.check.outputs.commit }}
-          persist-credentials: false
-          fetch-depth: 0
-      - name: Candidate is still unreserved
-        # Again here: a re-run of a failed build job does not re-run the check job.
+      - name: A build run passed at S
+        # The newest release-build.yml run that passed on a push of S to rel/<V> (a dispatched run is never
+        # release evidence), with the id and digest of each job's artifact from the newest attempt that ran
+        # it and passed. No candidate is assembled without all six.
+        id: build
         env:
-          CANDIDATE_REF: ${{ github.ref }}
+          GITHUB_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.check.outputs.version }}
+          COMMIT: ${{ steps.check.outputs.commit }}
         run: >-
-          python3 -B scripts/release/candidate.py check-ref --repo "$GITHUB_WORKSPACE"
-          --ref "$CANDIDATE_REF" --sha "$COMMIT" --main refs/remotes/origin/main
-      - name: Toolchain
-        run: rustup toolchain install 1.99.0 --profile minimal
-      - name: Not root
-        run: test "$(id -u)" -ne 0
-      - name: Locked dependencies
-        run: cargo fetch --locked
-      - name: Fast gate counts of the gate run at S
-        # The counts that gate.yml's aarch64-apple-darwin job wrote after its gate passed on S. This job runs no test.
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: fast-gate-aarch64-apple-darwin
-          run-id: ${{ needs.check.outputs.gate_run_id }}
-          github-token: ${{ github.token }}
-          path: ${{ runner.temp }}/gate
-          digest-mismatch: error
-      - name: Build from git archive, package and inspect
-        run: >-
-          python3 -B scripts/release/candidate.py build --repo "$GITHUB_WORKSPACE" --commit "$COMMIT"
-          --version "$VERSION" --target aarch64-apple-darwin --work "$RUNNER_TEMP/rdy-candidate"
-          --fast-gate "$RUNNER_TEMP/gate/fast-gate.json" --run-id "$GITHUB_RUN_ID"
-          --run-attempt "$GITHUB_RUN_ATTEMPT" --out "$RUNNER_TEMP/candidate-out"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        id: upload
-        with:
-          name: rdy-candidate-aarch64-apple-darwin-a${{ github.run_attempt }}
-          path: ${{ runner.temp }}/candidate-out
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 90
-  build-linux:
-    name: Native candidate (x86_64-unknown-linux-gnu)
-    needs: check
-    runs-on: ubuntu-26.04
-    # a hang guard, not a budget verdict: the budget job measures the time
-    timeout-minutes: 50
-    permissions:
-      actions: read
-      contents: read
-    outputs:
-      artifact_id: ${{ steps.upload.outputs.artifact-id }}
-      artifact_digest: ${{ steps.upload.outputs.artifact-digest }}
-    env:
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_PROFILE_TEST_DEBUG: "0"
-      CARGO_INCREMENTAL: "0"
-      COMMIT: ${{ needs.check.outputs.commit }}
-      VERSION: ${{ needs.check.outputs.version }}
-    steps:
-      - name: Free disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
-          df -h /
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.check.outputs.commit }}
-          persist-credentials: false
-          fetch-depth: 0
-      - name: Candidate is still unreserved
-        # Again here: a re-run of a failed build job does not re-run the check job.
-        env:
-          CANDIDATE_REF: ${{ github.ref }}
-        run: >-
-          python3 -B scripts/release/candidate.py check-ref --repo "$GITHUB_WORKSPACE"
-          --ref "$CANDIDATE_REF" --sha "$COMMIT" --main refs/remotes/origin/main
-      - name: Toolchain
-        run: rustup toolchain install 1.99.0 --profile minimal
-      - name: Not root
-        run: test "$(id -u)" -ne 0
-      - name: Baseline x86-64 emulator
-        # The build step below runs the packaged Linux binary under qemu-x86_64 with a CPU model that has
-        # no SSE3, CX16 or LAHF-LM. There is no skip: a missing emulator refuses the candidate.
-        # The runner's own glibc can be the amd64v3 build, which refuses to load on that CPU model, so qemu
-        # loads the C runtime from a sysroot of the plain amd64 libc6 and libgcc-s1 (apt checks their hashes).
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-user
-          command -v qemu-x86_64
-          debs="$RUNNER_TEMP/baseline-debs"
-          sysroot="$RUNNER_TEMP/baseline-root"
-          mkdir -p "$debs/lists/partial" "$debs/cache/archives/partial" "$sysroot"
-          plain=(-o APT::Architecture-Variants= -o Debug::NoLocking=1
-                 -o "Dir::State::Lists=$debs/lists" -o "Dir::Cache=$debs/cache")
-          apt-get "${plain[@]}" update -qq
-          (cd "$debs" && apt-get "${plain[@]}" download libc6 libgcc-s1)
-          test "$(ls "$debs"/*.deb | wc -l)" -eq 2
-          if ls "$debs"/*.deb | grep -v '_amd64\.deb$'; then echo "not the plain amd64 build" >&2; exit 1; fi
-          for deb in "$debs"/*.deb; do dpkg-deb -x "$deb" "$sysroot"; done
-          ln -s usr/lib64 "$sysroot/lib64"
-          ln -s usr/lib "$sysroot/lib"
-          test -f "$sysroot/lib64/ld-linux-x86-64.so.2"
-          echo "RELEASE_BASELINE_SYSROOT=$sysroot" >> "$GITHUB_ENV"
-      - name: Locked dependencies
-        run: cargo fetch --locked
-      - name: Fast gate counts of the gate run at S
-        # The counts that gate.yml's x86_64-unknown-linux-gnu job wrote after its gate passed on S. This job runs no test.
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: fast-gate-x86_64-unknown-linux-gnu
-          run-id: ${{ needs.check.outputs.gate_run_id }}
-          github-token: ${{ github.token }}
-          path: ${{ runner.temp }}/gate
-          digest-mismatch: error
-      - name: Build from git archive, package and inspect
-        run: >-
-          python3 -B scripts/release/candidate.py build --repo "$GITHUB_WORKSPACE" --commit "$COMMIT"
-          --version "$VERSION" --target x86_64-unknown-linux-gnu --work "$RUNNER_TEMP/rdy-candidate"
-          --fast-gate "$RUNNER_TEMP/gate/fast-gate.json" --run-id "$GITHUB_RUN_ID"
-          --run-attempt "$GITHUB_RUN_ATTEMPT" --out "$RUNNER_TEMP/candidate-out"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        id: upload
-        with:
-          name: rdy-candidate-x86_64-unknown-linux-gnu-a${{ github.run_attempt }}
-          path: ${{ runner.temp }}/candidate-out
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 90
-  build-windows:
-    name: Native candidate (x86_64-pc-windows-msvc)
-    needs: check
-    runs-on: windows-2025
-    # a hang guard, not a budget verdict: the budget job measures the time
-    timeout-minutes: 50
-    permissions:
-      actions: read
-      contents: read
-    outputs:
-      artifact_id: ${{ steps.upload.outputs.artifact-id }}
-      artifact_digest: ${{ steps.upload.outputs.artifact-digest }}
-    env:
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_PROFILE_TEST_DEBUG: "0"
-      CARGO_INCREMENTAL: "0"
-      COMMIT: ${{ needs.check.outputs.commit }}
-      VERSION: ${{ needs.check.outputs.version }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.check.outputs.commit }}
-          persist-credentials: false
-          fetch-depth: 0
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
-        with:
-          python-version: "3.13"
-      - name: Candidate is still unreserved
-        # Again here: a re-run of a failed build job does not re-run the check job.
-        shell: pwsh
-        env:
-          CANDIDATE_REF: ${{ github.ref }}
-        run: >-
-          python -B scripts/release/candidate.py check-ref --repo $env:GITHUB_WORKSPACE
-          --ref $env:CANDIDATE_REF --sha $env:COMMIT --main refs/remotes/origin/main
-      - name: Toolchain
-        shell: pwsh
-        run: rustup toolchain install 1.99.0 --profile minimal
-      - name: Default toolchain
-        shell: pwsh
-        run: rustup default 1.99.0
-      - name: Fast gate counts of the gate run at S
-        # The counts that gate.yml's x86_64-pc-windows-msvc job wrote after its gate passed on S. This job runs no test.
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: fast-gate-x86_64-pc-windows-msvc
-          run-id: ${{ needs.check.outputs.gate_run_id }}
-          github-token: ${{ github.token }}
-          path: ${{ runner.temp }}/gate
-          digest-mismatch: error
-      - name: Build from git archive, package and inspect
-        shell: pwsh
-        run: >-
-          python -B scripts/release/candidate.py build --repo $env:GITHUB_WORKSPACE --commit $env:COMMIT
-          --version $env:VERSION --target x86_64-pc-windows-msvc --work "$env:RUNNER_TEMP\rdy-candidate"
-          --fast-gate "$env:RUNNER_TEMP\gate\fast-gate.json" --run-id $env:GITHUB_RUN_ID
-          --run-attempt $env:GITHUB_RUN_ATTEMPT --out "$env:RUNNER_TEMP\candidate-out"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        id: upload
-        with:
-          name: rdy-candidate-x86_64-pc-windows-msvc-a${{ github.run_attempt }}
-          path: ${{ runner.temp }}/candidate-out
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 90
-  checker-mac:
-    # The install checker of each target is built in its own job, beside the candidate builds. The manifest,
-    # the budget job and the signature never wait for it; only the install job of its target downloads it.
-    name: Install checker (aarch64-apple-darwin)
-    needs: check
-    runs-on: macos-26
-    # a hang guard, not a budget verdict: the budget job measures the time
-    timeout-minutes: 50
-    permissions:
-      contents: read
-    outputs:
-      checker_artifact_id: ${{ steps.checker.outputs.artifact-id }}
-    env:
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_PROFILE_TEST_DEBUG: "0"
-      CARGO_INCREMENTAL: "0"
-      COMMIT: ${{ needs.check.outputs.commit }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.check.outputs.commit }}
-          persist-credentials: false
-      - name: Toolchain
-        run: rustup toolchain install 1.99.0 --profile minimal
-      - name: Not root
-        run: test "$(id -u)" -ne 0
-      - name: Locked dependencies
-        run: cargo fetch --locked
-      - name: Build the install checker
-        # The install job runs it on the signed archive. It is its own artifact, never part of the candidate.
-        # It sets no byte of the signed archives, so it builds in the gate profile: the release profile with less
-        # optimisation and with debug assertions and overflow checks on. The candidate builds keep the release profile.
-        run: cargo build --locked --profile gate -p rdy-qa --bin qa-release-install
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        id: checker
-        with:
-          name: rdy-checker-aarch64-apple-darwin-a${{ github.run_attempt }}
-          path: target/gate/qa-release-install
-          if-no-files-found: error
-          retention-days: 90
-  checker-linux:
-    name: Install checker (x86_64-unknown-linux-gnu)
-    needs: check
-    runs-on: ubuntu-26.04
-    # a hang guard, not a budget verdict: the budget job measures the time
-    timeout-minutes: 50
-    permissions:
-      contents: read
-    outputs:
-      checker_artifact_id: ${{ steps.checker.outputs.artifact-id }}
-    env:
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_PROFILE_TEST_DEBUG: "0"
-      CARGO_INCREMENTAL: "0"
-      COMMIT: ${{ needs.check.outputs.commit }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.check.outputs.commit }}
-          persist-credentials: false
-      - name: Free disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
-          df -h /
-      - name: Toolchain
-        run: rustup toolchain install 1.99.0 --profile minimal
-      - name: Not root
-        run: test "$(id -u)" -ne 0
-      - name: Locked dependencies
-        run: cargo fetch --locked
-      - name: Build the install checker
-        # The install job runs it on the signed archive. It is its own artifact, never part of the candidate.
-        # It sets no byte of the signed archives, so it builds in the gate profile: the release profile with less
-        # optimisation and with debug assertions and overflow checks on. The candidate builds keep the release profile.
-        run: cargo build --locked --profile gate -p rdy-qa --bin qa-release-install
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        id: checker
-        with:
-          name: rdy-checker-x86_64-unknown-linux-gnu-a${{ github.run_attempt }}
-          path: target/gate/qa-release-install
-          if-no-files-found: error
-          retention-days: 90
-  checker-windows:
-    name: Install checker (x86_64-pc-windows-msvc)
-    needs: check
-    runs-on: windows-2025
-    # a hang guard, not a budget verdict: the budget job measures the time
-    timeout-minutes: 50
-    permissions:
-      contents: read
-    outputs:
-      checker_artifact_id: ${{ steps.checker.outputs.artifact-id }}
-    env:
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_PROFILE_TEST_DEBUG: "0"
-      CARGO_INCREMENTAL: "0"
-      COMMIT: ${{ needs.check.outputs.commit }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.check.outputs.commit }}
-          persist-credentials: false
-      - name: Toolchain
-        shell: pwsh
-        run: rustup toolchain install 1.99.0 --profile minimal
-      - name: Default toolchain
-        shell: pwsh
-        run: rustup default 1.99.0
-      - name: Build the install checker
-        # The install job runs it on the signed archive. It is its own artifact, never part of the candidate.
-        # It sets no byte of the signed archives, so it builds in the gate profile: the release profile with less
-        # optimisation and with debug assertions and overflow checks on. The candidate builds keep the release profile.
-        shell: pwsh
-        run: cargo build --locked --profile gate -p rdy-qa --bin qa-release-install
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        id: checker
-        with:
-          name: rdy-checker-x86_64-pc-windows-msvc-a${{ github.run_attempt }}
-          path: target/gate/qa-release-install.exe
-          if-no-files-found: error
-          retention-days: 90
+          python3 -B scripts/release/gate_budget.py build-run --version "$VERSION" --commit "$COMMIT"
+          --github-output "$GITHUB_OUTPUT"
   assemble:
     name: Candidate manifest
-    needs: [check, build-mac, build-windows, build-linux]
+    needs: [check]
     runs-on: ubuntu-24.04
     timeout-minutes: 1
     permissions:
+      actions: read
       contents: read
     outputs:
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
     env:
       COMMIT: ${{ needs.check.outputs.commit }}
       VERSION: ${{ needs.check.outputs.version }}
-      MAC_ID: ${{ needs.build-mac.outputs.artifact_id }}
-      MAC_DIGEST: ${{ needs.build-mac.outputs.artifact_digest }}
-      WINDOWS_ID: ${{ needs.build-windows.outputs.artifact_id }}
-      WINDOWS_DIGEST: ${{ needs.build-windows.outputs.artifact_digest }}
-      LINUX_ID: ${{ needs.build-linux.outputs.artifact_id }}
-      LINUX_DIGEST: ${{ needs.build-linux.outputs.artifact_digest }}
+      GATE_RUN_ID: ${{ needs.check.outputs.gate_run_id }}
+      BUILD_RUN_ID: ${{ needs.check.outputs.build_run_id }}
+      BUILD_RUN_ATTEMPT: ${{ needs.check.outputs.build_run_attempt }}
+      MAC_ID: ${{ needs.check.outputs.build_mac_id }}
+      MAC_DIGEST: ${{ needs.check.outputs.build_mac_digest }}
+      WINDOWS_ID: ${{ needs.check.outputs.build_windows_id }}
+      WINDOWS_DIGEST: ${{ needs.check.outputs.build_windows_digest }}
+      LINUX_ID: ${{ needs.check.outputs.build_linux_id }}
+      LINUX_DIGEST: ${{ needs.check.outputs.build_linux_digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.check.outputs.commit }}
           persist-credentials: false
-      # Each build is fetched by its artifact id as the uploaded ZIP; the script checks the
-      # artifact digest itself, then every file digest against the build receipt.
+      # Each build is fetched from the build run by its artifact id as the uploaded ZIP; the script checks
+      # the artifact digest itself, then every file digest against the build receipt.
       - name: Download the aarch64-apple-darwin build
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          artifact-ids: ${{ needs.build-mac.outputs.artifact_id }}
+          artifact-ids: ${{ needs.check.outputs.build_mac_id }}
+          run-id: ${{ needs.check.outputs.build_run_id }}
+          github-token: ${{ github.token }}
           path: ${{ runner.temp }}/in/aarch64-apple-darwin
           skip-decompress: true
           digest-mismatch: error
       - name: Download the x86_64-pc-windows-msvc build
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          artifact-ids: ${{ needs.build-windows.outputs.artifact_id }}
+          artifact-ids: ${{ needs.check.outputs.build_windows_id }}
+          run-id: ${{ needs.check.outputs.build_run_id }}
+          github-token: ${{ github.token }}
           path: ${{ runner.temp }}/in/x86_64-pc-windows-msvc
           skip-decompress: true
           digest-mismatch: error
       - name: Download the x86_64-unknown-linux-gnu build
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          artifact-ids: ${{ needs.build-linux.outputs.artifact_id }}
+          artifact-ids: ${{ needs.check.outputs.build_linux_id }}
+          run-id: ${{ needs.check.outputs.build_run_id }}
+          github-token: ${{ github.token }}
           path: ${{ runner.temp }}/in/x86_64-unknown-linux-gnu
           skip-decompress: true
+          digest-mismatch: error
+      - name: Fast gate counts of the gate run at S (aarch64-apple-darwin)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fast-gate-aarch64-apple-darwin
+          run-id: ${{ needs.check.outputs.gate_run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/gate/aarch64-apple-darwin
+          digest-mismatch: error
+      - name: Fast gate counts of the gate run at S (x86_64-pc-windows-msvc)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fast-gate-x86_64-pc-windows-msvc
+          run-id: ${{ needs.check.outputs.gate_run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/gate/x86_64-pc-windows-msvc
+          digest-mismatch: error
+      - name: Fast gate counts of the gate run at S (x86_64-unknown-linux-gnu)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fast-gate-x86_64-unknown-linux-gnu
+          run-id: ${{ needs.check.outputs.gate_run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/gate/x86_64-unknown-linux-gnu
           digest-mismatch: error
       - name: Rehash and write SHA256SUMS over exactly the three archives and the frozen sample, if any
         run: >-
           python3 -B scripts/release/candidate.py assemble --version "$VERSION" --commit "$COMMIT"
-          --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT"
+          --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" --gate-run-id "$GATE_RUN_ID"
+          --build-run-id "$BUILD_RUN_ID" --build-run-attempt "$BUILD_RUN_ATTEMPT"
+          --fast-gate "aarch64-apple-darwin=$RUNNER_TEMP/gate/aarch64-apple-darwin/fast-gate.json"
+          --fast-gate "x86_64-pc-windows-msvc=$RUNNER_TEMP/gate/x86_64-pc-windows-msvc/fast-gate.json"
+          --fast-gate "x86_64-unknown-linux-gnu=$RUNNER_TEMP/gate/x86_64-unknown-linux-gnu/fast-gate.json"
           --input "aarch64-apple-darwin=$RUNNER_TEMP/in/aarch64-apple-darwin,$MAC_ID,$MAC_DIGEST"
           --input "x86_64-pc-windows-msvc=$RUNNER_TEMP/in/x86_64-pc-windows-msvc,$WINDOWS_ID,$WINDOWS_DIGEST"
           --input "x86_64-unknown-linux-gnu=$RUNNER_TEMP/in/x86_64-unknown-linux-gnu,$LINUX_ID,$LINUX_DIGEST"
@@ -465,8 +196,9 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
   budget:
     # One gate pass of the release (release/gate-budget.json) at release commit S, the commit the check job
-    # verified: the newest passing gate.yml push attempt on rel/<V> and this run's attempt, each copied job counted
-    # once as the job that ran it, as GitHub timed them, plus the signing and install-check allowances (an
+    # verified: the newest passing gate.yml and release-build.yml push attempts on rel/<V> and this run's attempt,
+    # overlaps counted once and each copied job counted once as the job that ran it, as GitHub timed them, plus
+    # the signing and install-check allowances (an
     # estimate; the orchestrator reads the actual sign and install jobs with --final after they finish). Every
     # other run and attempt at S is waste: its own row, never a verdict. Over the target (1,800 s) it opens or
     # updates the gate-time-over-target issue; over the ceiling (2,700 s) the gate-budget-breach issue. It exits 0
@@ -582,14 +314,16 @@ jobs:
           if-no-files-found: error
           retention-days: 90
   install-mac:
-    # The signed aarch64-apple-darwin archive, installed and run on its own runner by the checker that checker-mac built.
+    # The signed aarch64-apple-darwin archive, installed and run on its own runner by the checker that the
+    # build run's checker-mac job built.
     name: Native install (aarch64-apple-darwin)
-    needs: [check, checker-mac, assemble, sign]
+    needs: [check, assemble, sign]
     if: ${{ !cancelled() && needs.sign.result == 'success' }}
     runs-on: macos-26
     # a hang guard, not a budget verdict
     timeout-minutes: 30
     permissions:
+      actions: read
       contents: read
     env:
       COMMIT: ${{ needs.check.outputs.commit }}
@@ -616,7 +350,9 @@ jobs:
       - name: Download the install checker
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          artifact-ids: ${{ needs.checker-mac.outputs.checker_artifact_id }}
+          artifact-ids: ${{ needs.check.outputs.checker_mac_id }}
+          run-id: ${{ needs.check.outputs.build_run_id }}
+          github-token: ${{ github.token }}
           path: ${{ runner.temp }}/checker
           merge-multiple: true
           digest-mismatch: error
@@ -635,14 +371,16 @@ jobs:
             --version "$VERSION" --commit "$COMMIT" --target aarch64-apple-darwin \
             --unpack "$work/unpack" --prefix "$work/rdy-$VERSION"
   install-linux:
-    # The signed x86_64-unknown-linux-gnu archive, installed and run on its own runner by the checker that checker-linux built.
+    # The signed x86_64-unknown-linux-gnu archive, installed and run on its own runner by the checker that the
+    # build run's checker-linux job built.
     name: Native install (x86_64-unknown-linux-gnu)
-    needs: [check, checker-linux, assemble, sign]
+    needs: [check, assemble, sign]
     if: ${{ !cancelled() && needs.sign.result == 'success' }}
     runs-on: ubuntu-26.04
     # a hang guard, not a budget verdict
     timeout-minutes: 30
     permissions:
+      actions: read
       contents: read
     env:
       COMMIT: ${{ needs.check.outputs.commit }}
@@ -669,7 +407,9 @@ jobs:
       - name: Download the install checker
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          artifact-ids: ${{ needs.checker-linux.outputs.checker_artifact_id }}
+          artifact-ids: ${{ needs.check.outputs.checker_linux_id }}
+          run-id: ${{ needs.check.outputs.build_run_id }}
+          github-token: ${{ github.token }}
           path: ${{ runner.temp }}/checker
           merge-multiple: true
           digest-mismatch: error
@@ -688,16 +428,17 @@ jobs:
             --version "$VERSION" --commit "$COMMIT" --target x86_64-unknown-linux-gnu \
             --unpack "$work/unpack" --prefix "$work/rdy-$VERSION"
   install-windows:
-    # The signed x86_64-pc-windows-msvc archive, installed and run on its own runner by the checker that
-    # checker-windows built. The download folder is in the runner's profile, which only that account and the
-    # administrators reach.
+    # The signed x86_64-pc-windows-msvc archive, installed and run on its own runner by the checker that the
+    # build run's checker-windows job built. The download folder is in the runner's profile, which only that
+    # account and the administrators reach.
     name: Native install (x86_64-pc-windows-msvc)
-    needs: [check, checker-windows, assemble, sign]
+    needs: [check, assemble, sign]
     if: ${{ !cancelled() && needs.sign.result == 'success' }}
     runs-on: windows-2025
     # a hang guard, not a budget verdict
     timeout-minutes: 30
     permissions:
+      actions: read
       contents: read
     env:
       COMMIT: ${{ needs.check.outputs.commit }}
@@ -727,7 +468,9 @@ jobs:
       - name: Download the install checker
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          artifact-ids: ${{ needs.checker-windows.outputs.checker_artifact_id }}
+          artifact-ids: ${{ needs.check.outputs.checker_windows_id }}
+          run-id: ${{ needs.check.outputs.build_run_id }}
+          github-token: ${{ github.token }}
           path: ${{ runner.temp }}/checker
           merge-multiple: true
           digest-mismatch: error
@@ -755,8 +498,8 @@ jobs:
     # in the release environment (a candidate/v* tag); the job token stays read-only. A job that fails after the
     # draft exists leaves the draft for a person to check.
     name: Publish release
-    needs: [check, build-mac, build-linux, build-windows, checker-mac, checker-linux, checker-windows, assemble, budget, sign, install-mac, install-linux, install-windows]
-    if: ${{ !cancelled() && needs.check.result == 'success' && needs.build-mac.result == 'success' && needs.build-linux.result == 'success' && needs.build-windows.result == 'success' && needs.checker-mac.result == 'success' && needs.checker-linux.result == 'success' && needs.checker-windows.result == 'success' && needs.assemble.result == 'success' && needs.budget.result == 'success' && needs.sign.result == 'success' && needs.install-mac.result == 'success' && needs.install-linux.result == 'success' && needs.install-windows.result == 'success' }}
+    needs: [check, assemble, budget, sign, install-mac, install-linux, install-windows]
+    if: ${{ !cancelled() && needs.check.result == 'success' && needs.assemble.result == 'success' && needs.budget.result == 'success' && needs.sign.result == 'success' && needs.install-mac.result == 'success' && needs.install-linux.result == 'success' && needs.install-windows.result == 'success' }}
     runs-on: ubuntu-24.04
     # a hang guard, not a budget verdict
     timeout-minutes: 15

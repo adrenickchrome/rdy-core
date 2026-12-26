@@ -290,11 +290,16 @@ impl RdyServer {
         Arc::clone(&self.state.lock().unwrap_or_else(|p| p.into_inner()).agent)
     }
 
-    /// The sum of every family router, the server's one tool registry.
+    /// The sum of every family router, the server's one tool registry, each tool's input schema
+    /// with the `kungfu` argument it takes ([`kungfu::declare`]).
     fn router() -> ToolRouter<Self> {
-        Self::family_routers()
+        let mut router = Self::family_routers()
             .into_iter()
-            .fold(ToolRouter::new(), |a, b| a + b)
+            .fold(ToolRouter::new(), |a, b| a + b);
+        for route in router.map.values_mut() {
+            kungfu::declare(&mut route.attr);
+        }
+        router
     }
 
     /// Every registered tool's full metadata, in name order: what full help reads
@@ -1455,6 +1460,7 @@ mod tests {
             view: None,
             areas: None,
             harness_session: None,
+            profile: None,
         };
         let out = serde_json::to_value(server.run("rdy_session", Ok(p), tools::rdy_session).await)
             .unwrap()
@@ -1748,6 +1754,7 @@ mod tests {
             view: None,
             areas: None,
             harness_session: None,
+            profile: None,
         };
         let out = serde_json::to_value(server.run("rdy_session", Ok(p), tools::rdy_session).await)
             .unwrap();
@@ -2256,6 +2263,7 @@ mod mcp1_id_tests {
             view: None,
             areas: None,
             harness_session: None,
+            profile: None,
         };
         let out = serde_json::to_value(server.run("rdy_session", Ok(p), tools::rdy_session).await)
             .unwrap()
@@ -2272,6 +2280,7 @@ mod mcp1_id_tests {
             view: None,
             areas: None,
             harness_session: None,
+            profile: None,
         };
         let out = serde_json::to_value(server.run("rdy_session", Ok(p), tools::rdy_session).await)
             .unwrap();
@@ -2295,6 +2304,7 @@ mod mcp1_id_tests {
             view: None,
             areas: None,
             harness_session: None,
+            profile: None,
         };
         let out =
             serde_json::to_value(server.run("rdy_session", Ok(bad), tools::rdy_session).await)
@@ -2311,6 +2321,7 @@ mod mcp1_id_tests {
             view: None,
             areas: None,
             harness_session: None,
+            profile: None,
         };
         let out = serde_json::to_value(server.run("rdy_session", Ok(ok), tools::rdy_session).await)
             .unwrap();

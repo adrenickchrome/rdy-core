@@ -5,12 +5,9 @@
 //! its bytes. No predecessor byte moves, and no check on the words of the guidance moves with
 //! the capture.
 //!
-//! The cut adds no command, flag or error, so `cli.tree` is the predecessor's. `release_contract.rs`
-//! selects the latest successor of this one (`release_0740_contract.rs`), because its capture is
-//! the one that moved. The command tree is walked
-//! by `rdy-cli`'s `contract` and the rule listing is read by `cli_rules`; both compare `cli.tree`
-//! and keep naming the M5c fixture, whose tree this one holds byte for byte (`ae34`). A successor
-//! that changes the tree moves them with it.
+//! The cut adds no command, flag or error, so `cli.tree` is the predecessor's. A later successor
+//! (`release_0740_contract.rs`) changes the tree, so `release_contract.rs`, `rdy-cli`'s
+//! `contract` and `cli_rules` all select it.
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -46,13 +43,10 @@ const AE3_ALLOWED_DELTA: &[&str] = &[
     "removed /mcp/tools/rdy_context/input_schema/required",
 ];
 
-/// The fixture that the selector in `file` (a path from the workspace root) names now.
-pub(crate) fn selected_by(file: &str) -> &'static str {
-    if file.ends_with("tests/release/release_contract.rs") {
-        crate::release_0740_contract::SUCCESSOR
-    } else {
-        PREDECESSOR
-    }
+/// The fixture that the selector in `file` (a path from the workspace root) names now: every
+/// selector names the latest successor.
+pub(crate) fn selected_by(_file: &str) -> &'static str {
+    crate::release_0740_contract::SUCCESSOR
 }
 
 fn contracts() -> PathBuf {
@@ -95,8 +89,7 @@ fn ae31_successor_starts_from_the_byte_copy_of_the_m5c_fixture() {
     assert_eq!(sha(PREDECESSOR), PREDECESSOR_SHA, "{PREDECESSOR} is frozen");
     assert_eq!(INITIAL_COPY_SHA, PREDECESSOR_SHA);
     // the copy receipt is permanent; the capture that follows it extends the successor
-    let (old, new) = (read(PREDECESSOR), read(SUCCESSOR));
-    assert!(new.is_object());
+    assert!(read(SUCCESSOR).is_object());
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     for selector in [
         "crates/rdy-qa/tests/release/release_contract.rs",
@@ -123,16 +116,7 @@ fn ae31_successor_starts_from_the_byte_copy_of_the_m5c_fixture() {
                 );
             }
         }
-        // a selector that stays with the frozen fixture reads only the tree, and the tree is
-        // the same in both
-        if selected == PREDECESSOR {
-            assert_eq!(new["cli"]["tree"], old["cli"]["tree"], "{selector}");
-        }
     }
-    assert_eq!(
-        selected_by("crates/rdy-qa/tests/release/release_contract.rs"),
-        crate::release_0740_contract::SUCCESSOR
-    );
 }
 
 #[test]

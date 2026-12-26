@@ -482,12 +482,12 @@ fn spv9_mcp_schema_and_error_rows_describe_the_same_contract() {
     };
     assert_eq!(
         keys_of(site["inputSchema"]["properties"].as_object().unwrap()),
-        ["only", "profile", "scope"]
+        ["kungfu", "only", "profile", "scope"]
     );
     let props = help("rdy_site")["inputSchema"]["properties"]
         .as_object()
         .unwrap();
-    assert_eq!(keys_of(props), ["only", "profile", "scope"]);
+    assert_eq!(keys_of(props), ["kungfu", "only", "profile", "scope"]);
     assert_eq!(props["profile"]["description"], PROFILE_HELP);
     assert_eq!(props["only"]["description"], ONLY_HELP);
     assert!(

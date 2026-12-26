@@ -482,7 +482,8 @@ fn without_kungfu_row(names: &[String]) -> Vec<String> {
 
 /// rpl34: a tool that the contract lists cannot be missing from the kungfu table. The check names
 /// a tool with no row (so a new tool added to the fixture without one fails here), and the new
-/// tool `rdy_links` is a warn-mode read of `rdy:read`. No schema discloses the argument.
+/// tool `rdy_links` is a warn-mode read of `rdy:read`. No schema of the released contract names the
+/// argument, and today's registry lists it on every tool with a row (D-EQ96Q).
 #[test]
 fn rpl34_new_tool_cannot_omit_kungfu() {
     let now = read("repo-links-v1.json");
@@ -514,11 +515,26 @@ fn rpl34_new_tool_cannot_omit_kungfu() {
         assert!(rdy_engine::kungfu::policy(hub).is_none(), "{hub}");
         assert!(!listed.iter().any(|n| n == hub), "{hub}");
     }
-    // the argument is no parameter of any tool
+    // the released contract names the argument on no tool
     for (tool, entry) in now["mcp"]["tools"].as_object().expect("tools") {
         assert!(
             entry["input_schema"]["properties"].get("kungfu").is_none(),
             "{tool} discloses the kungfu argument"
+        );
+    }
+    // D-EQ96Q: today each listed tool that has a ruleset takes it as an optional string, and
+    // `rdy_instructions` as a list
+    for tool in &listed {
+        let help = rdy_mcp::tool_listing::help(tool).expect("a registered tool");
+        let want = match tool.as_str() {
+            "rdy_session" => None,
+            "rdy_instructions" => Some("array"),
+            _ => Some("string"),
+        };
+        assert_eq!(
+            help["inputSchema"]["properties"]["kungfu"]["type"].as_str(),
+            want,
+            "{tool}"
         );
     }
 }

@@ -15,6 +15,7 @@ use rdy_mcp::server::{RdyServer, serve};
 use rdy_model::Role;
 use rdy_qa::edit_loop::spec_doc;
 use rdy_qa::fixtures::{project, write};
+use rdy_qa::instructions::{Set, author, plain};
 use rdy_qa::mcp::{INSTRUCTIONS_TOOL, KungfuCache};
 use rdy_qa::tensions::{put, upd};
 use serde_json::{Value, json};
@@ -83,6 +84,15 @@ impl Fixture {
         let (dir, mut r) = project();
         seed(&mut r);
         r.close().unwrap();
+        Fixture::serve(dir, hub, tune)
+    }
+
+    /// The closed project in `dir`, served on `hub`, with `tune` on the HTTP side.
+    fn serve(
+        dir: tempfile::TempDir,
+        hub: Arc<NotifyHub>,
+        tune: impl FnOnce(HttpMcp) -> HttpMcp,
+    ) -> Fixture {
         let home = tempfile::tempdir().unwrap();
         let engine: Arc<dyn Engine> = Arc::new(
             Local::open(dir.path())
@@ -914,4 +924,60 @@ async fn mht3_claim_capacity_and_call_queue_are_bounded() {
         assert_eq!(ov["session"]["actor"], "agent:f1");
     }
     assert_eq!(f.mcp.queued(&kq), 0);
+}
+
+/// D-5HE10: the claimed profiles over HTTP, as on stdio.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ap74_t4_http_and_projectless_claims_work() {
+    let (dir, r) = project();
+    r.close().unwrap();
+    author(
+        dir.path(),
+        "Small changes keep review cheap",
+        &[Set {
+            name: "reviewing",
+            title: "Reviewing",
+            required: false,
+            lead: None,
+            rules: &[(&["profile:reviewer"], "Read the whole diff.")],
+        }],
+    );
+    let f = Fixture::serve(dir, NotifyHub::new(), |m| m);
+    let rules = async |meta: Value| {
+        let v = Fixture::ok(f.call_raw(INSTRUCTIONS_TOOL, json!({}), meta).await);
+        v["instructions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["layer"] != "rdy")
+            .map(|r| plain(r["text"].as_str().unwrap()))
+            .collect::<Vec<_>>()
+    };
+    // rdy_session states its claim in its own arguments, with no `_meta`
+    let s = Fixture::ok(
+        f.call_raw(
+            "rdy_session",
+            json!({"actor": "agent:a", "run": "a1", "role": "reader", "profile": ["reviewer"]}),
+            json!({}),
+        )
+        .await,
+    );
+    assert_eq!(s["profile"], json!(["reviewer"]), "{s}");
+    let a = claim("agent:a", "a1");
+    assert_eq!(rules(a.clone()).await, ["Read the whole diff."]);
+    // `_meta` holds for its call, and another run claims nothing
+    let none = with(a.clone(), "rdy/profile", json!([]));
+    assert!(rules(none).await.is_empty());
+    assert_eq!(rules(a.clone()).await, ["Read the whole diff."]);
+    let other = claim("agent:a", "a2");
+    assert!(rules(other.clone()).await.is_empty());
+    let own = with(other.clone(), "rdy/profile", json!(["reviewer"]));
+    assert_eq!(rules(own).await, ["Read the whole diff."]);
+    assert!(rules(other).await.is_empty());
+    let bad = with(a.clone(), "rdy/profile", json!(["none"]));
+    assert_eq!(
+        refusal(f.call_raw(INSTRUCTIONS_TOOL, json!({}), bad).await).1,
+        "profile \"none\" is not a profile name"
+    );
+    assert_eq!(rules(a).await, ["Read the whole diff."]);
 }

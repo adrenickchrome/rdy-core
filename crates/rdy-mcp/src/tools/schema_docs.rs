@@ -100,7 +100,7 @@ pub(super) fn supporting_example(block_type: &str) -> Option<Value> {
 }
 
 /// ain1 (D-4W1ZR, D-8X04F): what an instruction is, in `rdy_schema {block_type: "instruction"}`.
-pub const INSTRUCTION_DOC: &str = "An instruction holds one rule for agents. Keep the rule, its why and how to apply it in one body. Put it under a doc or a section. A doc that holds instructions is a ruleset: its title names the ruleset, and its first paragraph says when to load it. applies_to holds 1 to 1024 selectors, each at most 256 bytes: all, area:<name>, type:<name>, act:<write|decide|propose|relay|review|publish|redact>, path:<glob> or command:<words>. An instruction with all is required. The other selectors are hints for the agent; the rules hook uses path: and command: to warn before a covered edit or command. An area that the pack lacks warns with W_INSTRUCTION_SELECTOR and matches nothing. locked is false by default, and it counts only in a set's own project. A decided_by link to a decision is required and gives the reason: put links: {decided_by: [<decision id>]} on the create op. An instruction has no key: refer to it by its id.";
+pub const INSTRUCTION_DOC: &str = "An instruction holds one rule for agents. Keep the rule, its why and how to apply it in one body. Put it under a doc or a section. A doc that holds instructions is a ruleset: its title names the ruleset, and its first paragraph says when to load it. applies_to holds 1 to 1024 selectors, each at most 256 bytes: all, area:<name>, type:<name>, act:<write|decide|propose|relay|review|publish|redact>, path:<glob>, command:<words> or profile:<name>. An instruction with all is required. The other selectors are hints for the agent; the rules hook uses path: and command: to warn before a covered edit or command. An area that the pack lacks warns with W_INSTRUCTION_SELECTOR and matches nothing. locked is false by default, and it counts only in a set's own project. A decided_by link to a decision is required and gives the reason: put links: {decided_by: [<decision id>]} on the create op. An instruction has no key: refer to it by its id.";
 
 /// ain1 (D-8X04F): how a doc becomes a required ruleset, in `rdy_schema`.
 pub const REQUIRED_DOC_RULE: &str = "Set required: true on a ruleset's doc to make every instruction under it required. Write it with rdy_write: update the doc's fields.";
@@ -158,7 +158,10 @@ mod tests {
             .strip_prefix("use ")
             .expect("the fix names the forms to use")
             .replace(", or ", " or ");
-        assert!(forms.ends_with("path:<glob> or command:<words>"), "{forms}");
+        assert!(
+            forms.ends_with("path:<glob>, command:<words> or profile:<name>"),
+            "{forms}"
+        );
         assert!(
             INSTRUCTION_DOC.contains(&format!("each at most 256 bytes: {forms}. ")),
             "{INSTRUCTION_DOC}"

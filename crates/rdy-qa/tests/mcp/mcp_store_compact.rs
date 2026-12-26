@@ -366,12 +366,12 @@ fn mh7_the_tool_is_listed_with_its_description_and_one_property() {
         .find(|t| t["name"] == "rdy_compact")
         .expect("rdy_compact is listed");
     let props = tool["inputSchema"]["properties"].as_object().unwrap();
-    assert_eq!(props.keys().collect::<Vec<_>>(), ["dry_run"]);
+    assert_eq!(props.keys().collect::<Vec<_>>(), ["dry_run", "kungfu"]);
     // the description and the note are full help's (D-6XAC2: the listing shows a caption)
     let help = c.tool_help("rdy_compact");
     assert_eq!(help["description"], DESCRIPTION);
     let props = help["inputSchema"]["properties"].as_object().unwrap();
-    assert_eq!(props.keys().collect::<Vec<_>>(), ["dry_run"]);
+    assert_eq!(props.keys().collect::<Vec<_>>(), ["dry_run", "kungfu"]);
     assert_eq!(
         props["dry_run"]["description"],
         "true: report bytes without punching holes. Default false."

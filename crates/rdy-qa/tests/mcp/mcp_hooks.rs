@@ -609,8 +609,8 @@ fn m4a4_kungfu_warns_without_blocking_hooks() {
     assert_eq!(v["code"], "E_BAD_INPUT", "{v}");
     assert_eq!(advisories(&v), [warning(WRONG)], "{v}");
 
-    // `kungfu` is stripped only at the MCP boundary: the engine's request never takes it, and
-    // the schema never shows it
+    // `kungfu` is stripped only at the MCP boundary: the engine's request never takes it. The
+    // listed schema names it, as a string with no value (D-EQ96Q)
     let mut with_key = outside_edit();
     with_key["kungfu"] = json!(right);
     let e = HookRequest::from_value(&with_key).unwrap_err();
@@ -623,7 +623,12 @@ fn m4a4_kungfu_warns_without_blocking_hooks() {
     );
     let tools = c.tools();
     let t = tools.iter().find(|t| t["name"] == "rdy_hook").unwrap();
-    assert!(!t.to_string().contains("kungfu"), "{t}");
+    assert_eq!(
+        t["inputSchema"]["properties"]["kungfu"],
+        json!({"type": "string"}),
+        "{t}"
+    );
+    assert!(!t.to_string().contains("kf-"), "{t}");
     c.alive();
 }
 

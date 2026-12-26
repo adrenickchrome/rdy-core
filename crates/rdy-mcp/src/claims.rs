@@ -7,6 +7,11 @@
 //! the actor and run in the [`Registry`] its server's hub owns; a call's `rdy/role` holds for that
 //! call only. Saved settings expire one hour after the last call that used them.
 //!
+//! D-5HE10: a claim may name the agent's profiles, `rdy/profile` in `_meta` or `profile` on
+//! `rdy_session`. `rdy_session` saves its list with the other settings; a call's `rdy/profile`
+//! holds for that call only. A profile selects rules and grants nothing: no permission, view or
+//! approval reads it.
+//!
 //! D-CDC9J: a call may also state its harness session, `rdy/harness_session` in `_meta` or
 //! `harness_session` on `rdy_session`, as the rules hook asks. The project's session registry
 //! pairs it with the call's actor and run ([`rdy_engine::kungfu_session::SessionRegistry::pair`]),
@@ -14,6 +19,7 @@
 use crate::notify::NotifyHub;
 use crate::params::parse_params_strict as parse_params;
 use crate::tools::{McpState, no_session};
+use rdy_engine::instructions::LoadRequest;
 use rdy_engine::{E_BAD_INPUT, E_LIMIT, E_PERMISSION, RdyError, Session};
 use rdy_model::Role;
 use rmcp::model::JsonObject;
@@ -34,6 +40,8 @@ pub const ROLE: &str = "rdy/role";
 pub const DEDUPE: &str = "rdy/dedupe";
 /// The `_meta` key of the caller's harness session (D-CDC9J).
 pub const HARNESS_SESSION: &str = "rdy/harness_session";
+/// The `_meta` key of this call's profiles (D-5HE10).
+pub const PROFILE: &str = "rdy/profile";
 
 /// The most saved session settings one registry holds.
 pub const MAX_SETTINGS: usize = 1024;
@@ -56,6 +64,8 @@ pub struct Claim {
     pub dedupe: Option<bool>,
     /// The harness session to pair with the actor and run (D-CDC9J).
     pub harness_session: Option<String>,
+    /// This call's profiles (D-5HE10), as [`parse_profiles`] gives them.
+    pub profile: Option<Vec<String>>,
 }
 
 /// What one request's `_meta` states about who acts.
@@ -68,6 +78,7 @@ pub enum Asked {
         role: Option<Role>,
         dedupe: Option<bool>,
         harness_session: Option<String>,
+        profile: Option<Vec<String>>,
     },
 }
 
@@ -105,6 +116,14 @@ impl Asked {
             } => harness_session.as_deref(),
         }
     }
+
+    /// This call's profiles, if stated (D-5HE10).
+    pub fn profile(&self) -> Option<&[String]> {
+        match self {
+            Asked::Claim(c) => c.profile.as_deref(),
+            Asked::Options { profile, .. } => profile.as_deref(),
+        }
+    }
 }
 
 /// An actor and its run: the key of saved settings and of a connection's claim.
@@ -123,6 +142,8 @@ pub struct Settings {
     /// ain4: a complete `rdy_instructions` reply went out for this actor and run, so its
     /// overview and briefings carry no reminder. In memory only; `rdy_session` keeps it.
     pub instructions_read: bool,
+    /// The profiles `rdy_session` claimed (D-5HE10), as [`parse_profiles`] gives them.
+    pub profile: Vec<String>,
     /// The last call that used them.
     pub touched: Instant,
 }
@@ -281,6 +302,7 @@ impl Registry {
             .unwrap_or(false);
         let daemon_build_warned = entries.get(key).is_some_and(|s| s.daemon_build_warned);
         let instructions_read = entries.get(key).is_some_and(|s| s.instructions_read);
+        let profile = entries.get(key).map(|s| s.profile.clone());
         entries.insert(
             key.clone(),
             Settings {
@@ -289,10 +311,25 @@ impl Registry {
                 dedupe,
                 daemon_build_warned,
                 instructions_read,
+                profile: profile.unwrap_or_default(),
                 touched: now,
             },
         );
         Ok(())
+    }
+
+    /// Replaces the profiles of `key`'s saved settings with `profile`, as [`parse_profiles`]
+    /// gives them; nothing without settings. A changed list clears the instructions read bit, so
+    /// the reminder comes back (D-5HE10).
+    pub fn save_profile(&self, key: &Key, profile: Vec<String>) {
+        let (mut entries, now) = self.live();
+        if let Some(s) = entries.settings.get_mut(key) {
+            s.touched = now;
+            if s.profile != profile {
+                s.profile = profile;
+                s.instructions_read = false;
+            }
+        }
     }
 
     /// Saves the dedupe setting of `key`. Settings that do not exist yet, or hold no role and view
@@ -323,6 +360,7 @@ impl Registry {
                 dedupe,
                 daemon_build_warned: false,
                 instructions_read: false,
+                profile: vec![],
                 touched: now,
             },
         );
@@ -348,6 +386,7 @@ impl Registry {
                     dedupe: false,
                     daemon_build_warned: true,
                     instructions_read: false,
+                    profile: vec![],
                     touched: now,
                 },
             );
@@ -383,6 +422,7 @@ impl Registry {
                     dedupe: false,
                     daemon_build_warned: false,
                     instructions_read: true,
+                    profile: vec![],
                     touched: now,
                 },
             );
@@ -452,6 +492,22 @@ pub fn agent_session(actor: String, run: Option<String>, role: Role) -> Result<S
     })
 }
 
+/// The claimed profile names `names` as a list (D-5HE10). The engine checks their count, then
+/// each name's form; the list is sorted and holds no name twice.
+pub fn parse_profiles(names: &[String]) -> Result<Vec<String>, RdyError> {
+    let load = LoadRequest::default().with_profiles(names)?;
+    Ok(load.profiles().into_iter().map(str::to_string).collect())
+}
+
+/// The profiles a call of `key` claims: the ones its `_meta` states, for that call alone, else
+/// the ones saved for `key` in `claims`.
+pub fn call_profiles(claims: &Registry, asked: Option<&Asked>, key: &Key) -> Vec<String> {
+    match asked.and_then(Asked::profile) {
+        Some(stated) => stated.to_vec(),
+        None => claims.get(key).map(|s| s.profile).unwrap_or_default(),
+    }
+}
+
 /// The closed set of claim keys, for the unknown-key refusal and its nearest key.
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -463,6 +519,8 @@ struct MetaKeys {
     dedupe: Option<Value>,
     #[serde(rename = "rdy/harness_session")]
     harness_session: Option<Value>,
+    #[serde(rename = "rdy/profile")]
+    profile: Option<Value>,
     #[serde(rename = "rdy/role")]
     role: Option<Value>,
     #[serde(rename = "rdy/run")]
@@ -504,6 +562,13 @@ struct HarnessSessionValue {
     v: String,
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[allow(dead_code)]
+struct ProfileValue {
+    #[serde(rename = "rdy/profile")]
+    v: Vec<String>,
+}
+
 /// The refusal for the value of `key`, in the parameter vocabulary, if its type is wrong.
 fn check_type(key: &str, value: &Value) -> Result<(), RdyError> {
     let one: JsonObject = [(key.to_string(), value.clone())].into_iter().collect();
@@ -512,6 +577,7 @@ fn check_type(key: &str, value: &Value) -> Result<(), RdyError> {
         RUN => parse_params::<RunValue>(META, one).map(drop),
         ROLE => parse_params::<RoleValue>(META, one).map(drop),
         HARNESS_SESSION => parse_params::<HarnessSessionValue>(META, one).map(drop),
+        PROFILE => parse_params::<ProfileValue>(META, one).map(drop),
         _ => parse_params::<DedupeValue>(META, one).map(drop),
     }
 }
@@ -519,8 +585,8 @@ fn check_type(key: &str, value: &Value) -> Result<(), RdyError> {
 /// What a request's `_meta` states about who acts: `None` when it has no `rdy/` key. Metadata
 /// outside that namespace is ignored. The checks, in order: unknown `rdy/` keys (the first in
 /// bytewise order, with the nearest key), value types (actor, run, role, dedupe, harness
-/// session), both of actor and run or neither, the role, the harness session's form, then the
-/// actor and run forms and the human claim.
+/// session, profile), both of actor and run or neither, the role, the harness session's form,
+/// the profile names, then the actor and run forms and the human claim.
 pub fn parse(meta: Option<&JsonObject>) -> Result<Option<Asked>, RdyError> {
     let ours: JsonObject = meta
         .into_iter()
@@ -532,7 +598,7 @@ pub fn parse(meta: Option<&JsonObject>) -> Result<Option<Asked>, RdyError> {
         return Ok(None);
     }
     parse_params::<MetaKeys>(META, ours.clone())?;
-    for key in [ACTOR, RUN, ROLE, DEDUPE, HARNESS_SESSION] {
+    for key in [ACTOR, RUN, ROLE, DEDUPE, HARNESS_SESSION, PROFILE] {
         if let Some(v) = ours.get(key) {
             check_type(key, v)?;
         }
@@ -563,12 +629,25 @@ pub fn parse(meta: Option<&JsonObject>) -> Result<Option<Asked>, RdyError> {
             Ok::<_, RdyError>(id.to_string())
         })
         .transpose()?;
+    let profile = ours
+        .get(PROFILE)
+        .and_then(Value::as_array)
+        .map(|list| {
+            // each item is a string: its type was checked above
+            let names: Vec<String> = list
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect();
+            parse_profiles(&names)
+        })
+        .transpose()?;
     let dedupe = ours.get(DEDUPE).and_then(Value::as_bool);
     let Some(actor) = ours.get(ACTOR).and_then(Value::as_str) else {
         return Ok(Some(Asked::Options {
             role,
             dedupe,
             harness_session,
+            profile,
         }));
     };
     let run = ours.get(RUN).and_then(Value::as_str).map(str::to_string);
@@ -579,6 +658,7 @@ pub fn parse(meta: Option<&JsonObject>) -> Result<Option<Asked>, RdyError> {
         role,
         dedupe,
         harness_session,
+        profile,
     })))
 }
 
@@ -806,14 +886,28 @@ mod tests {
         assert_eq!(e.message, "_meta: unknown parameter \"rdy/actr\"");
         assert_eq!(
             e.fix,
-            "did you mean \"rdy/actor\"? the parameters here are rdy/actor, rdy/dedupe, rdy/harness_session, rdy/role, rdy/run"
+            "did you mean \"rdy/actor\"? the parameters here are rdy/actor, rdy/dedupe, rdy/harness_session, rdy/profile, rdy/role, rdy/run"
         );
         let e = err(json!({"rdy/zzzzzz": 1}));
         assert_eq!(
             e.fix,
-            "remove \"rdy/zzzzzz\"; the parameters here are rdy/actor, rdy/dedupe, rdy/harness_session, rdy/role, rdy/run"
+            "remove \"rdy/zzzzzz\"; the parameters here are rdy/actor, rdy/dedupe, rdy/harness_session, rdy/profile, rdy/role, rdy/run"
         );
-        // types in actor, run, role, dedupe order
+        // types in actor, run, role, dedupe order, then the profile (D-5HE10)
+        let e = err(json!({"rdy/profile": "reviewer", "rdy/actor": "agent:a"}));
+        assert_eq!(
+            (e.code, e.message.as_str(), e.fix.as_str()),
+            (
+                E_BAD_INPUT,
+                "_meta: parameter \"rdy/profile\" must be a list of strings, not a string",
+                "pass \"rdy/profile\" as a list of strings"
+            )
+        );
+        let e = err(json!({"rdy/profile": [], "rdy/dedupe": "x"}));
+        assert_eq!(
+            e.message,
+            "_meta: parameter \"rdy/dedupe\" must be a boolean, not a string"
+        );
         let e = err(json!({"rdy/dedupe": "x", "rdy/run": 1, "rdy/actor": "agent:a"}));
         assert_eq!(
             (e.code, e.message.as_str(), e.fix.as_str()),

@@ -9,7 +9,12 @@ use crate::common;
 use rdy_engine::answer::AnswerRequest;
 use rdy_engine::answer::relay::RelayInput;
 use rdy_engine::engine::{Engine, Local};
-use rdy_engine::instructions::{Caller, Contribution, LoadRequest, PersonHost};
+use rdy_engine::instruction_coverage::{
+    CoverageInput, InstructionAct, ToolInput, covering, covering_menu, covering_tool,
+};
+use rdy_engine::instructions::{
+    self, Caller, Contribution, Layer, LoadRequest, MenuEntry, PersonHost,
+};
 use rdy_engine::instructions_config::{PersonPath, PersonSource};
 use rdy_engine::kungfu_session::SessionRegistry;
 use rdy_engine::pending::{CARD_MAX_TOKENS, Item, PendingQuery};
@@ -397,4 +402,66 @@ fn r6206_fresh_assessment_keeps_proposer_coverage() {
     // the approver, a person with no agent marks, does not change it either; the fresh card lands
     let landed = approve(&e, &p, &fresh.card_hash).expect("the corrected card lands");
     assert_eq!(landed, json!(true));
+}
+
+/// ap74 (D-5HE10): a profile selector covers no act, type, area, path or command, also when its
+/// name is the word that another form would match, so the card names no ruleset for it.
+#[test]
+fn ap74_t2_a_profile_selector_covers_no_call() {
+    let fx = seeded(&[
+        ("write", &["profile:write"]),
+        ("claim", &["profile:claim"]),
+        ("reviewer", &["profile:reviewer"]),
+        ("cargo", &["profile:cargo"]),
+    ]);
+    let input = CoverageInput {
+        acts: InstructionAct::ALL.into_iter().collect(),
+        blocks: ["claim", "reviewer", "write"]
+            .map(|w| (w.to_string(), w.to_string()))
+            .to_vec(),
+    };
+    let tool = ToolInput::read(
+        &fx.path,
+        &["claim", "reviewer", "write"].map(|w| fx.path.join(w).display().to_string()),
+        Some("cargo test; write; reviewer"),
+    );
+    assert!(!tool.is_empty());
+    let r = Rdy::open(&fx.path).unwrap();
+    let inventory = instructions::inventory(&r.read(), Layer::Project).unwrap();
+    let hints: Vec<&str> = inventory
+        .entries()
+        .iter()
+        .flat_map(|e| &e.rows)
+        .flat_map(|row| &row.selectors)
+        .map(String::as_str)
+        .collect();
+    for w in ["write", "claim", "reviewer", "cargo"] {
+        assert!(
+            hints.contains(&format!("profile:{w}").as_str()),
+            "{hints:?}"
+        );
+    }
+    assert_eq!(covering(&inventory, &input), Vec::<String>::new());
+    assert_eq!(covering_tool(&inventory, &tool), Vec::<String>::new());
+    let menu = [MenuEntry {
+        id: fx.handles[0].clone(),
+        name: "write".to_string(),
+        when: String::new(),
+        layer: Layer::Project,
+        required: false,
+        tokens: 1,
+        hints: hints.iter().map(|s| s.to_string()).collect(),
+    }];
+    assert_eq!(covering_menu(&menu, &input), Vec::<String>::new());
+    r.close().unwrap();
+
+    // a proposal of an agent that loaded nothing: no ruleset is named as not held
+    let marks = Arc::new(SessionRegistry::new());
+    let e = fx.engine(&marks);
+    let p = agent_proposes(
+        &e,
+        "r1",
+        json!([{"op": "update", "id": fx.x.to_string(), "body": "X holds, as written."}]),
+    );
+    assert_eq!(coverage(&item_of(&e, &p)), ALL_HELD);
 }

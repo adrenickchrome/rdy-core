@@ -73,7 +73,7 @@ def facts(**over):
     """Facts at the very start of a release: nothing exists but main."""
     t = trust()
     base = {'version': '0.70.0', 'main_head': MAIN, 'sha': MAIN, 'release': None, 'rel_head': None, 'gate': None,
-            'trust': t, 'security': empty_security(t), 'candidate_tag': False, 'candidate': None}
+            'build': None, 'trust': t, 'security': empty_security(t), 'candidate_tag': False, 'candidate': None}
     base.update(over)
     return base
 
@@ -83,6 +83,7 @@ def at_gate(**over):
 
 
 GATE_OK = {'run_id': 11, 'attempt': 1, 'status': 'completed', 'conclusion': 'success'}
+BUILD_OK = {'run_id': 12, 'attempt': 1, 'status': 'completed', 'conclusion': 'success'}
 PUBLISH_JOB = 'Publish release'
 CAND_RUNNING = {'run_id': 21, 'attempt': 2, 'status': 'in_progress', 'conclusion': None, 'artifact_id': None,
                 'publish': {'status': 'in_progress', 'conclusion': None}}
@@ -90,8 +91,12 @@ CAND_OK = {'run_id': 21, 'attempt': 2, 'status': 'completed', 'conclusion': 'suc
            'publish': {'status': 'completed', 'conclusion': 'success'}}
 
 
-def at_security(**over):
+def at_build(**over):
     return at_gate(gate=GATE_OK, **over)
+
+
+def at_security(**over):
+    return at_build(**dict({'build': BUILD_OK}, **over))
 
 
 def at_candidate(**over):
@@ -104,7 +109,7 @@ def at_publish(**over):
     return at_candidate(candidate_tag=True, candidate=CAND_OK, **over)
 
 
-BUILDS = (facts, at_gate, at_security, at_candidate, at_publish)
+BUILDS = (facts, at_gate, at_build, at_security, at_candidate, at_publish)
 
 
 def states(plan):
@@ -112,8 +117,8 @@ def states(plan):
 
 
 class StageTests(unittest.TestCase):
-    def test_the_stages_are_exactly_the_six_that_ship(self):
-        self.assertEqual(ra.STAGES, ('published', 'rel', 'gate', 'security', 'candidate', 'publish'))
+    def test_the_stages_are_exactly_the_seven_that_ship(self):
+        self.assertEqual(ra.STAGES, ('published', 'rel', 'gate', 'build', 'security', 'candidate', 'publish'))
         self.assertEqual([stage for stage, _ in states(ra.decide(facts()))], list(ra.STAGES))
         self.assertEqual([stage for stage, _ in states(ra.decide(facts(release={'draft': False})))], list(ra.STAGES))
 
@@ -133,7 +138,8 @@ class StageTests(unittest.TestCase):
         self.assertEqual(plan['stages'][1]['stage'], 'rel')
         self.assertEqual(plan['stages'][1]['state'], 'todo')
         self.assertEqual(plan['next_action'], {'kind': 'hand', 'text': 'push rel/0.70.0 at ' + MAIN})
-        self.assertEqual(states(plan)[2:], [(n, 'pending') for n in ('gate', 'security', 'candidate', 'publish')])
+        self.assertEqual(states(plan)[2:],
+                         [(n, 'pending') for n in ('gate', 'build', 'security', 'candidate', 'publish')])
         self.assertEqual(plan['holds'], [])
 
     def test_gate_absent_or_in_progress_waits(self):
@@ -150,7 +156,47 @@ class StageTests(unittest.TestCase):
         self.assertEqual(states(plan)[2], ('gate', 'hold'))
         self.assertTrue(any(h['kind'] == 'gate' for h in plan['holds']))
         plan = ra.decide(at_gate(gate=GATE_OK))
-        self.assertEqual(states(plan)[2:4], [('gate', 'done'), ('security', 'wait')])
+        self.assertEqual(states(plan)[2:5], [('gate', 'done'), ('build', 'wait'), ('security', 'pending')])
+
+    def test_ap74_t1_the_tag_waits_for_the_build_run(self):
+        ready = at_candidate()
+        self.assertEqual(ra.decide(ready)['next_action']['kind'], 'push-candidate')
+        for run in (None, dict(BUILD_OK, status='queued', conclusion=None),
+                    dict(BUILD_OK, status='in_progress', conclusion=None)):
+            with self.subTest(run=run):
+                plan = ra.decide(dict(ready, build=run))
+                self.assertEqual(plan['next_action'], {'kind': 'wait', 'text': 'wait'})
+                self.assertEqual(states(plan)[2:5], [('gate', 'done'), ('build', 'wait'), ('security', 'pending')])
+        for conclusion in ('failure', 'cancelled', 'timed_out', 'skipped'):
+            with self.subTest(conclusion=conclusion):
+                plan = ra.decide(dict(ready, build=dict(BUILD_OK, conclusion=conclusion)))
+                reason = 'build run 12 concluded ' + conclusion
+                self.assertEqual(plan['next_action'], {'kind': 'hold', 'text': 'hold: ' + reason})
+                self.assertEqual(plan['holds'], [{'kind': 'build', 'reason': reason}])
+                self.assertEqual(states(plan)[3], ('build', 'hold'))
+        # read from GitHub: the newest push run of release-build.yml at S on rel/<V>, and no other run
+        runs = '/actions/workflows/release-build.yml/runs'
+        for rows, expected in (([], 'wait'), ([run_row(12, conclusion='failure')], 'hold'),
+                               ([run_row(12, event='workflow_dispatch')], 'wait'),
+                               ([run_row(12, head_sha='c' * 40)], 'wait'),
+                               ([run_row(12, head_branch='main')], 'wait'),
+                               ([run_row(12, conclusion='failure'), run_row(13)], 'push-candidate')):
+            with self.subTest(rows=rows):
+                table = dict(ready_table(), **{runs: (200, {'workflow_runs': rows})})
+                transport = FakeTransport(table)
+                f = ra.read_facts(ra.Api(transport, 'o/r'), checkout_show(), MAIN, '0.70.0')
+                self.assertEqual(ra.decide(f)['next_action']['kind'], expected)
+                query = [url for url, _ in transport.calls if runs in url]
+                self.assertEqual(len(query), 1)
+                for part in ('event=push', 'branch=rel%2F0.70.0', 'head_sha=' + S):
+                    self.assertIn(part, query[0])
+                # the tag is never pushed before that run passed
+                if expected != 'push-candidate':
+                    refused = FakeTransport(table)
+                    with self.assertRaises(ra.Failure):
+                        ra.push(ra.Api(refused, 'o/r'), ra.RefWriter(refused, 'o/r'), checkout_show(), MAIN,
+                                '0.70.0', S)
+                    self.assertEqual(refused.posts, [])
 
     def security_with(self, path_index=0, **over):
         """At the security stage with every workflow passing except one, which `over` changes."""
@@ -167,14 +213,14 @@ class StageTests(unittest.TestCase):
         plan = ra.decide(f)
         self.assertEqual(plan['next_action']['kind'], 'hold')
         self.assertIn(path, plan['next_action']['text'])
-        self.assertEqual(states(plan)[3], ('security', 'hold'))
+        self.assertEqual(states(plan)[4], ('security', 'hold'))
 
     def test_security_a_newer_failure_over_an_older_success_holds(self):
         # The reader keeps only the newest completed run, so [newer failure, older success] reaches `decide` as the
         # failure; the reader test below pins that choice. An older success never clears it.
         f, path = self.security_with(run_id=9, conclusion='failure', job_conclusion='failure')
         plan = ra.decide(f)
-        self.assertEqual(states(plan)[3], ('security', 'hold'))
+        self.assertEqual(states(plan)[4], ('security', 'hold'))
         self.assertEqual(plan['next_action']['kind'], 'hold')
         reason = plan['next_action']['text']
         self.assertIn(path, reason)
@@ -184,7 +230,7 @@ class StageTests(unittest.TestCase):
     def test_security_a_newer_run_in_progress_over_an_older_success_waits(self):
         f, _ = self.security_with(newer_in_progress=True)
         plan = ra.decide(f)
-        self.assertEqual(states(plan)[3], ('security', 'wait'))
+        self.assertEqual(states(plan)[4], ('security', 'wait'))
         self.assertEqual(plan['next_action']['kind'], 'wait')
 
     def test_security_newest_success_with_a_failed_named_job_holds(self):
@@ -192,7 +238,7 @@ class StageTests(unittest.TestCase):
             with self.subTest(job_conclusion=conclusion):
                 f, path = self.security_with(run_id=12, job_conclusion=conclusion)
                 plan = ra.decide(f)
-                self.assertEqual(states(plan)[3], ('security', 'hold'))
+                self.assertEqual(states(plan)[4], ('security', 'hold'))
                 reason = plan['next_action']['text']
                 self.assertIn(path, reason)
                 self.assertIn('run 12', reason)
@@ -204,15 +250,15 @@ class StageTests(unittest.TestCase):
         job = sorted(f['security'][path]['jobs'])[0]
         f['security'][path]['jobs'][job] = []
         plan = ra.decide(f)
-        self.assertEqual(states(plan)[3], ('security', 'hold'))
+        self.assertEqual(states(plan)[4], ('security', 'hold'))
         self.assertIn(job, plan['next_action']['text'])
         self.assertIn('missing', plan['next_action']['text'])
         f['security'][path]['jobs'][job] = [{'status': 'completed', 'conclusion': 'success'}] * 2
         plan = ra.decide(f)
-        self.assertEqual(states(plan)[3], ('security', 'hold'))
+        self.assertEqual(states(plan)[4], ('security', 'hold'))
         self.assertIn('repeated', plan['next_action']['text'])
         del f['security'][path]['jobs'][job]
-        self.assertEqual(states(ra.decide(f))[3], ('security', 'hold'))
+        self.assertEqual(states(ra.decide(f))[4], ('security', 'hold'))
 
     def test_security_a_hold_in_one_workflow_is_not_hidden_by_a_wait_in_another(self):
         f = at_security()
@@ -220,15 +266,15 @@ class StageTests(unittest.TestCase):
         first, second = sorted(f['security'])[:2]
         f['security'][first] = security_run(f['trust'], first, conclusion='failure')
         f['security'][second] = no_security_run()
-        self.assertEqual(states(ra.decide(f))[3], ('security', 'hold'))
+        self.assertEqual(states(ra.decide(f))[4], ('security', 'hold'))
 
     def test_security_every_required_job_passed_is_done(self):
         plan = ra.decide(at_candidate())
-        self.assertEqual(states(plan)[3], ('security', 'done'))
+        self.assertEqual(states(plan)[4], ('security', 'done'))
 
     def test_missing_candidate_tag_is_the_push_candidate_action_at_s(self):
         plan = ra.decide(at_candidate())
-        self.assertEqual(states(plan)[3:], [('security', 'done'), ('candidate', 'todo'), ('publish', 'pending')])
+        self.assertEqual(states(plan)[4:], [('security', 'done'), ('candidate', 'todo'), ('publish', 'pending')])
         self.assertEqual(plan['next_action'], {'kind': 'push-candidate', 'text': 'push candidate/v0.70.0 at ' + S})
         self.assertEqual((plan['version'], plan['sha']), ('0.70.0', S))
         self.assertEqual(plan['holds'], [])
@@ -243,29 +289,29 @@ class StageTests(unittest.TestCase):
     def test_a_candidate_tag_with_no_run_yet_waits(self):
         plan = ra.decide(at_candidate(candidate_tag=True, candidate=None))
         self.assertEqual(plan['next_action'], {'kind': 'wait', 'text': 'wait'})
-        self.assertEqual(states(plan)[4:], [('candidate', 'wait'), ('publish', 'pending')])
+        self.assertEqual(states(plan)[5:], [('candidate', 'wait'), ('publish', 'pending')])
 
     def test_a_running_candidate_run_makes_publish_wait_on_its_publish_job(self):
         plan = ra.decide(at_candidate(candidate_tag=True, candidate=CAND_RUNNING))
         self.assertEqual(plan['next_action'], {'kind': 'wait', 'text': 'wait'})
-        self.assertEqual(states(plan)[4:], [('candidate', 'done'), ('publish', 'wait')])
-        self.assertIn('run 21', plan['stages'][5]['detail'])
-        self.assertIn('Publish release', plan['stages'][5]['detail'])
-        self.assertIn('in_progress', plan['stages'][5]['detail'])
-        self.assertEqual(plan['stages'][5]['record'], {'run_id': 21})
+        self.assertEqual(states(plan)[5:], [('candidate', 'done'), ('publish', 'wait')])
+        self.assertIn('run 21', plan['stages'][6]['detail'])
+        self.assertIn('Publish release', plan['stages'][6]['detail'])
+        self.assertIn('in_progress', plan['stages'][6]['detail'])
+        self.assertEqual(plan['stages'][6]['record'], {'run_id': 21})
 
     def test_a_publish_job_not_yet_listed_is_not_started_and_waits(self):
         plan = ra.decide(at_candidate(candidate_tag=True, candidate=dict(CAND_RUNNING, publish=None)))
-        self.assertEqual((plan['next_action']['kind'], states(plan)[5]), ('wait', ('publish', 'wait')))
-        self.assertIn('not started', plan['stages'][5]['detail'])
+        self.assertEqual((plan['next_action']['kind'], states(plan)[6]), ('wait', ('publish', 'wait')))
+        self.assertIn('not started', plan['stages'][6]['detail'])
 
     def test_a_successful_candidate_run_still_waits_on_its_publish_job_until_the_release_is_published(self):
         plan = ra.decide(at_publish())
         self.assertEqual(plan['next_action'], {'kind': 'wait', 'text': 'wait'})
-        self.assertEqual(plan['stages'][4]['state'], 'done')
-        self.assertEqual(plan['stages'][4]['record'], {'run_id': 21, 'attempt': 2, 'artifact_id': 31})
-        self.assertEqual(states(plan)[5], ('publish', 'wait'))
-        self.assertIn('concluded success', plan['stages'][5]['detail'])
+        self.assertEqual(plan['stages'][5]['state'], 'done')
+        self.assertEqual(plan['stages'][5]['record'], {'run_id': 21, 'attempt': 2, 'artifact_id': 31})
+        self.assertEqual(states(plan)[6], ('publish', 'wait'))
+        self.assertIn('concluded success', plan['stages'][6]['detail'])
         # a draft is not published
         self.assertEqual(ra.decide(at_publish(release={'draft': True}))['next_action']['kind'], 'wait')
 
@@ -275,24 +321,24 @@ class StageTests(unittest.TestCase):
                 plan = ra.decide(at_candidate(candidate_tag=True, candidate=dict(CAND_OK, conclusion=conclusion)))
                 self.assertEqual(plan['next_action']['kind'], 'hold')
                 self.assertIn('candidate run 21 concluded ' + conclusion, plan['next_action']['text'])
-                self.assertEqual(states(plan)[4:], [('candidate', 'hold'), ('publish', 'pending')])
+                self.assertEqual(states(plan)[5:], [('candidate', 'hold'), ('publish', 'pending')])
                 self.assertTrue(any(h['kind'] == 'candidate' and 'run 21' in h['reason'] for h in plan['holds']))
 
     def test_a_publish_job_that_ended_without_success_is_a_hold_that_names_the_run(self):
         job = {'status': 'completed', 'conclusion': 'failure'}
         plan = ra.decide(at_candidate(candidate_tag=True, candidate=dict(CAND_OK, publish=job)))
-        self.assertEqual((plan['next_action']['kind'], states(plan)[5]), ('hold', ('publish', 'hold')))
+        self.assertEqual((plan['next_action']['kind'], states(plan)[6]), ('hold', ('publish', 'hold')))
         self.assertIn('run 21', plan['next_action']['text'])
         self.assertIn('Publish release', plan['next_action']['text'])
 
     def test_candidate_with_a_missing_artifact_holds_and_never_writes(self):
         plan = ra.decide(at_candidate(candidate_tag=True, candidate=dict(CAND_OK, artifact_id=None)))
-        self.assertEqual((plan['next_action']['kind'], states(plan)[4]), ('hold', ('candidate', 'hold')))
+        self.assertEqual((plan['next_action']['kind'], states(plan)[5]), ('hold', ('candidate', 'hold')))
         reason = ('the candidate artifact rdy-candidate-a2 of run 21 is missing or expired; '
                   'a fresh candidate run is needed')
         self.assertEqual(plan['next_action']['text'], 'hold: ' + reason)
         self.assertIn({'kind': 'candidate', 'reason': reason}, plan['holds'])
-        self.assertEqual(states(plan)[5:], [('publish', 'pending')])
+        self.assertEqual(states(plan)[6:], [('publish', 'pending')])
 
     def test_a_published_release_is_done_whatever_the_candidate_run_says(self):
         for run in (None, CAND_RUNNING, dict(CAND_OK, conclusion='failure')):
@@ -326,7 +372,7 @@ class StageTests(unittest.TestCase):
             plan = ra.decide(build())
             with self.subTest(build=build.__name__):
                 if plan['next_action']['kind'] == 'push-candidate':
-                    self.assertEqual(states(plan)[2:4], [('gate', 'done'), ('security', 'done')])
+                    self.assertEqual(states(plan)[2:5], [('gate', 'done'), ('build', 'done'), ('security', 'done')])
                     self.assertFalse(build().get('candidate_tag'))
                 self.assertIn(plan['next_action']['kind'], ('none', 'hand', 'wait', 'hold', 'push-candidate'))
 
@@ -449,8 +495,8 @@ class ReadFactsTests(unittest.TestCase):
         self.assertEqual(f['trust']['pin'], PIN)
         self.assertEqual(f['trust']['required'][GATE_JOB], GATE_PATH)
         self.assertNotIn(FAST, f['trust']['required'])
-        self.assertEqual(set(f), {'version', 'main_head', 'sha', 'release', 'rel_head', 'gate', 'trust', 'security',
-                                  'candidate_tag', 'candidate'})
+        self.assertEqual(set(f), {'version', 'main_head', 'sha', 'release', 'rel_head', 'gate', 'build', 'trust',
+                                  'security', 'candidate_tag', 'candidate'})
         self.assertTrue(transport.calls)
         self.assertEqual(transport.posts, [])
         plan = ra.decide(f)
@@ -474,6 +520,7 @@ class ReadFactsTests(unittest.TestCase):
             '/git/ref/tags/candidate/v0.70.0': (200, {'object': {'sha': S}}),
             '/actions/workflows/gate.yml/runs': (200, {'workflow_runs': [
                 run_row(2, conclusion='failure'), run_row(5), run_row(3, head_branch='rel/0.71.0')]}),
+            '/actions/workflows/release-build.yml/runs': (200, {'workflow_runs': [run_row(6)]}),
             '/actions/workflows/ci.yml/runs': (200, {'workflow_runs': [
                 run_row(60, event='push', head_branch='main'), run_row(61, event='pull_request')]}),
             '/actions/workflows/security.yml/runs': (200, {'workflow_runs': [run_row(70, event='schedule')]}),
@@ -497,6 +544,7 @@ class ReadFactsTests(unittest.TestCase):
         f, transport = self.read(table)
         self.assertEqual((f['sha'], f['rel_head']), (S, S))
         self.assertEqual(f['gate']['run_id'], 5)
+        self.assertEqual(f['build'], {'run_id': 6, 'attempt': 1, 'status': 'completed', 'conclusion': 'success'})
         self.assertEqual(f['candidate'], {'run_id': 80, 'attempt': 2, 'status': 'completed',
                                           'conclusion': 'success', 'artifact_id': 802,
                                           'publish': {'status': 'completed', 'conclusion': 'success'}})
@@ -539,7 +587,7 @@ class ReadFactsTests(unittest.TestCase):
         others = passing_security(trust())
         others[self.SECURITY_PATH] = entry
         plan = ra.decide(at_security(security=others))
-        self.assertEqual(states(plan)[3], ('security', 'hold'))
+        self.assertEqual(states(plan)[4], ('security', 'hold'))
         self.assertIn('run 31', plan['next_action']['text'])
 
     def test_security_run_id_decides_not_the_clock(self):
@@ -554,7 +602,7 @@ class ReadFactsTests(unittest.TestCase):
         self.assertEqual((entry['run_id'], entry['newer_in_progress']), (50, True))
         others = passing_security(trust())
         others[self.SECURITY_PATH] = entry
-        self.assertEqual(states(ra.decide(at_security(security=others)))[3], ('security', 'wait'))
+        self.assertEqual(states(ra.decide(at_security(security=others)))[4], ('security', 'wait'))
         # an older run in progress does not block a newer completed run
         _, entry = self.security_of([run_row(52, status='in_progress', conclusion=None), run_row(53)])
         self.assertEqual((entry['run_id'], entry['newer_in_progress']), (53, False))
@@ -628,8 +676,8 @@ class ReadFactsTests(unittest.TestCase):
                 f, _ = self.read(self.candidate_table(artifacts=artifacts))
                 self.assertEqual(f['candidate'], {'run_id': 80, 'attempt': 2, 'status': 'completed',
                                                   'conclusion': 'success', 'artifact_id': None, 'publish': None})
-                plan = ra.decide(dict(f, gate=GATE_OK, trust=trust(), security=passing_security(trust())))
-                self.assertEqual(states(plan)[4], ('candidate', 'hold'))
+                plan = ra.decide(dict(f, gate=GATE_OK, build=BUILD_OK, trust=trust(), security=passing_security(trust())))
+                self.assertEqual(states(plan)[5], ('candidate', 'hold'))
                 self.assertIn('the candidate artifact rdy-candidate-a2 of run 80 is missing or expired; '
                               'a fresh candidate run is needed', plan['next_action']['text'])
 
@@ -670,6 +718,7 @@ def ready_table(tag=False):
     every = [{'name': n, 'status': 'completed', 'conclusion': 'success'} for n in trust()['required']]
     table = {'/git/ref/heads/rel/0.70.0': (200, {'object': {'sha': S}}),
              '/actions/workflows/gate.yml/runs': (200, {'workflow_runs': [run_row(11)]}),
+             '/actions/workflows/release-build.yml/runs': (200, {'workflow_runs': [run_row(12)]}),
              '/actions/workflows/ci.yml/runs': (200, {'workflow_runs': [run_row(90)]}),
              '/actions/workflows/security.yml/runs': (200, {'workflow_runs': [run_row(91)]})}
     for run in (11, 90, 91):
@@ -721,7 +770,7 @@ class MainTests(unittest.TestCase):
         self.assertEqual((code, err), (0, ''))
         plan = json.loads(out)
         self.assertEqual([(r['stage'], r['state']) for r in plan['stages']][2:],
-                         [('gate', 'done'), ('security', 'done'), ('candidate', 'hold'), ('publish', 'pending')])
+                         [('gate', 'done'), ('build', 'done'), ('security', 'done'), ('candidate', 'hold'), ('publish', 'pending')])
         self.assertEqual(plan['next_action']['kind'], 'hold')
         self.assertEqual(transport.posts, [])
         self.assertTrue(all(url.startswith(ra.API + '/repos/o/r/') for url, _ in transport.calls))
@@ -736,7 +785,7 @@ class MainTests(unittest.TestCase):
         self.assertEqual((code, err), (0, ''))
         plan = json.loads(out)
         self.assertEqual(plan['next_action'], {'kind': 'wait', 'text': 'wait'})
-        self.assertEqual([(r['stage'], r['state']) for r in plan['stages']][4:],
+        self.assertEqual([(r['stage'], r['state']) for r in plan['stages']][5:],
                          [('candidate', 'done'), ('publish', 'wait')])
         self.assertEqual(transport.posts, [])
 

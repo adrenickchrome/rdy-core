@@ -111,7 +111,8 @@ fn workspace_root() -> PathBuf {
 /// no other change (`release_ae3_contract.rs`). `rdy-0720-v1.json` is the successor of the frozen
 /// `ae3-v1.json`: the `markdown` op and the write reply's `markdown` field
 /// (`release_0720_contract.rs`). `rdy-0740-v1.json` is the successor of the frozen
-/// `rdy-0720-v1.json`: the words of the `E_UPSTREAM_REFUSED` row (`release_0740_contract.rs`).
+/// `rdy-0720-v1.json`: the words of the `E_UPSTREAM_REFUSED` row, agent profiles, the reply field
+/// `ruleset_required` and `kungfu` in the tool schemas (`release_0740_contract.rs`).
 fn fixture_path() -> PathBuf {
     qa_root().join("fixtures/contracts/rdy-0740-v1.json")
 }
@@ -3626,6 +3627,7 @@ fn mcp_probes(rich: &Rich, seen: &mut Seen) {
     let mut w = isolated_mcp(dir);
     let mut batch_session = session("batch", "writer");
     batch_session["areas"] = json!(["spec"]);
+    batch_session["profile"] = json!(["reviewer"]);
     mcp_probe(
         seen,
         &mut w,
@@ -4982,6 +4984,7 @@ fn claim_meta_row() -> Value {
             claims::ACTOR,
             claims::DEDUPE,
             claims::HARNESS_SESSION,
+            claims::PROFILE,
             claims::ROLE,
             claims::RUN,
         ],
@@ -7653,6 +7656,7 @@ fn ck8_wire_contract_adds_check_surfaces() {
         [
             "check",
             "evidence",
+            "kungfu",
             "op",
             "open",
             "question",
@@ -9257,14 +9261,14 @@ fn agi6_release_surface_exposes_full_and_builtin_rows() {
     // the input and the flag are in the public surface
     let fixture = read_fixture();
     let schema = &fixture["mcp"]["tools"]["rdy_instructions"]["input_schema"]["properties"];
-    assert_eq!(shape_keys(schema), ["full", "load"]);
+    assert_eq!(shape_keys(schema), ["full", "kungfu", "load"]);
     let command = fixture["cli"]["tree"]["subcommands"]
         .as_array()
         .unwrap()
         .iter()
         .find(|c| c["name"] == "instructions")
         .expect("the instructions command");
-    assert_eq!(own_args(command), ["load", "full"]);
+    assert_eq!(own_args(command), ["load", "profile", "full"]);
 
     // the check that the release runs on the packaged binary accepts this binary as it stands
     let python = std::process::Command::new("python3")
@@ -9299,14 +9303,24 @@ fn agi6_release_surface_exposes_full_and_builtin_rows() {
     );
 }
 
-/// kfu6 (D-Y18E1): the release surface keeps the argument undisclosed. Every tool's input schema
-/// stays closed and holds no word of it; the errors reference names only the code `W_KUNGFU`,
+/// kfu6 (D-Y18E1, D-EQ96Q): the released surface kept the argument undisclosed. In the frozen
+/// 0.72.0 fixture every tool's input schema stays closed and holds no word of it; the current
+/// fixture and the live listing name it on every tool but the session's, with no value; the errors reference names only the code `W_KUNGFU`,
 /// with no parameter, no way to send a value and no value. The other mentions name the private
 /// secret and its file, in the two pinned texts of the refusal when it cannot be read.
 #[test]
 fn kfu6_release_surface_keeps_argument_undisclosed() {
     let fixture = read_fixture();
-    let tools = fixture["mcp"]["tools"].as_object().expect("the tools");
+    let released: Value = serde_json::from_slice(
+        &std::fs::read(
+            qa_root()
+                .join("fixtures/contracts")
+                .join(crate::release_0740_contract::PREDECESSOR),
+        )
+        .expect("the frozen fixture"),
+    )
+    .expect("JSON");
+    let tools = released["mcp"]["tools"].as_object().expect("the tools");
     assert!(tools.len() > 20, "the tools are in the fixture");
     for (name, tool) in tools {
         let schema = &tool["input_schema"];
@@ -9325,14 +9339,30 @@ fn kfu6_release_surface_keeps_argument_undisclosed() {
             "{name} lists the argument"
         );
     }
-    // the live listing is the fixture's
+    // D-EQ96Q: the current fixture and the live listing name the argument on every tool but the
+    // session's, with no value
+    for (name, tool) in fixture["mcp"]["tools"].as_object().expect("the tools") {
+        let schema = &tool["input_schema"];
+        assert!(!schema.to_string().contains("kf-"), "{name}");
+        assert_eq!(
+            schema["properties"].get("kungfu").is_some(),
+            name != "rdy_session",
+            "{name}"
+        );
+        assert_eq!(schema["additionalProperties"], json!(false), "{name}");
+    }
     let (d, r) = rdy_qa::fixtures::project();
     drop(r);
     let mut c = isolated_mcp(d.path());
     for t in c.tools() {
         let name = t["name"].as_str().expect("a name");
         let text = t["inputSchema"].to_string().to_lowercase();
-        assert!(!text.contains("kungfu") && !text.contains("kf-"), "{name}");
+        assert!(!text.contains("kf-"), "{name}");
+        assert_eq!(
+            t["inputSchema"]["properties"].get("kungfu").is_some(),
+            name != "rdy_session",
+            "{name}"
+        );
         assert_eq!(
             t["inputSchema"]["additionalProperties"],
             json!(false),

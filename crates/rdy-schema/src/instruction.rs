@@ -7,6 +7,7 @@
 use crate::glob::Glob;
 use crate::pack::{BlockTypeDef, BodyRule, FieldDef, FieldKind, Pack, Trait, TypeClass};
 use crate::validate::{Issue, Severity, err};
+use rdy_model::actor::is_run;
 use rdy_model::{Block, FieldValue, decision};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -36,7 +37,7 @@ pub const MAX_SELECTOR_BYTES: usize = 256;
 pub const W_INSTRUCTION_SELECTOR: &str = "W_INSTRUCTION_SELECTOR";
 
 /// The fix of an invalid selector.
-pub const SELECTOR_FIX: &str = "use all, area:<name>, type:<name>, act:<write|decide|propose|relay|review|publish|redact>, path:<glob>, or command:<words>";
+pub const SELECTOR_FIX: &str = "use all, area:<name>, type:<name>, act:<write|decide|propose|relay|review|publish|redact>, path:<glob>, command:<words>, or profile:<name>";
 /// The fix of an instruction with no decision as its reason.
 pub const REASON_FIX: &str = "link the instruction to its reason with decided_by: rdy_write / rdy new instruction --reason <decision>";
 /// The fix of an instruction that carries a key.
@@ -199,10 +200,11 @@ fn check_selectors(block: &Block, items: &[FieldValue], out: &mut Vec<Issue>) {
     }
 }
 
-/// Whether `s` is `all`, `area:<name>`, `type:<name>`, `act:<act>`, `path:<glob>` or
-/// `command:<words>` (D-CDC9J). A name is 1 to 64 of a-z, 0-9, `_` and `-`, starting with a
-/// letter or digit, as an area name is. A glob is the path glob of an area ([`Glob`]). The words
-/// of a command are what stands between whitespace, at least one of them.
+/// Whether `s` is `all`, `area:<name>`, `type:<name>`, `act:<act>`, `path:<glob>`,
+/// `command:<words>` (D-CDC9J) or `profile:<name>` (D-5HE10). The name of an area or type is 1 to
+/// 64 of a-z, 0-9, `_` and `-`, starting with a letter or digit, as an area name is. A glob is
+/// the path glob of an area ([`Glob`]). The words of a command are what stands between
+/// whitespace, at least one of them. A profile name has the form of a run name ([`is_run`]).
 pub fn selector_ok(s: &str) -> bool {
     if s == ALL {
         return true;
@@ -212,6 +214,7 @@ pub fn selector_ok(s: &str) -> bool {
         Some(("act", act)) => ACTS.contains(&act),
         Some(("path", glob)) => Glob::compile(glob).is_ok(),
         Some(("command", words)) => words.split_whitespace().next().is_some(),
+        Some(("profile", name)) => is_run(name),
         _ => false,
     }
 }
