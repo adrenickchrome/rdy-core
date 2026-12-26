@@ -3678,3 +3678,665 @@ fn pqt_pushed_tags_refuse_a_moved_version_and_another_snapshot() {
     h2.close().unwrap();
     h.close().unwrap();
 }
+
+// ---------------------------------------------------------------------------------------------
+// FAC-1339 item 2: a holder refuses a push whose chain breaks the chain rules
+
+/// A project whose canon breaks the chain rules (ISSUE-7907): view `v` writes `c`, then `d` on
+/// top of it, and view `w` replays `c` alone and lands it (`t1`). `v` then lands `d` (`t2`),
+/// which depends on `c`, and no landing carries `c`. Two good chains stand on `t1` beside it.
+struct Broken {
+    dir: tempfile::TempDir,
+    repo: RepoId,
+    t1: Hash,
+    /// the bad landing, on `t1`
+    t2: Hash,
+    /// the head of view `late`, which stands on `t2`
+    view_head: Hash,
+    view_root: Hash,
+    /// a good landing on `t1`
+    g2: Hash,
+    /// another good landing on `t1`
+    k2: Hash,
+    /// the refusal of a push whose head is `t2`
+    text: String,
+}
+
+impl Broken {
+    fn at(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+}
+
+/// The fix of a structural refusal, the take's.
+const BROKEN_CHAIN_HINT: &str = "upload the history as its source project exported it";
+
+fn broken() -> Broken {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    let mut p = project(&at("p"));
+    let repo = repo_of(&p);
+    let w = doc(&mut p, "w0", "Canon", "The hub keeps one canon.");
+    let prose = w.created["$p"].clone();
+    land(&mut p, "w0");
+    let reword = |b: &str| json!([{"op": "update", "id": prose, "body": b}]);
+    let c = write_j(&mut p, "v", reword("first rewording")).change;
+    let d = write_j(&mut p, "v", reword("second rewording")).change;
+    p.view_create(&session(Role::Writer), "w", None, false)
+        .unwrap();
+    p.view_replay(&session(Role::Writer), "w", std::slice::from_ref(&c))
+        .unwrap();
+    let t1 = land(&mut p, "w");
+    p.close().unwrap();
+    copy_dir(&at("p"), &at("g"));
+    copy_dir(&at("p"), &at("k"));
+
+    let mut p = Rdy::open(&at("p")).unwrap();
+    let t2 = land(&mut p, "v");
+    let (c, d): (Hash, Hash) = (c.parse().unwrap(), d.parse().unwrap());
+    {
+        let reader = p.store().reader();
+        assert_eq!(reader.landing(&t2).unwrap().changes, [d]);
+        assert_eq!(reader.change(&d).unwrap().deps, [c]);
+        assert!(!reader.landing(&t1).unwrap().changes.contains(&c));
+    }
+    write_j(&mut p, "late", reword("a view on top of the bad landing"));
+    let view_head = view_head_of(&p, "late");
+    let mut view_root = view_head;
+    while let Some(prev) = p.store().reader().view_op(&view_root).unwrap().prev {
+        view_root = prev;
+    }
+    p.close().unwrap();
+
+    let other = |name: &str, view: &str, title: &str| {
+        let mut r = Rdy::open(&at(name)).unwrap();
+        doc(&mut r, view, title, "Another machine landed this.");
+        let head = land(&mut r, view);
+        r.close().unwrap();
+        head
+    };
+    let g2 = other("g", "n", "Next");
+    let k2 = other("k", "m", "Meanwhile");
+
+    let canon = StreamPurpose::CanonHistory;
+    export(&at("p"), canon, t1, None, &at("e1"));
+    export(&at("p"), canon, t2, Some(t1), &at("e2"));
+    export(&at("p"), canon, t2, None, &at("e2-full"));
+    export(&at("g"), canon, g2, None, &at("g-full"));
+    export(&at("g"), canon, g2, Some(t1), &at("g-next"));
+    export(&at("k"), canon, k2, None, &at("k-full"));
+    export(
+        &at("p"),
+        StreamPurpose::ViewHistory,
+        view_head,
+        None,
+        &at("view"),
+    );
+    let text = format!(
+        "landing:{t2}: change {d} of landing {t2} depends on {c}, which is not landed at or \
+         before it"
+    );
+    Broken {
+        dir,
+        repo,
+        t1,
+        t2,
+        view_head,
+        view_root,
+        g2,
+        k2,
+        text,
+    }
+}
+
+/// A holder's log end, refs and index.
+type Held = (
+    rdy_store::segment::Location,
+    Vec<(String, Vec<u8>)>,
+    rdy_store::index::IndexDump,
+);
+
+fn held(dir: &Path) -> Held {
+    let r = Rdy::open_holder(dir).unwrap();
+    let store = r.store();
+    let out = (
+        store.log_end(),
+        store.reader().refs_with_prefix("").unwrap(),
+        store.index_dump_for_tests().unwrap(),
+    );
+    r.close().unwrap();
+    out
+}
+
+fn holder_checks(dir: &Path) -> Result<(), String> {
+    let r = Rdy::open_holder(dir).unwrap();
+    let out = r.store().reader().check_holder();
+    r.close().unwrap();
+    out.map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// Checks the push `file` against the holder at `dir` and makes move `m` of it from the tip the
+/// holder has; the error is the check's or the move's, and says which.
+fn push(dir: &Path, file: &Path, m: CanonMove) -> Result<Moved, (&'static str, Box<RdyError>)> {
+    let h = StoreHandle::open_holder(dir).unwrap();
+    let snap = h.snapshot().unwrap();
+    let expected = match &m {
+        CanonMove::SetViewHead { .. } => None,
+        _ => snap.canon(),
+    };
+    let out = match check(&snap, &[file]) {
+        Err(e) => Err(("check", e.into())),
+        Ok(q) => h
+            .move_canon(&q, m, expected)
+            .map_err(|e| ("move", e.into())),
+    };
+    drop(snap);
+    h.close().unwrap();
+    out
+}
+
+/// A holder of `b`'s repo at `name`, seeded with the push `seed` if there is one.
+fn broken_holder(b: &Broken, name: &str, seed: Option<&str>) -> PathBuf {
+    let dir = b.at(name);
+    StoreHandle::create_holder(&dir, b.repo)
+        .unwrap()
+        .close()
+        .unwrap();
+    if let Some(file) = seed {
+        push(&dir, &b.at(file), CanonMove::Seed).unwrap();
+    }
+    dir
+}
+
+/// The push `file` is refused at the check with the chain rules' own text, and the holder is as
+/// it was.
+fn assert_broken_push_refused(dir: &Path, file: &Path, m: CanonMove, text: &str) {
+    let before = held(dir);
+    match push(dir, file, m) {
+        Err(("check", e)) => assert_eq!(
+            (e.code, e.message.as_str(), e.fix.as_str()),
+            ("E_BAD_RECORD", text, BROKEN_CHAIN_HINT)
+        ),
+        other => panic!("the check did not refuse the push: {other:?}"),
+    }
+    assert_eq!(held(dir), before, "a refused push writes nothing");
+    assert_eq!(holder_checks(dir), Ok(()));
+}
+
+#[test]
+fn fac1339_m1_a_seed_of_a_broken_chain_is_refused() {
+    let _clock = rdy_engine::pin_clock(AT);
+    let b = broken();
+    let h = broken_holder(&b, "hub", None);
+    assert_broken_push_refused(&h, &b.at("e2-full"), CanonMove::Seed, &b.text);
+}
+
+#[test]
+fn fac1339_m2_an_extend_of_a_broken_chain_is_refused() {
+    let _clock = rdy_engine::pin_clock(AT);
+    let b = broken();
+    let h = broken_holder(&b, "hub", Some("e1"));
+    assert_broken_push_refused(&h, &b.at("e2"), CanonMove::Extend, &b.text);
+}
+
+#[test]
+fn fac1339_m3_a_force_to_a_broken_chain_is_refused() {
+    let _clock = rdy_engine::pin_clock(AT);
+    let b = broken();
+    let h = broken_holder(&b, "hub", Some("g-full"));
+    assert_broken_push_refused(&h, &b.at("e2-full"), CanonMove::Force, &b.text);
+}
+
+#[test]
+fn fac1339_m4_a_hold_of_a_broken_chain_is_refused() {
+    let _clock = rdy_engine::pin_clock(AT);
+    let b = broken();
+    let h = broken_holder(&b, "hub", Some("e1"));
+    assert_broken_push_refused(&h, &b.at("e2"), CanonMove::Hold, &b.text);
+}
+
+/// A pin: the four moves of good pushes pass, before the change and after it.
+#[test]
+fn fac1339_m5_a_good_push_passes_on_each_move() {
+    let _clock = rdy_engine::pin_clock(AT);
+    let b = broken();
+    let good = |h: &Path, file: &str, m: CanonMove, head: Hash| {
+        assert_eq!(push(h, &b.at(file), m).unwrap(), moved(head));
+        assert_eq!(holder_checks(h), Ok(()));
+    };
+    let h = broken_holder(&b, "seed", None);
+    good(&h, "g-full", CanonMove::Seed, b.g2);
+    let h = broken_holder(&b, "extend", Some("e1"));
+    good(&h, "g-next", CanonMove::Extend, b.g2);
+    let h = broken_holder(&b, "force", Some("g-full"));
+    good(&h, "k-full", CanonMove::Force, b.k2);
+    let h = broken_holder(&b, "hold", Some("e1"));
+    good(&h, "g-next", CanonMove::Hold, b.g2);
+}
+
+/// M9, a pin: a set view head is not checked, so a view on the bad landing still moves.
+/// M11: its push stores the bad landing, and the canon push that carries it again is still
+/// refused.
+#[test]
+fn fac1339_m9_m11_a_view_moves_and_the_canon_push_after_it_is_refused() {
+    let _clock = rdy_engine::pin_clock(AT);
+    let b = broken();
+    let h = broken_holder(&b, "hub", Some("e1"));
+    let set = CanonMove::SetViewHead {
+        name: "late".into(),
+        root: b.view_root,
+    };
+    assert_eq!(push(&h, &b.at("view"), set).unwrap(), moved(b.view_head));
+    let r = Rdy::open_holder(&h).unwrap();
+    assert!(
+        r.store()
+            .reader()
+            .has_kind(rdy_store::kinds::LANDING, &b.t2)
+            .unwrap(),
+        "the view push stored the bad landing"
+    );
+    r.close().unwrap();
+    assert_eq!(holder_checks(&h), Ok(()));
+    assert_broken_push_refused(&h, &b.at("e2"), CanonMove::Extend, &b.text);
+    let r = Rdy::open_holder(&h).unwrap();
+    assert_eq!(r.store().reader().canon_head().unwrap(), Some(b.t1));
+    r.close().unwrap();
+}
+
+/// M7: a pushed history that carries a removal is checked by the same rule. The check reads no
+/// dependencies of a change whose content a removal took.
+#[test]
+fn fac1339_m7_a_history_with_a_removal_keeps_the_chain_rules() {
+    let _clock = rdy_engine::pin_clock(AT);
+    let b = broken();
+    // on top of `tip` in project `from`: a secret block, landed, then removed; returns the
+    // removal landing and whether the removal took the content of `probe`
+    let removal = |from: &str, target: Option<&str>, probe: Option<Hash>| {
+        let mut r = Rdy::open(&b.at(from)).unwrap();
+        let target = match target {
+            Some(t) => t.to_string(),
+            None => {
+                let w = doc(&mut r, "work", "Secret", "The launch code is ZEBRA-7731.");
+                land(&mut r, "work");
+                w.created["$p"].clone()
+            }
+        };
+        remove(&mut r, &target);
+        let tip = r.store().reader().canon_head().unwrap().unwrap();
+        let taken = probe.is_some_and(|c| {
+            removed_in(
+                &r,
+                &ObjectKey {
+                    kind: rdy_store::kinds::CHANGE,
+                    hash: c,
+                },
+            )
+        });
+        r.close().unwrap();
+        (tip, taken)
+    };
+    let canon = StreamPurpose::CanonHistory;
+
+    // a bad chain, with the removal of another block: the same code and text
+    copy_dir(&b.at("p"), &b.at("p-bad"));
+    let (tip, _) = removal("p-bad", None, None);
+    export(&b.at("p-bad"), canon, tip, Some(b.t1), &b.at("bad"));
+    let h = broken_holder(&b, "hub-bad", Some("e1"));
+    let text = b
+        .text
+        .replacen(&format!("landing:{}", b.t2), &format!("landing:{tip}"), 1);
+    assert_broken_push_refused(&h, &b.at("bad"), CanonMove::Extend, &text);
+
+    // a good chain with a removal still moves
+    let (tip, _) = removal("g", None, None);
+    export(&b.at("g"), canon, tip, Some(b.t1), &b.at("good"));
+    let h = broken_holder(&b, "hub-good", Some("e1"));
+    assert_eq!(
+        push(&h, &b.at("good"), CanonMove::Extend).unwrap(),
+        moved(tip)
+    );
+    assert_eq!(holder_checks(&h), Ok(()));
+
+    // a removal that takes the bad change itself: the batch check, as the take, reads no
+    // dependency of it, so there is no refusal
+    let r = Rdy::open(&b.at("p")).unwrap();
+    let bad = r.store().reader().landing(&b.t2).unwrap().changes[0];
+    let ops = r.store().reader().change(&bad).unwrap().ops.clone();
+    let block = match &ops[..] {
+        [rdy_model::Op::Update { block, .. }] => block.id.to_string(),
+        other => panic!("{other:?}"),
+    };
+    r.close().unwrap();
+    copy_dir(&b.at("p"), &b.at("p-gone"));
+    let (tip, taken) = removal("p-gone", Some(&block), Some(bad));
+    assert!(taken, "the removal took the bad change");
+    export(&b.at("p-gone"), canon, tip, Some(b.t1), &b.at("gone"));
+    let h = broken_holder(&b, "hub-gone", Some("e1"));
+    assert_eq!(
+        push(&h, &b.at("gone"), CanonMove::Extend).unwrap(),
+        moved(tip)
+    );
+}
+
+// FAC-1339 item 2, fix round: the check reads each landing that is not on canon, also when the
+// push holds no record of it
+
+/// The canon push of `root` from the project at `from`, as a client makes it for the holder at
+/// `dir`: less the keys that the holder has. Returns the keys it sends.
+fn client_push(dir: &Path, from: &Path, root: Hash, out: &Path) -> Vec<ObjectKey> {
+    let canon = StreamPurpose::CanonHistory;
+    let p = StoreHandle::open(from).unwrap();
+    let snap = p.snapshot().unwrap();
+    let all = snap
+        .write_history(canon, root, None, &BTreeSet::new(), std::io::sink())
+        .unwrap();
+    let h = StoreHandle::open_holder(dir).unwrap();
+    let known: BTreeSet<ObjectKey> = h
+        .snapshot()
+        .unwrap()
+        .has_objects(&all.keys)
+        .unwrap()
+        .into_iter()
+        .filter(|p| p.present)
+        .map(|p| p.key)
+        .collect();
+    h.close().unwrap();
+    let file = File::create(out).unwrap();
+    let sent = snap.write_history(canon, root, None, &known, file).unwrap();
+    drop(snap);
+    p.close().unwrap();
+    sent.keys
+}
+
+fn holds_landing(keys: &[ObjectKey]) -> bool {
+    keys.iter().any(|k| k.kind == rdy_store::kinds::LANDING)
+}
+
+/// Pushes the view history `file`, which moves no canon.
+fn push_view(dir: &Path, file: &Path, root: Hash, head: Hash) {
+    let set = CanonMove::SetViewHead {
+        name: "late".into(),
+        root,
+    };
+    assert_eq!(push(dir, file, set).unwrap(), moved(head));
+}
+
+/// A holder whose view push stored the bad landing, after the seed `seed` if there is one.
+fn holder_storing_bad(b: &Broken, name: &str, seed: Option<&str>) -> PathBuf {
+    let h = broken_holder(b, name, seed);
+    push_view(&h, &b.at("view"), b.view_root, b.view_head);
+    h
+}
+
+/// The reviewer's sequence for move `m`: the canon push after the view push holds no landing
+/// record.
+fn assert_stored_bad_landing_refused(seed: Option<&str>, m: CanonMove) {
+    let _clock = rdy_engine::pin_clock(AT);
+    let b = broken();
+    let h = holder_storing_bad(&b, "hub", seed);
+    let sent = client_push(&h, &b.at("p"), b.t2, &b.at("retry"));
+    assert!(!holds_landing(&sent), "{sent:?}");
+    assert_broken_push_refused(&h, &b.at("retry"), m, &b.text);
+}
+
+#[test]
+fn fac1339_n1_an_extend_to_a_stored_broken_landing_is_refused() {
+    assert_stored_bad_landing_refused(Some("e1"), CanonMove::Extend);
+}
+
+#[test]
+fn fac1339_n2_a_force_to_a_stored_broken_landing_is_refused() {
+    assert_stored_bad_landing_refused(Some("g-full"), CanonMove::Force);
+}
+
+#[test]
+fn fac1339_n3_a_hold_of_a_stored_broken_landing_is_refused() {
+    assert_stored_bad_landing_refused(Some("e1"), CanonMove::Hold);
+}
+
+#[test]
+fn fac1339_n4_a_seed_of_a_stored_broken_landing_is_refused() {
+    assert_stored_bad_landing_refused(None, CanonMove::Seed);
+}
+
+/// Moves the bad landing by `m` in the holder at `dir`, as an older rdy could: its chain is
+/// stored without the bad change, which no check reads then, and the change is stored after.
+fn move_bad_without_its_change(b: &Broken, dir: &Path, m: CanonMove) {
+    let p = Rdy::open(&b.at("p")).unwrap();
+    let bad = p.store().reader().landing(&b.t2).unwrap().changes[0];
+    let (mut rest, mut change) = (vec![], vec![]);
+    let origin = rdy_store::segment::Location {
+        segment: 0,
+        offset: 0,
+    };
+    p.store()
+        .reader()
+        .for_each_frame_from(origin, p.store().log_end(), |_, raw, _, payload, _| {
+            let kind = rdy_store::codec::logical_kind(raw);
+            // only the plan writer writes a plan, and no landing needs one
+            if !rdy_store::sync_stream::is_sync_kind(kind) || kind == rdy_store::kinds::PLAN {
+                return Ok(());
+            }
+            let record = (raw, payload.to_vec());
+            if Hash::of(payload) == bad {
+                change.push(record);
+            } else {
+                rest.push(record);
+            }
+            Ok(())
+        })
+        .unwrap();
+    p.close().unwrap();
+    assert_eq!(change.len(), 1);
+    let store = |records| {
+        let mut r = Rdy::open_holder(dir).unwrap();
+        r.store_mut().write(records).unwrap();
+        r.close().unwrap();
+    };
+    store(rest);
+    let h = StoreHandle::open_holder(dir).unwrap();
+    let snap = h.snapshot().unwrap();
+    let q = snap.check_stored_head(b.t2).unwrap();
+    h.move_canon(&q, m, snap.canon()).unwrap();
+    drop(q);
+    drop(snap);
+    h.close().unwrap();
+    store(change);
+}
+
+/// A holder whose canon already holds the bad landing.
+fn holder_at_bad(b: &Broken, name: &str) -> PathBuf {
+    let h = broken_holder(b, name, Some("e1"));
+    move_bad_without_its_change(b, &h, CanonMove::Extend);
+    h
+}
+
+/// The stored head `head` of the holder at `dir` is refused with `text`, and nothing is written.
+fn assert_stored_head_refused(dir: &Path, head: Hash, text: &str) {
+    let before = held(dir);
+    let h = StoreHandle::open_holder(dir).unwrap();
+    let snap = h.snapshot().unwrap();
+    match snap.check_stored_head(head) {
+        Err(e) => assert_eq!(
+            (e.code, e.message.as_str(), e.fix.as_str()),
+            ("E_BAD_RECORD", text, BROKEN_CHAIN_HINT)
+        ),
+        Ok(q) => panic!(
+            "the check did not refuse the stored head: {:?}",
+            h.move_canon(&q, CanonMove::Extend, snap.canon())
+        ),
+    }
+    drop(snap);
+    h.close().unwrap();
+    assert_eq!(held(dir), before, "a refused check writes nothing");
+}
+
+/// N5: a stored head that is not on canon, also one that an old `held/` ref keeps.
+#[test]
+fn fac1339_n5_a_stored_broken_head_is_refused() {
+    let _clock = rdy_engine::pin_clock(AT);
+    let b = broken();
+    let h = holder_storing_bad(&b, "hub", Some("e1"));
+    assert_stored_head_refused(&h, b.t2, &b.text);
+    let h = broken_holder(&b, "hub-held", Some("e1"));
+    move_bad_without_its_change(&b, &h, CanonMove::Hold);
+    let kept = format!("held/{}", b.t2);
+    assert!(held(&h).1.iter().any(|(name, _)| *name == kept));
+    assert_stored_head_refused(&h, b.t2, &b.text);
+}
+
+/// A pin: the same sequence with a good landing still moves.
+#[test]
+fn fac1339_n6_a_stored_good_landing_still_moves() {
+    let _clock = rdy_engine::pin_clock(AT);
+    let b = broken();
+    let mut g = Rdy::open(&b.at("g")).unwrap();
+    doc(
+        &mut g,
+        "late",
+        "Later",
+        "A view on top of the good landing.",
+    );
+    let head = view_head_of(&g, "late");
+    let mut root = head;
+    while let Some(prev) = g.store().reader().view_op(&root).unwrap().prev {
+        root = prev;
+    }
+    g.close().unwrap();
+    export(
+        &b.at("g"),
+        StreamPurpose::ViewHistory,
+        head,
+        None,
+        &b.at("g-view"),
+    );
+    let h = broken_holder(&b, "hub", Some("e1"));
+    push_view(&h, &b.at("g-view"), root, head);
+    let sent = client_push(&h, &b.at("g"), b.g2, &b.at("retry"));
+    assert!(!holds_landing(&sent), "{sent:?}");
+    assert_eq!(
+        push(&h, &b.at("retry"), CanonMove::Extend).unwrap(),
+        moved(b.g2)
+    );
+    assert_eq!(holder_checks(&h), Ok(()));
+}
+
+/// Project `x`: project `p` with the tag `v1.0.0` on the bad landing and a good landing on top.
+fn on_top_of_bad(b: &Broken) -> Hash {
+    copy_dir(&b.at("p"), &b.at("x"));
+    let mut x = Rdy::open(&b.at("x")).unwrap();
+    tag(&mut x, "v1.0.0");
+    doc(&mut x, "more", "More", "A good landing on the bad one.");
+    let t3 = land(&mut x, "more");
+    x.close().unwrap();
+    t3
+}
+
+/// A pin: canon that already holds the bad landing still extends.
+#[test]
+fn fac1339_n7_an_extend_of_a_broken_canon_moves() {
+    let _clock = rdy_engine::pin_clock(AT);
+    let b = broken();
+    let t3 = on_top_of_bad(&b);
+    let h = holder_at_bad(&b, "hub");
+    client_push(&h, &b.at("x"), t3, &b.at("retry"));
+    assert_eq!(
+        push(&h, &b.at("retry"), CanonMove::Extend).unwrap(),
+        moved(t3)
+    );
+}
+
+/// The same with a push that brings the record of the canon landing again: canon's landings are
+/// not read, whatever the push holds.
+#[test]
+fn fac1339_n7b_an_extend_that_brings_a_canon_landing_again_moves() {
+    let _clock = rdy_engine::pin_clock(AT);
+    let b = broken();
+    let t3 = on_top_of_bad(&b);
+    let h = holder_at_bad(&b, "hub");
+    export(
+        &b.at("x"),
+        StreamPurpose::CanonHistory,
+        t3,
+        Some(b.t1),
+        &b.at("again"),
+    );
+    assert_eq!(
+        push(&h, &b.at("again"), CanonMove::Extend).unwrap(),
+        moved(t3)
+    );
+}
+
+/// A pushed history with a removal keeps its plan over a holder that moved: its chain rules are
+/// read again, over the canon of the move.
+#[test]
+fn fac1339_n8_a_removal_push_checked_before_a_repair_is_refused() {
+    let _clock = rdy_engine::pin_clock(AT);
+    let b = broken();
+    copy_dir(&b.at("p"), &b.at("x"));
+    let mut x = Rdy::open(&b.at("x")).unwrap();
+    let w = doc(&mut x, "work", "Secret", "The launch code is ZEBRA-7731.");
+    land(&mut x, "work");
+    remove(&mut x, &w.created["$p"]);
+    let tip = x.store().reader().canon_head().unwrap().unwrap();
+    x.close().unwrap();
+    export(
+        &b.at("x"),
+        StreamPurpose::CanonHistory,
+        tip,
+        Some(b.t1),
+        &b.at("removal"),
+    );
+    let dir = holder_at_bad(&b, "hub");
+
+    let h = StoreHandle::open_holder(&dir).unwrap();
+    let snap = h.snapshot().unwrap();
+    // canon holds the bad landing, so the check passes
+    let q = check(&snap, &[&b.at("removal")]).unwrap();
+    // a force back to the landing before it
+    let repair = check(&snap, &[&b.at("e1")]).unwrap();
+    assert_eq!(
+        h.move_canon(&repair, CanonMove::Force, Some(b.t2)).unwrap(),
+        moved(b.t1)
+    );
+    let text = b
+        .text
+        .replacen(&format!("landing:{}", b.t2), &format!("landing:{tip}"), 1);
+    match h.move_canon(&q, CanonMove::Extend, Some(b.t1)) {
+        Err(e) => assert_eq!(
+            (e.code, e.message.as_str(), e.fix.as_str()),
+            ("E_BAD_RECORD", text.as_str(), BROKEN_CHAIN_HINT)
+        ),
+        Ok(out) => panic!("the move was not refused: {out:?}"),
+    }
+    assert_eq!(h.snapshot().unwrap().canon(), Some(b.t1));
+    drop(q);
+    drop(repair);
+    drop(snap);
+    h.close().unwrap();
+    assert_eq!(holder_checks(&dir), Ok(()));
+}
+
+/// A fork of a holder at a tag on the bad landing seeds a stored chain on a holder with no
+/// canon: every landing is read.
+#[test]
+fn fac1339_n9_a_fork_of_a_broken_chain_is_refused() {
+    let _clock = rdy_engine::pin_clock(AT);
+    let b = broken();
+    let t3 = on_top_of_bad(&b);
+    let dir = holder_at_bad(&b, "hub");
+    client_push(&dir, &b.at("x"), t3, &b.at("retry"));
+    assert_eq!(
+        push(&dir, &b.at("retry"), CanonMove::Extend).unwrap(),
+        moved(t3)
+    );
+    let h = StoreHandle::open_holder(&dir).unwrap();
+    let out = h.snapshot().unwrap().fork_at("v1.0.0", &b.at("fork"));
+    let e = out.err().expect("the fork is refused");
+    assert_eq!(
+        (e.code, e.message.as_str(), e.fix.as_str()),
+        ("E_BAD_RECORD", b.text.as_str(), BROKEN_CHAIN_HINT)
+    );
+    assert!(!b.at("fork").exists());
+    h.close().unwrap();
+}

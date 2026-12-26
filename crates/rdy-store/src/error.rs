@@ -17,6 +17,10 @@ pub enum StoreError {
     /// object or ref that does not decode.
     #[error("{0}")]
     Refused(String),
+    /// A pushed chain that breaks the chain rules (E_BAD_RECORD): the text is
+    /// `check_holder::chain_rules`'s. Nothing was written.
+    #[error("{0}")]
+    ChainRules(String),
     #[error("object {0} not found")]
     NotFound(Hash),
     #[error("store at {0} is locked by another process")]
