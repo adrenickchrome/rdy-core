@@ -23,6 +23,11 @@ import urllib.response
 
 import yaml  # test-only, hash-pinned in tests/ci/requirements-release-producers.txt
 
+try:
+    import fcntl
+except ImportError:  # Windows has none; only BenchLock takes locks
+    fcntl = None
+
 
 def toml_parser(import_module=importlib.import_module):
     """tomllib (Python 3.11 and later), else the test-only tomli of requirements-release-producers.txt (Python
@@ -2636,22 +2641,35 @@ class ReducedReleaseTools(unittest.TestCase):
 
 
 # The two stand-ins of the bench step. `cargo` records each call and proves the bench lock is held by the
-# shell, not by the child: it has no descriptor 9, and a fresh open of the lock file cannot take the lock (a
-# test child that outlives the run never holds the bench). With a gate
-# directory it then tells the test it is inside (`ack`: the call's first word) and waits for the test's reply
-# (`go`: `ok` or `fail`), so a test holds a process inside the lock without a sleep. `flock` is util-linux
-# flock with the one form the step uses, `-x -w 3600 9`, on the kernel lock (the Mac has no flock command): a
-# holder that is not free tells the test it is waiting (`blocked`) and then waits. `FLOCK_RESULT=timeout`
-# stands in for the timeout: it exits 1 at once.
+# shell, not by the child: it has no descriptor 8 or 9, and a fresh open of the lock file cannot take the lock
+# (a test child that outlives the run never holds the bench). It also records whether the turnstile is free.
+# With a gate directory it then tells the test it is inside (`ack`: the call's first word) and waits for the
+# test's reply (`go`: `ok` or `fail`), so a test holds a process inside the lock without a sleep. `flock` is
+# util-linux flock with the one form the step uses, `-x -w 3600 <descriptor>`, on the kernel lock (the Mac has
+# no flock command): a holder that is not free tells the test which descriptor it waits on (`blocked`) and then
+# waits. `FLOCK_RESULT=timeout-<descriptor>` stands in for that wait's timeout: it exits 1 at once.
 BENCH_CARGO = r"""#!/usr/bin/env python3
 import fcntl, json, os, sys
 args = sys.argv[1:]
 lock = os.environ['RDY_BENCH_LOCK']
+inherited = {}
+for number in (8, 9):
+    try:
+        os.fstat(number)
+        inherited[number] = True
+    except OSError:
+        inherited[number] = False
 try:
-    os.fstat(9)
-    inherited = True
-except OSError:
-    inherited = False
+    turnstile = os.open(lock + '.turnstile', os.O_RDWR)
+except FileNotFoundError:
+    free = None
+else:
+    try:
+        fcntl.flock(turnstile, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        free = True
+    except BlockingIOError:
+        free = False
+    os.close(turnstile)  # at once: this look must not hold the turnstile
 fresh = os.open(lock, os.O_RDWR)
 try:
     fcntl.flock(fresh, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -2659,7 +2677,8 @@ try:
 except BlockingIOError:
     held = True
 with open(os.environ['BENCH_LOG'], 'a') as log:
-    log.write(json.dumps({'id': os.environ['BENCH_ID'], 'args': args, 'fd9_inherited': inherited, 'lock_held': held,
+    log.write(json.dumps({'id': os.environ['BENCH_ID'], 'args': args, 'fd8_inherited': inherited[8],
+                          'fd9_inherited': inherited[9], 'turnstile_free': free, 'lock_held': held,
                           'offline': os.environ.get('CARGO_NET_OFFLINE')}) + '\n')
 gate = os.environ.get('BENCH_GATE')
 if gate:
@@ -2673,17 +2692,18 @@ import fcntl, json, os, sys
 args = sys.argv[1:]
 with open(os.environ['FLOCK_LOG'], 'a') as log:
     log.write(json.dumps({'id': os.environ['BENCH_ID'], 'args': args}) + '\n')
-if os.environ.get('FLOCK_RESULT') == 'timeout':
+assert args[:-1] == ['-x', '-w', '3600'] and args[-1] in ('8', '9'), args
+number = int(args[-1])
+if os.environ.get('FLOCK_RESULT') == 'timeout-' + args[-1]:
     sys.exit(1)
-assert args == ['-x', '-w', '3600', '9'], args
 try:
-    fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    fcntl.flock(number, fcntl.LOCK_EX | fcntl.LOCK_NB)
 except BlockingIOError:
     gate = os.environ.get('BENCH_GATE')
     if gate:
         with open(os.path.join(gate, 'blocked'), 'w') as blocked:
-            blocked.write('blocked\n')
-    fcntl.flock(9, fcntl.LOCK_EX)
+            blocked.write('blocked ' + args[-1] + '\n')
+    fcntl.flock(number, fcntl.LOCK_EX)
 """
 BENCH_GUARD = 120  # seconds a test waits for a stand-in before it fails: no wait is part of a pass
 
@@ -2802,6 +2822,27 @@ class BenchLock(unittest.TestCase):
     def seen(self):
         return [(call['id'], call['args'][0]) for call in self.calls()]
 
+    def takes(self, path, kind):
+        """Whether a new holder gets `kind` on the file now; it lets go at once."""
+        fd = os.open(path, os.O_RDWR)
+        try:
+            fcntl.flock(fd, kind | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            return False
+        finally:
+            os.close(fd)
+
+    def build_holds(self, path):
+        """A build's shared hold on the file, until the test unlocks the descriptor."""
+        fd = os.open(path, os.O_RDWR)
+        self.open_fds.append(fd)
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        return fd
+
+    def flock_takes(self):
+        return [json.loads(line)['args'] for line in self.flock_log.read_text().splitlines()]
+
     def test_r69010_nightly_uses_the_build_wrapper_bench_lock(self):
         # the lock path is fixed, not from HOME: the lock step names it and nothing derives it again
         names = self.names()
@@ -2818,6 +2859,9 @@ class BenchLock(unittest.TestCase):
         self.assertNotIn('mkdir', runs[self.LOCK_STEP])  # a missing folder is refused, never created
         self.assertIn(f'dir="{self.LOCK_FOLDER}"\n', runs[self.LOCK_STEP])
         self.assertIn('lock="$dir/rdy-bench.lock"\n', runs[self.LOCK_STEP])
+        # the turnstile is the lock path plus a suffix, in both steps, so an override moves both
+        self.assertIn('turnstile="$lock.turnstile"\n', runs[self.LOCK_STEP])
+        self.assertIn('turnstile="$RDY_BENCH_LOCK.turnstile"\n', runs[self.HOLD_STEP])
 
         # as on the machine, the folder is a link; the path keeps the name the wrapper uses
         real = self.lock_folder('real')
@@ -2829,7 +2873,7 @@ class BenchLock(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         lock = link / 'rdy-bench.lock'
         self.assertEqual(env_file.read_text(), f'RDY_BENCH_LOCK={lock}\n')
-        self.assertEqual(list(real.iterdir()), [])  # an absent lock file is not created here
+        self.assertEqual(list(real.iterdir()), [])  # an absent lock or turnstile file is not created here
 
         # the scratch home step then replaces HOME for every later step; the lock path stays the first one
         scratch_step = self.step('Scratch home')
@@ -2843,7 +2887,7 @@ class BenchLock(unittest.TestCase):
         self.assertEqual(values['HOME'], str(self.root / 'runner' / 'home'))
         self.assertEqual(values['RDY_BENCH_LOCK'], str(lock))
 
-        # the hold step, with the later HOME, creates the absent file, locks it and opens no other
+        # the hold step, with the later HOME, creates the two absent files, locks them and opens no other
         env = self.hold_env(values['RDY_BENCH_LOCK'], gate=None, HOME=values['HOME'])
         done = subprocess.run(['bash', '-e', '-c', self.step(self.HOLD_STEP)['run']], cwd=self.root, env=env,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -2851,37 +2895,46 @@ class BenchLock(unittest.TestCase):
         self.assertEqual(self.seen(), [('p1', 'build'), ('p1', 'qa')])
         for call in self.calls():
             self.assertTrue(call['lock_held'], call)
+            self.assertTrue(call['turnstile_free'], call)
         self.assertEqual(sorted(path.name for path in (self.root / 'runner' / 'home').iterdir()), [])
-        self.assertEqual(sorted(path.name for path in real.iterdir()), ['rdy-bench.lock'])
-        self.assertTrue((real / 'rdy-bench.lock').is_file())
+        both = ['rdy-bench.lock', 'rdy-bench.lock.turnstile']
+        self.assertEqual(sorted(path.name for path in real.iterdir()), both)
+        for name in both:
+            self.assertTrue((real / name).is_file(), name)
 
-        # an existing lock file that can be used is accepted, and left as it is
-        (real / 'rdy-bench.lock').write_text('marker')
-        inode = (real / 'rdy-bench.lock').stat().st_ino
+        # existing files that can be used are accepted, and left as they are
+        inodes = {}
+        for name in both:
+            (real / name).write_text('marker')
+            inodes[name] = (real / name).stat().st_ino
         env_file.write_text('')
         done = self.run_lock_step(link, env_file)
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertEqual(env_file.read_text(), f'RDY_BENCH_LOCK={lock}\n')
-        self.assertEqual((real / 'rdy-bench.lock').stat().st_ino, inode)
-        self.assertEqual((real / 'rdy-bench.lock').read_text(), 'marker')
+        for name in both:
+            self.assertEqual((real / name).stat().st_ino, inodes[name], name)
+            self.assertEqual((real / name).read_text(), 'marker', name)
 
-        # a folder that is missing, a file or not writable, or a lock path that is a folder or cannot be
-        # opened: refused, with nothing written for later steps and nothing created
+        # a folder that is missing, a file or not writable, or a lock or turnstile path that is a folder or
+        # cannot be opened: refused, with nothing written for later steps and nothing created
         cases = {}
         cases['missing'] = self.root / 'no-folder'
         cases['a file'] = self.root / 'file-folder'
         cases['a file'].write_text('not a folder')
         cases['lock is a folder'] = self.lock_folder('lock-folder')
         (cases['lock is a folder'] / 'rdy-bench.lock').mkdir()
+        cases['turnstile is a folder'] = self.lock_folder('turnstile-folder')
+        (cases['turnstile is a folder'] / 'rdy-bench.lock.turnstile').mkdir()
         if hasattr(os, 'geteuid') and os.geteuid() != 0:  # root writes anywhere
             cases['not writable'] = self.lock_folder('read-only')
             cases['not writable'].chmod(0o500)
             self.addCleanup(cases['not writable'].chmod, 0o700)
-            for label, mode in (('lock cannot be opened', 0), ('lock is read-only', 0o400),
-                                ('lock is write-only', 0o200)):
-                cases[label] = self.lock_folder(label.replace(' ', '-'))
-                (cases[label] / 'rdy-bench.lock').write_text('')
-                (cases[label] / 'rdy-bench.lock').chmod(mode)
+            for file, name in (('lock', 'rdy-bench.lock'), ('turnstile', 'rdy-bench.lock.turnstile')):
+                for state, mode in (('cannot be opened', 0), ('is read-only', 0o400), ('is write-only', 0o200)):
+                    label = file + ' ' + state
+                    cases[label] = self.lock_folder(label.replace(' ', '-'))
+                    (cases[label] / name).write_text('')
+                    (cases[label] / name).chmod(mode)
         for label, folder in cases.items():
             with self.subTest(refused=label):
                 empty = self.root / ('env-' + label.replace(' ', '-'))
@@ -2892,22 +2945,29 @@ class BenchLock(unittest.TestCase):
         self.assertFalse(cases['missing'].exists())
 
     def test_r69010_bench_lock_spans_build_perf_and_soak(self):
-        # the shell that runs the release build and the whole deep invocation takes the lock first: one step,
-        # the exact lock command, the descriptor never closed or handed back, the lock file never touched
+        # the shell that runs the release build and the whole deep invocation takes the turnstile and then the
+        # lock first: one step, the exact commands, the lock's descriptor never closed or handed back, the
+        # turnstile's closed once the lock is held, neither file touched
         run = self.step(self.HOLD_STEP)['run']
         lines = [line.strip() for line in run.splitlines() if line.strip() and not line.strip().startswith('#')]
         build, deep = 'cargo build --release --locked -p rdy-cli', 'cargo qa --deep --require-all'
         self.assertEqual([line for line in lines if 'cargo' in line], [build + ' 9>&-', deep + ' 9>&-'])
         build, deep = build + ' 9>&-', deep + ' 9>&-'  # the shell holds the lock; a child does not carry it on
         take = [line for line in lines if line.startswith('flock ')]
-        self.assertEqual(take, ['flock -x -w 3600 9 || { echo "the bench is busy: no exclusive lock on '
+        self.assertEqual(take, ['flock -x -w 3600 8 || { echo "the bench is busy: no exclusive lock on '
+                                '$turnstile within 3600 s"; exit 75; }',
+                                'flock -x -w 3600 9 || { echo "the bench is busy: no exclusive lock on '
                                 '$RDY_BENCH_LOCK within 3600 s"; exit 75; }'])
         opened = [line for line in lines if line.startswith('exec ')]
-        self.assertEqual(len(opened), 1)
-        self.assertTrue(opened[0].startswith('exec 9<>"$RDY_BENCH_LOCK" ||'))  # read-write: no truncation
-        self.assertLess(lines.index(opened[0]), lines.index(take[0]))
-        self.assertLess(lines.index(take[0]), lines.index(build))
-        self.assertLess(lines.index(build), lines.index(deep))
+        self.assertEqual(len(opened), 3)
+        self.assertEqual(opened[0], 'exec 8<>"$turnstile" || '  # read-write: no truncation
+                                    '{ echo "cannot open the bench turnstile $turnstile"; exit 1; }')
+        self.assertEqual(opened[1], 'exec 9<>"$RDY_BENCH_LOCK" || '
+                                    '{ echo "cannot open the bench lock $RDY_BENCH_LOCK"; exit 1; }')
+        self.assertEqual(opened[2], 'exec 8>&-')
+        order = [opened[0], opened[1], take[0], take[1], opened[2], build, deep]
+        positions = [lines.index(line) for line in order]
+        self.assertEqual(positions, sorted(positions))
         self.assertEqual(lines[0], 'set -eu')
         for line in (build, deep):  # a failing command fails the step: no `||`, no `&&` list, no `true`
             self.assertNotRegex(line, r'\|\||&&|;|\btrue\b')
@@ -2935,12 +2995,17 @@ class BenchLock(unittest.TestCase):
         # two processes: neither the build nor the deep gate of the second starts while the first holds the
         # lock; both start after its release
         lock = self.lock_folder() / 'rdy-bench.lock'
-        lock.write_text('marker')
-        inode = lock.stat().st_ino
+        turnstile = lock.parent / 'rdy-bench.lock.turnstile'
+        inodes = {}
+        for path in (lock, turnstile):
+            path.write_text('marker')
+            inodes[path] = path.stat().st_ino
         first = self.start_hold(lock, 'p1')
         self.assertEqual(self.line_from('p1', 'ack'), 'build')  # inside the lock, in the release build
         second = self.start_hold(lock, 'p2')
-        self.assertEqual(self.line_from('p2', 'blocked'), 'blocked')  # waiting for the lock, run nothing
+        # the first let go of the turnstile, so the second has it and waits for the lock, running nothing
+        self.assertEqual(self.line_from('p2', 'blocked'), 'blocked 9')
+        self.assertFalse(self.takes(turnstile, fcntl.LOCK_SH))  # no new build passes while it waits
         self.assertEqual(self.seen(), [('p1', 'build')])
         self.reply('p1', 'ok')
         self.assertEqual(self.line_from('p1', 'ack'), 'qa')  # the deep gate, perf and soak included, still held
@@ -2955,20 +3020,61 @@ class BenchLock(unittest.TestCase):
         self.assertEqual(self.finish(second)[0], 0)
         self.assertEqual(self.seen(), [('p1', 'build'), ('p1', 'qa'), ('p2', 'build'), ('p2', 'qa')])
         for call in self.calls():
+            self.assertFalse(call['fd8_inherited'], call)
             self.assertFalse(call['fd9_inherited'], call)  # the shell keeps the descriptor, a leaked child cannot
             self.assertTrue(call['lock_held'], call)  # and the lock is held while the child runs
             self.assertEqual(call['offline'], 'true')
         self.assertEqual([call['args'] for call in self.calls()[:2]], [build.split()[1:-1], deep.split()[1:-1]])
-        # the lock file is the same file as before, and was not truncated
-        self.assertEqual(lock.stat().st_ino, inode)
-        self.assertEqual(lock.read_text(), 'marker')
-        self.assertEqual([json.loads(line)['args'] for line in self.flock_log.read_text().splitlines()],
-                         [['-x', '-w', '3600', '9']] * 2)
+        # free while the step runs cargo, except in the first's deep gate, where the second is queued on it
+        self.assertEqual([call['turnstile_free'] for call in self.calls()], [True, False, True, True])
+        # both files are the same files as before, and were not truncated
+        for path in (lock, turnstile):
+            self.assertEqual(path.stat().st_ino, inodes[path], path.name)
+            self.assertEqual(path.read_text(), 'marker', path.name)
+        takes = [['-x', '-w', '3600', '8'], ['-x', '-w', '3600', '9']]
+        self.assertEqual(self.flock_takes(), takes * 2)
+
+    def test_r69010_bench_turnstile_holds_back_new_builds_while_the_step_waits(self):
+        lock = self.lock_folder() / 'rdy-bench.lock'
+        turnstile = lock.parent / 'rdy-bench.lock.turnstile'
+        lock.write_text('')
+        turnstile.write_text('')
+
+        # a build between its two takes holds the turnstile shared: the step waits there, without the lock
+        passing = self.build_holds(turnstile)
+        running = self.build_holds(lock)  # and an earlier build's command is still running
+        proc = self.start_hold(lock, 'p1')
+        self.assertEqual(self.line_from('p1', 'blocked'), 'blocked 8')
+        self.assertEqual(self.calls(), [])
+        self.assertTrue(self.takes(lock, fcntl.LOCK_SH))
+
+        # it has the turnstile and waits for the running build: a new build cannot pass
+        fcntl.flock(passing, fcntl.LOCK_UN)
+        self.assertEqual(self.line_from('p1', 'blocked'), 'blocked 9')
+        self.assertFalse(self.takes(turnstile, fcntl.LOCK_SH))
+        self.assertEqual(self.calls(), [])
+
+        # once cargo runs, the turnstile is free and the lock is held
+        fcntl.flock(running, fcntl.LOCK_UN)
+        for word in ('build', 'qa'):
+            self.assertEqual(self.line_from('p1', 'ack'), word)
+            self.assertTrue(self.takes(turnstile, fcntl.LOCK_EX), word)
+            self.assertFalse(self.takes(lock, fcntl.LOCK_SH), word)
+            self.reply('p1', 'ok')
+        self.assertEqual(self.finish(proc)[0], 0)
+        for call in self.calls():
+            self.assertFalse(call['fd8_inherited'], call)
+            self.assertFalse(call['fd9_inherited'], call)
+            self.assertTrue(call['turnstile_free'], call)
+            self.assertTrue(call['lock_held'], call)
 
     def test_r69010_bench_lock_contention_and_failure_never_run_unlocked(self):
         lock = self.lock_folder() / 'rdy-bench.lock'
-        lock.write_text('')
-        inode = lock.stat().st_ino
+        turnstile = lock.parent / 'rdy-bench.lock.turnstile'
+        inodes = {}
+        for path in (lock, turnstile):
+            path.write_text('marker')
+            inodes[path] = path.stat().st_ino
 
         # a failing child releases the lock for the next holder, and the failed step runs nothing more
         for failing in ('build', 'qa'):
@@ -2978,7 +3084,7 @@ class BenchLock(unittest.TestCase):
                 one, two = 'f-' + failing + '-1', 'f-' + failing + '-2'
                 self.assertEqual(self.line_from(one, 'ack'), 'build')
                 second = self.start_hold(lock, two)
-                self.assertEqual(self.line_from(two, 'blocked'), 'blocked')
+                self.assertEqual(self.line_from(two, 'blocked'), 'blocked 9')
                 self.assertEqual(self.seen(), [(one, 'build')])
                 if failing == 'build':
                     self.reply(one, 'fail')
@@ -2998,34 +3104,50 @@ class BenchLock(unittest.TestCase):
                 expected = [(one, 'build')] + ([(one, 'qa')] if failing == 'qa' else [])
                 self.assertEqual(self.seen(), expected + [(two, 'build'), (two, 'qa')])
 
-        # the lock wait ends without the lock: the step fails, and neither the build nor the gate runs
-        self.log.write_text('')
-        self.flock_log.write_text('')
-        proc = self.start_hold(lock, 'timed-out', gated=False, FLOCK_RESULT='timeout')
-        code, out = self.finish(proc)
-        self.assertNotEqual(code, 0)
-        self.assertIn('the bench is busy', out)
-        self.assertEqual(self.calls(), [])
-        self.assertEqual([json.loads(line)['args'] for line in self.flock_log.read_text().splitlines()],
-                         [['-x', '-w', '3600', '9']])
+        # either wait ends without its lock: the step fails, and neither the build nor the gate runs
+        takes = [['-x', '-w', '3600', '8'], ['-x', '-w', '3600', '9']]
+        for number, path, made in (('8', turnstile, takes[:1]), ('9', lock, takes)):
+            with self.subTest(timed_out=path.name):
+                self.log.write_text('')
+                self.flock_log.write_text('')
+                proc = self.start_hold(lock, 'timed-out-' + number, gated=False, FLOCK_RESULT='timeout-' + number)
+                code, out = self.finish(proc)
+                self.assertEqual(code, 75, out)
+                self.assertIn(f'the bench is busy: no exclusive lock on {path} within 3600 s', out)
+                self.assertEqual(self.calls(), [])
+                self.assertEqual(self.flock_takes(), made)
 
-        # no lock path, a lock in a folder that does not exist, or a lock path that is a folder: nothing runs
-        # and no lock file appears anywhere else
-        for label, path in (('unset', None), ('no folder', self.root / 'gone' / 'rdy-bench.lock'),
-                            ('a folder', lock.parent)):
+        # no lock path, a folder that does not exist, or a lock or turnstile path that cannot be opened:
+        # nothing is waited for, nothing runs and no file appears in place of the one refused
+        bad_lock = self.lock_folder('bad-lock') / 'rdy-bench.lock'
+        bad_lock.mkdir()
+        bad_turnstile = self.lock_folder('bad-turnstile') / 'rdy-bench.lock'
+        (bad_turnstile.parent / 'rdy-bench.lock.turnstile').mkdir()
+        gone = self.root / 'gone' / 'rdy-bench.lock'
+        cases = [('unset', None, 'no bench lock path'),
+                 ('no folder', gone, f'cannot open the bench turnstile {gone}.turnstile'),
+                 ('lock is a folder', bad_lock, f'cannot open the bench lock {bad_lock}'),
+                 ('turnstile is a folder', bad_turnstile, f'cannot open the bench turnstile {bad_turnstile}.turnstile')]
+        for label, path, says in cases:
             with self.subTest(refused=label):
+                self.log.write_text('')
                 self.flock_log.write_text('')
                 proc = self.start_hold(path, 'refused-' + label.replace(' ', '-'), gated=False)
                 code, out = self.finish(proc)
-                self.assertNotEqual(code, 0, out)
+                self.assertEqual(code, 1, out)
+                self.assertIn(says, out)
                 self.assertEqual(self.calls(), [])
                 self.assertEqual(self.flock_log.read_text(), '')
         self.assertFalse((self.root / 'gone').exists())
         self.assertFalse((self.root / 'scratch').exists())
+        self.assertFalse(bad_turnstile.exists())
 
-        # the same lock file through all of it
-        self.assertEqual(lock.stat().st_ino, inode)
-        self.assertEqual(sorted(path.name for path in lock.parent.iterdir()), ['rdy-bench.lock'])
+        # the same two files through all of it
+        for path in (lock, turnstile):
+            self.assertEqual(path.stat().st_ino, inodes[path], path.name)
+            self.assertEqual(path.read_text(), 'marker', path.name)
+        self.assertEqual(sorted(path.name for path in lock.parent.iterdir()),
+                         ['rdy-bench.lock', 'rdy-bench.lock.turnstile'])
 
 
 if __name__ == '__main__':

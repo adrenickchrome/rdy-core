@@ -341,10 +341,13 @@ jobs:
           echo "$bin" >> "$GITHUB_PATH"
       - name: Bench lock path
         # The one bench lock, /var/lock/rdy-bench.lock, the file of the build wrapper on this machine, which
-        # takes it shared for each build or test command. It is on a tmpfs, so it is absent after a boot
-        # until a holder creates it: this step creates nothing, and the locked step below creates the file
-        # when absent. A folder that is missing or not usable, or a lock path that is not a file or cannot be
-        # read and written, is refused, never replaced by a lock nobody else takes.
+        # takes it shared for each build or test command. Its turnstile is the same path plus ".turnstile":
+        # Linux grants new shared locks while an exclusive taker waits, so a build takes the turnstile
+        # shared, takes the lock shared and lets go of the turnstile before its command, and this job takes
+        # both exclusive, so no new build passes while it waits. Both files are on a tmpfs, absent after a
+        # boot until a holder creates them: this step creates nothing, and the locked step below creates each
+        # when absent. A folder that is missing or not usable, or a path that is not a file or cannot be read
+        # and written, is refused, never replaced by a lock nobody else takes.
         run: |
           set -eu
           dir="/var/lock"
@@ -356,6 +359,12 @@ jobs:
           if test -e "$lock" && ! test -f "$lock"; then echo "$lock is not a file"; exit 1; fi
           if test -e "$lock" && { ! test -r "$lock" || ! test -w "$lock"; }; then
             echo "$lock cannot be read and written by $(id -un)"
+            exit 1
+          fi
+          turnstile="$lock.turnstile"
+          if test -e "$turnstile" && ! test -f "$turnstile"; then echo "$turnstile is not a file"; exit 1; fi
+          if test -e "$turnstile" && { ! test -r "$turnstile" || ! test -w "$turnstile"; }; then
+            echo "$turnstile cannot be read and written by $(id -un)"
             exit 1
           fi
           echo "RDY_BENCH_LOCK=$lock" >> "$GITHUB_ENV"
@@ -385,20 +394,25 @@ jobs:
         # The perf tier runs target/release/rdy; the gate's own build goes to target/gate. The build and the
         # measured work run in this one shell, which holds the bench lock exclusive from before the build
         # to the end of the soak: another build cannot disturb the measured work, and no step before this
-        # one holds anything (a lock held by an earlier step is released when that step ends). The lock
-        # file is opened, created when absent, and never truncated, removed or replaced here, so every
-        # holder locks the same inode. A wait of 3600 s without the lock, an unusable lock file, or a
-        # failing command fails the step with nothing run unlocked; the report upload below still runs.
-        # Only this shell holds the descriptor (each command runs with it closed, so a test child that
-        # outlives the gate never holds the bench). Closing it releases the lock when the shell exits, and
-        # the system releases it when the process ends.
+        # one holds anything (a lock held by an earlier step is released when that step ends). The step takes
+        # the turnstile, then the lock, and lets go of the turnstile once it holds the lock. Each of the two
+        # waits is 3600 s. Both files are opened, created when absent, and never truncated, removed or
+        # replaced here, so every holder locks the same inode. A wait that ends without its lock, a file that
+        # cannot be opened, or a failing command fails the step with nothing run unlocked; the report upload
+        # below still runs. Only this shell holds the lock's descriptor (each command runs with it closed, so
+        # a test child that outlives the gate never holds the bench). Closing it releases the lock when the
+        # shell exits, and the system releases it when the process ends.
         env:
           CARGO_NET_OFFLINE: "true"
         run: |
           set -eu
           if [ -z "${RDY_BENCH_LOCK:-}" ]; then echo "no bench lock path: RDY_BENCH_LOCK is not set"; exit 1; fi
+          turnstile="$RDY_BENCH_LOCK.turnstile"
+          exec 8<>"$turnstile" || { echo "cannot open the bench turnstile $turnstile"; exit 1; }
           exec 9<>"$RDY_BENCH_LOCK" || { echo "cannot open the bench lock $RDY_BENCH_LOCK"; exit 1; }
+          flock -x -w 3600 8 || { echo "the bench is busy: no exclusive lock on $turnstile within 3600 s"; exit 75; }
           flock -x -w 3600 9 || { echo "the bench is busy: no exclusive lock on $RDY_BENCH_LOCK within 3600 s"; exit 75; }
+          exec 8>&-
           cargo build --release --locked -p rdy-cli 9>&-
           cargo qa --deep --require-all 9>&-
       - name: Failing tests
