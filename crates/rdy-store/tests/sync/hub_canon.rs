@@ -1241,7 +1241,8 @@ fn assert_broken_chain(
 }
 
 /// M6: canon that already holds a broken landing is repaired by a force to a good chain. The
-/// stored head is seeded with no record of a landing, so the move brings none.
+/// stored head is seeded before its bad change is stored, as no check reads a change that the
+/// holder lacks; the move brings no record.
 #[test]
 fn fac1339_m6_a_force_from_a_broken_canon_to_a_good_chain_moves() {
     let dir = tempfile::tempdir().unwrap();
@@ -1250,11 +1251,16 @@ fn fac1339_m6_a_force_from_a_broken_canon_to_a_good_chain_moves() {
     let (bad, rbad, _) = broken(&mut src, l1);
     let (good, rgood) = src.land(Some(l1), "b-00002", "good");
     let mut h = holder(dir.path(), "h");
-    h.write(cat(&[&r1, &rbad])).unwrap();
+    let c = src.s.reader().landing(&bad).unwrap().changes[0];
+    let (change, rest): (Records, Records) = cat(&[&r1, &rbad])
+        .into_iter()
+        .partition(|(_, p)| Hash::of(p) == c);
+    h.write(rest).unwrap();
     assert_eq!(
         mv(&mut h, vec![], bad, CanonMove::Seed, None).unwrap(),
         Moved::Moved { tip: bad }
     );
+    h.write(change).unwrap();
     let damage = h.reader().check_holder().unwrap_err().to_string();
     assert!(damage.contains("depends on"), "{damage}");
     assert_eq!(

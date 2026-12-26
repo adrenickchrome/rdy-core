@@ -52,7 +52,8 @@
 //! the move; core checks the move it is given and never chooses between them.
 //!
 //! The batch check also applies the chain rules (`check_holder::chain_rules`) to a pushed head
-//! that is a landing. A break is `StoreError::ChainRules` (E_BAD_RECORD). The check knows no
+//! that is a landing, pushed or stored: it reads the changes of each landing of the chain that
+//! is not on canon. A break is `StoreError::ChainRules` (E_BAD_RECORD). The check knows no
 //! move, so it comes before the move's compare and chain rule. See `check_pushed_chain`.
 use crate::error::StoreError;
 use crate::format::{StoreFeature, StoreFeatures};
@@ -601,10 +602,32 @@ fn walk_landings(
     Ok((out, true))
 }
 
+/// The newest landing of `chain` (newest first) that the holder's canon chain holds, as its
+/// place in `chain`: it and every older one are on canon. Canon is read from its tip only as far
+/// as that landing. None with no canon, or a canon chain that does not meet `chain`, cannot be
+/// read, or passes the depth bound before it meets.
+fn joins_canon(reader: &StoreReader, chain: &[Hash]) -> Result<Option<usize>, StoreError> {
+    let Some(tip) = reader.canon_head()? else {
+        return Ok(None);
+    };
+    let places: HashMap<Hash, usize> = chain.iter().copied().zip(0..).collect();
+    let mut cur = Some(tip);
+    for _ in 0..crate::check_holder::MAX_LANDING_DEPTH {
+        let Some(h) = cur else { break };
+        if let Some(place) = places.get(&h) {
+            return Ok(Some(*place));
+        }
+        let Ok(rec) = reader.landing(&h) else { break };
+        cur = rec.prev;
+    }
+    Ok(None)
+}
+
 /// The chain rules over the chain of the pushed landing `head`, as a take applies them
-/// ([`crate::check_holder::chain_rules`]). Every landing record of the chain is read. A landed
-/// change is read only for a landing that the push brings: one of the plan's own records, also
-/// when the holder stores it already. A removed change has no dependencies to read.
+/// ([`crate::check_holder::chain_rules`]). Every landing record of the chain is read. The landed
+/// changes are read of each landing that is not on the holder's canon chain ([`joins_canon`]),
+/// whether the plan holds its record or not. A change that reads as removed, or that neither
+/// the plan nor the holder stores, is not checked.
 ///
 /// A chain that [`walk_landings`] does not read to its first landing is not checked: it keeps
 /// the refusal of the move. So a chain past the depth bound is not checked either.
@@ -628,9 +651,13 @@ fn check_pushed_chain(overlay: &Overlay<'_>, head: &Hash) -> Result<(), StoreErr
     if !complete {
         return Ok(());
     }
+    let on_canon: HashSet<Hash> = match joins_canon(overlay.reader, &chain)? {
+        Some(place) => chain[place..].iter().copied().collect(),
+        None => HashSet::new(),
+    };
     let chain: Vec<(Hash, Arc<LandingRecord>)> = chain.into_iter().zip(records).collect();
     crate::check_holder::chain_rules(&format!("landing:{head}"), &chain, &mut |l, c| {
-        if overlay.local(kinds::LANDING, l).is_none() {
+        if on_canon.contains(l) {
             return Ok(None);
         }
         match overlay.typed::<Change>(kinds::CHANGE, c) {
@@ -915,8 +942,8 @@ impl StoreReader {
     /// not list `snapshot_delta` takes no move until its upgrade (`UpgradeRequired`). The
     /// record rules of each kind are the take's; D-47HVF's rule of each move is the move's.
     ///
-    /// Last, a head that is a landing keeps the chain rules (`check_pushed_chain`), else
-    /// `ChainRules` (E_BAD_RECORD).
+    /// Last, a head that is a landing keeps the chain rules over each landing of its chain that
+    /// is not on canon (`check_pushed_chain`), else `ChainRules` (E_BAD_RECORD).
     pub fn check_move_batch(
         &self,
         records: Vec<(u8, Vec<u8>)>,
@@ -996,7 +1023,8 @@ impl StoreReader {
     /// view op of the records or the holder. The records' links, the removal's proofs, the
     /// stale-content rule and the closure are the take's checks, which the move runs over the
     /// holder under the writer ([`Store::move_canon_with`]). A head that is a landing keeps the
-    /// chain rules here, as in [`StoreReader::check_move_batch`].
+    /// chain rules here, as in [`StoreReader::check_move_batch`], and again in the move when the
+    /// holder moved since this check.
     pub fn check_history_move_batch(
         &self,
         records: Vec<(u8, Vec<u8>)>,
@@ -1929,6 +1957,14 @@ fn prepare_over<E>(
         epoch: reader.redaction_epoch(),
         removes: plan.history.is_some(),
     };
+    // a history's plan is kept over a holder that moved, and the chain rules depend on canon
+    if checked_here
+        && batch.history.is_some()
+        && checked_at != batch.checked_at
+        && batch.head_kind == kinds::LANDING
+    {
+        check_pushed_chain(&Overlay::new(reader, &batch.records), &batch.head)?;
+    }
     let (mut refs, carried) = match plan_move(reader, plan, mv, expected, at_ms)? {
         Ok(planned) => planned,
         Err(tip) => {

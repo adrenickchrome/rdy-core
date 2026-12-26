@@ -591,9 +591,9 @@ impl Snapshot {
     /// Each file passes core's batch check for the holder's repo (`E_REPO_MISMATCH` otherwise);
     /// the files name one header (`batch header differs`); a dropped record is refused; every
     /// object's links resolve in the push or the holder; and each pushed landing has its one
-    /// snapshot delta. A pushed head that is a landing keeps the chain rules (E_BAD_RECORD). The
-    /// handles are cloned and read from their start; the files stay the caller's. Nothing is
-    /// written.
+    /// snapshot delta. A head that is a landing keeps the chain rules over each landing of its
+    /// chain that is not on canon (E_BAD_RECORD). The handles are cloned and read from their
+    /// start; the files stay the caller's. Nothing is written.
     pub fn check_quarantine(&self, batches: &[File]) -> Result<CheckedQuarantine, RdyError> {
         self.read_state().ensure_current_epoch()?;
         let repo = self.identity().repo_id;
@@ -676,7 +676,8 @@ impl Snapshot {
 
     /// A checked quarantine with no new batch: the head `head` that this snapshot's holder
     /// stores, a landing or a view op (for example the head a hold kept under `held/`). A move
-    /// of it runs every check a pushed chain gets. A head the holder lacks is `E_BAD_INPUT`.
+    /// of it runs every check a pushed chain gets, the chain rules of
+    /// [`Snapshot::check_quarantine`] too. A head the holder lacks is `E_BAD_INPUT`.
     pub fn check_stored_head(&self, head: Hash) -> Result<CheckedQuarantine, RdyError> {
         let read = self.read_state();
         read.ensure_current_epoch()?;
