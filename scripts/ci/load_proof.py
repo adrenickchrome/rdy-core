@@ -35,7 +35,10 @@ import subprocess
 import sys
 import tempfile
 import time
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:  # before Python 3.11
+    import tomli as tomllib
 
 FIXTURES = 'crates/rdy-qa/fixtures/'
 QA = 'rdy-qa'
