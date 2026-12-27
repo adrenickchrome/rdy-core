@@ -6121,7 +6121,9 @@ fn mg10_profile_outputs_pass_disclosure_and_link_checks() {
 mod nightly {
     use super::*;
     use rdy_qa::report::AREA_PROVEN_WITNESSES;
+    use rdy_qa::swarm::agent::winner_view;
     use rdy_qa::swarm::m3::COVERED_BY_AREA;
+    use rdy_qa::swarm::script::winner_plan;
 
     /// The acts every seed's run reaches before the freeze (ruling task-5.2).
     const CORE: [&str; 7] = [
@@ -6142,12 +6144,14 @@ mod nightly {
         acts: BTreeSet<&'static str>,
         lost: bool,
         landings: usize,
+        /// A landing chose a member of an alternative set. The landings of the forced winner
+        /// sequence's view do not count (`chose_apart_from`).
         chose: bool,
         kinds: BTreeSet<String>,
         opened: bool,
         /// A member that won its set by a landing lands again, choosing nothing (ruling
-        /// task-5-round1.2). Every seed's run has it (FAC-1161): the forced winner sequence
-        /// (`script::winner_plan`) makes it.
+        /// task-5-round1.2). Every seed's run of the nightly has it (FAC-1161): the forced winner
+        /// sequence (`script::winner_plan`) makes it.
         winner_again: bool,
         /// An include of a change that a set binds (msw20), that set chosen by a landing of the run,
         /// and a landing after the choice (ruling task-5-round1.1). Printed as evidence only: the
@@ -6210,7 +6214,38 @@ mod nightly {
         found
     }
 
-    fn coverage(o: &Outcome) -> Coverage {
+    /// Whether a landing of `landed` chose a member of an alternative set. A landing of the view
+    /// `forced` does not count: the forced winner sequence chooses in every seed, so it would not
+    /// show that the scripted acts reach a choice (FAC-1161).
+    fn chose_apart_from(landed: &[&Entry], forced: Option<&str>) -> bool {
+        landed.iter().any(|e| {
+            let of_forced = forced.is_some() && e.view.as_deref() == forced;
+            !of_forced
+                && e.reply.as_ref().is_some_and(|r| {
+                    landing_fields(r)
+                        .get("chosen")
+                        .is_some_and(|c| !c.is_null())
+                })
+        })
+    }
+
+    #[test]
+    fn sg5_the_forced_sequences_choice_is_not_a_choice_of_the_scripted_acts() {
+        let landing = |view: &str| {
+            let mut e = Entry::new("agent:relay", 0, "land", Met::Ok);
+            e.view = Some(view.to_string());
+            e.reply = Some(serde_json::json!({"landing": {"chosen": {"member": view}}}));
+            e
+        };
+        let (forced, own) = (winner_view(3), "a0".to_string());
+        let (of_forced, of_own) = (landing(&forced), landing(&own));
+        assert!(!chose_apart_from(&[&of_forced], Some(&forced)));
+        assert!(chose_apart_from(&[&of_own], Some(&forced)));
+        assert!(chose_apart_from(&[&of_forced, &of_own], Some(&forced)));
+    }
+
+    fn coverage(seed: u64, o: &Outcome) -> Coverage {
+        let forced = winner_plan(&Config::for_run(seed)).map(|p| winner_view(p.writer));
         let run = o.before_freeze();
         let mut acts: BTreeSet<&'static str> = run
             .iter()
@@ -6276,13 +6311,7 @@ mod nightly {
             acts,
             lost: run.iter().any(|e| e.outcome == Met::Lost),
             landings: landed.len(),
-            chose: landed.iter().any(|e| {
-                e.reply.as_ref().is_some_and(|r| {
-                    landing_fields(r)
-                        .get("chosen")
-                        .is_some_and(|c| !c.is_null())
-                })
-            }),
+            chose: chose_apart_from(&landed, forced.as_deref()),
             kinds,
             opened: run.iter().any(|e| {
                 e.inbox
@@ -6506,7 +6535,7 @@ mod nightly {
                     continue;
                 }
             };
-            let c = coverage(o);
+            let c = coverage(*seed, o);
             // the evidence a person reads with --nocapture, and in a failure's text: what each
             // seed's run reached
             let line = format!(

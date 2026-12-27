@@ -818,8 +818,10 @@ fn include_acts(plan: Option<&IncludePlan>, me: usize) -> Vec<(Act, usize)> {
 const WINNER_SALT: u64 = 0x7769_6e6e;
 
 /// The forced winner sequence of a run (FAC-1161): writer `writer` runs `Act::WinnerAgain` at
-/// `step`, so in every seed a set's winner lands again, choosing nothing. It is neither agent 0
-/// nor 1 (the members of the scripted alternative set).
+/// `step`, to land a set's winner again, choosing nothing. It is neither agent 0 nor 1 (the
+/// members of the scripted alternative set). The nightly's fast runs check that every seed gets
+/// there. In a deep run the person's queue can be past its cap, so the sequence can end early, and
+/// no check asks for that second landing there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WinnerPlan {
     pub writer: usize,
