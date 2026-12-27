@@ -183,7 +183,7 @@ pub fn dispute_draw(seed: u64, step: usize) -> bool {
 
 /// Whether an `Ok` `land` entry names proposal `pref`: an agent landed it under the policy, or the
 /// person did.
-fn landed_already(entries: &[Entry], pref: &str) -> bool {
+pub(crate) fn landed_already(entries: &[Entry], pref: &str) -> bool {
     entries
         .iter()
         .any(|x| x.act == "land" && x.outcome == Outcome::Ok && x.block.as_deref() == Some(pref))
@@ -486,7 +486,11 @@ pub const WORK_DOWN_MARGIN: usize = 8;
 /// `Person::land` makes it: the reads before the landing, the deferral card first, the card read
 /// and the answer (`relay_land`), then the audit of a landing. What it met, in words for the
 /// journal; `None` when the daemon died under a read.
-fn approve_relayed(link: &mut Link, watch: Option<&Watch>, pref: &str) -> Option<String> {
+pub(crate) fn approve_relayed(
+    link: &mut Link,
+    watch: Option<&Watch>,
+    pref: &str,
+) -> Option<String> {
     let mut e = Entry::new(RELAY_ACTOR, link.step, "land", Outcome::Ok);
     e.epoch = link.epoch;
     e.block = Some(pref.to_string());

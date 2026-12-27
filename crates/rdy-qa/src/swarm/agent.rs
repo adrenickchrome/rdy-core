@@ -1333,6 +1333,7 @@ impl Agent {
             act,
             Act::Propose
                 | Act::AdviceProposal
+                | Act::WinnerAgain
                 | Act::CheckRun { rule: Some(_) }
                 | Act::CheckRequest { hold: Some(_) }
         );
@@ -1376,6 +1377,7 @@ impl Agent {
             Act::AdviceClaim { first, area } => self.advice_claim(*first, area),
             Act::ReviewAll => self.review_all(),
             Act::AdviceProposal => self.advice_proposal(),
+            Act::WinnerAgain => self.winner_again(),
             Act::Compact => self.compact(),
         }
         // a version the policy accepts the agent lands in the landing turn, which waits for
@@ -2376,6 +2378,12 @@ impl Agent {
     /// its own view, under its area's section: a decision that needs no content, so it carries
     /// no exception card. Choice-fixture construction only, journaled as a `create`.
     fn choice_decision(&mut self, set: &str) {
+        let view = self.view.clone();
+        self.choice_decision_in(set, &view);
+    }
+
+    /// `choice_decision`, in view `view`.
+    fn choice_decision_in(&mut self, set: &str, view: &str) {
         if !self.alt_decided.insert(set.to_string()) {
             return;
         }
@@ -2384,8 +2392,12 @@ impl Agent {
         let ops = json!([{"op": "create", "type": "decision", "id": "$n", "parent": section,
             "fields": {"statement": format!("Agent {} chooses its member of {set}", self.name()),
                        "status": "proposed", "needs_content": false}}]);
-        let e = self.view_entry("create");
-        let res = self.briefed_write(e, "create", &[section], ops, k, true);
+        let mut e = self.view_entry("create");
+        e.view = Some(view.to_string());
+        let implements = ("implements", json!([self.decision(k)]));
+        // another view of the agent's holds a claim already: the briefing reads that view
+        let scope = (view != self.view).then_some(view);
+        let res = self.briefed_write_with(e, "create", &[section], ops, true, scope, implements);
         if !matches!(res, Res::Ok(_)) {
             self.alt_decided.remove(set);
         }
@@ -2631,6 +2643,16 @@ pub fn include_view(i: usize) -> String {
     format!("a{i}-ex")
 }
 
+/// The view of agent `i`'s forced winner sequence that wins its set (`script::winner_plan`).
+pub fn winner_view(i: usize) -> String {
+    format!("a{i}-wn")
+}
+
+/// The view of agent `i`'s forced winner sequence that loses the set.
+pub fn loser_view(i: usize) -> String {
+    format!("a{i}-wl")
+}
+
 /// The note of every scripted check citation.
 const CHECK_NOTE: &str = "a person should read this block";
 
@@ -2813,6 +2835,11 @@ impl Agent {
     /// naming the view and the version; its reply holds the readiness the person and the checks
     /// read (`{ready, issues, warnings}`, codes only). Returns the version.
     fn propose_view(&mut self, view: &str) -> Option<String> {
+        self.propose_view_with(view, Value::Null)
+    }
+
+    /// `propose_view`, choosing by `alternatives` (`{set, chosen}`) unless it is null.
+    fn propose_view_with(&mut self, view: &str, alternatives: Value) -> Option<String> {
         answer_plan(&mut self.link, view);
         let gate = self.link.gate.clone();
         let _act = gate.act_turn();
@@ -2820,7 +2847,10 @@ impl Agent {
         let mut e = self.view_entry("propose");
         e.view = Some(view.to_string());
         let mut made = None;
-        let args = json!({"title": title, "summary": title, "view": view});
+        let mut args = json!({"title": title, "summary": title, "view": view});
+        if !alternatives.is_null() {
+            args["alternatives"] = alternatives.clone();
+        }
         self.link
             .exec(e, "propose", "rdy_propose", args, |en, v| {
                 en.block = v["ref"].as_str().map(str::to_string);
@@ -2832,7 +2862,7 @@ impl Agent {
                         .map(|i| json!({"code": i["code"], "block": i["block"], "message": i["message"]}))
                         .collect()
                 };
-                en.reply = Some(json!({"alternatives": null, "changes": null,
+                en.reply = Some(json!({"alternatives": alternatives, "changes": null,
                     "policy": v["policy"], "ready": v["ready"],
                     "issues": codes("issues"), "warnings": codes("warnings")}));
                 made = en.block.clone();
@@ -2843,6 +2873,117 @@ impl Agent {
             self.report.proposals.push(r.clone());
         }
         made
+    }
+
+    /// The forced winner sequence (`script::winner_plan`), whole in its one step, in two views of
+    /// its own, so no other actor's set binds them: a claim in each, a set of the two, the choice
+    /// decision and the proposal of `a<i>-wn` that chooses it, landed by the person through the
+    /// relay; then one more claim in `a<i>-wn`, proposed with no choice and landed the same way.
+    /// The person may take either version from the queue first: that landing counts. A step that
+    /// does not succeed ends the sequence; the run's checks then name the seed.
+    fn winner_again(&mut self) {
+        let (won, lost) = (winner_view(self.i), loser_view(self.i));
+        self.report.views.insert(won.clone());
+        self.report.views.insert(lost.clone());
+        // neither view exists before its first claim: the briefing reads canon
+        if !self.winner_claim(&won, "canon", "first") || !self.winner_claim(&lost, "canon", "other")
+        {
+            return;
+        }
+        let gate = self.link.gate.clone();
+        let set = {
+            let _turn = gate.read_turn();
+            let _act = gate.act_turn();
+            let mut e = self.link.entry("alt_create");
+            e.view = Some(won.clone());
+            e.block = Some(lost.clone());
+            let args = json!({"op": "create", "title": "which fixture wins", "members": [
+                {"label": won, "view": won}, {"label": lost, "view": lost}]});
+            match self
+                .link
+                .exec(e, "alt_create", "rdy_alternatives", args, |_, _| {})
+            {
+                Res::Ok(v) => v["set"]["id"].as_str().map(str::to_string),
+                _ => None,
+            }
+        };
+        let Some(set) = set else { return };
+        let chosen = {
+            let _turn = gate.read_turn();
+            {
+                let _act = gate.act_turn();
+                // the decision is a write in the winner's view, not in the agent's own
+                let own = (self.wrote, self.mine.clone());
+                self.choice_decision_in(&set, &won);
+                (self.wrote, self.mine) = own;
+            }
+            if !self.alt_decided.contains(&set) {
+                return;
+            }
+            self.propose_view_with(&won, json!({"set": set, "chosen": won}))
+        };
+        let Some(chosen) = chosen else { return };
+        let at = self.link.at.clone();
+        let mut relay = Link::connect(
+            at,
+            "agent:relay",
+            "chat",
+            "reviewer",
+            None,
+            self.link.journal.clone(),
+            gate.clone(),
+        );
+        relay.step = self.link.step;
+        if !self.land_relayed(&mut relay, &chosen) || !self.winner_claim(&won, &won, "next") {
+            return;
+        }
+        let next = {
+            let _turn = gate.read_turn();
+            self.propose_view(&won)
+        };
+        if let Some(next) = next {
+            self.land_relayed(&mut relay, &next);
+        }
+    }
+
+    /// One claim of the forced winner sequence in `view`, briefed in `scope` (a `create` entry
+    /// naming the view and the change). Whether the daemon took it.
+    fn winner_claim(&mut self, view: &str, scope: &str, which: &str) -> bool {
+        let k = self.i % AREAS.len();
+        let section = self.seed.sections[k].clone();
+        let ops = json!([{"op": "create", "type": "claim", "id": "$w", "parent": section,
+            "body": format!("Agent {} keeps the {which} winner fixture.", self.name())}]);
+        let gate = self.link.gate.clone();
+        // no landing runs between the briefing and the write
+        let _turn = gate.read_turn();
+        let _act = gate.act_turn();
+        let mut e = self.link.entry("create");
+        e.view = Some(view.to_string());
+        let implements = ("implements", json!([self.decision(k)]));
+        // a write in another view is not a write in the agent's own view
+        let own = (self.wrote, self.mine.clone());
+        let res =
+            self.briefed_write_with(e, "create", &[section], ops, true, Some(scope), implements);
+        (self.wrote, self.mine) = own;
+        let Res::Ok(v) = res else { return false };
+        if let Some(id) = v["created"]["$w"].as_str() {
+            area_registry()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(id.to_string(), k);
+        }
+        true
+    }
+
+    /// The person lands `pref` through the relay session `relay`, in the landing turn, as their
+    /// queued landings do (`people::approve_relayed`). Whether `pref` is landed now: also when
+    /// the person took it from the queue first.
+    fn land_relayed(&mut self, relay: &mut Link, pref: &str) -> bool {
+        let gate = self.link.gate.clone();
+        let _turn = gate.landing_turn();
+        super::people::landed_already(&self.link.journal.entries(), pref)
+            || super::people::approve_relayed(relay, self.watch.as_ref(), pref).as_deref()
+                == Some("landed")
     }
 
     /// The forced include sequence's source claim (deep swarm ruling 1): in view `a<i>-in`, under

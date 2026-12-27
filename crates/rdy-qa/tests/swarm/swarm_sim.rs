@@ -1213,8 +1213,7 @@ fn lines(entries: &[Entry]) -> String {
 /// makes a set with a1, so the set binds the claim to a0; a0 excludes it again. While the set is
 /// open, the landing of a2's proposal (which holds the claim) is refused with `E_ALT_MEMBER`: the
 /// landing must choose. a0's proposal lands and chooses a0. Then a2's proposal lands with the
-/// claim, which is bound to the winner (gate rule 2), and a0's later work lands with no choice
-/// (seed 3's pattern).
+/// claim, which is bound to the winner (gate rule 2), and a0's later work lands with no choice.
 #[test]
 fn sg5_an_included_change_bound_to_the_winner_lands_after_the_choice() {
     const SEED: u64 = 22;
@@ -1339,6 +1338,73 @@ fn sg5_an_included_change_bound_to_the_winner_lands_after_the_choice() {
     drop(st);
     r.close().expect("close the drained copy");
     assert!(by_a2, "swarm seed {SEED}: the claim did not land from a2");
+    assert!(
+        o.violations.is_empty(),
+        "swarm seed {SEED}: {:?}",
+        o.violations
+    );
+}
+
+/// FAC-1161, directed: the forced winner sequence alone, with no kill and no landing of the
+/// person's own. a2 lands its winner view, which chooses that view, and then lands it again,
+/// which chooses nothing. The losing view is closed by the choice.
+#[test]
+fn sg5_the_forced_winner_sequence_lands_the_winner_again() {
+    const SEED: u64 = 24;
+    let cfg = Config {
+        seed: SEED,
+        agents: 3,
+        steps: 6,
+        kill_at: None,
+    };
+    let reads = |n| {
+        let mut acts = vec![
+            Act::Read {
+                target: Pick::Seed(n),
+            };
+            6
+        ];
+        acts[0] = Act::Brief {
+            target: Pick::Seed(n),
+        };
+        acts
+    };
+    let mut a2 = reads(2);
+    a2[2] = Act::WinnerAgain;
+    let s = Script {
+        agents: vec![reads(0), reads(1), a2],
+        person: vec![PersonAct::Tensions; 3],
+        contra: vec![],
+    };
+    let o = match seeded(SEED, || run::run_script(&cfg, s)) {
+        Ok(o) => o,
+        Err(text) => panic!("{text}"),
+    };
+    let run = o.before_freeze();
+    let landed: Vec<(Option<&str>, Option<&str>)> = run
+        .iter()
+        .filter(|e| e.act == "land" && e.outcome == Met::Ok)
+        .map(|e| {
+            let reply = e.reply.as_ref().expect("a landing's reply");
+            (
+                e.view.as_deref(),
+                landing_fields(reply)["chosen"]["member"].as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        landed,
+        vec![(Some("a2-wn"), Some("a2-wn")), (Some("a2-wn"), None)],
+        "swarm seed {SEED}:\n{}",
+        lines(run)
+    );
+    let (_keep, copy) = copy_of(&o.dir);
+    let r = Rdy::open(&copy).expect("open the drained copy");
+    let st = r.read();
+    let lost = st.view_head("a2-wl").map(|h| h.closed);
+    drop(st);
+    r.close().expect("close the drained copy");
+    assert_eq!(lost, Some(true), "swarm seed {SEED}: the losing view");
     assert!(
         o.violations.is_empty(),
         "swarm seed {SEED}: {:?}",
@@ -6079,8 +6145,9 @@ mod nightly {
         chose: bool,
         kinds: BTreeSet<String>,
         opened: bool,
-        /// A member that won its set by a landing lands again, choosing nothing (seed 3's pattern;
-        /// ruling task-5-round1.2).
+        /// A member that won its set by a landing lands again, choosing nothing (ruling
+        /// task-5-round1.2). Every seed's run has it (FAC-1161): the forced winner sequence
+        /// (`script::winner_plan`) makes it.
         winner_again: bool,
         /// An include of a change that a set binds (msw20), that set chosen by a landing of the run,
         /// and a landing after the choice (ruling task-5-round1.1). Printed as evidence only: the
@@ -6409,12 +6476,13 @@ mod nightly {
     /// and lands at least once before the freeze; the union of the seeds reaches every act of the
     /// closed list, a lost call, a seed with 4 landings, a landing that chose a member of a set, an
     /// `edit_collision` and a `premise_shift`, and a `tension_opened` inbox entry. Ruling
-    /// task-5-round1.2: the union also reaches a set's winner landing again with no choice. Final
+    /// task-5-round1.2 and FAC-1161: every seed, and so the union, also reaches a set's winner
+    /// landing again with no choice. A failure ends with each seed's coverage line. Final
     /// review M4: the union also lands by a direct `rdy approve`. Ruling task-10.4: the union also
     /// accepts a check verdict (`accept_check_verdict`). Plan Task 10: the union also acknowledges
     /// every M3 route act of `M3_ACKNOWLEDGED`. Only acknowledged `land` calls count
-    /// as `land` (final review M14). With `RDY_QA_SWARM_SEEDS` set, only each seed's core acts are
-    /// checked: the union is a property of the tier's seeds.
+    /// as `land` (final review M14). With `RDY_QA_SWARM_SEEDS` set, only each seed's core acts and
+    /// its winner's second landing are checked: the union is a property of the tier's seeds.
     #[test]
     fn sg5_the_run_exercised_every_act() {
         let mut all = Coverage {
@@ -6429,6 +6497,7 @@ mod nightly {
             direct: false,
         };
         let mut failed = vec![];
+        let mut lines = vec![];
         for (seed, r) in runs() {
             let o = match r {
                 Ok(o) => o,
@@ -6438,8 +6507,9 @@ mod nightly {
                 }
             };
             let c = coverage(o);
-            // the evidence a person reads with --nocapture: what each seed's run reached
-            eprintln!(
+            // the evidence a person reads with --nocapture, and in a failure's text: what each
+            // seed's run reached
+            let line = format!(
                 "swarm seed {seed}: {} acts, lost {}, {} landings, chose {}, kinds {:?}, opened {}, accept_advice {}, accept_check_verdict {}, winner lands again {}, bound include then choice {}, direct landing {}",
                 c.acts.len(),
                 c.lost,
@@ -6453,6 +6523,13 @@ mod nightly {
                 c.bound_include,
                 c.direct
             );
+            eprintln!("{line}");
+            lines.push(line);
+            if !c.winner_again {
+                failed.push(format!(
+                    "swarm seed {seed}: before the freeze, no set's winner landed again, choosing nothing"
+                ));
+            }
             let missing: Vec<&str> = CORE
                 .iter()
                 .copied()
@@ -6472,11 +6549,13 @@ mod nightly {
             all.winner_again |= c.winner_again;
             all.direct |= c.direct;
         }
+        // the qa report keeps a failure's text and drops the lines printed above
+        let report = |failed: &[String]| format!("{}\n\n{}", failed.join("\n\n"), lines.join("\n"));
         // the union is a property of the tier's seeds: a run of listed seeds (to run a failing
-        // seed again) checks each seed's core acts only (final review M8, minors item 46)
+        // seed again) checks each seed by itself only (final review M8, minors item 46)
         if std::env::var("RDY_QA_SWARM_SEEDS").is_ok() {
             eprintln!("RDY_QA_SWARM_SEEDS is set: the union of the seeds is not checked");
-            assert!(failed.is_empty(), "{}", failed.join("\n\n"));
+            assert!(failed.is_empty(), "{}", report(&failed));
             return;
         }
         let seeds: Vec<u64> = runs().iter().map(|(s, _)| *s).collect();
@@ -6531,7 +6610,7 @@ mod nightly {
                 "swarm seeds {seeds:?}: before the freeze, no run had {lacks:?}"
             ));
         }
-        assert!(failed.is_empty(), "{}", failed.join("\n\n"));
+        assert!(failed.is_empty(), "{}", report(&failed));
     }
 
     /// Plan Task 10 (as rulings task-8 and task-10 finding 1 amend it): across the fixed seed set the
