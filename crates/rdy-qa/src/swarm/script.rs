@@ -150,6 +150,10 @@ pub enum Act {
     ReviewAll,
     /// The forced advice sequence: `rdy_propose` of the view `a<i>-adv`.
     AdviceProposal,
+    /// The forced winner sequence (`winner_plan`), whole in one step: a claim in each of the views
+    /// `a<i>-wn` and `a<i>-wl`, a set of the two, the landing that chooses `a<i>-wn`, then that
+    /// view's next landing, which chooses nothing.
+    WinnerAgain,
     /// `rdy_compact {dry_run: false}` (D-4YRQ4): frees the disk space of removed payloads. It
     /// appends no frame; the journal keeps the report.
     Compact,
@@ -240,6 +244,7 @@ impl Act {
             Act::AdviceClaim { .. } => "create",
             Act::ReviewAll => "review_next",
             Act::AdviceProposal => "propose",
+            Act::WinnerAgain => "alt_create",
             Act::Compact => "compact",
         }
     }
@@ -809,6 +814,39 @@ fn include_acts(plan: Option<&IncludePlan>, me: usize) -> Vec<(Act, usize)> {
     out
 }
 
+/// The salt of `winner_plan`'s draw.
+const WINNER_SALT: u64 = 0x7769_6e6e;
+
+/// The forced winner sequence of a run (FAC-1161): writer `writer` runs `Act::WinnerAgain` at
+/// `step`, to land a set's winner again, choosing nothing. It is neither agent 0 nor 1 (the
+/// members of the scripted alternative set). The nightly's fast runs check that every seed gets
+/// there. In a deep run the person's queue can be past its cap, so the sequence can end early, and
+/// no check asks for that second landing there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WinnerPlan {
+    pub writer: usize,
+    pub step: usize,
+}
+
+/// The forced winner sequence of `cfg`: a pure function of it, with a draw of its own. `None`
+/// where `advice_steps` is `None`, or with no writer outside agents 0 and 1. It comes after the
+/// kill, so no call of it is lost, and before the forced advice sequence.
+pub fn winner_plan(cfg: &Config) -> Option<WinnerPlan> {
+    let advice = advice_steps(cfg)?;
+    let writers: Vec<usize> = (2..cfg.agents).filter(|&i| !cfg.is_reviewer(i)).collect();
+    if writers.is_empty() {
+        return None;
+    }
+    let step = advice.claim - 2;
+    assert!(
+        cfg.kill_at.is_none_or(|k| k < step),
+        "the forced winner act comes after the kill: {cfg:?}"
+    );
+    let mut rng = Rng::new(cfg.seed ^ WINNER_SALT);
+    let writer = writers[rng.below(writers.len())];
+    Some(WinnerPlan { writer, step })
+}
+
 /// The script of one actor: random acts, then the forced acts on their fixed steps, then the
 /// placed acts on seeded free steps inside their windows, then the required acts on seeded free
 /// steps. Last the `late` acts take their fixed steps, with no draw, so the rest of the script
@@ -905,7 +943,8 @@ fn actor_script(
 /// acts of the person. It also holds the forced include sequence of
 /// `include_plan` (a source claim, an include of it, then an exclude of it), on fixed steps
 /// placed with the forced check steps; and the forced advice sequence of `advice_steps`, which
-/// gives the person's tail `AcceptAdvice` an advised proposal to accept.
+/// gives the person's tail `AcceptAdvice` an advised proposal to accept; and the forced winner
+/// sequence of `winner_plan`, one act on a fixed step, taken with no draw.
 ///
 /// Panics when `cfg.steps` is below `MIN_STEPS`.
 pub fn script(cfg: &Config) -> Script {
@@ -945,6 +984,7 @@ pub fn script(cfg: &Config) -> Script {
     let plan = check_plan(cfg);
     let include = include_plan(cfg);
     let advice = advice_steps(cfg);
+    let winner = winner_plan(cfg);
     let mut agents = Vec::with_capacity(cfg.agents);
     for me in 0..cfg.agents {
         let mut rng = Rng::new(master.next());
@@ -1008,6 +1048,9 @@ pub fn script(cfg: &Config) -> Script {
             if (0..cfg.agents).find(|&i| cfg.is_reviewer(i)) == Some(me) {
                 late.push((Act::ReviewAll, a.review));
             }
+        }
+        if let Some(w) = winner.filter(|w| w.writer == me) {
+            late.push((Act::WinnerAgain, w.step));
         }
         agents.push(actor_script(
             &mut rng, cfg, me, forced, placed, required, late,

@@ -5,7 +5,8 @@ use rdy_qa::swarm::script::{
     Act, CHECK_MIN_STEPS, Config, EXCLUDE_STEP, HoldStep, INCLUDE_SOURCE_STEP, INCLUDE_STEP,
     M3_MAX_BYTES, M3_MAX_CALLS, M3_MAX_MESSAGES, M3_PARTNER_GAP, MIN_STEPS, PersonAct, Route,
     RuleStep, SUBJECT_CLAIMS, Subject, UiStep, advice_steps, check_plan, direct_land_at,
-    include_plan, m3_scenarios, person_weights, reviewer_weights, script, ui_plan, writer_weights,
+    include_plan, m3_scenarios, person_weights, reviewer_weights, script, ui_plan, winner_plan,
+    writer_weights,
 };
 use std::collections::BTreeSet;
 
@@ -759,6 +760,83 @@ fn sg3_a_wc_step_name_that_is_not_listed_allows_no_refusal() {
     }
     assert!(!allowed("wc_comit", "E_WC_STALE"));
     assert!(!allowed("wc_", "E_WC_CONFLICT"));
+}
+
+/// FAC-1161: every fast and deep script holds the forced winner sequence once, on the writer and
+/// step of its plan. The writer is not agent 0 or 1 or a reviewer. The step comes after the kill
+/// and before the forced advice claim, and every other forced act of that writer keeps its own
+/// step.
+#[test]
+fn sg3_the_forced_winner_sequence_comes_after_the_kill_in_every_seed() {
+    for cfg in both_tiers() {
+        let s = script(&cfg);
+        let ctx = format!("seed {} steps {}", cfg.seed, cfg.steps);
+        let p = winner_plan(&cfg).unwrap_or_else(|| panic!("{ctx}: no forced winner"));
+        assert_eq!(winner_plan(&cfg), Some(p), "{ctx}");
+        assert!(p.writer >= 2 && !cfg.is_reviewer(p.writer), "{ctx}: {p:?}");
+        let held: Vec<(usize, usize)> = s
+            .agents
+            .iter()
+            .enumerate()
+            .flat_map(|(i, acts)| {
+                acts.iter()
+                    .enumerate()
+                    .filter(|(_, a)| **a == Act::WinnerAgain)
+                    .map(move |(step, _)| (i, step))
+            })
+            .collect();
+        assert_eq!(held, vec![(p.writer, p.step)], "{ctx}");
+        let kill = cfg.kill_at.expect("a kill");
+        let advice = advice_steps(&cfg).expect("an advice sequence");
+        assert!(
+            kill < p.step && p.step < advice.claim,
+            "{ctx}: {p:?}, kill at {kill}, claim at {}",
+            advice.claim
+        );
+        // the writer's other forced acts, each on its own step
+        let c = check_plan(&cfg).expect("forced checks");
+        let i = include_plan(&cfg).expect("a forced include");
+        let mine = &s.agents[p.writer];
+        if c.rule_agent == p.writer {
+            for (at, step) in [
+                (c.rule_fail, RuleStep::Fail),
+                (c.rule_repair, RuleStep::Repair),
+            ] {
+                assert_eq!(mine[at], Act::CheckRun { rule: Some(step) }, "{ctx}");
+            }
+        }
+        if c.hold_agent == p.writer {
+            for (at, step) in [
+                (c.request, HoldStep::Request),
+                (c.new_version, HoldStep::NewVersion),
+            ] {
+                assert_eq!(mine[at], Act::CheckRequest { hold: Some(step) }, "{ctx}");
+            }
+        }
+        if i.source == p.writer {
+            assert!(
+                matches!(mine[INCLUDE_SOURCE_STEP], Act::Create { source: true, .. }),
+                "{ctx}: {:?}",
+                mine[INCLUDE_SOURCE_STEP]
+            );
+        }
+        if i.writer == p.writer {
+            let include = Act::Include {
+                from: i.source,
+                forced: true,
+            };
+            assert_eq!(mine[INCLUDE_STEP], include, "{ctx}");
+            assert_eq!(mine[EXCLUDE_STEP], Act::Exclude { forced: true }, "{ctx}");
+        }
+        if s.contra[0].1 == p.writer {
+            assert!(
+                matches!(mine[advice.claim], Act::AdviceClaim { .. }),
+                "{ctx}: {:?}",
+                mine[advice.claim]
+            );
+            assert_eq!(mine[advice.propose], Act::AdviceProposal, "{ctx}");
+        }
+    }
 }
 
 /// Deep swarm ruling 1, item 3: every script that holds the forced check sequences (40 steps or
