@@ -2344,37 +2344,40 @@ fn acceptance_message(accepts: bool, keys: bool, order_keys: bool, title: &str) 
     format!("{list} in {title}")
 }
 
-/// D-8GR43: the refusal message of version `pref` when the considered options its landing
-/// writes (`projection`, none when its target cannot be named now) are not the ones its stored
-/// assessment `a` showed: the `Considered options` and `Alternative set` facts, each compared as
-/// the record stores it (cut to its bound). None when they agree, a version that chooses
-/// nothing included.
+/// D-8GR43, D-QSQ1Y: the refusal message of version `pref` when the considered options its
+/// landing writes (`projection`, none when a choice's target cannot be named now) are not the
+/// ones its stored assessment `a` showed: every `Considered options` fact, in order, and the
+/// `Alternative set` fact, each compared as the record stores it (cut to its bound). None when
+/// they agree, a version that writes no options included.
 fn options_moved(
     pref: &ProposalRef,
     projection: Option<&crate::check::LandingProjection>,
     a: &rdy_model::assessment::Assessment,
 ) -> Option<String> {
-    use crate::check::options::{ALTERNATIVE_SET_FACT, CONSIDERED_OPTIONS_FACT};
+    use crate::check::options::{
+        ALTERNATIVE_SET_FACT, CONSIDERED_OPTIONS_FACT, option_fact_values,
+    };
     use crate::readiness::assessment::cut_text;
-    let stored = |name: &str| {
+    let stored = |name: &str| -> Vec<String> {
         a.card
             .facts
             .iter()
-            .find(|line| line.split_once(": ").is_some_and(|(n, _)| n == name))
+            .filter(|line| line.split_once(": ").is_some_and(|(n, _)| n == name))
             .cloned()
+            .collect()
     };
-    let fresh = projection.map(|p| match &p.considered {
-        Some(c) => (
-            Some(cut_text(format!(
-                "{CONSIDERED_OPTIONS_FACT}: {}",
-                c.fact_value()
-            ))),
-            Some(cut_text(format!(
-                "{ALTERNATIVE_SET_FACT}: {}",
-                c.set_value()
-            ))),
-        ),
-        None => (None, None),
+    let fresh = projection.map(|p| {
+        let line = |name: &str, value: String| cut_text(format!("{name}: {value}"));
+        let options: Vec<String> = option_fact_values(p.considered.as_ref(), &p.carried)
+            .into_iter()
+            .map(|v| line(CONSIDERED_OPTIONS_FACT, v))
+            .collect();
+        let set: Vec<String> = p
+            .considered
+            .iter()
+            .map(|c| line(ALTERNATIVE_SET_FACT, c.set_value()))
+            .collect();
+        (options, set)
     });
     let was = (
         stored(CONSIDERED_OPTIONS_FACT),
@@ -4301,8 +4304,9 @@ impl Rdy {
             Err(e) if e.code == E_ALT_DECISION => None,
             Err(e) => return Err(e),
         };
-        // D-8GR43: the considered options the landing writes are the ones its card showed; a
-        // changed set, question, membership or target refuses with a fresh assessment
+        // D-8GR43, D-QSQ1Y: the considered options the landing writes are the ones its card
+        // showed; a changed set, question, membership, target or source landing refuses with a
+        // fresh assessment
         if let Some(message) = options_moved(&pref, projection.as_ref(), &record) {
             return Err(self.moved_fresh(&st, &pref, &p, message)?);
         }

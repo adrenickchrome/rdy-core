@@ -1,7 +1,9 @@
 //! The landing projection (D-JQD5X, review I1): the canon a version's landing gives, with the
 //! acceptance change's deterministic updates applied: each written, surviving proposed decision
 //! accepted, the considered options of a choice written into its decision (D-8GR43), and the key
-//! and placement rewrites of K1 and D-TX3KH. Readiness reads it before its rule checks and card
+//! and placement rewrites of K1 and D-TX3KH. It also writes again the options that the landing
+//! of a set-aside choice added to a decision that a replay proposes again (D-QSQ1Y,
+//! [`CarriedOptions`]). Readiness reads it before its rule checks and card
 //! facts; the landing builds its acceptance change from it. Both read the same function, so the
 //! transformations exist once.
 //!
@@ -11,7 +13,7 @@ use crate::alt::alt_label;
 use crate::error::{E_ALT_DECISION, E_STALE_BASE, RdyError};
 use crate::gate::{ProposalRef, applied_ops, changes_of, rekeyable_in};
 use crate::materialize::Materialized;
-use crate::readiness::check::replay_exempt;
+use crate::readiness::check::{held, landing_acceptance, replay_exempt};
 use crate::{ReadState, Scope};
 use rdy_model::{AltSet, BlockId, Change};
 use rdy_model::{FieldValue, Hash, Op, Proposal, decision};
@@ -21,9 +23,10 @@ use std::collections::{BTreeMap, BTreeSet};
 /// The card fact that lists the keys the landing assigns that the version's own changes do not
 /// write (TASK-1277), right after `Decisions`. Absent when every key lands as written.
 pub const KEYS_FACT: &str = "Keys";
-/// The card fact that lists the considered options, after `Keys`.
+/// The card fact that lists the considered options, after `Keys`: the choice's line, and one
+/// line for each decision with carried options, in the order of the decisions' ids.
 pub const CONSIDERED_OPTIONS_FACT: &str = "Considered options";
-/// The card fact that binds the alternative set's version, after `Considered options`.
+/// The card fact that binds the alternative set's version, after the `Considered options` lines.
 pub const ALTERNATIVE_SET_FACT: &str = "Alternative set";
 
 /// What a choosing version's landing writes into a decision's `options`: the set, its version
@@ -41,7 +44,7 @@ impl ConsideredOptions {
     /// The `Considered options` fact's value: the options the landing writes, as a compact JSON
     /// array in their order.
     pub fn fact_value(&self) -> String {
-        serde_json::to_string(&self.entries).expect("a list of strings serializes")
+        json_list(&self.entries)
     }
 
     /// The `Alternative set` fact's value: `<set label>@<full set version hash>`.
@@ -50,14 +53,56 @@ impl ConsideredOptions {
     }
 }
 
+/// What the landing writes into the `options` of a decision that a replay proposes again, where
+/// the landing that carried the replay's source added options to it (D-QSQ1Y): the full list,
+/// the options the version holds in their order, then those of that landing, none twice. The
+/// version makes no choice with it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CarriedOptions {
+    pub decision: BlockId,
+    pub entries: Vec<String>,
+}
+
+impl CarriedOptions {
+    /// The `Considered options` fact's value: the decision, then the list as
+    /// [`ConsideredOptions::fact_value`] writes it.
+    fn fact_value(&self) -> String {
+        format!("{} {}", self.decision, json_list(&self.entries))
+    }
+}
+
+fn json_list(entries: &[String]) -> String {
+    serde_json::to_string(entries).expect("a list of strings serializes")
+}
+
+/// The values of the `Considered options` facts, in the order of the decisions' ids: the
+/// choice's line, with no id, and one line for each carried decision. `carried` never names the
+/// choice's decision ([`landing_projection`] merges it into the choice's list).
+pub fn option_fact_values(
+    considered: Option<&ConsideredOptions>,
+    carried: &[CarriedOptions],
+) -> Vec<String> {
+    let mut lines: BTreeMap<&BlockId, String> = carried
+        .iter()
+        .map(|c| (&c.decision, c.fact_value()))
+        .collect();
+    if let Some(c) = considered {
+        lines.insert(&c.decision, c.fact_value());
+    }
+    lines.into_values().collect()
+}
+
 /// The landing projection of a version: the projected canon, the acceptance change's
 /// deterministic updates (one per block, each on its authored base, before the landing clock is
-/// added) and the considered options of its choice.
+/// added), the considered options of its choice and the options it carries from the landings of
+/// its replays' sources.
 #[derive(Clone, Debug)]
 pub struct LandingProjection {
     pub candidate: Materialized,
     pub updates: Vec<Op>,
     pub considered: Option<ConsideredOptions>,
+    /// D-QSQ1Y: the carried options of each decision the choice does not name, by id.
+    pub carried: Vec<CarriedOptions>,
     /// The key the landing assigns to each block whose key differs from the one the version's
     /// own changes write (K1's re-derived keys), by id.
     pub keys: BTreeMap<BlockId, String>,
@@ -75,19 +120,25 @@ pub fn keys_fact_value(keys: &BTreeMap<BlockId, String>) -> Option<String> {
 }
 
 /// The keys K1 re-derives when version `p` lands on canon, whose authored prospective canon is
-/// `authored`: the [`LandingProjection::keys`] of its projection, without the rest of it.
+/// `authored`: the [`LandingProjection::keys`] of its projection, without the rest of it. None
+/// when the version carries options ([`CarriedOptions`]): its card needs the whole projection.
 pub fn assigned_keys(
     st: &ReadState,
     p: &Proposal,
     authored: &Materialized,
-) -> Result<BTreeMap<BlockId, String>, RdyError> {
+) -> Result<Option<BTreeMap<BlockId, String>>, RdyError> {
     let changes = changes_of(st, &p.changes)?;
     let applied = st.landing_order(&changes);
+    if !carried_options(st, &changes, &applied, authored)?.is_empty() {
+        return Ok(None);
+    }
     let canon = st.materialized(&Scope::Canon)?;
     let vm = st.materialized(&Scope::View(p.view.clone()))?;
-    Ok(rederived(&changes, &applied, &canon, &vm, authored)
-        .into_iter()
-        .collect())
+    Ok(Some(
+        rederived(&changes, &applied, &canon, &vm, authored)
+            .into_iter()
+            .collect(),
+    ))
 }
 
 /// K1 (FW-PR3): the keys rdy derives again, past the keys view `vm` holds, for the blocks the
@@ -182,16 +233,7 @@ pub fn considered_options(
             ));
         }
     };
-    let mut entries: Vec<String> = match target.fields.get("options") {
-        Some(FieldValue::List(items)) => items
-            .iter()
-            .filter_map(|i| match i {
-                FieldValue::Str(s) => Some(s.clone()),
-                _ => None,
-            })
-            .collect(),
-        _ => vec![],
-    };
+    let mut entries = text_options(target);
     entries.extend(
         set.members
             .iter()
@@ -204,6 +246,136 @@ pub fn considered_options(
         decision: target.id.clone(),
         entries,
     }))
+}
+
+/// The text items of `block`'s `options`, in order.
+fn text_options(block: &rdy_model::Block) -> Vec<String> {
+    match block.fields.get("options") {
+        Some(FieldValue::List(items)) => items
+            .iter()
+            .filter_map(|i| i.as_str().map(str::to_string))
+            .collect(),
+        _ => vec![],
+    }
+}
+
+/// Appends to `list` each of `more` that it does not hold yet.
+fn add_missing(list: &mut Vec<String>, more: Vec<String>) {
+    for entry in more {
+        if !list.contains(&entry) {
+            list.push(entry);
+        }
+    }
+}
+
+/// D-QSQ1Y: the carried options of the version whose changes are `changes`, in landing order
+/// `applied`, on its authored prospective canon `authored`, by decision id. A decision has them
+/// when it is still proposed there, a change of the version creates it, that change is a replay,
+/// and the landing that carried the nearest source any landing carried added options to it. The
+/// landings are those of canon's chain and the `replaced/` marks, read once and only when a
+/// decision can have them.
+fn carried_options(
+    st: &ReadState,
+    changes: &[Change],
+    applied: &[usize],
+    authored: &Materialized,
+) -> Result<Vec<CarriedOptions>, RdyError> {
+    let mut creators: BTreeMap<&BlockId, &Change> = BTreeMap::new();
+    for &i in applied {
+        for op in &changes[i].ops {
+            if let Op::Create { block } = op
+                && block.block_type == decision::DECISION
+            {
+                creators.insert(&block.id, &changes[i]);
+            }
+        }
+    }
+    creators.retain(|id, c| {
+        c.links.replayed_from.is_some()
+            && authored.get(id).and_then(decision::status)
+                == Some(decision::DecisionStatus::Proposed)
+    });
+    if creators.is_empty() {
+        return Ok(vec![]);
+    }
+    let reader = st.reader();
+    let head: Vec<Hash> = st.canon_head().into_iter().collect();
+    // each change a retained landing carries, with those landings
+    let mut carriers: BTreeMap<Hash, Vec<Hash>> = BTreeMap::new();
+    for landing in crate::version::retained_landings(reader, &head)? {
+        for change in reader.landing(&landing)?.changes {
+            carriers.entry(change).or_default().push(landing);
+        }
+    }
+    let mut out = vec![];
+    for (id, creator) in creators {
+        let mut carried_by: &[Hash] = &[];
+        replay_exempt(st, creator, None, |source| {
+            let found = carriers.get(&source.id());
+            carried_by = found.map_or(&[], Vec::as_slice);
+            Ok(found.is_some())
+        })?;
+        for landing in carried_by {
+            let added = accepted_options(st, landing, id)?;
+            if added.is_empty() {
+                continue;
+            }
+            let block = authored
+                .get(id)
+                .expect("a proposed decision is in the prospective canon");
+            let mut entries = text_options(block);
+            add_missing(&mut entries, added);
+            out.push(CarriedOptions {
+                decision: id.clone(),
+                entries,
+            });
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// The options that the acceptance change of landing `landing` added to decision `id`: the text
+/// items of its block that its base does not hold. The acceptance change is the one the record
+/// names ([`landing_acceptance`]), or the replay of it that the landing holds. Empty when the
+/// landing has none, and when a removal erased the change's content or its base's.
+fn accepted_options(st: &ReadState, landing: &Hash, id: &BlockId) -> Result<Vec<String>, RdyError> {
+    let reader = st.reader();
+    let record = reader.landing(landing)?;
+    let Some(acceptance) = landing_acceptance(reader, &record)? else {
+        return Ok(vec![]);
+    };
+    for h in &record.changes {
+        let Some(change) = held(reader.change(h))? else {
+            continue;
+        };
+        if *h != acceptance && !replay_exempt(st, &change, Some(acceptance), |_| Ok(false))? {
+            continue;
+        }
+        if !crate::sync_redaction::removed_ops(reader, h)?.is_empty() {
+            return Ok(vec![]);
+        }
+        for op in &change.ops {
+            let Op::Update { base, block } = op else {
+                continue;
+            };
+            if block.id != *id
+                || reader
+                    .redaction_of(rdy_store::kinds::BLOCK, base)?
+                    .is_some()
+            {
+                continue;
+            }
+            let Some(old) = held(reader.get_block(base))? else {
+                continue;
+            };
+            let had = text_options(&old);
+            let mut added = text_options(block);
+            added.retain(|e| !had.contains(e));
+            return Ok(added);
+        }
+    }
+    Ok(vec![])
 }
 
 /// The first version of set `set`, held by a store whose `alt/` refs do not name the set. None
@@ -244,11 +416,13 @@ fn before_acceptance(
 /// `authored` (canon with its changes, in landing order). The refusals keep the landing's order:
 /// a proposed decision, then a re-keyed block, that changed in the view after the proposal
 /// (`E_STALE_BASE`, the first of them); a kept or re-keyed placement's own refusal; then the
-/// considered options' `E_ALT_DECISION`.
+/// considered options' `E_ALT_DECISION`. The carried options ([`CarriedOptions`]) join their
+/// decisions' acceptance updates; they make no choice, so they give no `E_ALT_DECISION`.
 ///
 /// `acceptance` is [`crate::readiness::Candidate::acceptance`]: the acceptance change of the
 /// landing the version is judged for, if any. That change has written the considered options
-/// already, so the projection does not write them again.
+/// already, so the projection does not write them again. Its decisions are accepted in
+/// `authored`, so there are no carried options either.
 pub fn landing_projection(
     st: &ReadState,
     pref: &ProposalRef,
@@ -381,27 +555,24 @@ pub fn landing_projection(
         Some(_) => before_acceptance(st, &canon, &changes, &applied, acceptance)?,
         None => None,
     };
-    let considered = considered_options(st, pref, p, before.as_ref().unwrap_or(authored))?;
+    let mut considered = considered_options(st, pref, p, before.as_ref().unwrap_or(authored))?;
+    let mut carried = carried_options(st, &changes, &applied, authored)?;
+    // one list for the decision of a choice: its options now, the carried ones, then the
+    // unchosen members
+    if let Some(c) = &mut considered
+        && let Some(i) = carried.iter().position(|o| o.decision == c.decision)
+    {
+        let mut all = carried.remove(i).entries;
+        add_missing(&mut all, std::mem::take(&mut c.entries));
+        c.entries = all;
+    }
     if let Some(c) = &considered
         && before.is_none()
     {
-        let list = FieldValue::List(c.entries.iter().cloned().map(FieldValue::Str).collect());
-        match find(&mut updates, &c.decision) {
-            Some(block) => {
-                block.fields.insert("options".into(), list);
-            }
-            None => {
-                let b = authored
-                    .get(&c.decision)
-                    .expect("the target decision is in the prospective canon");
-                let mut with = b.clone();
-                with.fields.insert("options".into(), list);
-                updates.push(Op::Update {
-                    base: b.version_hash(),
-                    block: with,
-                });
-            }
-        }
+        set_options(&mut updates, authored, &c.decision, &c.entries);
+    }
+    for c in &carried {
+        set_options(&mut updates, authored, &c.decision, &c.entries);
     }
     let candidate = if updates.is_empty() {
         authored.clone()
@@ -412,8 +583,31 @@ pub fn landing_projection(
         candidate,
         updates,
         considered,
+        carried,
         keys,
     })
+}
+
+/// Writes `entries` as the `options` of decision `id` into its update among `updates`, or into a
+/// new one on the block `authored` holds.
+fn set_options(updates: &mut Vec<Op>, authored: &Materialized, id: &BlockId, entries: &[String]) {
+    let list = FieldValue::List(entries.iter().cloned().map(FieldValue::Str).collect());
+    match find(updates, id) {
+        Some(block) => {
+            block.fields.insert("options".into(), list);
+        }
+        None => {
+            let b = authored
+                .get(id)
+                .expect("the target decision is in the prospective canon");
+            let mut with = b.clone();
+            with.fields.insert("options".into(), list);
+            updates.push(Op::Update {
+                base: b.version_hash(),
+                block: with,
+            });
+        }
+    }
 }
 
 /// The block of the update of `id` among `updates`, if any: each block has one update.

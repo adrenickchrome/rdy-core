@@ -21,7 +21,9 @@ pub mod verdicts;
 pub use case::{BuiltCase, CaseInputs, build_case, contradiction_cases};
 pub use catalogue::{AGENT_CHECKS, AgentCheck, CheckSpec};
 pub use code::{parse_code_range, resolve_code_range};
-pub use options::{ConsideredOptions, LandingProjection, considered_options, landing_projection};
+pub use options::{
+    CarriedOptions, ConsideredOptions, LandingProjection, considered_options, landing_projection,
+};
 pub use rules::{RuleIssue, RuleScan, evaluate_rules};
 pub use stages::{DeterministicCheck, STAGE_CHECKS, Stage, StageCheck};
 pub use verdicts::{

@@ -20,6 +20,7 @@ use rdy_engine::sync_fetch::{self, HubState};
 use rdy_engine::sync_replay::{
     self, NO_SYNC_STATE, PULLED, PULLED_WITH_CONFLICTS, PullOutcome, PullRequest, StopReason,
 };
+use rdy_engine::sync_views;
 use rdy_engine::*;
 use rdy_model::signature::{Signature, StatementSource, parse_statement, statement};
 use rdy_model::*;
@@ -3327,4 +3328,606 @@ fn r7870_a_child_of_a_doc_the_hub_deleted_is_refused() {
     land_view(&mut w.hub, "work", "work", LandOptions::default());
     let e = w.pull_with(false, false).unwrap_err();
     assert_eq!(e.code, E_DEPS_MISSING, "{e:#?}");
+}
+
+// ---- r7908 (FAC-1497, D-QSQ1Y): a parked choice keeps its "not chosen" options ----
+
+/// [`stable_choice`] with its own question and views, all named with `tag`: the set has the
+/// chosen member `first` (view `x`) and one unchosen member per view of `unchosen`.
+fn choice_of(t: &mut Stable, tag: &str, unchosen: &[(&str, &str)]) -> Chose {
+    let s = t.s.clone();
+    let chosen = format!("{tag}x");
+    let q = write_cited(
+        &mut t.w.local,
+        &format!("{tag}q"),
+        &[&s],
+        json!([{"op": "create", "type": "question", "id": "$q", "parent": s,
+            "fields": {"prompt": format!("Who approves {tag}refunds?")}}]),
+    )
+    .created["$q"]
+        .clone();
+    land_stable(&mut t.w.local, &format!("{tag}q"));
+    let mut members = vec![("first".to_string(), chosen.clone())];
+    members.extend(
+        unchosen
+            .iter()
+            .map(|(label, view)| (label.to_string(), format!("{tag}{view}"))),
+    );
+    for (_, view) in &members {
+        write_cited(
+            &mut t.w.local,
+            view,
+            &[&s],
+            json!([{"op": "create", "type": "claim", "parent": s, "body": format!("alt {view}")}]),
+        );
+    }
+    let members: Vec<AltMemberInput> = members
+        .into_iter()
+        .map(|(label, view)| AltMemberInput { label, view })
+        .collect();
+    let set =
+        t.w.local
+            .alt_create(&session(Role::Writer), "Approver", Some(&q), &members)
+            .unwrap()
+            .id;
+    let x = write_cited(
+        &mut t.w.local,
+        &chosen,
+        &[&s],
+        json!([{"op": "create", "type": "decision", "id": "$x", "parent": s,
+            "fields": {"statement": format!("Finance approves {tag}refunds"), "status": "proposed",
+                "options": ["Support approves"], "needs_content": false},
+            "links": {"answers": [q]}}]),
+    )
+    .created["$x"]
+        .clone();
+    let p = propose_picking(
+        &mut t.w.local,
+        &session(Role::Writer),
+        &chosen,
+        &set,
+        "first",
+    );
+    let l = land_pull(&mut t.w.local, &p);
+    Chose { x, set, l }
+}
+
+/// Answers `view`'s change plan and proposes it, choosing member `member` of `set`.
+fn propose_picking(r: &mut Rdy, s: &Session, view: &str, set: &str, member: &str) -> ProposalInfo {
+    answer_items(r, view);
+    let pick = AltPick {
+        set: set.into(),
+        chosen: member.into(),
+    };
+    let p = r
+        .propose_with(s, view, view, None, Some(common::TEST_SUMMARY), Some(&pick))
+        .unwrap();
+    assert!(p.ready, "{:#?}", p.issues);
+    p
+}
+
+fn propose_view(r: &mut Rdy, view: &str) -> ProposalInfo {
+    answer_items(r, view);
+    let p = r
+        .propose(&puller(), view, view, Some(common::TEST_SUMMARY))
+        .unwrap();
+    assert!(p.ready, "{:#?}", p.issues);
+    p
+}
+
+fn not_chosen(label: &str, set: &str, view: &str) -> String {
+    format!("{label} ({set}/{view}, not chosen)")
+}
+
+/// What the choosing landing of [`stable_choice`] writes into its decision.
+fn chosen_options(c: &Chose) -> Vec<String> {
+    vec!["Support approves".into(), not_chosen("second", &c.set, "y")]
+}
+
+/// The `Considered options` value of decision `id` with the list `options`.
+fn options_line(id: &str, options: &[String]) -> String {
+    format!("{id} {}", serde_json::to_string(options).unwrap())
+}
+
+/// The value of each line of `card` that shows the fact `name`.
+fn fact_lines(card: &str, name: &str) -> Vec<String> {
+    card.lines()
+        .filter_map(|l| l.trim().strip_prefix(name)?.strip_prefix("  "))
+        .map(|v| v.trim().to_string())
+        .collect()
+}
+
+/// A landing of [`stable_choice`], parked in `pull-1`.
+fn parked_choice() -> (Stable, Chose) {
+    let mut t = stable_world();
+    let c = stable_choice(&mut t);
+    assert_eq!(options_of(&t.w.local, &c.x), chosen_options(&c));
+    park(&mut t.w);
+    (t, c)
+}
+
+#[test]
+fn r7908_a_parked_choice_lands_with_its_not_chosen_options() {
+    let _clock = pin_clock(1_000_000);
+    let (mut t, c) = parked_choice();
+    let p = propose_pull(&mut t.w.local);
+    let l = land_pull(&mut t.w.local, &p);
+    assert_eq!(options_of(&t.w.local, &c.x), chosen_options(&c));
+    // the view's own acceptance change holds them
+    let acceptance = t.w.change(&acceptance_of(&t.w, l));
+    assert!(
+        acceptance
+            .ops
+            .iter()
+            .any(|op| matches!(op, Op::Update { block, .. }
+            if block.id.to_string() == c.x && block.fields.contains_key("options"))),
+        "{acceptance:#?}"
+    );
+    assert_fsck(&t.w.local);
+}
+
+fn assert_card_lists(card: &str, c: &Chose) {
+    assert_eq!(
+        fact_lines(card, "Considered options"),
+        [options_line(&c.x, &chosen_options(c))],
+        "{card}"
+    );
+    assert!(fact_lines(card, "Alternative set").is_empty(), "{card}");
+    let at = |name: &str| {
+        card.find(name)
+            .unwrap_or_else(|| panic!("no {name}: {card}"))
+    };
+    assert!(at("  Decisions ") < at("  Considered options "), "{card}");
+}
+
+#[test]
+fn r7908_the_card_lists_the_carried_options() {
+    let _clock = pin_clock(1_000_000);
+    let (mut t, c) = parked_choice();
+    let p = propose_pull(&mut t.w.local);
+    let card = approve_card(&t.w.local, &p);
+    assert!(fact_lines(&card, "Rule check").is_empty(), "{card}");
+    assert_card_lists(&card, &c);
+}
+
+#[test]
+fn r7908_the_card_lists_the_carried_options_with_a_pack_rule() {
+    let _clock = pin_clock(1_000_000);
+    let (mut t, c) = parked_choice();
+    // a rule that reads the options: it sees the ones the landing will write
+    t.w.close_local();
+    let local = t.w.dir.path().join("local");
+    std::fs::create_dir_all(local.join(".rdy/packs")).unwrap();
+    std::fs::write(
+        local.join(".rdy/packs/r7908.yaml"),
+        "name: r7908\nversion: \"1\"\nextends: rdy-standard\nrules:\n  - name: no-second\n    \
+         select: type = decision\n    require: not fields.options ^= \"second (\"\n    \
+         severity: advisory\n    message: second is listed\n    fix: none\n",
+    )
+    .unwrap();
+    let config = local.join(".rdy.yaml");
+    let text = std::fs::read_to_string(&config).unwrap_or_default();
+    let mut lines: Vec<&str> = text.lines().filter(|l| !l.starts_with("pack:")).collect();
+    lines.push("pack: r7908");
+    std::fs::write(&config, lines.join("\n") + "\n").unwrap();
+    t.w.local = Rdy::open(&local).unwrap();
+    let p = propose_pull(&mut t.w.local);
+    let card = approve_card(&t.w.local, &p);
+    assert!(
+        fact_lines(&card, "Rule check")
+            .iter()
+            .any(|l| l.contains("second is listed")),
+        "{card}"
+    );
+    assert_card_lists(&card, &c);
+}
+
+/// Removes the decision's version that the acceptance change of landing `c.l` wrote, and lands
+/// the removal: the change's content is erased, the proposed version in the view is not.
+fn erase_acceptance(t: &mut Stable, c: &Chose) {
+    let acceptance = t.w.change(&acceptance_of(&t.w, c.l));
+    let version = acceptance
+        .ops
+        .iter()
+        .find_map(|op| match op {
+            Op::Update { block, .. } if block.id.to_string() == c.x => Some(block.version_hash()),
+            _ => None,
+        })
+        .unwrap();
+    t.w.local
+        .redact_in(
+            &session(Role::Writer),
+            "redact",
+            RedactInput {
+                targets: vec![format!("{}@{version}", c.x)],
+                reason_class: "secret".into(),
+                reason: "a leaked token".into(),
+                dry_run: false,
+            },
+        )
+        .unwrap();
+    land_stable(&mut t.w.local, "redact");
+}
+
+fn assert_moved(e: &RdyError) {
+    assert_eq!(e.code, E_PROPOSAL_MOVED, "{e:#?}");
+    assert!(
+        e.message.contains("the considered options changed"),
+        "{e:#?}"
+    );
+}
+
+/// Two lines; the removal then erases the acceptance that gives the second one.
+#[test]
+fn r7908_a_card_that_shows_a_line_the_landing_would_not_write_is_moved() {
+    let _clock = pin_clock(1_000_000);
+    let mut t = stable_world();
+    let one = stable_choice(&mut t);
+    let two = choice_of(&mut t, "two-", &[("second", "y")]);
+    park(&mut t.w);
+    let p = propose_pull(&mut t.w.local);
+    let card = approve_card(&t.w.local, &p);
+    assert_eq!(fact_lines(&card, "Considered options").len(), 2, "{card}");
+    let (kept, erased) = if one.x < two.x {
+        (one, two)
+    } else {
+        (two, one)
+    };
+    erase_acceptance(&mut t, &erased);
+    common::confirm_exceptions(&mut t.w.local, &session(Role::Approver), &p);
+    let tip = t.w.canon();
+    let e =
+        t.w.local
+            .land_with(&session(Role::Approver), &p.id, LandOptions::default())
+            .unwrap_err();
+    assert_moved(&e);
+    assert_eq!(t.w.canon(), tip, "nothing written");
+    let fresh = propose_view(&mut t.w.local, "pull-1");
+    let card = approve_card(&t.w.local, &fresh);
+    let lines = fact_lines(&card, "Considered options");
+    assert_eq!(lines.len(), 1, "{card}");
+    assert!(lines[0].starts_with(&format!("{} ", kept.x)), "{card}");
+    land_pull(&mut t.w.local, &fresh);
+    assert_eq!(options_of(&t.w.local, &erased.x), ["Support approves"]);
+    assert_eq!(options_of(&t.w.local, &kept.x).len(), 2);
+}
+
+#[test]
+fn r7908_two_parked_choices_get_their_own_options() {
+    let _clock = pin_clock(1_000_000);
+    let mut t = stable_world();
+    let one = stable_choice(&mut t);
+    let two = choice_of(&mut t, "two-", &[("other", "y")]);
+    let second = vec![
+        "Support approves".to_string(),
+        not_chosen("other", &two.set, "two-y"),
+    ];
+    park(&mut t.w);
+    let p = propose_pull(&mut t.w.local);
+    let card = approve_card(&t.w.local, &p);
+    let mut want = [(&one.x, chosen_options(&one)), (&two.x, second.clone())];
+    want.sort();
+    assert_eq!(
+        fact_lines(&card, "Considered options"),
+        want.map(|(id, o)| options_line(id, &o)),
+        "{card}"
+    );
+    land_pull(&mut t.w.local, &p);
+    assert_eq!(options_of(&t.w.local, &one.x), chosen_options(&one));
+    assert_eq!(options_of(&t.w.local, &two.x), second);
+    assert_fsck(&t.w.local);
+}
+
+/// The view `pull-1` also chooses, in a set of its own, so its landing writes one option more
+/// than the first landing did; a second pull sets that landing aside.
+#[test]
+fn r7908_a_view_landing_set_aside_again_gives_its_own_options() {
+    let _clock = pin_clock(1_000_000);
+    let (mut t, c) = parked_choice();
+    let s = t.s.clone();
+    write_cited(
+        &mut t.w.local,
+        "z",
+        &[&s],
+        json!([{"op": "create", "type": "claim", "parent": s, "body": "alt z"}]),
+    );
+    let members = [("here", "pull-1"), ("there", "z")].map(|(label, view)| AltMemberInput {
+        label: label.into(),
+        view: view.into(),
+    });
+    let again =
+        t.w.local
+            .alt_create(&puller(), "Again", None, &members)
+            .unwrap()
+            .id;
+    let mut all = chosen_options(&c);
+    all.push(not_chosen("there", &again, "z"));
+    let p = propose_picking(&mut t.w.local, &puller(), "pull-1", &again, "here");
+    // one decision that chooses and carries: one line, in the choice's form
+    let card = approve_card(&t.w.local, &p);
+    assert_eq!(
+        fact_lines(&card, "Considered options"),
+        [serde_json::to_string(&all).unwrap()],
+        "{card}"
+    );
+    assert_eq!(fact_lines(&card, "Alternative set").len(), 1, "{card}");
+    land_pull(&mut t.w.local, &p);
+    assert_eq!(options_of(&t.w.local, &c.x), all);
+
+    land_doc(&mut t.w.hub, "hub-doc-2");
+    let out = t.w.pull_with(false, true).unwrap();
+    assert_eq!(out.view.as_deref(), Some("pull-2"), "{out:?}");
+    let p = propose_view(&mut t.w.local, "pull-2");
+    let card = approve_card(&t.w.local, &p);
+    assert_eq!(
+        fact_lines(&card, "Considered options"),
+        [options_line(&c.x, &all)],
+        "{card}"
+    );
+    land_pull(&mut t.w.local, &p);
+    assert_eq!(options_of(&t.w.local, &c.x), all);
+    assert_fsck(&t.w.local);
+}
+
+#[test]
+fn r7908_the_views_options_come_first_and_none_is_written_twice() {
+    let _clock = pin_clock(1_000_000);
+    let mut t = stable_world();
+    let c = choice_of(&mut t, "", &[("second", "y"), ("third", "w")]);
+    let (second, third) = (
+        not_chosen("second", &c.set, "y"),
+        not_chosen("third", &c.set, "w"),
+    );
+    park(&mut t.w);
+    let held = json!(["Support approves", third, "Nobody approves"]);
+    resolve_write(
+        &mut t.w.local,
+        &c.x,
+        json!([{"op": "update", "id": c.x, "fields": {"options": held}}]),
+    )
+    .unwrap_or_else(|e| panic!("write: {e:#?}"));
+    let want = vec![
+        "Support approves".to_string(),
+        third,
+        "Nobody approves".to_string(),
+        second,
+    ];
+    let p = propose_pull(&mut t.w.local);
+    let card = approve_card(&t.w.local, &p);
+    assert_eq!(
+        fact_lines(&card, "Considered options"),
+        [options_line(&c.x, &want)],
+        "{card}"
+    );
+    land_pull(&mut t.w.local, &p);
+    assert_eq!(options_of(&t.w.local, &c.x), want);
+}
+
+/// Sends view `view` of `from` to `to` as a push and a pull of the view do: the view history
+/// stream, its fetch and the view pull.
+fn send_view(from: &Rdy, to: &mut Rdy, dir: &Path, view: &str) {
+    let head = from.store().reader().view_head(view).unwrap().unwrap().head;
+    let mut out = Vec::new();
+    stream_export::write_history(
+        &from.read(),
+        StreamPurpose::ViewHistory,
+        head,
+        None,
+        &BTreeSet::new(),
+        &mut out,
+    )
+    .unwrap();
+    let path = dir.join("view-batch");
+    std::fs::write(&path, out).unwrap();
+    let target = FetchTarget {
+        remote: "origin".into(),
+        url: URL.into(),
+        purpose: StreamPurpose::ViewHistory,
+        root: head,
+        view: Some(view.into()),
+    };
+    sync_fetch::fetch(to, &[File::open(&path).unwrap()], &target).unwrap();
+    let reader = to.store().reader();
+    let hub = HubState {
+        repo_id: reader.repo_id().unwrap(),
+        canon: reader.canon_head().unwrap(),
+    };
+    drop(reader);
+    let pulled = sync_views::pull_views(
+        to,
+        &puller(),
+        &sync_views::ViewPullRequest {
+            remote: "origin".into(),
+            hub,
+            views: vec![(view.into(), Some(head))],
+            take: false,
+        },
+    )
+    .unwrap();
+    assert!(pulled.iter().all(|p| p.refusal.is_none()), "{pulled:#?}");
+}
+
+/// The hub's copy stands for a second machine: it never held the landing that was set aside.
+#[test]
+fn r7908_a_machine_without_the_set_aside_landing_writes_no_entries() {
+    let _clock = pin_clock(1_000_000);
+    let (mut t, c) = parked_choice();
+    send_view(&t.w.local, &mut t.w.hub, t.w.dir.path(), "pull-1");
+    let p = propose_view(&mut t.w.hub, "pull-1");
+    let card = approve_card(&t.w.hub, &p);
+    assert!(fact_lines(&card, "Considered options").is_empty(), "{card}");
+    land_pull(&mut t.w.hub, &p);
+    assert_eq!(options_of(&t.w.hub, &c.x), ["Support approves"]);
+    assert_fsck(&t.w.hub);
+}
+
+/// A proposal does not travel with a view: where the line showed, it cannot land on the other
+/// machine. A proposal made there shows no line.
+#[test]
+fn r7908_a_proposal_does_not_travel_to_the_other_machine() {
+    let _clock = pin_clock(1_000_000);
+    let (mut t, c) = parked_choice();
+    let p = propose_pull(&mut t.w.local);
+    assert_card_lists(&approve_card(&t.w.local, &p), &c);
+    send_view(&t.w.local, &mut t.w.hub, t.w.dir.path(), "pull-1");
+    let tip = t.w.hub.store().reader().canon_head().unwrap();
+    let e =
+        t.w.hub
+            .land_with(&session(Role::Approver), &p.id, LandOptions::default())
+            .unwrap_err();
+    assert_eq!(e.code, "E_NOT_FOUND", "{e:#?}");
+    assert_eq!(t.w.hub.store().reader().canon_head().unwrap(), tip);
+    let there = propose_view(&mut t.w.hub, "pull-1");
+    let card = approve_card(&t.w.hub, &there);
+    assert!(fact_lines(&card, "Considered options").is_empty(), "{card}");
+}
+
+#[test]
+fn r7908_an_erased_acceptance_change_gives_no_entries() {
+    let _clock = pin_clock(1_000_000);
+    let (mut t, c) = parked_choice();
+    erase_acceptance(&mut t, &c);
+    assert_eq!(view_field(&t.w.local, &c.x, "status"), "proposed");
+    let p = propose_pull(&mut t.w.local);
+    let card = approve_card(&t.w.local, &p);
+    assert!(fact_lines(&card, "Considered options").is_empty(), "{card}");
+    land_pull(&mut t.w.local, &p);
+    assert_eq!(options_of(&t.w.local, &c.x), ["Support approves"]);
+    assert_fsck(&t.w.local);
+}
+
+#[test]
+fn r7908_a_replay_by_hand_after_a_take_gives_the_entries() {
+    let _clock = pin_clock(1_000_000);
+    let mut t = stable_world();
+    let c = stable_choice(&mut t);
+    let landing = t.w.landing(&c.l);
+    let question = t.w.landing(&landing.prev.unwrap()).changes;
+    // the author's changes alone, without the acceptance change
+    let (_, authored) = landing.changes.split_last().unwrap();
+    let sources: Vec<Hash> = question.iter().chain(authored).copied().collect();
+    land_doc(&mut t.w.hub, "hub-doc");
+    t.w.pull_with(true, false).unwrap();
+    replay_into(&mut t.w.local, "again", &sources).unwrap();
+    let p = propose_view(&mut t.w.local, "again");
+    let card = approve_card(&t.w.local, &p);
+    assert_eq!(
+        fact_lines(&card, "Considered options"),
+        [options_line(&c.x, &chosen_options(&c))],
+        "{card}"
+    );
+    land_pull(&mut t.w.local, &p);
+    assert_eq!(options_of(&t.w.local, &c.x), chosen_options(&c));
+}
+
+#[test]
+fn r7908_the_pull_and_the_views_landing_leave_the_set_as_it_was() {
+    let _clock = pin_clock(1_000_000);
+    let mut t = stable_world();
+    let c = stable_choice(&mut t);
+    let before = t.w.local.read().resolve_alt(&c.set).unwrap();
+    assert!(
+        matches!(&before.2.status, AltStatus::Chosen { member, landing }
+            if member == "x" && *landing == c.l),
+        "{:?}",
+        before.2.status
+    );
+    park(&mut t.w);
+    let p = propose_pull(&mut t.w.local);
+    let l = land_pull(&mut t.w.local, &p);
+    assert_eq!(t.w.local.read().resolve_alt(&c.set).unwrap(), before);
+    assert_fsck(&t.w.local);
+    let record = t.w.landing(&l);
+    assert_eq!(record.chosen, None);
+    let reader = t.w.local.store().reader();
+    for version in [record.proposal, record.approved_version.unwrap()] {
+        assert_eq!(reader.proposal(&version).unwrap().alternative, None);
+    }
+}
+
+#[test]
+fn r7908_the_views_landing_replays_with_its_options() {
+    let _clock = pin_clock(1_000_000);
+    let (mut t, c) = parked_choice();
+    let p = propose_pull(&mut t.w.local);
+    let l = land_pull(&mut t.w.local, &p);
+    assert_eq!(pull_clean(&mut t.w, "hub-doc-2").replayed.len(), 1);
+    let replay = t.w.canon().unwrap();
+    assert_eq!(t.w.landing(&replay).rebased_from, [l]);
+    assert_eq!(options_of(&t.w.local, &c.x), chosen_options(&c));
+    assert_fsck(&t.w.local);
+    let check = check_of(&t.w.local, replay);
+    assert!(check.pass, "{check:#?}");
+}
+
+/// A pin, not part of D-QSQ1Y: `a` and `b` append, so `b`'s landing gives its paragraph a new
+/// order key, and `c` then deletes it. All three park: the delete has the acceptance's version
+/// as its base, so it is a recorded conflict, which a write of the delete resolves.
+#[test]
+fn r7908_pin_a_delete_of_a_reordered_paragraph_is_a_conflict() {
+    let _clock = pin_clock(1_000_000);
+    let mut t = stable_world();
+    let s = t.s.clone();
+    let ids: Vec<String> = [("a", "From a."), ("b", "From b.")]
+        .map(|(view, body)| {
+            write_cited(
+                &mut t.w.local,
+                view,
+                &[&s],
+                json!([{"op": "create", "type": "prose", "id": "$p", "parent": s, "body": body}]),
+            )
+            .created["$p"]
+                .clone()
+        })
+        .into();
+    land_stable(&mut t.w.local, "a");
+    let lb = land_stable(&mut t.w.local, "b");
+    assert_eq!(t.w.landing(&lb).changes.len(), 2, "a new order key");
+    write_cited(
+        &mut t.w.local,
+        "c",
+        &[&ids[1]],
+        json!([{"op": "delete", "id": ids[1]}]),
+    );
+    land_stable(&mut t.w.local, "c");
+    park(&mut t.w);
+    let conflict = one_conflict(&t.w.local, &ids[1]);
+    let side = conflict
+        .sides
+        .iter()
+        .find(|s| s.change.is_some_and(|c| t.w.change(&c).message == "b"))
+        .and_then(|s| s.version)
+        .unwrap();
+    resolve_write(
+        &mut t.w.local,
+        &ids[1],
+        json!([{"op": "delete", "id": ids[1], "base": side.to_string()}]),
+    )
+    .unwrap_or_else(|e| panic!("resolve: {e:#?}"));
+    assert!(
+        t.w.local
+            .read()
+            .conflicts(&pull_scope())
+            .unwrap()
+            .is_empty()
+    );
+    let p = propose_pull(&mut t.w.local);
+    assert!(p.ready, "{:#?}", p.issues);
+    land_pull(&mut t.w.local, &p);
+    assert_fsck(&t.w.local);
+    let id = BlockId::parse(&ids[1]).unwrap();
+    assert!(t.w.local.read().block(&Scope::Canon, &id).is_err());
+}
+
+#[test]
+fn r7908_a_parked_decision_with_no_choice_has_no_line() {
+    let _clock = pin_clock(1_000_000);
+    let mut t = stable_world();
+    let (x, _) = local_stable_decision(&mut t);
+    park(&mut t.w);
+    let p = propose_pull(&mut t.w.local);
+    let card = approve_card(&t.w.local, &p);
+    assert!(card.contains(&format!("1 new: {x}")), "{card}");
+    assert!(fact_lines(&card, "Considered options").is_empty(), "{card}");
+    land_pull(&mut t.w.local, &p);
 }
