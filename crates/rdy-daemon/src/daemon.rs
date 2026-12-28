@@ -920,8 +920,8 @@ impl Daemon {
             log(&format!("the stop's start lock step failed: {e}"));
         }
         // (2) stop accepting. A daemon that keeps its socket through its drain keeps the
-        // listener open with it, so a load still finds a live peer there. The pid file stays for
-        // the host (`DaemonHandle::drained`)
+        // listener with it, still taking clients, so a load still finds a live peer there. The
+        // pid file stays for the host (`DaemonHandle::drained`)
         self.files.close_listener(listener);
         self.files.remove_endpoint(&self.config.run);
         // (3) every connection task sees `info.stop` and finishes; admission is sealed (the stop
@@ -1022,8 +1022,8 @@ struct Files {
     root: Option<RootLock>,
     /// The project check could not take the start lock: every file stays until the drain ends.
     kept: bool,
-    /// The listener, open while `kept`.
-    listener: Option<sys::Listener>,
+    /// The listener, still taking clients while `kept`.
+    listener: Option<sys::KeptListener>,
     /// Live HTTP permits, counted with the keepers under their lock.
     http_live: usize,
     /// The pid file's removal came while `http_live` was above 0: it goes with the last permit.
@@ -1179,11 +1179,12 @@ impl RunFiles {
         self.lock().http_ended(run)
     }
 
-    /// Closes the listener, or keeps it open until the drain ends while the files are kept.
+    /// Closes the listener, or keeps it taking clients until the drain ends while the files are
+    /// kept.
     fn close_listener(&self, listener: sys::Listener) {
         let mut files = self.lock();
         if files.kept {
-            files.listener = Some(listener);
+            files.listener = Some(listener.keep());
         }
     }
 }
@@ -2513,6 +2514,101 @@ mod tests {
         assert!(!run.pid_file().exists());
         assert_eq!(sys::endpoint_liveness(&socket).await, sys::Liveness::Gone);
         assert!(held.guards(run.rdy_dir()), "the holder's lock is untouched");
+    }
+
+    /// A daemon that keeps its socket through its drain, after `run` has returned: the start
+    /// lock is another's (the returned guard) and the daemon's start timeout is zero.
+    async fn returned_with_its_socket_kept(
+        run: &RunDir,
+        store: &Path,
+    ) -> (DaemonHandle, StartGuard) {
+        let (old, in_flight, release) = OldWriter::new(store);
+        let (handle, serving) = serving(run, old, Duration::ZERO).await;
+        let held = StartGuard::try_take(run.rdy_dir()).unwrap().unwrap();
+        let write = drain_with_a_write_in_flight(run, store, in_flight).await;
+        release.send(()).unwrap();
+        let _ = write.await;
+        assert_eq!(serving.await.unwrap().unwrap(), ExitReason::ProjectGone);
+        (handle, held)
+    }
+
+    /// 16 probes in turn, then 16 at once: each finds this process's daemon.
+    fn every_probe_finds_the_daemon(project: &Path) {
+        const PROBES: usize = 16;
+        let pid = Some(std::process::id());
+        for i in 0..PROBES {
+            assert_eq!(
+                crate::client::live_daemon(project),
+                pid,
+                "probe {i} in turn"
+            );
+        }
+        let together = std::sync::Barrier::new(PROBES);
+        let found: Vec<_> = std::thread::scope(|s| {
+            let probes: Vec<_> = (0..PROBES)
+                .map(|_| {
+                    s.spawn(|| {
+                        together.wait();
+                        crate::client::live_daemon(project)
+                    })
+                })
+                .collect();
+            probes.into_iter().map(|p| p.join().unwrap()).collect()
+        });
+        assert_eq!(found, vec![pid; PROBES], "probes at once");
+    }
+
+    /// FAC-1473: a socket kept through a drain answers every probe, not only the first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fac1473_every_probe_finds_a_draining_daemon() {
+        let (d, run) = project();
+        let store = fake_store(d.path());
+        let (handle, held) = returned_with_its_socket_kept(&run, &store).await;
+        let socket = handle.socket();
+
+        every_probe_finds_the_daemon(d.path());
+
+        handle.drained();
+        assert!(!run.socket_record().exists());
+        assert!(!run.pid_file().exists());
+        // on Windows the instance that waited closes on this runtime
+        tokio::time::timeout(BARRIER, sys::dropped_ends_closed(&socket))
+            .await
+            .expect("the kept listener closes")
+            .unwrap();
+        assert_eq!(sys::endpoint_liveness(&socket).await, sys::Liveness::Gone);
+        drop(held);
+    }
+
+    /// FAC-1473: the host drops the daemon's runtime before its store's last write has ended
+    /// (`serve`), and the kept socket answers every probe all the same.
+    #[test]
+    fn fac1473_every_probe_finds_a_drain_that_outlives_the_runtime() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (d, run) = project();
+        let store = fake_store(d.path());
+        let (handle, held) = runtime.block_on(returned_with_its_socket_kept(&run, &store));
+        let socket = handle.socket();
+        drop(runtime);
+
+        every_probe_finds_the_daemon(d.path());
+
+        handle.drained();
+        assert!(!run.socket_record().exists());
+        assert!(!run.pid_file().exists());
+        let after = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        assert_eq!(
+            after.block_on(sys::endpoint_liveness(&socket)),
+            sys::Liveness::Gone
+        );
+        drop(held);
     }
 
     /// Each way an ordinary stop begins (D-122E5).
