@@ -46,7 +46,9 @@
 //! The view leaves out the acceptance change that a landing's own record names
 //! ([`landing_acceptance`]), or the replay of it that the landing holds after an earlier pull
 //! (D-HE3DQ). So each decision that the landing accepted is proposed again in the view, the
-//! approve card lists it, and the view's landing accepts it with a new acceptance change. An
+//! approve card lists it, and the view's landing accepts it with a new acceptance change. That
+//! change also writes the options that the left-out one added to the decision, such as the "not
+//! chosen" options of a choice (D-QSQ1Y, [`crate::check::landing_projection`]). An
 //! acceptance change that a person replayed by hand into the landed view, or that an older rdy
 //! copied into a `pull-<n>` view, is in that landing as an ordinary change, and stays.
 //!

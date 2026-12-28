@@ -203,7 +203,7 @@ pub(crate) fn landing_acceptance(
 /// A record the reader may not hold: none when it does not, and none when a removal erased its
 /// content and no residue reads for it (`Redacted`), so that the walk over the retained
 /// landings never fails the check of an unrelated version.
-fn held<T>(read: Result<T, StoreError>) -> Result<Option<T>, RdyError> {
+pub(crate) fn held<T>(read: Result<T, StoreError>) -> Result<Option<T>, RdyError> {
     match read {
         Ok(v) => Ok(Some(v)),
         Err(StoreError::NotFound(_) | StoreError::Redacted { .. }) => Ok(None),

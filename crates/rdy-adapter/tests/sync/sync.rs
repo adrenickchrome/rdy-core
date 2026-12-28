@@ -17,7 +17,7 @@ use rdy_adapter::sync::{CanonMove, ChainFacts, CheckedQuarantine, Moved, RdyVers
 use rdy_adapter::{Hash, RdyError, RepoId, Snapshot, StoreHandle};
 use rdy_engine::redaction::RedactInput;
 use rdy_engine::{Rdy, Scope, Session, SessionKind, WriteRequest};
-use rdy_model::{Provenance, Role};
+use rdy_model::{Op, Provenance, Role};
 use rdy_schema::{ArgValue, ModuleTest, RuleInput, RuleSeverity, RuleTestSpec};
 use rdy_store::LandRequest;
 use serde_json::{Value, json};
@@ -286,6 +286,10 @@ pub(crate) const SCENARIOS: &[(&str, fn())] = &[
     (
         "r7869_check_landing_passes_a_choosing_landing_and_its_replay",
         r7869_check_landing_passes_a_choosing_landing_and_its_replay,
+    ),
+    (
+        "r7908_check_landing_passes_a_parked_choice_with_its_options",
+        r7908_check_landing_passes_a_parked_choice_with_its_options,
     ),
     (
         "r7870_a_parked_landing_passes_the_hubs_check",
@@ -1157,16 +1161,20 @@ fn r7855_check_landing_passes_a_stable_decision_and_its_replay() {
     assert!(held.check_landing(replay, &inputs).unwrap().pass);
 }
 
-/// FAC-1245: a landing that chose an alternative passes the check in the project and as a push
-/// that a holder checks, with the set's first version and no `alt/` ref; so does its replay.
-#[test]
-fn r7869_check_landing_passes_a_choosing_landing_and_its_replay() {
+/// A project `l`, copied from hub project `p` at `base`, that lands a choosing landing `source`
+/// while `p` moves to `tip`; the batches `original`, `base` and `hub` hold their histories.
+struct ChoosingPush {
+    dir: tempfile::TempDir,
+    repo: RepoId,
+    base: Hash,
+    tip: Hash,
+    source: Hash,
+    inputs: CheckInputs,
+}
+
+fn choosing_push() -> ChoosingPush {
     use rdy_engine::alt::{AltMemberInput, AltPick};
-    use rdy_engine::sync_fetch::{self, HubState};
-    use rdy_engine::sync_replay::{self, PULLED, PullRequest};
     use rdy_store::sync_state::{SyncCanon, SyncStep};
-    use rdy_store::take_batch::FetchTarget;
-    let _clock = rdy_engine::pin_clock(AT);
     let dir = tempfile::tempdir().unwrap();
     let (pd, ld) = (dir.path().join("p"), dir.path().join("l"));
     let at = |name: &str| dir.path().join(name);
@@ -1272,32 +1280,87 @@ fn r7869_check_landing_passes_a_choosing_landing_and_its_replay() {
     export(&ld, canon, source, Some(base), &at("original"));
     export(&pd, canon, base, None, &at("base"));
     export(&pd, canon, tip, None, &at("hub"));
+    ChoosingPush {
+        dir,
+        repo,
+        base,
+        tip,
+        source,
+        inputs,
+    }
+}
 
-    // a holder at `seed_at` checks the push `name` of `landing`
-    let pushed = |holder: &str, batch: &str, seed_at: Hash, name: &str, landing: Hash| {
-        let hub = StoreHandle::create_holder(&at(holder), repo).unwrap();
-        let seed = check(&hub.snapshot().unwrap(), &[&at(batch)]).unwrap();
+impl ChoosingPush {
+    fn at(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    /// Local fetches the hub's canon at `tip` and pulls; returns what the pull did.
+    fn pull(&self, strict: bool) -> rdy_engine::sync_replay::PullOutcome {
+        use rdy_engine::sync_fetch::{self, HubState};
+        use rdy_engine::sync_replay::{self, PullRequest};
+        use rdy_store::take_batch::FetchTarget;
+        let canon = StreamPurpose::CanonHistory;
+        let mut l = Rdy::open(&self.at("l")).unwrap();
+        export(
+            &self.at("p"),
+            canon,
+            self.tip,
+            Some(self.base),
+            &self.at("fetch"),
+        );
+        let target = FetchTarget {
+            remote: "origin".into(),
+            url: HUB_URL.into(),
+            purpose: canon,
+            root: self.tip,
+            view: None,
+        };
+        sync_fetch::fetch(&mut l, &files(&[&self.at("fetch")]), &target).unwrap();
+        let out = sync_replay::pull(
+            &mut l,
+            &puller(),
+            &PullRequest {
+                remote: "origin".into(),
+                hub: HubState {
+                    repo_id: Some(self.repo),
+                    canon: Some(self.tip),
+                },
+                take: false,
+                strict,
+            },
+        )
+        .unwrap();
+        l.close().unwrap();
+        out
+    }
+
+    /// A holder `holder`, seeded from `batch` at `seed_at`, checks the push `name` of
+    /// `landing`, moves to it and checks it again.
+    fn pushed(&self, holder: &str, batch: &str, seed_at: Hash, name: &str, landing: Hash) {
+        let hub = StoreHandle::create_holder(&self.at(holder), self.repo).unwrap();
+        let seed = check(&hub.snapshot().unwrap(), &[&self.at(batch)]).unwrap();
         assert_eq!(
             hub.move_canon(&seed, CanonMove::Seed, None).unwrap(),
             moved(seed_at)
         );
         drop(seed);
         let s = hub.snapshot().unwrap();
-        let q = check(&s, &[&at(name)]).unwrap();
-        let got = pushed_check(&s, &q, landing, &inputs).unwrap();
+        let q = check(&s, &[&self.at(name)]).unwrap();
+        let got = pushed_check(&s, &q, landing, &self.inputs).unwrap();
         assert!(got.pass, "{name}: {got:#?}");
         hub.move_canon(&q, CanonMove::Extend, Some(seed_at))
             .unwrap();
         assert!(
             hub.snapshot()
                 .unwrap()
-                .check_landing(landing, &inputs)
+                .check_landing(landing, &self.inputs)
                 .unwrap()
                 .pass
         );
         drop((q, s));
         hub.close().unwrap();
-        let raw = Rdy::open_holder(&at(holder)).unwrap();
+        let raw = Rdy::open_holder(&self.at(holder)).unwrap();
         assert!(
             raw.store()
                 .reader()
@@ -1305,55 +1368,96 @@ fn r7869_check_landing_passes_a_choosing_landing_and_its_replay() {
                 .unwrap()
                 .is_empty()
         );
-    };
-    // the original landing, pushed with no pull at all
-    pushed("holder-original", "base", base, "original", source);
+    }
+}
 
-    // the decision landing, while canon holds it
-    let h = StoreHandle::open(&ld).unwrap();
-    let local = h
-        .snapshot()
-        .unwrap()
-        .check_landing(source, &inputs)
-        .unwrap();
-    assert!(local.pass, "{local:#?}");
-    h.close().unwrap();
-
-    let mut l = Rdy::open(&ld).unwrap();
-    export(&pd, canon, tip, Some(base), &at("fetch"));
-    let target = FetchTarget {
-        remote: "origin".into(),
-        url: HUB_URL.into(),
-        purpose: canon,
-        root: tip,
-        view: None,
-    };
-    sync_fetch::fetch(&mut l, &files(&[&at("fetch")]), &target).unwrap();
-    let puller = Session {
+fn puller() -> Session {
+    Session {
         actor: "human:puller".into(),
         run: None,
         role: Role::Writer,
         kind: SessionKind::Human,
-    };
-    let out = sync_replay::pull(
-        &mut l,
-        &puller,
-        &PullRequest {
-            remote: "origin".into(),
-            hub: HubState {
-                repo_id: Some(repo),
-                canon: Some(tip),
-            },
-            take: false,
-            strict: false,
-        },
-    )
-    .unwrap();
+    }
+}
+
+/// FAC-1245: a landing that chose an alternative passes the check in the project and as a push
+/// that a holder checks, with the set's first version and no `alt/` ref; so does its replay.
+#[test]
+fn r7869_check_landing_passes_a_choosing_landing_and_its_replay() {
+    use rdy_engine::sync_replay::PULLED;
+    let _clock = rdy_engine::pin_clock(AT);
+    let w = choosing_push();
+    let canon = StreamPurpose::CanonHistory;
+    // the original landing, pushed with no pull at all
+    w.pushed("holder-original", "base", w.base, "original", w.source);
+
+    // the decision landing, while canon holds it
+    let h = StoreHandle::open(&w.at("l")).unwrap();
+    let local = h
+        .snapshot()
+        .unwrap()
+        .check_landing(w.source, &w.inputs)
+        .unwrap();
+    assert!(local.pass, "{local:#?}");
+    h.close().unwrap();
+
+    let out = w.pull(false);
     assert_eq!(out.status, PULLED, "{out:?}");
+    let l = Rdy::open(&w.at("l")).unwrap();
     let replay = l.store().reader().canon_head().unwrap().unwrap();
     l.close().unwrap();
-    export(&ld, canon, replay, Some(tip), &at("push"));
-    pushed("holder-replay", "hub", tip, "push", replay);
+    export(&w.at("l"), canon, replay, Some(w.tip), &w.at("push"));
+    w.pushed("holder-replay", "hub", w.tip, "push", replay);
+}
+
+/// FAC-1497 (D-QSQ1Y): the choosing landing parks, and the view's landing writes the "not
+/// chosen" options again. A holder takes its push: the acceptance change holds them, the check
+/// passes before and after canon moves, and no hub or push change is needed.
+#[test]
+fn r7908_check_landing_passes_a_parked_choice_with_its_options() {
+    let _clock = rdy_engine::pin_clock(AT);
+    let w = choosing_push();
+    let out = w.pull(true);
+    assert_eq!(out.view.as_deref(), Some("pull-1"), "{out:?}");
+    let ld = w.at("l");
+    let mut l = Rdy::open(&ld).unwrap();
+    answer_items(&mut l, "pull-1");
+    let proposed = l
+        .propose(&puller(), "pull-1", "pull", Some("test summary"))
+        .unwrap();
+    assert!(proposed.ready, "{:#?}", proposed.issues);
+    confirm_exceptions(&mut l);
+    let landed: Hash = l
+        .land(&session(Role::Approver), &proposed.id)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let reader = l.store().reader();
+    let record = reader.landing(&landed).unwrap();
+    let acceptance = reader.change(record.changes.last().unwrap()).unwrap();
+    let entries: Vec<String> = acceptance
+        .ops
+        .iter()
+        .filter_map(|op| match op {
+            Op::Update { block, .. } => block.fields.get("options"),
+            _ => None,
+        })
+        .map(|v| format!("{v:?}"))
+        .collect();
+    assert!(
+        entries.len() == 1 && entries[0].contains("/y, not chosen)"),
+        "{acceptance:#?}"
+    );
+    drop(reader);
+    l.close().unwrap();
+    export(
+        &ld,
+        StreamPurpose::CanonHistory,
+        landed,
+        Some(w.tip),
+        &w.at("view"),
+    );
+    w.pushed("holder-view", "hub", w.tip, "view", landed);
 }
 
 /// FAC-1317: a project replays a local rewording onto hub canon, rewords the same paragraph
