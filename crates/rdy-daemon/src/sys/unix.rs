@@ -28,7 +28,16 @@ impl Listener {
     pub async fn accept(&mut self) -> io::Result<Stream> {
         self.0.accept().await.map(|(stream, _)| stream)
     }
+
+    /// Keeps the socket taking clients with no accept: the kernel's backlog completes each
+    /// connect.
+    pub fn keep(self) -> KeptListener {
+        self
+    }
 }
+
+/// A listener kept through a daemon's drain.
+pub type KeptListener = Listener;
 
 /// One connection to or from the daemon.
 pub type Stream = UnixStream;

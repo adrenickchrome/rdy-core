@@ -1,7 +1,8 @@
 //! The daemon's platform calls, one seam for every Unix-only call the daemon makes (FW-XP1):
 //! - transport: the local endpoint's listener and stream, and paths as bytes. A named pipe on
 //!   Windows and a socket elsewhere; `Listener::accept` gives a connected `Stream`, and `split`
-//!   gives its halves, the same types on every platform;
+//!   gives its halves, the same types on every platform. `Listener::keep` gives a `KeptListener`,
+//!   which goes on taking clients with no accept loop until it is dropped;
 //! - peer identity: this process's [`Account`] (a uid on Unix, a full SID on Windows), and each
 //!   side's check of the account at the other end of a stream before any hello byte moves
 //!   (`check_client`, `check_daemon`), which also give that peer's process (`PeerProcess`);

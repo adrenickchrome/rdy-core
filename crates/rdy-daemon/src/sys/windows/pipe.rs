@@ -3,6 +3,9 @@
 //! - **The name stays owned.** The first instance is made with `FILE_FLAG_FIRST_PIPE_INSTANCE`, so
 //!   a name another process holds is refused. One instance always waits for the next client, and
 //!   its replacement exists before it is handed to [`Listener::accept`]'s caller.
+//! - **A kept listener goes on taking clients.** A daemon that drains with its listener kept
+//!   ([`KeptListener`]) takes each client on a thread of its own and answers none. Without that,
+//!   the one waiting instance would serve one client and leave the pipe busy for the rest.
 //! - **Every instance is private.** Each one has this account's protected descriptor and refuses
 //!   remote clients.
 //! - **A half-close.** A pipe has no half-close: a handle closes both ways, and a null write
@@ -13,6 +16,7 @@
 //!   of a connection are this type, and the layer adds no framing and no buffer of its own, so
 //!   the hello's, ctl's and MCP's bounds and the pipe's backpressure hold as they are.
 
+use crate::daemon::log;
 use rdy_store::pio::{ObjectKind, PrivateDescriptor};
 use std::io;
 use std::os::windows::io::{AsRawHandle, RawHandle};
@@ -21,10 +25,12 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::net::windows::named_pipe::{
     ClientOptions, NamedPipeClient, NamedPipeServer, PipeMode, ServerOptions,
 };
+use tokio::sync::oneshot;
+use tokio::task::JoinSet;
 use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY};
 
 /// The escape byte. It is no byte of UTF-8 text, so ordinary traffic carries no escapes.
@@ -43,6 +49,9 @@ const END_MARK: &[u8] = &[ESCAPE, CODE_END];
 const BUSY_RETRY: Duration = Duration::from_millis(20);
 /// How long a connect goes on trying a busy pipe. Then it fails as a full socket queue does.
 const BUSY_LIMIT: Duration = Duration::from_secs(5);
+/// How long a kept listener waits before it tries again after a failure, as the daemon's accept
+/// loop does.
+const KEPT_RETRY: Duration = Duration::from_millis(100);
 
 /// The daemon's listener: the pipe's instance that waits for the next client.
 pub struct Listener {
@@ -106,10 +115,140 @@ impl Listener {
     /// the error goes to the caller. The name stays owned, and the next call tries again and
     /// hands that connection over.
     pub async fn accept(&mut self) -> io::Result<Stream> {
+        let connected = self.accept_end().await?;
+        Ok(Stream::new(End::Server(connected)))
+    }
+
+    /// [`Self::accept`], as the pipe's bare server end.
+    async fn accept_end(&mut self) -> io::Result<NamedPipeServer> {
         self.waiting.connect().await?;
         let next = instance(&self.name, &self.descriptor, false)?;
-        let connected = std::mem::replace(&mut self.waiting, next);
-        Ok(Stream::new(End::Server(connected)))
+        Ok(std::mem::replace(&mut self.waiting, next))
+    }
+
+    /// Keeps the pipe taking clients, with no daemon loop to accept them, until the result is
+    /// dropped. A thread with a runtime of its own does it, since a daemon's drain goes on after
+    /// its runtime has gone. The instance that waits now stays as it is, on its own runtime: a
+    /// client may just have taken it. When the thread cannot start, or cannot go on, that
+    /// instance is all there is.
+    pub fn keep(self) -> KeptListener {
+        let Listener {
+            name,
+            descriptor,
+            waiting,
+        } = self;
+        let (stop, stopped) = oneshot::channel();
+        let thread = std::thread::Builder::new()
+            .name("rdy-kept-pipe".to_string())
+            .spawn(move || take_and_hold(name, descriptor, stopped));
+        let keeper = match thread {
+            Ok(thread) => Some((stop, thread)),
+            Err(e) => {
+                log(&format!("could not keep the pipe taking clients: {e}"));
+                None
+            }
+        };
+        KeptListener {
+            waiting: Some(waiting),
+            keeper,
+        }
+    }
+}
+
+/// A listener kept through a daemon's drain ([`Listener::keep`]): every client connects, gets no
+/// answer, and stays connected until it leaves or this is dropped. The drop returns once the
+/// thread has closed its ends and ended.
+pub struct KeptListener {
+    /// The instance that waited when the listener was kept.
+    waiting: Option<NamedPipeServer>,
+    /// The thread that takes the clients, and what tells it to stop.
+    keeper: Option<(oneshot::Sender<()>, std::thread::JoinHandle<()>)>,
+}
+
+impl std::fmt::Debug for KeptListener {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeptListener").finish_non_exhaustive()
+    }
+}
+
+impl Drop for KeptListener {
+    fn drop(&mut self) {
+        drop(self.waiting.take());
+        if let Some((stop, thread)) = self.keeper.take() {
+            // gone already when the thread has ended
+            let _ = stop.send(());
+            if thread.join().is_err() {
+                log("the thread of the kept pipe panicked");
+            }
+        }
+    }
+}
+
+/// The thread of a [`KeptListener`]: takes clients of the pipe `name` until `stopped`, then
+/// closes what it opened.
+fn take_and_hold(name: PathBuf, descriptor: PrivateDescriptor, stopped: oneshot::Receiver<()>) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build();
+    let runtime = match runtime {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            log(&format!("could not keep the pipe taking clients: {e}"));
+            return;
+        }
+    };
+    runtime.block_on(async {
+        let mut held = JoinSet::new();
+        tokio::select! {
+            _ = stopped => {}
+            () = take_clients(name.clone(), descriptor, &mut held) => {}
+        }
+        held.shutdown().await;
+        if let Err(e) = dropped_ends_closed(&name).await {
+            log(&format!("could not wait for the kept pipe to close: {e}"));
+        }
+    });
+}
+
+/// Makes instances of the pipe `name` and hands each client's end to a task in `held`, which
+/// reads and discards what the client sends until it leaves. Never returns: a failure is tried
+/// again after [`KEPT_RETRY`], and only the first one is logged.
+async fn take_clients(name: PathBuf, descriptor: PrivateDescriptor, held: &mut JoinSet<()>) {
+    let mut logged = false;
+    let mut failed = |e: io::Error| {
+        if !std::mem::replace(&mut logged, true) {
+            log(&format!("the kept pipe could not take a client: {e}"));
+        }
+    };
+    let waiting = loop {
+        match instance(&name, &descriptor, false) {
+            Ok(waiting) => break waiting,
+            Err(e) => {
+                failed(e);
+                tokio::time::sleep(KEPT_RETRY).await;
+            }
+        }
+    };
+    let mut listener = Listener {
+        name,
+        descriptor,
+        waiting,
+    };
+    loop {
+        while held.try_join_next().is_some() {}
+        match listener.accept_end().await {
+            Ok(mut end) => {
+                held.spawn(async move {
+                    // the bytes as sent: a half-close is not the client leaving
+                    let mut discarded = [0u8; 512];
+                    while matches!(end.read(&mut discarded).await, Ok(n) if n > 0) {}
+                });
+            }
+            Err(e) => {
+                failed(e);
+                tokio::time::sleep(KEPT_RETRY).await;
+            }
+        }
     }
 }
 
@@ -507,6 +646,76 @@ mod tests {
         drop((listener, client, server));
         dropped_ends_closed(&path).await.unwrap();
         assert_eq!(endpoint_liveness(&path).await, Liveness::Gone);
+    }
+
+    /// A listener of `path` as the daemon's loop leaves it: a connect pends on its instance.
+    async fn waiting_listener(path: &Path) -> Listener {
+        let mut listener = bind(path).unwrap();
+        tokio::select! {
+            biased;
+            _ = listener.accept() => panic!("no client yet"),
+            () = std::future::ready(()) => {}
+        }
+        listener
+    }
+
+    /// FAC-1473: a kept listener takes client after client, reads and discards what each sends,
+    /// and answers none. Its drop ends every connection and frees the name.
+    #[tokio::test]
+    async fn fac1473_native_a_kept_listener_holds_its_clients_and_answers_none() {
+        // larger than the pipe's buffer: all of it is taken only by a reader
+        const SENT: usize = 1024 * 1024;
+        /// A hang guard.
+        const BARRIER: Duration = Duration::from_secs(120);
+        let path = name();
+        let kept = waiting_listener(&path).await.keep();
+        // the first takes the instance that waited; the others are the kept listener's own
+        let mut first = connect(&path).await.unwrap();
+        let mut client = connect(&path).await.unwrap();
+        tokio::time::timeout(BARRIER, async {
+            client.write_all(&vec![0x41u8; SENT]).await.unwrap();
+            client.flush().await.unwrap();
+        })
+        .await
+        .expect("the client's bytes are read");
+        let mut beside = Vec::new();
+        for _ in 0..4 {
+            beside.push(connect(&path).await.unwrap());
+        }
+        // a half-close is not the client leaving
+        client.shutdown().await.unwrap();
+        beside.push(connect(&path).await.unwrap());
+        for stream in [&mut first, &mut client] {
+            assert_eq!(
+                stream.try_read(&mut [0u8; 8]).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock,
+                "no answer, and no end"
+            );
+        }
+
+        drop(kept);
+        for mut stream in [first, client] {
+            let read = tokio::time::timeout(BARRIER, stream.read(&mut [0u8; 8]))
+                .await
+                .expect("the connection ends");
+            match read {
+                Ok(n) => assert_eq!(n, 0, "no answer"),
+                Err(e) => assert_eq!(e.kind(), io::ErrorKind::BrokenPipe, "{e}"),
+            }
+        }
+        drop(beside);
+        // this test's own ends, and the instance on this runtime
+        dropped_ends_closed(&path).await.unwrap();
+        assert_eq!(endpoint_liveness(&path).await, Liveness::Gone);
+    }
+
+    #[tokio::test]
+    async fn fac1473_native_an_unused_kept_listener_lets_the_name_go() {
+        let path = name();
+        drop(waiting_listener(&path).await.keep());
+        // the instance that waited closes on this runtime
+        dropped_ends_closed(&path).await.unwrap();
+        drop(bind(&path).unwrap());
     }
 
     #[tokio::test]
