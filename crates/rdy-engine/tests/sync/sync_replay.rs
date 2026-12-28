@@ -3860,6 +3860,23 @@ fn r7908_the_views_landing_replays_with_its_options() {
     assert!(check.pass, "{check:#?}");
 }
 
+/// A replayed landing's record names the acceptance change of its source; the entries are read
+/// from the replay of it that the landing holds.
+#[test]
+fn r7908_a_replayed_choosing_landing_parks_and_keeps_its_options() {
+    let _clock = pin_clock(1_000_000);
+    let mut t = stable_world();
+    let c = stable_choice(&mut t);
+    assert_eq!(pull_clean(&mut t.w, "hub-doc-0").replayed.len(), 2);
+    park(&mut t.w);
+    let p = propose_pull(&mut t.w.local);
+    let card = approve_card(&t.w.local, &p);
+    assert_card_lists(&card, &c);
+    land_pull(&mut t.w.local, &p);
+    assert_eq!(options_of(&t.w.local, &c.x), chosen_options(&c));
+    assert_fsck(&t.w.local);
+}
+
 /// A pin, not part of D-QSQ1Y: `a` and `b` append, so `b`'s landing gives its paragraph a new
 /// order key, and `c` then deletes it. All three park: the delete has the acceptance's version
 /// as its base, so it is a recorded conflict, which a write of the delete resolves.
