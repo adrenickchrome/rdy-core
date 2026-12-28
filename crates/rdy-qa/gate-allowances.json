@@ -504,6 +504,6 @@
     "rdy-qa/test/io_more": 2,
     "rdy-qa/test/mcp": 2,
     "rdy-qa/test/rebase": 1,
-    "rdy-qa/test/swarm": 2
+    "rdy-qa/test/swarm": 3
   }
 }

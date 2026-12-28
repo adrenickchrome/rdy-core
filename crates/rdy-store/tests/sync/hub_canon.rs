@@ -549,21 +549,22 @@ fn scc1_prepared_move_on_an_overlaid_reader_is_not_applied_by_its_live_holder() 
 /// How the holder that took a plan's place came to stand at its path.
 #[derive(Clone, Copy, Debug)]
 enum Replacement {
-    /// The old holder's directory was renamed away and a new holder created at the path.
+    /// The old holder's directory was renamed away and a new holder created at the path, whose
+    /// directory has another file identity.
     Renamed,
-    /// The old holder's directory was deleted and a new holder created at the path, whose
-    /// directory has the very file identity the old one had (a filesystem recycles it).
+    /// The old holder's directory was emptied and a new holder created in it, so the new one
+    /// has the very path and file identity the old one had, as a holder deleted and made again
+    /// can where a filesystem recycles identities. The directory is kept: a freed identity may
+    /// go to any other process on the filesystem.
     Recreated,
 }
 
 /// A plan checked and prepared on a holder, then the holder replaced at the same path and log
-/// position by another that lacks the plan's head: the replacement refuses every plan.
+/// position by another that lacks the plan's head: the replacement refuses every plan. The new
+/// holder's directory is asserted to have another file identity after a rename, and the old one
+/// when it was made in the emptied directory.
 fn replaced_holder_refuses(how: Replacement) {
-    // the build's own scratch directory: a filesystem that recycles identities, where the
-    // system's may not (a memory filesystem numbers each directory anew)
-    let scratch = Path::new(env!("CARGO_TARGET_TMPDIR"));
-    std::fs::create_dir_all(scratch).unwrap();
-    let dir = tempfile::tempdir_in(scratch).unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let mut src = Src::new(dir.path(), "src");
     let (a_head, a_records) = src.land(None, "b-00001", "one");
     let (_, b_records) = src.land(None, "b-00002", "two");
@@ -577,43 +578,26 @@ fn replaced_holder_refuses(how: Replacement) {
     match how {
         Replacement::Renamed => std::fs::rename(&path, dir.path().join("old-holder")).unwrap(),
         Replacement::Recreated => {
-            std::fs::remove_dir_all(&path).unwrap();
-            // take directories until one is given the old identity (the others stay, so each
-            // is a new one), then keep that one for the new holder
-            let mut taken = 0;
-            loop {
-                std::fs::create_dir(&path).unwrap();
-                if FileId::lstat(&path).unwrap() == identity || taken == 256 {
-                    break;
+            for entry in std::fs::read_dir(&path).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_type().unwrap().is_dir() {
+                    std::fs::remove_dir_all(entry.path()).unwrap();
+                } else {
+                    std::fs::remove_file(entry.path()).unwrap();
                 }
-                std::fs::rename(&path, dir.path().join(format!("taken-{taken}"))).unwrap();
-                taken += 1;
             }
-            let collided = FileId::lstat(&path).unwrap() == identity;
-            assert!(
-                collided || !recycles_identities(dir.path()),
-                "a filesystem that recycles identities gave the new directory another"
-            );
-            eprintln!("the new holder's directory has the old one's identity: {collided}");
+            assert!(std::fs::read_dir(&path).unwrap().next().is_none());
         }
     }
     let mut b = holder(dir.path(), "holder");
+    match how {
+        Replacement::Renamed => assert_ne!(FileId::lstat(&path).unwrap(), identity),
+        Replacement::Recreated => assert_eq!(FileId::lstat(&path).unwrap(), identity),
+    }
     b.write(b_records).unwrap();
     assert_eq!(checked_at, b.log_end());
     assert!(!b.reader().has_kind(kinds::LANDING, &a_head).unwrap());
     assert_refused_and_unchanged(&mut b, plans);
-}
-
-/// Whether a directory made where another was just removed has that one's identity here.
-fn recycles_identities(dir: &Path) -> bool {
-    let probe = dir.join("probe");
-    std::fs::create_dir(&probe).unwrap();
-    let first = FileId::lstat(&probe).unwrap();
-    std::fs::remove_dir(&probe).unwrap();
-    std::fs::create_dir(&probe).unwrap();
-    let again = FileId::lstat(&probe).unwrap();
-    std::fs::remove_dir(&probe).unwrap();
-    first == again
 }
 
 #[test]
