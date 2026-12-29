@@ -1671,21 +1671,25 @@ impl Version {
         use crate::check::{Stage, rules};
         let pack = st.pack();
         let compiled = st.compiled_rules()?;
-        if compiled.is_empty()
-            && self.p.alternative.is_none()
-            && let Some(keys) = crate::check::options::assigned_keys(st, &self.p, &self.next)?
-        {
-            return Ok(Checks {
-                keys,
-                ..Checks::none()
-            });
+        let mut carried = None;
+        if compiled.is_empty() && self.p.alternative.is_none() {
+            match crate::check::options::assigned_keys(st, &self.p, &self.next)? {
+                Ok(keys) => {
+                    return Ok(Checks {
+                        keys,
+                        ..Checks::none()
+                    });
+                }
+                Err(read) => carried = Some(read),
+            }
         }
-        let projection = match crate::check::landing_projection(
+        let projection = match crate::check::options::landing_projection_with(
             st,
             &self.pref,
             &self.p,
             &self.next,
             self.acceptance,
+            carried,
         ) {
             Ok(p) => p,
             Err(e) => {
