@@ -618,9 +618,11 @@ fn replay_one(
 /// with the removed version it writes, once per block (D-FNRXT: the view's conflicts).
 ///
 /// It also leaves out each landing's acceptance change, or the replay of it that the landing
-/// holds (D-HE3DQ). The landing record names it ([`landing_acceptance`]). `left_out` gains each
-/// change left out so, with its deps, which keep the view's order. An acceptance change that
-/// holds removed content still gives its `removed` rows and marks.
+/// holds (D-HE3DQ). The landing record names it ([`landing_acceptance`]). An acceptance change
+/// that holds removed content still gives its `removed` rows and marks.
+///
+/// `left_out` gains each change left out for removed content or as an acceptance change, with
+/// its deps, which keep the view's order.
 fn remainder_changes(
     st: &ReadState,
     landings: &[Hash],
@@ -651,6 +653,8 @@ fn remainder_changes(
                 out.push(c);
                 continue;
             }
+            // its deps keep the view's order; a removed change's residue holds them
+            left_out.insert(c, reader.change(&c)?.deps);
             for m in blocks {
                 removed.push(RemovedBlock {
                     block: m.block.to_string(),

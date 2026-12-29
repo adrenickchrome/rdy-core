@@ -2661,6 +2661,152 @@ fn r7870_a_removed_decision_keeps_the_rows_of_its_acceptance() {
     assert!(parked_sources(&t.w).iter().all(|c| !changes.contains(c)));
 }
 
+/// Creates a section, edits it, and edits it again, each landed; with `kid`, a claim lands under
+/// it before the last edit. A removal takes the first edit's version, then all park. The last
+/// edit follows the creation, one write clears the conflict, and the view lands. Answers
+/// whether the last edit's source hash is the smaller of the two.
+fn parked_edit_after_a_removed_edit(i: u32, kid: bool) -> bool {
+    const SECRET: &str = "r7911-leaked-token";
+    let mut t = stable_world();
+    let section = BlockId::parse(&t.s).unwrap();
+    let block = t.w.local.read().block(&Scope::Canon, &section).unwrap();
+    let doc = block.parent.unwrap().to_string();
+    let part = write_cited(
+        &mut t.w.local,
+        "create",
+        &[&doc],
+        json!([{"op": "create", "type": "section", "id": "$n", "parent": doc, "fields": {"title": "Part"}}]),
+    )
+    .created["$n"]
+        .clone();
+    let id = BlockId::parse(&part).unwrap();
+    let created = land_stable(&mut t.w.local, "create");
+    let edit = |r: &mut Rdy, view: &str, title: &str| {
+        let ops = json!([{"op": "update", "id": part, "fields": {"title": title}}]);
+        write_cited(r, view, &[&part], ops);
+        land_stable(r, view)
+    };
+    let secret = edit(&mut t.w.local, "secret", SECRET);
+    let st = t.w.local.read();
+    let version = st.materialized(&Scope::Canon).unwrap().version_of(&id);
+    let version = version.unwrap();
+    drop(st);
+    let child = kid.then(|| {
+        write_cited(
+            &mut t.w.local,
+            "kid",
+            &[&part],
+            json!([{"op": "create", "type": "claim", "parent": part, "body": "Kid."}]),
+        );
+        land_stable(&mut t.w.local, "kid")
+    });
+    let last = edit(&mut t.w.local, "last", &format!("clean {i}"));
+    let first_change = |l: Hash| t.w.landing(&l).changes[0];
+    let (created, secret, last) = (
+        first_change(created),
+        first_change(secret),
+        first_change(last),
+    );
+    let child = child.map(first_change);
+    t.w.local
+        .redact_in(
+            &session(Role::Writer),
+            "redact",
+            RedactInput {
+                targets: vec![format!("{part}@{version}")],
+                reason_class: "secret".into(),
+                reason: "a leaked token".into(),
+                dry_run: false,
+            },
+        )
+        .unwrap();
+    let redact = land_stable(&mut t.w.local, "redact");
+    let removal = t.w.landing(&redact).checks[0];
+    let out = park(&mut t.w);
+
+    // the removed change gives its row and its mark, and is no source
+    assert_eq!(
+        out.removed,
+        vec![sync_replay::RemovedBlock {
+            block: part.clone(),
+            change: secret.to_string(),
+            removal: removal.to_string(),
+        }]
+    );
+    let held = t.w.local.read().included("pull-1").to_vec();
+    let mark = format!("removed:{removal}:{version}:{part}");
+    assert!(
+        held.iter()
+            .any(|c| t.w.change(c).links.client_nonce.as_deref() == Some(mark.as_str()))
+    );
+    let sources = parked_sources(&t.w);
+    assert!(!sources.contains(&secret));
+    let at = |source: Hash| sources.iter().position(|c| *c == source).unwrap();
+    let replay = |source: Hash| {
+        let found = held
+            .iter()
+            .find(|c| t.w.change(c).links.replayed_from == Some(source));
+        *found.unwrap()
+    };
+    // the last edit follows the creation
+    let conflict = one_conflict(&t.w.local, &part);
+    assert!(
+        at(created) < at(last),
+        "the edit sorts before the creation: {conflict:#?}"
+    );
+    assert!(t.w.change(&replay(last)).deps.contains(&replay(created)));
+    if let Some(child) = child {
+        assert!(at(created) < at(child));
+    }
+
+    // the conflict names the removed version and holds none of its text
+    assert_eq!(conflict.base, Some(version), "{conflict:#?}");
+    assert!(conflict.sides.iter().all(|s| s.change.is_some()));
+    let reader = t.w.local.store().reader();
+    assert_eq!(
+        reader.redaction_of(kinds::BLOCK, &version).unwrap(),
+        Some(removal)
+    );
+    let st = t.w.local.read();
+    let info = st.conflict_info(&pull_scope(), &id).unwrap().unwrap();
+    let shown = st.block(&pull_scope(), &id).unwrap();
+    let text = format!("{info:?} {shown:?}");
+    assert!(!text.contains(SECRET), "{text}");
+    drop(st);
+
+    // one write clears it, from the side that made the section, with a new title
+    let made = conflict.sides.iter().filter_map(|s| s.version).find(|v| {
+        let side = t.w.local.store().reader().get_block(v).unwrap();
+        side.field_str("title") == Some("Part")
+    });
+    let ops = json!([{"op": "update", "id": part, "base": made.unwrap().to_string(),
+        "fields": {"title": "New title"}}]);
+    resolve_write(&mut t.w.local, &part, ops).unwrap();
+    let left = t.w.local.read().conflicts(&pull_scope()).unwrap();
+    assert!(left.is_empty(), "{left:#?}");
+    let p = propose_pull(&mut t.w.local);
+    land_pull(&mut t.w.local, &p);
+    let landed = t.w.local.read().block(&Scope::Canon, &id).unwrap();
+    assert_eq!(landed.field_str("title"), Some("New title"));
+    if kid {
+        child_of(&t.w.local, &Scope::Canon, &part, "Kid.");
+    }
+    assert_fsck(&t.w.local);
+    last < created
+}
+
+#[test]
+fn r7911_a_parked_edit_follows_its_creation_past_a_removed_change() {
+    let _clock = pin_clock(1_000_000);
+    both_hash_orders(|i| parked_edit_after_a_removed_edit(i, false));
+}
+
+#[test]
+fn r7911_a_parked_edit_with_a_child_follows_its_creation_past_a_removed_change() {
+    let _clock = pin_clock(1_000_000);
+    both_hash_orders(|i| parked_edit_after_a_removed_edit(i, true));
+}
+
 /// A proposed version V of a briefed decision under the stable section, and V2 = V plus one
 /// change committed with no briefing and no write funnel, whose block `edit` changes from the
 /// view's version of the decision (or of the claim).
