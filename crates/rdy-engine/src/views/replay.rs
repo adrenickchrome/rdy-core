@@ -360,8 +360,9 @@ fn through(deps: &mut Vec<Hash>, left_out: &HashMap<Hash, Vec<Hash>>) {
 /// by hand does not.
 #[derive(Default)]
 pub(crate) struct Remainder {
-    /// Each change the pull keeps out of the sources, with its deps, whose order must still
-    /// hold (D-HE3DQ): a dep on one is a dep on what it depends on.
+    /// Each acceptance change (D-HE3DQ) and each change that holds removed content (D-3M81W)
+    /// that the pull keeps out of the sources, with its deps, whose order must still hold: a
+    /// dep on one is a dep on what it depends on.
     pub(crate) left_out: HashMap<Hash, Vec<Hash>>,
 }
 
