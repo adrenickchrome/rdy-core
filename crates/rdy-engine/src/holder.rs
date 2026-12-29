@@ -114,7 +114,7 @@ impl Rdy {
         let dot = root.join(".rdy");
         rdy_store::fsutil::create_dir_durable(&dot).map_err(io)?;
         // the project's start lock across the creation, which the store's own lock follows
-        let _entry = enter(root)?;
+        let _entry = enter(root, false)?;
         let store =
             Store::create_holder_with_origins(&dot.join(layout::STORE_DIR), repo_id, origins)?;
         Rdy::from_store(root, store, holder_context()?)
@@ -158,7 +158,7 @@ impl Rdy {
         // held across the open: start lock before store lock
         let _entry = match start {
             Some(_) => None,
-            None => Some(enter(root)?),
+            None => Some(enter(root, false)?),
         };
         let store = Rdy::open_store(&root.join(".rdy"), policy, registry, hold)?;
         if store.mode()? != StoreMode::Holder {

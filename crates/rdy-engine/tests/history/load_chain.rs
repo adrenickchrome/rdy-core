@@ -32,6 +32,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::mpsc::{Receiver, Sender, channel};
 
 const SECRET: &str = "The launch code is ZEBRA-7731.";
 const ORIGIN: Location = Location {
@@ -1802,6 +1803,157 @@ fn wx8b_failed_installed_check_rolls_back_while_locked() {
             assert!(!start_held(&to), "the failed load kept the start lock");
         }
     }
+}
+
+/// What the racing open tells the load's thread.
+enum Racer {
+    /// It stands at its pause point.
+    Paused,
+    /// It ended, with `ok` or its error's code.
+    Ended(String),
+}
+
+/// Where the load waits while the paused open runs to its end.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Release {
+    /// Its run objects are removed, its directories are not.
+    RunRemoved,
+    /// Everything is removed; it holds its locks.
+    Undone,
+    /// The load has returned.
+    Over,
+}
+
+struct Race {
+    from: Receiver<Racer>,
+    go: Sender<()>,
+    ended: Option<String>,
+}
+
+impl Race {
+    /// Starts an open of `to` on another thread and waits until it stands at `pause` or ends.
+    fn start(to: PathBuf, pause: RacePoint) -> Race {
+        let (tell, from) = channel();
+        let (go, wait) = channel::<()>();
+        std::thread::spawn(move || {
+            let paused = tell.clone();
+            let hook = move |point| {
+                if point == pause {
+                    paused.send(Racer::Paused).unwrap();
+                    wait.recv().unwrap();
+                }
+            };
+            let code = with_race_hook_for_tests(hook, || match Rdy::open(&to) {
+                Ok(_) => "ok".to_string(),
+                Err(e) => e.code.to_string(),
+            });
+            tell.send(Racer::Ended(code)).unwrap();
+        });
+        let ended = match from.recv().expect("the open panicked") {
+            Racer::Paused => None,
+            Racer::Ended(code) => Some(code),
+        };
+        Race { from, go, ended }
+    }
+
+    /// Lets a paused open run to its end.
+    fn finish(&mut self) {
+        if self.ended.is_none() {
+            self.go.send(()).unwrap();
+            match self.from.recv().expect("the open panicked") {
+                Racer::Ended(code) => self.ended = Some(code),
+                Racer::Paused => panic!("the open paused twice"),
+            }
+        }
+    }
+}
+
+/// Loads `f0` into `to` and fails the load once its store is installed, with one open racing the
+/// undo: it starts as the undo does, stops at `pause` unless it ends first, and goes on at
+/// `release`. Returns what the open got.
+fn open_races_a_failed_load(f0: &Path, to: &Path, pause: RacePoint, release: Release) -> String {
+    let race: Rc<RefCell<Option<Race>>> = Rc::default();
+    let (seen, at) = (Rc::clone(&race), to.to_path_buf());
+    let place = move |step| {
+        match step {
+            PlaceStep::Checked => return Err(std::io::Error::other("the load fails")),
+            PlaceStep::Undoing => *seen.borrow_mut() = Some(Race::start(at.clone(), pause)),
+            PlaceStep::Undone if release == Release::Undone => {
+                seen.borrow_mut().as_mut().unwrap().finish();
+            }
+            _ => {}
+        }
+        Ok(())
+    };
+    let seen = Rc::clone(&race);
+    let undo = move |point| {
+        if point == RacePoint::RunRemoved && release == Release::RunRemoved {
+            seen.borrow_mut().as_mut().unwrap().finish();
+        }
+    };
+    let e = with_race_hook_for_tests(undo, || {
+        with_placement_hook_for_tests(place, || chain_err(&[f0.to_path_buf()], to, None))
+    });
+    assert!(e.message.contains("the load fails"), "{e:?}");
+    let mut race = race.take().expect("the undo never ran");
+    race.finish();
+    race.ended.unwrap()
+}
+
+/// Races an open against a failed load into each kind of target: the target ends as it began
+/// (its own `.rdy`, run directory and start lock byte for byte), a target the load made goes
+/// whole, and the open gets `want`.
+fn assert_the_race_leaves_the_target(pause: RacePoint, release: Release, want: &str) {
+    let _clock = pin_clock(1_000_000);
+    let t = three();
+    let d = t.dir.path();
+    let empty_rdy = d.join("empty-rdy");
+    std::fs::create_dir_all(empty_rdy.join(".rdy")).unwrap();
+    let empty_run = d.join("empty-run");
+    std::fs::create_dir_all(empty_run.join(".rdy").join(RUN_DIR)).unwrap();
+    let before_rdy = tree(&empty_rdy);
+    let before_run = tree(&empty_run);
+    let targets = [
+        kept_target(d, "kept"),
+        (empty_rdy, before_rdy),
+        (empty_run, before_run),
+        target_with_run(d, "own-run"),
+    ];
+    for (to, before) in targets {
+        let got = open_races_a_failed_load(&t.f0, &to, pause, release);
+        assert_eq!(tree(&to), before, "{to:?}: the open got {got}");
+        assert_eq!(got, want, "{to:?}");
+    }
+    let made = d.join("made");
+    let got = open_races_a_failed_load(&t.f0, &made.join("deeper"), pause, release);
+    assert!(
+        !made.exists(),
+        "{:?} stayed; the open got {got}",
+        tree(&made)
+    );
+    assert_eq!(got, want, "a target the load made");
+}
+
+#[test]
+fn wx8b_an_open_that_looked_before_the_undo_leaves_no_folder() {
+    assert_the_race_leaves_the_target(RacePoint::Looked, Release::RunRemoved, E_LOCKED);
+}
+
+#[test]
+fn wx8b_an_open_between_the_run_and_rdy_removals_is_locked() {
+    assert_the_race_leaves_the_target(RacePoint::Entering, Release::RunRemoved, E_LOCKED);
+}
+
+#[test]
+fn wx8b_an_open_after_the_removals_is_locked_while_the_load_lasts() {
+    assert_the_race_leaves_the_target(RacePoint::Entering, Release::Undone, E_LOCKED);
+}
+
+/// The open passed its project check before the undo and finds no store: E_STORE_FORMAT, the
+/// store's answer for a store that is gone.
+#[test]
+fn wx8b_an_open_after_the_load_finds_no_store() {
+    assert_the_race_leaves_the_target(RacePoint::Entering, Release::Over, E_STORE_FORMAT);
 }
 
 #[test]

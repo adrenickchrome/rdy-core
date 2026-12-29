@@ -171,7 +171,7 @@ impl FollowerCore {
         // held across the open: start lock before store lock
         let _entry = match start {
             Some(_) => None,
-            None => Some(enter(dir)?),
+            None => Some(enter(dir, false)?),
         };
         let state = open_state(dir).map_err(|mut e| {
             if e.code == E_REDACTION_CORRUPT {

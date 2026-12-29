@@ -1,7 +1,8 @@
 //! A project's root lock (D-BHHAH): writer exclusion that lives outside `.rdy`, keyed by the hash
 //! of the canonical project root. Every writable open of a project's store takes it and holds it
 //! until the handle closes; a daemon takes it when it binds and holds it until its drain ends. A
-//! load try-takes it in its target check and is refused while another process holds it. So a
+//! load try-takes it in its target check and is refused while another process holds it. An open
+//! that must make a project's run objects holds it while it makes and takes them. So a
 //! `.rdy` that is removed or replaced while an old writer lives does not free the project: the
 //! start lock and the store lock live inside `.rdy` and go with it, this one does not.
 //!

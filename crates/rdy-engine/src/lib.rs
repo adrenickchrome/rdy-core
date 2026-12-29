@@ -54,7 +54,10 @@ pub mod formats;
 mod fsck;
 mod gate;
 mod handle;
-pub use handle::{CompletionPhase, read_only_feature_for_tests, with_completion_hook_for_tests};
+pub use handle::{
+    CompletionPhase, RacePoint, read_only_feature_for_tests, with_completion_hook_for_tests,
+    with_race_hook_for_tests,
+};
 mod history;
 pub mod history_facts;
 pub mod history_fetch;
