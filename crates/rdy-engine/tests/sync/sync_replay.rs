@@ -3782,6 +3782,11 @@ fn parked(w: &World, of: Option<&str>) -> Vec<String> {
 
 /// Creates section `id` under `doc` in `pull-1`, citing a briefing of the doc in canon.
 fn create_again(r: &mut Rdy, doc: &str, id: &str) -> Result<WriteResult, RdyError> {
+    create_titled(r, doc, id, "New title")
+}
+
+/// [`create_again`] with title `title`.
+fn create_titled(r: &mut Rdy, doc: &str, id: &str, title: &str) -> Result<WriteResult, RdyError> {
     let coverage = Coverage {
         ids: vec![doc.to_string()],
         path: None,
@@ -3789,7 +3794,7 @@ fn create_again(r: &mut Rdy, doc: &str, id: &str) -> Result<WriteResult, RdyErro
     let b = r.read().brief(&Scope::Canon, &coverage, None).unwrap();
     b.register(&r.briefs());
     let ops = json!([{"op": "create", "type": "section", "id": id, "parent": doc,
-        "fields": {"title": "New title"}}]);
+        "fields": {"title": title}}]);
     r.write_briefed(
         &puller(),
         WriteRequest {
@@ -4052,6 +4057,213 @@ fn r7909_a_section_written_with_a_removed_claim_is_a_conflict_over_its_child() {
 fn r7909_a_section_written_with_a_removed_claim_is_a_conflict_with_no_child() {
     let _clock = pin_clock(1_000_000);
     parks_a_removed_sibling(false);
+}
+
+// ---- r8104 (FAC-1528, ISSUE-8104): a create settles the conflict of a removed block ----
+
+/// Every read of `pull-1` of blocks `ids`, as text. A read that refuses gives its refusal.
+fn reads_of(r: &Rdy, ids: &[&str]) -> String {
+    let st = r.read();
+    let at = pull_scope();
+    let mut out = vec![
+        serde_json::to_string(&st.conflicts(&at).unwrap().len()).unwrap(),
+        serde_json::to_string(&st.compare(&at, &Scope::Canon).unwrap()).unwrap(),
+        serde_json::to_string(&st.view_show("pull-1").unwrap()).unwrap(),
+    ];
+    for id in ids {
+        let id = BlockId::parse(id).unwrap();
+        out.push(serde_json::to_string(&st.block(&at, &id).unwrap()).unwrap());
+        out.push(serde_json::to_string(&st.conflict_info(&at, &id).unwrap()).unwrap());
+        out.push(serde_json::to_string(&st.context(&at, &id).unwrap()).unwrap());
+    }
+    let coverage = Coverage {
+        ids: ids.iter().map(|s| s.to_string()).collect(),
+        path: None,
+    };
+    let b = st.brief(&at, &coverage, None).unwrap();
+    out.push(serde_json::to_string(&b).unwrap());
+    out.join("\n")
+}
+
+/// Proposes `pull-1` with every mark still in it, lands it and checks the store.
+fn lands_with_its_marks(r: &mut Rdy, marks: &[String]) {
+    assert!(!marks.is_empty());
+    let p = propose_pull(r);
+    assert!(p.ready, "{:#?}", p.issues);
+    let l = land_pull(r, &p);
+    let changes = r.store().reader().landing(&l).unwrap().changes;
+    for mark in marks {
+        assert!(changes.contains(&h(mark)), "{mark}: {changes:?}");
+    }
+    assert_fsck(r);
+}
+
+/// The section's own version was removed. The person creates it again under its id, with the
+/// mark still in the view: the conflict ends and the view lands.
+#[test]
+fn r8104_a_create_settles_the_conflict_of_a_block_canon_does_not_hold() {
+    let _clock = pin_clock(1_000_000);
+    for moved in [false, true] {
+        let mut r = removed_parent(moved, true);
+        park_stopped(&mut r.t.w);
+        let conflict = one_conflict(&r.t.w.local, &r.parent);
+        assert_eq!(conflict.base, None, "{conflict:#?}");
+        assert!(!holds(&r.t.w.local, &Scope::Canon, &r.parent));
+        let marks = parked(&r.t.w, None);
+
+        create_again(&mut r.t.w.local, &r.doc, &r.parent).unwrap();
+        assert_eq!(conflicted(&r.t.w.local), [] as [String; 0]);
+        assert_eq!(parentless(&r.t.w.local), []);
+        lands_with_its_marks(&mut r.t.w.local, &marks);
+        assert!(holds(&r.t.w.local, &Scope::Canon, &r.child));
+    }
+}
+
+/// A section that only shared a write with the removed claim, and the claim, each created again
+/// under its id with the marks in the view. The blocks hold the new text only, no read of the
+/// view shows the old text, and no conflict comes back after a reopen or a reindex.
+#[test]
+fn r8104_creates_settle_a_removed_sibling_and_show_the_new_text_only() {
+    let _clock = pin_clock(1_000_000);
+    for kid in [true, false] {
+        let mut r = removed_sibling(kid);
+        park_stopped(&mut r.t.w);
+        let marks = parked(&r.t.w, None);
+
+        create_again(&mut r.t.w.local, &r.doc, &r.section).unwrap();
+        assert_eq!(conflicted(&r.t.w.local), [r.claim.clone()]);
+        let ops = json!([{"op": "create", "type": "claim", "id": r.claim, "parent": r.section,
+            "body": "No token."}]);
+        resolve_write(&mut r.t.w.local, &r.section, ops).unwrap();
+        assert_eq!(conflicted(&r.t.w.local), [] as [String; 0]);
+        assert_eq!(parentless(&r.t.w.local), []);
+
+        let st = r.t.w.local.read();
+        let id = BlockId::parse(&r.section).unwrap();
+        let section = st.block(&pull_scope(), &id).unwrap();
+        assert_eq!(section.field_str("title"), Some("New title"));
+        let id = BlockId::parse(&r.claim).unwrap();
+        assert_eq!(st.block(&pull_scope(), &id).unwrap().body, "No token.");
+        drop(st);
+        let text = reads_of(&r.t.w.local, &[&r.section, &r.claim]);
+        assert!(text.contains("No token."), "{text}");
+        for old in ["Hidden part", "secret-token"] {
+            assert!(!text.contains(old), "{old}: {text}");
+        }
+        r.t.w.reopen();
+        assert_eq!(conflicted(&r.t.w.local), [] as [String; 0]);
+        r.t.w.local.reindex().unwrap();
+        assert_eq!(conflicted(&r.t.w.local), [] as [String; 0]);
+        lands_with_its_marks(&mut r.t.w.local, &marks);
+    }
+}
+
+/// The section's own version was kept, so the same title gives the same version again.
+#[test]
+fn r8104_a_section_created_again_with_its_old_title_lands() {
+    let _clock = pin_clock(1_000_000);
+    let mut r = removed_sibling(true);
+    let id = BlockId::parse(&r.section).unwrap();
+    let version = |r: &Rdy, scope: &Scope| r.read().materialized(scope).unwrap().version_of(&id);
+    let old = version(&r.t.w.local, &Scope::Canon);
+    park_stopped(&mut r.t.w);
+    let marks = parked(&r.t.w, None);
+
+    create_titled(&mut r.t.w.local, &r.doc, &r.section, "Hidden part").unwrap();
+    assert_eq!(version(&r.t.w.local, &pull_scope()), old);
+    let ops = json!([{"op": "create", "type": "claim", "id": r.claim, "parent": r.section,
+        "body": "No token."}]);
+    resolve_write(&mut r.t.w.local, &r.section, ops).unwrap();
+    assert_eq!(conflicted(&r.t.w.local), [] as [String; 0]);
+    lands_with_its_marks(&mut r.t.w.local, &marks);
+    assert!(holds(&r.t.w.local, &Scope::Canon, &r.section));
+}
+
+/// A create/create conflict has no base either, and no mark: a create under its id is refused.
+#[test]
+fn r8104_a_create_on_a_create_create_conflict_is_still_refused() {
+    let _clock = pin_clock(1_000_000);
+    let mut w = world();
+    let claim = |doc: &str, body: &str| json!([{"op": "create", "type": "prose", "id": "p-PR0B1", "parent": doc, "body": body}]);
+    let doc = w.doc.to_string();
+    write_in(&mut w.local, "x", claim(&doc, "x's"), "x");
+    let other: Hash = h(&write_in(&mut w.local, "y", claim(&doc, "y's"), "y").change);
+    let include = rdy_store::ViewOpKind::Include {
+        changes: vec![other],
+    };
+    w.local
+        .store_mut()
+        .view_append("x", vec![include], &session(Role::Writer).provenance())
+        .unwrap();
+    w.local.invalidate();
+    let at = Scope::View("x".into());
+    let conflicts = w.local.read().conflicts(&at).unwrap();
+    assert_eq!(conflicts.len(), 1, "{conflicts:#?}");
+    assert_eq!(conflicts[0].base, None);
+    let ops = serde_json::from_value(claim(&doc, "third")).unwrap();
+    let e = w
+        .local
+        .write(
+            &session(Role::Writer),
+            WriteRequest {
+                view: "x".into(),
+                ops,
+                justification: None,
+                message: "third".into(),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(e.code, E_ALREADY_EXISTS, "{e:#?}");
+    assert!(e.message.contains("conflicted"), "{e:#?}");
+    assert_eq!(w.local.read().conflicts(&at).unwrap(), conflicts);
+}
+
+/// A removal conflict on a block canon holds: the person deletes the claim in the view and takes
+/// its mark in again. The view reads the claim as absent, and a create under its id is refused.
+#[test]
+fn r8104_a_create_on_a_block_canon_holds_is_still_refused() {
+    let _clock = pin_clock(1_000_000);
+    let mut t = stable_world();
+    let (s, c) = (t.s.clone(), t.c.clone());
+    let ops = json!([
+        {"op": "update", "id": c, "body": "Refunds take three days."},
+        {"op": "create", "type": "claim", "id": "$x", "parent": s, "body": "secret-token."}
+    ]);
+    let claim = write_cited(&mut t.w.local, "a", &[&s, &c], ops).created["$x"].clone();
+    land_stable(&mut t.w.local, "a");
+    let input = RedactInput {
+        targets: vec![claim],
+        reason_class: "secret".into(),
+        reason: "a leaked token".into(),
+        dry_run: false,
+    };
+    t.w.local
+        .redact_in(&session(Role::Writer), "redact", input)
+        .unwrap();
+    land_stable(&mut t.w.local, "redact");
+    park_stopped(&mut t.w);
+
+    let mark: Vec<String> = parked(&t.w, None)
+        .into_iter()
+        .filter(|m| t.w.change(&h(m)).links.client_nonce.unwrap().ends_with(&c))
+        .collect();
+    let local = &mut t.w.local;
+    local
+        .view_exclude(&puller(), "pull-1", &mark, false)
+        .unwrap();
+    resolve_write(local, &c, json!([{"op": "delete", "id": c}])).unwrap();
+    local.view_include(&puller(), "pull-1", &mark).unwrap();
+    assert!(holds(local, &Scope::Canon, &c));
+    assert!(!holds(local, &pull_scope(), &c));
+    let id = BlockId::parse(&c).unwrap();
+    let conflicts = local.read().conflicts(&pull_scope()).unwrap();
+    let conflict = conflicts.iter().find(|k| k.block == id).unwrap();
+    assert_eq!(conflict.base, None, "{conflict:#?}");
+
+    let ops = json!([{"op": "create", "type": "claim", "id": c, "parent": s, "body": "Anew."}]);
+    let e = resolve_write(local, &s, ops).unwrap_err();
+    assert_eq!(e.code, E_ALREADY_EXISTS, "{e:#?}");
+    assert!(e.message.contains("conflicted"), "{e:#?}");
 }
 
 /// An older rdy recorded no conflict on that section, so it could land the view once the claim's
