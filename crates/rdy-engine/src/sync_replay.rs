@@ -56,7 +56,10 @@
 //! its base, which the view does not hold: it is a recorded conflict, and a person resolves it.
 //! Its dep on the acceptance counts as a dep on what the acceptance depends on, so it follows the
 //! change that made the block. A block that the view puts under a conflicted block is accepted
-//! when canon holds that parent or one of the changes creates it.
+//! when canon holds that parent or one of the changes creates it, or when the view records a
+//! removal conflict on it. A block that the changes later delete or move away needs no parent.
+//! A block left under a parent that the view records nothing on still fails the pull
+//! (`E_DEPS_MISSING`).
 //!
 //! For each block of removed content that a change of L or of a later landing writes, the view
 //! records a conflict that names the removal and holds no text, until the person writes the
@@ -676,7 +679,8 @@ fn remainder_changes(
 ///
 /// `eligible` holds the sources that the pull's published state reached before its canon moved
 /// (D-99CWC). The new view's state supplies the target only, never the source roots.
-/// `remainder` holds what [`remainder_changes`] left out.
+/// `remainder` holds what [`remainder_changes`] left out and the blocks that `marks` gives a
+/// conflict.
 #[allow(clippy::too_many_arguments)]
 fn remainder_view(
     rdy: &mut Rdy,
@@ -939,6 +943,7 @@ fn second_batch(
             &mut marks,
             &mut remainder_replay.left_out,
         )?;
+        remainder_replay.marked = marks.iter().map(|m| m.block.clone()).collect();
         let eligible = eligible.ok_or_else(|| {
             RdyError::new(
                 crate::error::E_INTERNAL,

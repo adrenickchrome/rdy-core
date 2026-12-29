@@ -364,6 +364,8 @@ pub(crate) struct Remainder {
     /// that the pull keeps out of the sources, with its deps, whose order must still hold: a
     /// dep on one is a dep on what it depends on.
     pub(crate) left_out: HashMap<Hash, Vec<Hash>>,
+    /// The blocks the view gets a removal conflict on (D-FNRXT), committed after the replay.
+    pub(crate) marked: HashSet<BlockId>,
 }
 
 /// The new changes of a replay of `requested` (distinct sources) into `view` on `st`, whose
@@ -378,9 +380,11 @@ pub(crate) struct Remainder {
 /// state, which a pull captures before its canon moves; `st` is the target's.
 ///
 /// `remainder` is given for a pull's remainder, and [`Rdy::view_replay`] passes none. It keeps
-/// the order across the changes left out ([`Remainder::left_out`]), and its parent rule also
-/// takes a conflicted parent that the target holds or that a source creates: the view records
-/// the conflict, and the parent is not lacking (D-EHC2C).
+/// the order across the changes left out ([`Remainder::left_out`]), and its parent rule asks
+/// less (D-EHC2C, D-FNRXT). It asks only for a block that still stands under the parent once
+/// every replay is applied: not one deleted or moved away since, and not one in conflict under a
+/// parent that a source creates. A parent in conflict is not lacking when the view records that
+/// conflict: the target holds it or a source creates it, or it is [`Remainder::marked`].
 pub(crate) fn replay_changes(
     st: &ReadState,
     view: &str,
@@ -485,8 +489,8 @@ pub(crate) fn replay_changes(
             .try_reserve_exact(order.len())
             .map_err(|_| limit())?;
         let mut bytes = 0usize;
-        // each parent a create or a move puts a block under, in replay order
-        let mut placed: Vec<BlockId> = Vec::new();
+        // each block a create or a move puts under a parent, with that parent, in replay order
+        let mut placed: Vec<(&BlockId, BlockId)> = Vec::new();
         for (n, &i) in order.iter().enumerate() {
             let (src, source) = &sources[i];
             let mut deps: BTreeSet<Hash> = source
@@ -535,7 +539,7 @@ pub(crate) fn replay_changes(
                     if let Some(w) = last_writer.get(&p) {
                         deps.insert(*w);
                     }
-                    placed.push(p);
+                    placed.push((op.block_id(), p));
                 }
             }
             if !ordinary.is_empty() {
@@ -562,19 +566,33 @@ pub(crate) fn replay_changes(
         }
         // the parent rule, over the whole call: a parent the target holds clean once every
         // replay is applied (the target's own, or one a selected source creates cleanly). A
-        // pull's remainder also takes a conflicted one that the target holds or a source creates
-        let lacking = |p: &BlockId| match preview.get(p) {
-            Slot::Clean(version) => version.is_none(),
-            Slot::Conflicted => {
-                remainder.is_none() || ((preview.versions)(p).is_none() && !creator.contains_key(p))
+        // pull's remainder asks less (see above)
+        let lacking = |id: &BlockId, p: &BlockId| -> Result<bool, RdyError> {
+            let parent = preview.get(p);
+            if matches!(parent, Slot::Clean(Some(_))) {
+                return Ok(false);
             }
+            let Some(remainder) = remainder else {
+                return Ok(true);
+            };
+            let stands = match preview.get(id) {
+                Slot::Clean(None) => false,
+                Slot::Clean(Some(v)) => reader.get_block(&v)?.parent.as_ref() == Some(p),
+                Slot::Conflicted => !creator.contains_key(p),
+            };
+            let recorded = remainder.marked.contains(p)
+                || (parent == Slot::Conflicted
+                    && ((preview.versions)(p).is_some() || creator.contains_key(p)));
+            Ok(stands && !recorded)
         };
-        if let Some(p) = placed.iter().find(|p| lacking(p)) {
-            return Err(RdyError::new(
-                E_DEPS_MISSING,
-                format!("replay needs parent {p} in view {view:?}"),
-                "create the parent in the target view, then replay again",
-            ));
+        for (id, p) in &placed {
+            if lacking(id, p)? {
+                return Err(RdyError::new(
+                    E_DEPS_MISSING,
+                    format!("replay needs parent {p} in view {view:?}"),
+                    "create the parent in the target view, then replay again",
+                ));
+            }
         }
         drop((placed, creator));
         // 6. the candidate graph: no parent loop with what the view holds
