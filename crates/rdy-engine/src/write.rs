@@ -1199,6 +1199,9 @@ pub(crate) struct ViewConflicts<'a> {
     /// Whether a frozen decision is one a reaffirm op could re-affirm (its `E_FROZEN` fix says
     /// so); read only when a refusal is built.
     pub reaffirmable: &'a dyn Fn(&BlockId) -> bool,
+    /// Whether a create under its block's id settles a conflict
+    /// ([`crate::sync_redaction::create_settles`]); read only for such a create.
+    pub create_settles: &'a dyn Fn(&Conflict) -> Result<bool, RdyError>,
 }
 
 /// The block an update, move, delete or repin of `id` starts from, and the base its op records.
@@ -2133,8 +2136,12 @@ fn build_ops(
                     ));
                 }
                 // msw1 (#1160): a create/create conflict has no base, so the view reads the
-                // block as absent; a create under its id would silently resolve the conflict
-                if let Some(c) = conflicts.list.iter().find(|c| c.block == new_id) {
+                // block as absent; a create under its id would silently resolve the conflict.
+                // A removal conflict on a block canon does not hold has no text to lose, and
+                // the create is how the person writes the block again (D-FNRXT)
+                if let Some(c) = conflicts.list.iter().find(|c| c.block == new_id)
+                    && !(conflicts.create_settles)(c)?
+                {
                     return Err(RdyError::new(
                         E_ALREADY_EXISTS,
                         format!(
@@ -3800,6 +3807,7 @@ impl Rdy {
             links.briefing = Some(rec.token);
         }
         let reaffirmable = |id: &BlockId| crate::reaffirm::reaffirmable(&st, &scope, id);
+        let create_settles = |c: &Conflict| crate::sync_redaction::create_settles(&st, c);
         let (
             mut ops,
             created,
@@ -3821,6 +3829,7 @@ impl Rdy {
                 list: &conflicts,
                 included: &included,
                 reaffirmable: &reaffirmable,
+                create_settles: &create_settles,
             },
             req.justification.as_ref(),
             rdy_keys,

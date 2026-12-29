@@ -1750,6 +1750,18 @@ fn r7870_a_parked_landing_passes_the_hubs_check() {
 /// push and moves its canon.
 #[test]
 fn r7909_a_landing_that_recreates_a_removed_parent_passes_the_hubs_check() {
+    recreated_parent_passes_the_hubs_check(false);
+}
+
+/// FAC-1528: the person creates the section again with the mark still in the view, so the
+/// landing carries it.
+#[test]
+fn r8104_a_landing_that_carries_a_removal_mark_passes_the_hubs_check() {
+    recreated_parent_passes_the_hubs_check(true);
+}
+
+/// The body of the two tests above; with `keep_marks` the mark stays in the view and lands.
+fn recreated_parent_passes_the_hubs_check(keep_marks: bool) {
     use rdy_engine::sync_fetch::{self, HubState};
     use rdy_engine::sync_replay::{self, PullRequest};
     use rdy_store::take_batch::FetchTarget;
@@ -1829,7 +1841,9 @@ fn r7909_a_landing_that_recreates_a_removed_parent_passes_the_hubs_check() {
         .filter(|c| l.store().reader().change(c).unwrap().ops.is_empty())
         .map(Hash::to_string)
         .collect();
-    l.view_exclude(&puller(), "pull-1", &marks, false).unwrap();
+    if !keep_marks {
+        l.view_exclude(&puller(), "pull-1", &marks, false).unwrap();
+    }
     // new text: the removed content stays removed
     write_j(&mut l, "pull-1", section(&n, "Part, again"));
     answer_items(&mut l, "pull-1");
@@ -1843,6 +1857,11 @@ fn r7909_a_landing_that_recreates_a_removed_parent_passes_the_hubs_check() {
         .unwrap()
         .parse()
         .unwrap();
+    if keep_marks {
+        let carried = l.store().reader().landing(&landing).unwrap().changes;
+        let carries = marks.iter().any(|m| carried.contains(&m.parse().unwrap()));
+        assert!(carries, "{marks:?} {carried:?}");
+    }
     l.close().unwrap();
     export(&ld, canon, landing, Some(tip), &at("push"));
     export(&pd, canon, tip, None, &at("hub"));

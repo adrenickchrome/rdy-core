@@ -15,14 +15,16 @@
 //! link, no text), and the view records a conflict on that block that names the removal
 //! ([`removal_conflicts`]). The conflict is derived from the view's changes and the mask on
 //! every read, so it stays across a reopen and a reindex, and it ends when the person writes
-//! the block in the view again. A removal that removed a change takes every block the change
-//! writes, so each of them gets a mark and a conflict, a block whose own version stays too.
+//! the block in the view again; a block that neither the view nor canon holds is written with a
+//! create under its id ([`create_settles`]). A removal that removed a change takes every block
+//! the change writes, so each of them gets a mark and a conflict, a block whose own version
+//! stays too.
 //!
 //! The check of a landing is narrower: there a mark counts only when its version is removed.
 //! An older rdy recorded no conflict on the other marks, so a landing it made may hold one
 //! that nobody wrote.
 use crate::error::{SYNC_UNCOVERED_FIX, SYNC_UNCOVERED_MESSAGE, W_REDACTION_UNCOVERED};
-use crate::{RdyError, ReadState};
+use crate::{RdyError, ReadState, Scope};
 use rdy_model::{BlockId, Change, ChangeLinks, Hash, LandingRecord, Op, Provenance};
 use rdy_store::StoreReader;
 use rdy_store::kinds;
@@ -171,6 +173,18 @@ pub(crate) fn mark_of(c: &Change) -> Option<RemovalMark> {
         removal,
         version,
     })
+}
+
+/// Whether a create under the block's id settles conflict `c`: a removal conflict (a side of it
+/// is a mark) on a block canon does not hold. The guard of a create asks only for a block the
+/// view does not hold, so the mark is then the only side with a change.
+pub(crate) fn create_settles(st: &ReadState, c: &Conflict) -> Result<bool, RdyError> {
+    for h in c.sides.iter().filter_map(|s| s.change) {
+        if mark_of(&st.reader().change(&h)?).is_some() {
+            return Ok(st.materialized(&Scope::Canon)?.get(&c.block).is_none());
+        }
+    }
+    Ok(false)
 }
 
 /// The conflicts a view records on blocks of removed content (D-FNRXT): for each mark change of
