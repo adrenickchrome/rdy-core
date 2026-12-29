@@ -683,61 +683,61 @@ mod tests {
         s.put_foreign(&at, &[]).unwrap();
     }
 
-    /// Fill a source through the test seam so the quadratic writer walk is reserved for the
-    /// boundary itself. Both failed append variants must leave the last readable head intact.
-    #[test]
-    fn chain_bound_refuses_delivery_and_revocation_without_writing() {
-        let d = tempfile::tempdir().unwrap();
-        let path = d.path().join("s");
-        let mut s = Store::create(&path).unwrap();
+    /// A new store at `path` whose source holds a chain of `len` entries (2 or more): the first
+    /// through the writer, the rest through the test seam in one batch, so no entry after the
+    /// first pays the writer's walk of the chain. Returns the store, the source's ref, the
+    /// delivery that would come next and the head.
+    fn store_with_chain(path: &std::path::Path, len: usize) -> (Store, String, ForeignEntry, Hash) {
+        let mut s = Store::create(path).unwrap();
         let mut entry = empty_delivery("site".into());
         let name = source_ref(&entry.source);
         let mut head = s.put_foreign(&entry, &[]).unwrap();
-        for _ in (1..MAX_CHAIN - 999).step_by(1_000) {
-            let mut items = Vec::new();
-            for _ in 0..1_000 {
-                if let ForeignEvent::Delivery { prev, .. } = &mut entry.event {
-                    *prev = Some(head);
-                }
-                let item = codec::item_new(kinds::FOREIGN, &entry);
-                head = Hash::of(&item.1);
-                items.push(item);
-            }
-            s.write_guarded_for_tests(items).unwrap();
-            s.seal(vec![]).unwrap();
-        }
-        // The loop stops at 99,001 entries; fill up to 99,999 with a short batch.
-        let mut items = Vec::new();
-        for _ in 0..998 {
-            if let ForeignEvent::Delivery { prev, .. } = &mut entry.event {
-                *prev = Some(head);
-            }
+        let mut items = Vec::with_capacity(len - 1);
+        for _ in 1..len {
+            set_prev(&mut entry, head);
             let item = codec::item_new(kinds::FOREIGN, &entry);
             head = Hash::of(&item.1);
             items.push(item);
         }
         s.write_guarded_for_tests(items).unwrap();
-        s.seal(vec![]).unwrap();
         s.set_refs_unchecked_for_tests(vec![(name.clone(), head.0.to_vec())])
             .unwrap();
-        s.seal(vec![]).unwrap();
+        set_prev(&mut entry, head);
+        (s, name, entry, head)
+    }
+
+    /// Makes the delivery `entry` follow `head`.
+    fn set_prev(entry: &mut ForeignEntry, head: Hash) {
+        if let ForeignEvent::Delivery { prev, .. } = &mut entry.event {
+            *prev = Some(head);
+        }
+    }
+
+    // The bound is checked by three tests, each with its own chain, so that they run in
+    // parallel: every read of a full chain walks all of it.
+
+    /// One entry short of the bound, the source takes a delivery, which fills the chain.
+    #[test]
+    fn chain_bound_takes_its_last_entry() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut s, name, entry, _) = store_with_chain(&d.path().join("s"), MAX_CHAIN - 1);
         assert_eq!(
             s.reader().source_view_with_count(&name).unwrap().1,
             MAX_CHAIN - 1
         );
-
-        if let ForeignEvent::Delivery { prev, .. } = &mut entry.event {
-            *prev = Some(head);
-        }
-        head = s.put_foreign(&entry, &[]).unwrap();
+        s.put_foreign(&entry, &[]).unwrap();
         assert_eq!(
             s.reader().source_view_with_count(&name).unwrap().1,
             MAX_CHAIN
         );
+    }
+
+    /// Both failed append variants must leave the last readable head intact.
+    #[test]
+    fn chain_bound_refuses_delivery_and_revocation_without_writing() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut s, name, entry, head) = store_with_chain(&d.path().join("s"), MAX_CHAIN);
         let end = s.log_end();
-        if let ForeignEvent::Delivery { prev, .. } = &mut entry.event {
-            *prev = Some(head);
-        }
         for next in [
             entry.clone(),
             ForeignEntry {
@@ -752,6 +752,17 @@ mod tests {
             assert_eq!(s.reader().source_view(&name).unwrap().unwrap().head, head);
         }
         assert_eq!(s.reader().check_objects().unwrap().foreign, MAX_CHAIN);
+    }
+
+    /// A chain at the bound that has refused a delivery keeps its head over a close and an open,
+    /// and then passes the object check.
+    #[test]
+    fn chain_at_bound_reads_the_same_after_reopen() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("s");
+        let (mut s, name, entry, head) = store_with_chain(&path, MAX_CHAIN);
+        let err = s.put_foreign(&entry, &[]).unwrap_err();
+        assert!(matches!(err, StoreError::Refused(_)), "{err:?}");
         s.close().unwrap();
         let reopened = Store::open(&path).unwrap();
         assert_eq!(
