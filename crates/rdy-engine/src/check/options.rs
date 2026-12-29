@@ -120,25 +120,25 @@ pub fn keys_fact_value(keys: &BTreeMap<BlockId, String>) -> Option<String> {
 }
 
 /// The keys K1 re-derives when version `p` lands on canon, whose authored prospective canon is
-/// `authored`: the [`LandingProjection::keys`] of its projection, without the rest of it. None
-/// when the version carries options ([`CarriedOptions`]): its card needs the whole projection.
+/// `authored`: the [`LandingProjection::keys`] of its projection, without the rest of it. When
+/// the version carries options ([`CarriedOptions`]), its card needs the whole projection: the
+/// inner `Err` hands them to it ([`landing_projection_with`]).
 pub fn assigned_keys(
     st: &ReadState,
     p: &Proposal,
     authored: &Materialized,
-) -> Result<Option<BTreeMap<BlockId, String>>, RdyError> {
+) -> Result<Result<BTreeMap<BlockId, String>, Vec<CarriedOptions>>, RdyError> {
     let changes = changes_of(st, &p.changes)?;
     let applied = st.landing_order(&changes);
-    if !carried_options(st, &changes, &applied, authored)?.is_empty() {
-        return Ok(None);
+    let carried = carried_options(st, &changes, &applied, authored)?;
+    if !carried.is_empty() {
+        return Ok(Err(carried));
     }
     let canon = st.materialized(&Scope::Canon)?;
     let vm = st.materialized(&Scope::View(p.view.clone()))?;
-    Ok(Some(
-        rederived(&changes, &applied, &canon, &vm, authored)
-            .into_iter()
-            .collect(),
-    ))
+    Ok(Ok(rederived(&changes, &applied, &canon, &vm, authored)
+        .into_iter()
+        .collect()))
 }
 
 /// K1 (FW-PR3): the keys rdy derives again, past the keys view `vm` holds, for the blocks the
@@ -272,8 +272,8 @@ fn add_missing(list: &mut Vec<String>, more: Vec<String>) {
 /// `applied`, on its authored prospective canon `authored`, by decision id. A decision has them
 /// when it is still proposed there, a change of the version creates it, that change is a replay,
 /// and the landing that carried the nearest source any landing carried added options to it. The
-/// landings are those of canon's chain and the `replaced/` marks, read once and only when a
-/// decision can have them.
+/// landings are those that canon's chain and the `replaced/` marks reach through `prev` and
+/// `rebased_from`, read once and only when a decision can have them.
 fn carried_options(
     st: &ReadState,
     changes: &[Change],
@@ -421,14 +421,28 @@ fn before_acceptance(
 ///
 /// `acceptance` is [`crate::readiness::Candidate::acceptance`]: the acceptance change of the
 /// landing the version is judged for, if any. That change has written the considered options
-/// already, so the projection does not write them again. Its decisions are accepted in
-/// `authored`, so there are no carried options either.
+/// already, so the projection does not write them again, and lists them in the order of the
+/// accepted block. Its decisions are accepted in `authored`, so there are no carried options
+/// either.
 pub fn landing_projection(
     st: &ReadState,
     pref: &ProposalRef,
     p: &Proposal,
     authored: &Materialized,
     acceptance: Option<Hash>,
+) -> Result<LandingProjection, RdyError> {
+    landing_projection_with(st, pref, p, authored, acceptance, None)
+}
+
+/// [`landing_projection`], with the version's carried options on `authored` when the caller has
+/// read them ([`assigned_keys`]).
+pub(crate) fn landing_projection_with(
+    st: &ReadState,
+    pref: &ProposalRef,
+    p: &Proposal,
+    authored: &Materialized,
+    acceptance: Option<Hash>,
+    carried: Option<Vec<CarriedOptions>>,
 ) -> Result<LandingProjection, RdyError> {
     let changes = changes_of(st, &p.changes)?;
     let applied = st.landing_order(&changes);
@@ -556,7 +570,19 @@ pub fn landing_projection(
         None => None,
     };
     let mut considered = considered_options(st, pref, p, before.as_ref().unwrap_or(authored))?;
-    let mut carried = carried_options(st, &changes, &applied, authored)?;
+    // the acceptance change has written the list already: list it as the accepted block holds it
+    if before.is_some()
+        && let Some(c) = &mut considered
+        && let Some(b) = authored.get(&c.decision)
+    {
+        let mut all = text_options(b);
+        add_missing(&mut all, std::mem::take(&mut c.entries));
+        c.entries = all;
+    }
+    let mut carried = match carried {
+        Some(read) => read,
+        None => carried_options(st, &changes, &applied, authored)?,
+    };
     // one list for the decision of a choice: its options now, the carried ones, then the
     // unchosen members
     if let Some(c) = &mut considered
