@@ -1102,6 +1102,7 @@ pub(crate) fn blocking_conflicts(
         &by_id,
         &|b| merged.state.blocks.get(b).copied(),
         &conflicts,
+        st.views.get(view).is_some_and(|e| e.of_landing),
     )?;
     conflicts.extend(removed);
     Ok(conflicts)

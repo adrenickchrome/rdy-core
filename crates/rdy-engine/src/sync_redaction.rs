@@ -15,7 +15,12 @@
 //! link, no text), and the view records a conflict on that block that names the removal
 //! ([`removal_conflicts`]). The conflict is derived from the view's changes and the mask on
 //! every read, so it stays across a reopen and a reindex, and it ends when the person writes
-//! the block in the view again.
+//! the block in the view again. A removal that removed a change takes every block the change
+//! writes, so each of them gets a mark and a conflict, a block whose own version stays too.
+//!
+//! The check of a landing is narrower: there a mark counts only when its version is removed.
+//! An older rdy recorded no conflict on the other marks, so a landing it made may hold one
+//! that nobody wrote.
 use crate::error::{SYNC_UNCOVERED_FIX, SYNC_UNCOVERED_MESSAGE, W_REDACTION_UNCOVERED};
 use crate::{RdyError, ReadState};
 use rdy_model::{BlockId, Change, ChangeLinks, Hash, LandingRecord, Op, Provenance};
@@ -152,7 +157,7 @@ pub(crate) fn mark_change(view: &str, m: &RemovalMark, by: &Provenance) -> Chang
 
 /// The mark change `c` records, when it is one: no op, and a `client_nonce` that
 /// [`mark_change`] wrote.
-fn mark_of(c: &Change) -> Option<RemovalMark> {
+pub(crate) fn mark_of(c: &Change) -> Option<RemovalMark> {
     if !c.ops.is_empty() || c.links.replayed_from.is_some() {
         return None;
     }
@@ -169,10 +174,11 @@ fn mark_of(c: &Change) -> Option<RemovalMark> {
 }
 
 /// The conflicts a view records on blocks of removed content (D-FNRXT): for each mark change of
-/// `included` (in the view's order; [`mark_change`]) whose version reads as removed, one
-/// conflict on its block, until a later change of `included` writes the block. Its sides are
+/// `included` (in the view's order; [`mark_change`]), one conflict on its block, until a later
+/// change of `included` writes the block. With `of_landing`, the view is a landing being checked,
+/// and a mark counts only when its version reads as removed. Its sides are
 /// the block's version in the view (`version_of`, with the view's producer of it, else canon's)
-/// and the removed version, by the mark. No side holds text: the removed side reads as removed
+/// and the marked version, by the mark. No side holds text: the marked side reads as removed
 /// by its removal, which `crate::views::conflict_infos` names. Blocks that already have a
 /// conflict in `merged` get none. `changes` holds the changes already read.
 pub(crate) fn removal_conflicts(
@@ -181,6 +187,7 @@ pub(crate) fn removal_conflicts(
     changes: &HashMap<Hash, Change>,
     version_of: &dyn Fn(&BlockId) -> Option<Hash>,
     merged: &[Conflict],
+    of_landing: bool,
 ) -> Result<Vec<Conflict>, RdyError> {
     if included.is_empty() || !reader.any_removal() {
         return Ok(vec![]);
@@ -201,7 +208,7 @@ pub(crate) fn removal_conflicts(
         if let Some(m) = mark_of(c)
             && !taken.contains(&m.block)
             && !open.iter().any(|o| o.0 == m.block)
-            && reader.redaction_of(kinds::BLOCK, &m.version)?.is_some()
+            && (!of_landing || reader.redaction_of(kinds::BLOCK, &m.version)?.is_some())
         {
             open.push((m.block, *h, m.version));
         }

@@ -1745,6 +1745,125 @@ fn r7870_a_parked_landing_passes_the_hubs_check() {
     assert!(held.check_landing(landing, &inputs).unwrap().pass);
 }
 
+/// FAC-1358: a block under a section whose creation a removal erased parks. The person takes the
+/// text-free mark out, creates the section again and lands; a holder at the hub's tip passes the
+/// push and moves its canon.
+#[test]
+fn r7909_a_landing_that_recreates_a_removed_parent_passes_the_hubs_check() {
+    use rdy_engine::sync_fetch::{self, HubState};
+    use rdy_engine::sync_replay::{self, PullRequest};
+    use rdy_store::take_batch::FetchTarget;
+    let _clock = rdy_engine::pin_clock(AT);
+    let Parked {
+        dir,
+        repo,
+        base,
+        tip,
+        local: mut l,
+        inputs,
+        ..
+    } = parked_setup();
+    let (pd, ld) = (dir.path().join("p"), dir.path().join("l"));
+    let at = |name: &str| dir.path().join(name);
+    let canon = StreamPurpose::CanonHistory;
+    let doc = l
+        .read()
+        .materialized(&Scope::Canon)
+        .unwrap()
+        .iter()
+        .find(|b| b.parent.is_none() && b.field_str("name") == Some("spec"))
+        .unwrap()
+        .id
+        .to_string();
+    let section = |id: &str, title: &str| {
+        json!([{"op": "create", "type": "section", "id": id, "parent": doc,
+            "fields": {"title": title}}])
+    };
+    let n = write_j(&mut l, "s", section("$n", "Part")).created["$n"].clone();
+    land_stable(&mut l, "s");
+    let claim = json!([{"op": "create", "type": "claim", "parent": n, "body": "Kid."}]);
+    write_j(&mut l, "k", claim);
+    land_stable(&mut l, "k");
+    l.redact_in(
+        &session(Role::Writer),
+        "redact",
+        RedactInput {
+            targets: vec![n.clone()],
+            reason_class: "secret".into(),
+            reason: "a leaked code".into(),
+            dry_run: false,
+        },
+    )
+    .unwrap();
+    confirm_exceptions(&mut l);
+    land_stable(&mut l, "redact");
+
+    export(&pd, canon, tip, Some(base), &at("fetch"));
+    let target = FetchTarget {
+        remote: "origin".into(),
+        url: HUB_URL.into(),
+        purpose: canon,
+        root: tip,
+        view: None,
+    };
+    sync_fetch::fetch(&mut l, &files(&[&at("fetch")]), &target).unwrap();
+    let out = sync_replay::pull(
+        &mut l,
+        &puller(),
+        &PullRequest {
+            remote: "origin".into(),
+            hub: HubState {
+                repo_id: Some(repo),
+                canon: Some(tip),
+            },
+            take: false,
+            strict: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(out.view.as_deref(), Some("pull-1"), "{out:?}");
+    let marks: Vec<String> = l
+        .read()
+        .included("pull-1")
+        .iter()
+        .filter(|c| l.store().reader().change(c).unwrap().ops.is_empty())
+        .map(Hash::to_string)
+        .collect();
+    l.view_exclude(&puller(), "pull-1", &marks, false).unwrap();
+    // new text: the removed content stays removed
+    write_j(&mut l, "pull-1", section(&n, "Part, again"));
+    answer_items(&mut l, "pull-1");
+    let proposed = l
+        .propose(&puller(), "pull-1", "pull", Some("test summary"))
+        .unwrap();
+    assert!(proposed.ready, "{:#?}", proposed.issues);
+    confirm_exceptions(&mut l);
+    let landing: Hash = l
+        .land(&session(Role::Approver), &proposed.id)
+        .unwrap()
+        .parse()
+        .unwrap();
+    l.close().unwrap();
+    export(&ld, canon, landing, Some(tip), &at("push"));
+    export(&pd, canon, tip, None, &at("hub"));
+
+    let hub = StoreHandle::create_holder(&at("holder"), repo).unwrap();
+    let s0 = hub.snapshot().unwrap();
+    let seed = check(&s0, &[&at("hub")]).unwrap();
+    assert_eq!(
+        hub.move_canon(&seed, CanonMove::Seed, None).unwrap(),
+        moved(tip)
+    );
+    let s1 = hub.snapshot().unwrap();
+    let q = check(&s1, &[&at("push")]).unwrap();
+    let pushed = pushed_check(&s1, &q, landing, &inputs).unwrap();
+    assert!(pushed.pass, "{pushed:#?}");
+    assert_eq!(
+        hub.move_canon(&q, CanonMove::Extend, Some(tip)).unwrap(),
+        moved(landing)
+    );
+}
+
 /// What the engine's own evaluator gives for landing `l` on the published state of `r`.
 fn oracle(r: &Rdy, l: Hash, inputs: &CheckInputs) -> LandingCheck {
     let st = r.read();

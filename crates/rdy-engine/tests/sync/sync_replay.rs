@@ -3463,12 +3463,701 @@ fn r7870_a_child_of_a_doc_that_both_sides_retitled_replays() {
     assert_fsck(&w.local);
 }
 
-/// The hub deleted the doc and no parked change creates it: the parent is lacking, and the pull
-/// is refused as before.
+/// The hub deleted the doc that the parked change retitles and adds a block under: the doc is a
+/// conflict, and the block stands under it. A person keeps the doc, or deletes the block and it.
 #[test]
-fn r7870_a_child_of_a_doc_the_hub_deleted_is_refused() {
+fn r7870_a_child_of_a_doc_the_hub_deleted_parks() {
     let _clock = pin_clock(1_000_000);
-    let mut w = retitled_with_a_child();
+    for keep in [true, false] {
+        let mut w = retitled_with_a_child();
+        let doc = w.doc.clone();
+        let child = child_of(&w.local, &Scope::Canon, &doc, "A local child.");
+        let delete = json!([{"op": "delete", "id": w.prose}, {"op": "delete", "id": w.doc}]);
+        write_in(&mut w.hub, "work", delete, "work");
+        land_view(&mut w.hub, "work", "work", LandOptions::default());
+        let out = w.pull_with(false, false).unwrap();
+        assert_eq!(out.view.as_deref(), Some("pull-1"), "{out:?}");
+        let conflict = one_conflict(&w.local, &doc);
+        let held = child_of(&w.local, &pull_scope(), &doc, "A local child.");
+        assert_eq!(held, child);
+        assert_not_ready(&mut w.local);
+
+        let base = conflict.sides.iter().find_map(|s| s.version).unwrap();
+        if keep {
+            let ops = json!([{"op": "update", "id": doc, "base": base.to_string(),
+                "fields": {"title": "Kept"}}]);
+            resolve_write(&mut w.local, &doc, ops).unwrap();
+        } else {
+            resolve_write(&mut w.local, &child, json!([{"op": "delete", "id": child}])).unwrap();
+            let ops = json!([{"op": "delete", "id": doc, "base": base.to_string()}]);
+            resolve_write(&mut w.local, &doc, ops).unwrap();
+        }
+        assert_eq!(parentless(&w.local), []);
+        let p = propose_pull(&mut w.local);
+        assert!(p.ready, "{:#?}", p.issues);
+        land_pull(&mut w.local, &p);
+        assert_eq!(holds(&w.local, &Scope::Canon, &doc), keep);
+        assert_eq!(holds(&w.local, &Scope::Canon, &child), keep);
+        assert_fsck(&w.local);
+    }
+}
+
+// ---- r7909 (FAC-1358, ISSUE-7909): a parked block whose parent is gone ----
+
+/// The hub lands another doc, then local pulls with `--strict`: each unpushed landing parks in
+/// `pull-1`, canon is the hub's tip, and `replaced/` keeps the old one.
+fn park_stopped(w: &mut World) -> PullOutcome {
+    land_doc(&mut w.hub, "hub-doc");
+    let tip = w.hub.store().reader().canon_head().unwrap();
+    let old = w.canon().unwrap();
+    let out = w
+        .pull_with(false, true)
+        .unwrap_or_else(|e| panic!("pull: {e:#?}"));
+    assert_eq!(
+        (out.status.as_str(), out.view.as_deref()),
+        (PULLED_WITH_CONFLICTS, Some("pull-1")),
+        "{out:?}"
+    );
+    assert_eq!(w.canon(), tip);
+    assert_eq!(out.replaced, Some(old.to_string()));
+    assert!(w.replaced(&old).is_some());
+    assert_fsck(&w.local);
+    out
+}
+
+/// Each block of `pull-1` whose parent the view does not hold, with that parent.
+fn parentless(r: &Rdy) -> Vec<(String, String)> {
+    let st = r.read();
+    let m = st.materialized(&pull_scope()).unwrap();
+    m.iter()
+        .filter_map(|b| {
+            let p = b.parent.as_ref().filter(|p| m.get(p).is_none())?;
+            Some((b.id.to_string(), p.to_string()))
+        })
+        .collect()
+}
+
+fn holds(r: &Rdy, scope: &Scope, id: &str) -> bool {
+    let id = BlockId::parse(id).unwrap();
+    r.read().materialized(scope).unwrap().get(&id).is_some()
+}
+
+fn assert_not_ready(r: &mut Rdy) {
+    answer_items(r, "pull-1");
+    let p = r
+        .propose(&puller(), "pull-1", "pull", Some(common::TEST_SUMMARY))
+        .unwrap();
+    assert!(!p.ready, "{p:#?}");
+    assert!(
+        p.issues.iter().any(|i| i.code == E_CONFLICT_UNRESOLVED),
+        "{:#?}",
+        p.issues
+    );
+}
+
+/// The doc that holds the stable section.
+fn stable_doc(t: &Stable) -> String {
+    let s = BlockId::parse(&t.s).unwrap();
+    let section = t.w.local.read().block(&Scope::Canon, &s).unwrap();
+    section.parent.unwrap().to_string()
+}
+
+/// A section, a section in it and a paragraph in that one, and a shared paragraph moved into
+/// the top one, all deleted or moved out again by a later landing: no parked block stays under a
+/// parent that is gone, so the view records no conflict and changes nothing.
+#[test]
+fn r7909_a_parked_block_and_its_child_deleted_later_park() {
+    let _clock = pin_clock(1_000_000);
+    let mut w = world();
+    let base = w.base;
+    w.applied(base);
+    let (doc, prose) = (w.doc.clone(), w.prose.clone());
+    let ops = json!([
+        {"op": "create", "type": "section", "id": "$s", "parent": doc, "fields": {"title": "S"}},
+        {"op": "create", "type": "section", "id": "$t", "parent": "$s", "fields": {"title": "T"}},
+        {"op": "create", "type": "prose", "id": "$p", "parent": "$t", "body": "P"}
+    ]);
+    let made = write_in(&mut w.local, "e", ops, "e").created;
+    let (s, t, p) = (&made["$s"], &made["$t"], &made["$p"]);
+    land_view(&mut w.local, "e", "e", LandOptions::default());
+    let into = json!([{"op": "move", "id": prose, "parent": s}]);
+    write_in(&mut w.local, "m", into, "m");
+    land_view(&mut w.local, "m", "m", LandOptions::default());
+    let ops = json!([
+        {"op": "delete", "id": p},
+        {"op": "delete", "id": t},
+        {"op": "move", "id": prose, "parent": doc},
+        {"op": "delete", "id": s}
+    ]);
+    write_in(&mut w.local, "f", ops, "f");
+    land_view(&mut w.local, "f", "f", LandOptions::default());
+
+    park_stopped(&mut w);
+    assert!(w.local.read().conflicts(&pull_scope()).unwrap().is_empty());
+    assert_eq!(parentless(&w.local), []);
+    assert_eq!(parked_sources(&w).len(), 3);
+    for gone in [s, t, p] {
+        assert!(!holds(&w.local, &pull_scope(), gone));
+    }
+    // the view's blocks are canon's: a person lands it, and the changes are recorded
+    let proposed = propose_pull(&mut w.local);
+    assert!(proposed.ready, "{:#?}", proposed.issues);
+    land_pull(&mut w.local, &proposed);
+    assert!(!holds(&w.local, &Scope::Canon, s));
+    child_of(&w.local, &Scope::Canon, &doc, "scc3-secret-token");
+    assert_fsck(&w.local);
+}
+
+/// The paragraph got a new order key, so its parked delete is a conflict and the view still
+/// holds it, under a section that the view does not hold. Its own conflict records that.
+#[test]
+fn r7909_a_conflicted_child_of_a_section_deleted_later_parks() {
+    let _clock = pin_clock(1_000_000);
+    let mut t = stable_world();
+    let doc = stable_doc(&t);
+    let ops = json!([{"op": "create", "type": "section", "id": "$n", "parent": doc,
+        "fields": {"title": "Part"}}]);
+    let n = write_cited(&mut t.w.local, "a", &[&doc], ops).created["$n"].clone();
+    land_stable(&mut t.w.local, "a");
+    let [first, second] = ["b", "c"].map(|v| {
+        let ops = json!([{"op": "create", "type": "prose", "id": "$p", "parent": n, "body": v}]);
+        write_cited(&mut t.w.local, v, &[&n], ops).created["$p"].clone()
+    });
+    land_stable(&mut t.w.local, "b");
+    let lc = land_stable(&mut t.w.local, "c");
+    assert_eq!(t.w.landing(&lc).changes.len(), 2, "a new order key");
+    let ops = json!([
+        {"op": "delete", "id": first},
+        {"op": "delete", "id": second},
+        {"op": "delete", "id": n}
+    ]);
+    write_cited(&mut t.w.local, "del", &[&n, &first, &second], ops);
+    land_stable(&mut t.w.local, "del");
+
+    park_stopped(&mut t.w);
+    let conflict = one_conflict(&t.w.local, &second);
+    assert_eq!(parentless(&t.w.local), [(second.clone(), n.clone())]);
+    assert_not_ready(&mut t.w.local);
+    // delete from the side that made the paragraph, not from the order key's side
+    let made = conflict.sides.iter().find_map(|s| s.version).unwrap();
+    let delete = json!([{"op": "delete", "id": second, "base": made.to_string()}]);
+    resolve_write(&mut t.w.local, &second, delete).unwrap();
+    assert_eq!(parentless(&t.w.local), []);
+    let p = propose_pull(&mut t.w.local);
+    assert!(p.ready, "{:#?}", p.issues);
+    land_pull(&mut t.w.local, &p);
+    assert!(!holds(&t.w.local, &Scope::Canon, &n));
+    assert_fsck(&t.w.local);
+}
+
+/// A section chain deleted, and the top id created again with a new child: the grandchild's
+/// parent stays gone with its child, and the top section is a conflict.
+#[test]
+fn r7909_a_deleted_section_created_again_parks() {
+    let _clock = pin_clock(1_000_000);
+    let mut t = stable_world();
+    let doc = stable_doc(&t);
+    let mut ids = vec![];
+    for v in ["a", "b"] {
+        let ops = json!([
+            {"op": "create", "type": "section", "id": "$n", "parent": doc,
+             "fields": {"title": format!("Part {v}")}},
+            {"op": "create", "type": "section", "id": "$m", "parent": "$n",
+             "fields": {"title": format!("Sub {v}")}},
+            {"op": "create", "type": "claim", "id": "$k", "parent": "$m",
+             "body": format!("Claim {v}.")}
+        ]);
+        let made = write_cited(&mut t.w.local, v, &[&doc], ops).created;
+        ids = ["$n", "$m", "$k"].map(|k| made[k].clone()).into();
+    }
+    land_stable(&mut t.w.local, "a");
+    land_stable(&mut t.w.local, "b");
+    let (n, m, k) = (&ids[0], &ids[1], &ids[2]);
+    let ops = json!([
+        {"op": "delete", "id": k},
+        {"op": "delete", "id": m},
+        {"op": "delete", "id": n}
+    ]);
+    write_cited(&mut t.w.local, "x", &[n, m, k], ops);
+    land_stable(&mut t.w.local, "x");
+    let ops = json!([
+        {"op": "create", "type": "section", "id": n, "parent": doc, "fields": {"title": "Again"}},
+        {"op": "create", "type": "claim", "parent": n, "body": "New kid."}
+    ]);
+    write_cited(&mut t.w.local, "y", &[&doc], ops);
+    land_stable(&mut t.w.local, "y");
+
+    park_stopped(&mut t.w);
+    let conflict = one_conflict(&t.w.local, n);
+    assert_eq!(parentless(&t.w.local), []);
+    assert!(!holds(&t.w.local, &pull_scope(), m));
+    assert_not_ready(&mut t.w.local);
+    let again = conflict.sides.iter().filter_map(|s| s.version).find(|v| {
+        let side = t.w.local.store().reader().get_block(v).unwrap();
+        side.field_str("title") == Some("Again")
+    });
+    let ops = json!([{"op": "update", "id": n, "base": again.unwrap().to_string(),
+        "fields": {"title": "Again"}}]);
+    resolve_write(&mut t.w.local, n, ops).unwrap();
+    let p = propose_pull(&mut t.w.local);
+    assert!(p.ready, "{:#?}", p.issues);
+    land_pull(&mut t.w.local, &p);
+    child_of(&t.w.local, &Scope::Canon, n, "New kid.");
+    assert!(!holds(&t.w.local, &Scope::Canon, m));
+    assert_fsck(&t.w.local);
+}
+
+/// A section, an edit of it, and a block under it (a new claim, or with `moved` the shared one
+/// moved there), each landed; a removal takes the section (`all`), or its first version only.
+struct RemovedParent {
+    t: Stable,
+    doc: String,
+    parent: String,
+    child: String,
+}
+
+fn removed_parent(moved: bool, all: bool) -> RemovedParent {
+    let mut t = stable_world();
+    let doc = stable_doc(&t);
+    let ops = json!([{"op": "create", "type": "section", "id": "$n", "parent": doc,
+        "fields": {"title": "Part"}}]);
+    let parent = write_cited(&mut t.w.local, "a", &[&doc], ops).created["$n"].clone();
+    land_stable(&mut t.w.local, "a");
+    let id = BlockId::parse(&parent).unwrap();
+    let st = t.w.local.read();
+    let first = st.materialized(&Scope::Canon).unwrap().version_of(&id);
+    let first = first.unwrap();
+    drop(st);
+    let ops = json!([{"op": "update", "id": parent, "fields": {"title": "secret"}}]);
+    write_cited(&mut t.w.local, "b", &[&parent], ops);
+    land_stable(&mut t.w.local, "b");
+    let child = if moved {
+        let c = t.c.clone();
+        let ops = json!([{"op": "move", "id": c, "parent": parent}]);
+        write_cited(&mut t.w.local, "c", &[&parent, &c], ops);
+        c
+    } else {
+        let ops = json!([{"op": "create", "type": "claim", "id": "$k", "parent": parent,
+            "body": "Kid."}]);
+        write_cited(&mut t.w.local, "c", &[&parent], ops).created["$k"].clone()
+    };
+    land_stable(&mut t.w.local, "c");
+    let target = if all {
+        parent.clone()
+    } else {
+        format!("{parent}@{first}")
+    };
+    let input = RedactInput {
+        targets: vec![target],
+        reason_class: "secret".into(),
+        reason: "a leaked token".into(),
+        dry_run: false,
+    };
+    t.w.local
+        .redact_in(&session(Role::Writer), "redact", input)
+        .unwrap();
+    land_stable(&mut t.w.local, "redact");
+    RemovedParent {
+        t,
+        doc,
+        parent,
+        child,
+    }
+}
+
+/// The changes of `pull-1` that are a removal mark, or that replay a change of message `of`.
+fn parked(w: &World, of: Option<&str>) -> Vec<String> {
+    let held = w.local.read().included("pull-1").to_vec();
+    held.iter()
+        .filter(|c| {
+            let change = w.change(c);
+            match change.links.replayed_from {
+                Some(source) => Some(w.change(&source).message.as_str()) == of,
+                None => change.ops.is_empty(),
+            }
+        })
+        .map(Hash::to_string)
+        .collect()
+}
+
+/// Creates section `id` under `doc` in `pull-1`, citing a briefing of the doc in canon.
+fn create_again(r: &mut Rdy, doc: &str, id: &str) -> Result<WriteResult, RdyError> {
+    let coverage = Coverage {
+        ids: vec![doc.to_string()],
+        path: None,
+    };
+    let b = r.read().brief(&Scope::Canon, &coverage, None).unwrap();
+    b.register(&r.briefs());
+    let ops = json!([{"op": "create", "type": "section", "id": id, "parent": doc,
+        "fields": {"title": "New title"}}]);
+    r.write_briefed(
+        &puller(),
+        WriteRequest {
+            view: "pull-1".into(),
+            ops: parse_ops(serde_json::from_value(ops).unwrap()).unwrap(),
+            justification: Some(Justification::Editorial {
+                class: EditorialClass::Clarify,
+                reason: "r7909".into(),
+            }),
+            message: "create it again".into(),
+        },
+        Some(b.base.token.clone()),
+    )
+}
+
+/// Parks a [`removed_parent`] that lost the whole section; the person takes the mark out,
+/// creates the section again and lands the view.
+fn parks_under_a_removed_section(moved: bool) {
+    let mut r = removed_parent(moved, true);
+    let out = park_stopped(&mut r.t.w);
+    assert!(out.removed.iter().all(|b| b.block == r.parent), "{out:?}");
+    assert!(!out.removed.is_empty());
+    let conflict = one_conflict(&r.t.w.local, &r.parent);
+    assert_eq!(conflict.base, None, "{conflict:#?}");
+    assert!(!holds(&r.t.w.local, &pull_scope(), &r.parent));
+    assert_eq!(
+        parentless(&r.t.w.local),
+        [(r.child.clone(), r.parent.clone())]
+    );
+    assert_not_ready(&mut r.t.w.local);
+
+    // the mark holds no text; without it the id is free to create
+    let mark = parked(&r.t.w, None);
+    r.t.w
+        .local
+        .view_exclude(&puller(), "pull-1", &mark, false)
+        .unwrap();
+    create_again(&mut r.t.w.local, &r.doc, &r.parent).unwrap();
+    assert!(
+        r.t.w
+            .local
+            .read()
+            .conflicts(&pull_scope())
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(parentless(&r.t.w.local), []);
+    let p = propose_pull(&mut r.t.w.local);
+    assert!(p.ready, "{:#?}", p.issues);
+    land_pull(&mut r.t.w.local, &p);
+    let id = BlockId::parse(&r.child).unwrap();
+    let landed = r.t.w.local.read().block(&Scope::Canon, &id).unwrap();
+    assert_eq!(landed.parent.unwrap().to_string(), r.parent);
+    assert_fsck(&r.t.w.local);
+}
+
+#[test]
+fn r7909_a_child_of_a_section_whose_creation_was_removed_parks() {
+    let _clock = pin_clock(1_000_000);
+    parks_under_a_removed_section(false);
+}
+
+#[test]
+fn r7909_a_move_under_a_section_whose_creation_was_removed_parks() {
+    let _clock = pin_clock(1_000_000);
+    parks_under_a_removed_section(true);
+}
+
+/// Only the section's first version is removed, so the parked edit of it stays: the conflict is
+/// on the section, which no source creates. The edit and the mark come out, and the section is
+/// written again. The hashes order the edit and the claim: a claim that replayed after the edit
+/// depends on it and leaves the view with it, so the person replays the claim by hand.
+#[test]
+fn r7909_a_child_of_a_section_whose_first_version_was_removed_parks() {
+    let _clock = pin_clock(1_000_000);
+    both_hash_orders(|_| {
+        let mut r = removed_parent(false, false);
+        park_stopped(&mut r.t.w);
+        one_conflict(&r.t.w.local, &r.parent);
+        assert_eq!(parentless(&r.t.w.local), []);
+        child_of(&r.t.w.local, &pull_scope(), &r.parent, "Kid.");
+        assert_not_ready(&mut r.t.w.local);
+
+        let edit = parked(&r.t.w, Some("b"));
+        let claim = r.t.w.change(&h(&parked(&r.t.w, Some("c"))[0]));
+        let follows = claim.deps.contains(&h(&edit[0]));
+        let mut out = parked(&r.t.w, None);
+        out.extend(edit);
+        r.t.w
+            .local
+            .view_exclude(&puller(), "pull-1", &out, true)
+            .unwrap();
+        create_again(&mut r.t.w.local, &r.doc, &r.parent).unwrap();
+        assert_eq!(holds(&r.t.w.local, &pull_scope(), &r.child), !follows);
+        if follows {
+            let source = claim.links.replayed_from.unwrap().to_string();
+            r.t.w
+                .local
+                .view_replay(&puller(), "pull-1", &[source])
+                .unwrap();
+        }
+        let p = propose_pull(&mut r.t.w.local);
+        assert!(p.ready, "{:#?}", p.issues);
+        land_pull(&mut r.t.w.local, &p);
+        child_of(&r.t.w.local, &Scope::Canon, &r.parent, "Kid.");
+        assert_fsck(&r.t.w.local);
+        follows
+    });
+}
+
+#[test]
+fn r7909_a_store_takes_writes_and_pulls_after_a_parked_block_without_a_parent() {
+    let _clock = pin_clock(1_000_000);
+    let mut r = removed_parent(false, true);
+    park_stopped(&mut r.t.w);
+    let conflict = one_conflict(&r.t.w.local, &r.parent);
+
+    // the same store handle, with no reopen
+    let ops = json!([{"op": "create", "type": "doc",
+        "fields": {"name": "free", "title": "Free", "doc_type": "page"}}]);
+    write_in(&mut r.t.w.local, "free", ops, "free");
+    land_doc(&mut r.t.w.hub, "hub-doc-2");
+    let out = r.t.w.pull_with(false, false).unwrap();
+    assert_eq!((out.status.as_str(), &out.view), (PULLED, &None), "{out:?}");
+    assert_eq!(one_conflict(&r.t.w.local, &r.parent), conflict);
+    assert_fsck(&r.t.w.local);
+}
+
+#[test]
+fn r7909_the_parked_conflict_holds_after_a_reopen_and_a_reindex() {
+    let _clock = pin_clock(1_000_000);
+    let mut r = removed_parent(false, true);
+    park_stopped(&mut r.t.w);
+    let conflict = one_conflict(&r.t.w.local, &r.parent);
+    let held = parentless(&r.t.w.local);
+    r.t.w.reopen();
+    assert_eq!(one_conflict(&r.t.w.local, &r.parent), conflict);
+    assert_eq!(parentless(&r.t.w.local), held);
+    r.t.w.local.reindex().unwrap();
+    assert_eq!(one_conflict(&r.t.w.local, &r.parent), conflict);
+    assert_eq!(parentless(&r.t.w.local), held);
+}
+
+/// One write makes a section and a claim, with `kid` a later landing adds a second claim, and a
+/// removal takes the first claim only. It removes the whole write, so the section, whose own
+/// version stays, is removed content too.
+struct RemovedSibling {
+    t: Stable,
+    doc: String,
+    section: String,
+    claim: String,
+    kid: Option<String>,
+}
+
+fn removed_sibling(kid: bool) -> RemovedSibling {
+    let mut t = stable_world();
+    let doc = stable_doc(&t);
+    let ops = json!([
+        {"op": "create", "type": "section", "id": "$n", "parent": doc,
+         "fields": {"title": "Hidden part"}},
+        {"op": "create", "type": "claim", "id": "$x", "parent": "$n", "body": "secret-token."}
+    ]);
+    let made = write_cited(&mut t.w.local, "a", &[&doc], ops).created;
+    let (section, claim) = (made["$n"].clone(), made["$x"].clone());
+    land_stable(&mut t.w.local, "a");
+    let kid = kid.then(|| {
+        let ops = json!([{"op": "create", "type": "claim", "id": "$k", "parent": section,
+            "body": "Kid."}]);
+        let id = write_cited(&mut t.w.local, "b", &[&section], ops).created["$k"].clone();
+        land_stable(&mut t.w.local, "b");
+        id
+    });
+    let input = RedactInput {
+        targets: vec![claim.clone()],
+        reason_class: "secret".into(),
+        reason: "a leaked token".into(),
+        dry_run: false,
+    };
+    t.w.local
+        .redact_in(&session(Role::Writer), "redact", input)
+        .unwrap();
+    land_stable(&mut t.w.local, "redact");
+    RemovedSibling {
+        t,
+        doc,
+        section,
+        claim,
+        kid,
+    }
+}
+
+/// The blocks `pull-1` records a conflict on, sorted.
+fn conflicted(r: &Rdy) -> Vec<String> {
+    let conflicts = r.read().conflicts(&pull_scope()).unwrap();
+    let mut blocks: Vec<String> = conflicts.iter().map(|c| c.block.to_string()).collect();
+    blocks.sort();
+    blocks
+}
+
+/// Parks a [`removed_sibling`]: the section and the claim are conflicts that name the removal
+/// and show no text. The person takes the marks out and writes both again.
+fn parks_a_removed_sibling(kid: bool) {
+    let mut r = removed_sibling(kid);
+    park_stopped(&mut r.t.w);
+    let mut both = vec![r.section.clone(), r.claim.clone()];
+    both.sort();
+    assert_eq!(conflicted(&r.t.w.local), both);
+    let under = r.kid.iter().map(|k| (k.clone(), r.section.clone()));
+    assert_eq!(parentless(&r.t.w.local), under.collect::<Vec<_>>());
+
+    let st = r.t.w.local.read();
+    let id = BlockId::parse(&r.section).unwrap();
+    let info = st.conflict_info(&pull_scope(), &id).unwrap().unwrap();
+    let mut shown: Vec<&str> = info.sides.iter().map(|s| s.summary.as_str()).collect();
+    shown.sort();
+    let [view, mark] = shown[..] else {
+        panic!("{info:#?}")
+    };
+    assert_eq!(view, "canon (deleted)");
+    assert!(mark.contains("Content removed by redaction "), "{mark}");
+    let compare = st.compare(&pull_scope(), &Scope::Canon).unwrap();
+    let text = serde_json::to_string(&(&info, &compare)).unwrap();
+    assert!(!text.contains("Hidden part"), "{text}");
+    let held = st.conflicts(&pull_scope()).unwrap();
+    drop(st);
+    r.t.w.reopen();
+    assert_eq!(r.t.w.local.read().conflicts(&pull_scope()).unwrap(), held);
+    r.t.w.local.reindex().unwrap();
+    assert_eq!(r.t.w.local.read().conflicts(&pull_scope()).unwrap(), held);
+    assert_not_ready(&mut r.t.w.local);
+
+    let marks = parked(&r.t.w, None);
+    r.t.w
+        .local
+        .view_exclude(&puller(), "pull-1", &marks, false)
+        .unwrap();
+    create_again(&mut r.t.w.local, &r.doc, &r.section).unwrap();
+    let ops = json!([{"op": "create", "type": "claim", "id": r.claim, "parent": r.section,
+        "body": "No token."}]);
+    resolve_write(&mut r.t.w.local, &r.section, ops).unwrap();
+    assert_eq!(conflicted(&r.t.w.local), [] as [String; 0]);
+    assert_eq!(parentless(&r.t.w.local), []);
+    let p = propose_pull(&mut r.t.w.local);
+    assert!(p.ready, "{:#?}", p.issues);
+    land_pull(&mut r.t.w.local, &p);
+    assert!(holds(&r.t.w.local, &Scope::Canon, &r.section));
+    if let Some(k) = &r.kid {
+        assert!(holds(&r.t.w.local, &Scope::Canon, k));
+    }
+    assert_fsck(&r.t.w.local);
+}
+
+#[test]
+fn r7909_a_section_written_with_a_removed_claim_is_a_conflict_over_its_child() {
+    let _clock = pin_clock(1_000_000);
+    parks_a_removed_sibling(true);
+}
+
+#[test]
+fn r7909_a_section_written_with_a_removed_claim_is_a_conflict_with_no_child() {
+    let _clock = pin_clock(1_000_000);
+    parks_a_removed_sibling(false);
+}
+
+/// An older rdy recorded no conflict on that section, so it could land the view once the claim's
+/// mark was out. The check of that landing still names no conflict; a propose here does.
+#[test]
+fn r7909_the_landing_check_passes_over_a_mark_an_older_rdy_showed_no_conflict_for() {
+    let _clock = pin_clock(1_000_000);
+    let mut r = removed_sibling(false);
+    park_stopped(&mut r.t.w);
+    let checked = |r: &mut RemovedSibling| {
+        answer_items(&mut r.t.w.local, "pull-1");
+        let p =
+            r.t.w
+                .local
+                .propose(&puller(), "pull-1", "pull", Some(common::TEST_SUMMARY))
+                .unwrap();
+        let canon = r.t.w.canon().unwrap();
+        let record = LandingRecord {
+            prev: Some(canon),
+            proposal: h(&p.id),
+            approved_version: None,
+            assessment: None,
+            changes: r.t.w.local.read().included("pull-1").to_vec(),
+            ..r.t.w.landing(&canon)
+        };
+        let st = r.t.w.local.read();
+        let check = check_landing(&st, &record, &CheckInputs::of_state(&st)).unwrap();
+        let conflicts: Vec<String> = check
+            .rows
+            .iter()
+            .filter(|i| i.code == E_CONFLICT_UNRESOLVED)
+            .map(|i| format!("{i:?}"))
+            .collect();
+        (p, conflicts)
+    };
+    // the removed claim's own conflict counts in both
+    let (_, rows) = checked(&mut r);
+    assert!(rows.iter().any(|i| i.contains(&r.claim)), "{rows:#?}");
+    assert!(!rows.iter().any(|i| i.contains(&r.section)), "{rows:#?}");
+
+    let mark: Vec<String> = parked(&r.t.w, None)
+        .into_iter()
+        .filter(|c| {
+            let nonce = r.t.w.change(&h(c)).links.client_nonce.unwrap();
+            nonce.ends_with(&r.claim)
+        })
+        .collect();
+    r.t.w
+        .local
+        .view_exclude(&puller(), "pull-1", &mark, false)
+        .unwrap();
+    let (p, rows) = checked(&mut r);
+    assert_eq!(rows, [] as [String; 0]);
+    assert!(!p.ready);
+    assert_eq!(conflicted(&r.t.w.local), [r.section.clone()]);
+    assert_fsck(&r.t.w.local);
+}
+
+/// A section that canon holds gets two parked paragraphs, so one gets a new order key and its
+/// parked delete is a conflict; a later landing deletes the section too.
+#[test]
+fn r7909_a_conflicted_child_of_a_canon_section_deleted_later_parks() {
+    let _clock = pin_clock(1_000_000);
+    let mut t = stable_world();
+    let (s, c) = (t.s.clone(), t.c.clone());
+    let [first, second] = ["b", "c"].map(|v| {
+        let ops = json!([{"op": "create", "type": "prose", "id": "$p", "parent": s, "body": v}]);
+        write_cited(&mut t.w.local, v, &[&s], ops).created["$p"].clone()
+    });
+    land_stable(&mut t.w.local, "b");
+    land_stable(&mut t.w.local, "c");
+    let ops = json!([
+        {"op": "delete", "id": first},
+        {"op": "delete", "id": second},
+        {"op": "delete", "id": c},
+        {"op": "delete", "id": s}
+    ]);
+    write_cited(&mut t.w.local, "del", &[&s, &c, &first, &second], ops);
+    land_stable(&mut t.w.local, "del");
+
+    park_stopped(&mut t.w);
+    let conflict = one_conflict(&t.w.local, &second);
+    assert_eq!(parentless(&t.w.local), [(second.clone(), s.clone())]);
+    assert_not_ready(&mut t.w.local);
+    let made = conflict.sides.iter().find_map(|s| s.version).unwrap();
+    let delete = json!([{"op": "delete", "id": second, "base": made.to_string()}]);
+    resolve_write(&mut t.w.local, &second, delete).unwrap();
+    assert_eq!(parentless(&t.w.local), []);
+    let p = propose_pull(&mut t.w.local);
+    assert!(p.ready, "{:#?}", p.issues);
+    land_pull(&mut t.w.local, &p);
+    assert!(!holds(&t.w.local, &Scope::Canon, &s));
+    assert_fsck(&t.w.local);
+}
+
+/// A landing that only adds a block under a doc the hub deleted gives the view nothing to record
+/// a conflict from, so the pull is still refused (ISSUE-7909 stays open for it).
+#[test]
+fn r7909_a_child_alone_under_a_doc_the_hub_deleted_is_still_refused() {
+    let _clock = pin_clock(1_000_000);
+    let mut w = world();
+    let base = w.base;
+    w.applied(base);
+    let ops = json!([{"op": "create", "type": "prose", "parent": w.doc, "body": "A local child."}]);
+    write_in(&mut w.local, "e", ops, "e");
+    land_view(&mut w.local, "e", "e", LandOptions::default());
     let delete = json!([{"op": "delete", "id": w.prose}, {"op": "delete", "id": w.doc}]);
     write_in(&mut w.hub, "work", delete, "work");
     land_view(&mut w.hub, "work", "work", LandOptions::default());
