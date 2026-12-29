@@ -246,13 +246,18 @@ pub(crate) fn conflict_infos(
                         None => None,
                     };
                     // a side of removed content (D-FNRXT) names its removal, never its text
+                    let change = side.change.map(|ch| reader.change(&ch)).transpose()?;
                     let removal = match &side.version {
                         Some(v) => reader.redaction_of(rdy_store::kinds::BLOCK, v)?,
                         None => None,
                     };
-                    let mut summary = match &side.change {
-                        Some(ch) => {
-                            let change = reader.change(ch)?;
+                    // a removal mark names its removal, also when its version itself stays
+                    let removal = removal.or_else(|| {
+                        let mark = crate::sync_redaction::mark_of(change.as_ref()?)?;
+                        Some(mark.removal)
+                    });
+                    let mut summary = match change {
+                        Some(change) => {
                             let what = if let Some(r) = removal {
                                 format!("Content removed by redaction {r}.")
                             } else if change.message.trim().is_empty() {

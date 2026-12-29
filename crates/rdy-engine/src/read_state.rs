@@ -238,6 +238,8 @@ pub(crate) struct Entry {
     pub(crate) conflict_count: OnceLock<usize>,
     /// The block ids the included changes write, memoised (`ReadState::view_touched`).
     pub(crate) touched: OnceLock<Arc<BTreeSet<BlockId>>>,
+    /// The view is a landing being checked ([`ReadState::candidate_state_over`]).
+    pub(crate) of_landing: bool,
 }
 
 impl Entry {
@@ -256,6 +258,7 @@ impl Entry {
             cell: OnceLock::new(),
             conflict_count: OnceLock::new(),
             touched: OnceLock::new(),
+            of_landing: false,
         }
     }
 
@@ -1596,6 +1599,7 @@ impl ReadState {
                 old.head.clone(),
                 Arc::clone(&old.included),
             );
+            entry.of_landing = true;
             entry.seed(build_merged(
                 &st.reader,
                 Some(&canon),
@@ -1983,6 +1987,7 @@ fn build_merged(
         changes,
         &|b| m.version_of(b),
         &conflicts,
+        false,
     )?;
     if !removed.is_empty() {
         conflicts.extend(removed);
@@ -2098,6 +2103,7 @@ impl ReadState {
                 cell,
                 conflict_count: kept(&e.conflict_count, builds),
                 touched: kept(&e.touched, builds),
+                of_landing: e.of_landing,
             });
             entries.insert(Arc::as_ptr(e), Arc::clone(&c));
             c

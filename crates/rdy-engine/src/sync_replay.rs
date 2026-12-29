@@ -55,11 +55,10 @@
 //! A later parked change to a block that the acceptance wrote has the acceptance's version as
 //! its base, which the view does not hold: it is a recorded conflict, and a person resolves it.
 //! Its dep on the acceptance counts as a dep on what the acceptance depends on, so it follows the
-//! change that made the block. A block that the view puts under a conflicted block is accepted
-//! when canon holds that parent or one of the changes creates it, or when the view records a
-//! removal conflict on it. A block that the changes later delete or move away needs no parent.
-//! A block left under a parent that the view records nothing on still fails the pull
-//! (`E_DEPS_MISSING`).
+//! change that made the block. A block that the view puts under a block it records a conflict
+//! on, a removal conflict included, is accepted. A block that the changes later delete or move
+//! away, or that is itself in conflict, needs no parent. A block left under a parent that the
+//! view records nothing on still fails the pull (`E_DEPS_MISSING`).
 //!
 //! For each block of removed content that a change of L or of a later landing writes, the view
 //! records a conflict that names the removal and holds no text, until the person writes the

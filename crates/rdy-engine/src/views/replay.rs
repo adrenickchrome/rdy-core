@@ -382,9 +382,9 @@ pub(crate) struct Remainder {
 /// `remainder` is given for a pull's remainder, and [`Rdy::view_replay`] passes none. It keeps
 /// the order across the changes left out ([`Remainder::left_out`]), and its parent rule asks
 /// less (D-EHC2C, D-FNRXT). It asks only for a block that still stands under the parent once
-/// every replay is applied: not one deleted or moved away since, and not one in conflict under a
-/// parent that a source creates. A parent in conflict is not lacking when the view records that
-/// conflict: the target holds it or a source creates it, or it is [`Remainder::marked`].
+/// every replay is applied: not one deleted or moved away since, and not one in conflict. A
+/// parent in conflict is not lacking, nor is one the view gets a removal conflict on
+/// ([`Remainder::marked`]).
 pub(crate) fn replay_changes(
     st: &ReadState,
     view: &str,
@@ -578,11 +578,9 @@ pub(crate) fn replay_changes(
             let stands = match preview.get(id) {
                 Slot::Clean(None) => false,
                 Slot::Clean(Some(v)) => reader.get_block(&v)?.parent.as_ref() == Some(p),
-                Slot::Conflicted => !creator.contains_key(p),
+                Slot::Conflicted => false,
             };
-            let recorded = remainder.marked.contains(p)
-                || (parent == Slot::Conflicted
-                    && ((preview.versions)(p).is_some() || creator.contains_key(p)));
+            let recorded = remainder.marked.contains(p) || parent == Slot::Conflicted;
             Ok(stands && !recorded)
         };
         for (id, p) in &placed {
