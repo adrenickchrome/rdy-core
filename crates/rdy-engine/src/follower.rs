@@ -16,7 +16,7 @@
 use crate::dump_error;
 use crate::error::{E_ALREADY_EXISTS, E_REDACTION_CORRUPT, FOLLOWER_SEED};
 use crate::fsck::FsckReport;
-use crate::handle::{check_start, enter};
+use crate::handle::{check_start, enter_open};
 use crate::load::{check_target, holder_files, open_dump, read_error};
 use crate::load_chain::{LoadPurpose, chain_end, inspect, load_verified, owner_files, scan_error};
 use crate::read_state::Delta;
@@ -168,10 +168,10 @@ impl FollowerCore {
     }
 
     fn open_with(dir: &Path, start: Option<&StartGuard>) -> Result<FollowerCore, RdyError> {
-        // held across the open: start lock before store lock
-        let _entry = match start {
+        // a start lock that stands is held across the open, taken before the store lock
+        let mut entry = match start {
             Some(_) => None,
-            None => Some(enter(dir)?),
+            None => Some(enter_open(dir)?),
         };
         let state = open_state(dir).map_err(|mut e| {
             if e.code == E_REDACTION_CORRUPT {
@@ -179,6 +179,9 @@ impl FollowerCore {
             }
             e
         })?;
+        if let Some(entry) = &mut entry {
+            entry.look(dir)?;
+        }
         Ok(FollowerCore {
             dir: dir.to_path_buf(),
             state,

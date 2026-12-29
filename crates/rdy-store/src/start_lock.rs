@@ -1,6 +1,7 @@
 //! A project's start lock, `.rdy/run/start.lock`, and how a starter hands a start to the daemon it
-//! launches. Whoever may open or replace the project's store, or start its daemon, holds a
-//! [`StartGuard`] first. The lock order is start lock, then store lock. A nested open or upgrade
+//! launches. Whoever replaces the project's store or starts its daemon holds a [`StartGuard`]
+//! first. So does an open that finds the lock file; one that finds none makes nothing and goes on
+//! with the store lock alone. The lock order is start lock, then store lock. A nested open or upgrade
 //! borrows the guard (`&StartGuard`) and never takes the lock again. Raw `Store` calls know no
 //! project layout and take no guard.
 //!
@@ -383,8 +384,9 @@ impl StartGuard {
         StartGuard::from_lock(lock, &path, &run, rdy_dir, project)
     }
 
-    /// [`StartGuard::try_take`] that makes nothing: a project with no start lock file has no one
-    /// to exclude yet, which is [`ExistingLock::Absent`]. For an open, which writes no run state.
+    /// [`StartGuard::try_take`] that makes nothing: in a project with no start lock file no one
+    /// holds the start lock, which is [`ExistingLock::Absent`]. For an open, which writes no run
+    /// state.
     pub fn try_take_existing(rdy_dir: &Path) -> io::Result<ExistingLock> {
         let run = rdy_dir.join(RUN_DIR);
         let path = run.join(START_LOCK_FILE);
