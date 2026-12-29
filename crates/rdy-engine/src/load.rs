@@ -1137,6 +1137,7 @@ impl Made {
             let _ = std::fs::remove_file(f);
         }
         self.remove_run_objects();
+        crate::handle::race_point(crate::handle::RacePoint::RunRemoved);
         for d in self.dirs.iter().rev() {
             let _ = std::fs::remove_dir(d);
         }

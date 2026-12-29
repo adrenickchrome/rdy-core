@@ -331,12 +331,15 @@ impl Rdy {
         hold: RootHold,
     ) -> Result<Rdy, RdyError> {
         let context = project_context(project)?;
-        // held across the open: start lock before store lock
-        let _entry = match start {
+        // a start lock that stands is held across the open, taken before the store lock
+        let mut entry = match start {
             Some(_) => None,
-            None => Some(enter(project)?),
+            None => Some(enter_open(project)?),
         };
         let store = Rdy::open_store(&project.join(".rdy"), policy, registry, hold)?;
+        if let Some(entry) = &mut entry {
+            entry.look(project)?;
+        }
         // a holder is never read as a project: it has no canon, config or pack (D-BPYN8)
         if store.mode()? == StoreMode::Holder {
             return Err(crate::holder::is_a_holder());
@@ -721,10 +724,10 @@ impl Rdy {
 }
 
 /// The start lock that an outer project entry point (open, init, create a holder, open a
-/// follower) takes once and keeps until it ends; everything it calls borrows it. An entry that
-/// made the project's run objects removes them as it ends, so a direct open leaves no run state
-/// behind. Its drop removes them while the lock is still held, as a load does: a taker that
-/// opened the file before finds that it left its name.
+/// follower) takes and keeps until it ends; everything it calls borrows it. An init and a holder's
+/// creation make the lock file when it is missing ([`enter`]) and remove the run objects they made
+/// as they end, while the lock is still held, as a load does: a taker that opened the file before
+/// finds that it left its name. An open makes none ([`enter_open`]).
 pub(crate) struct ProjectEntry {
     start: Option<StartGuard>,
     new_run: Option<PathBuf>,
@@ -735,6 +738,24 @@ impl ProjectEntry {
     /// The guard to borrow, when the project's run directory allows one.
     pub(crate) fn guard(&self) -> Option<&StartGuard> {
         self.start.as_ref()
+    }
+
+    /// Takes the start lock of the project at `project` if its file stands and this entry holds
+    /// none; makes nothing. Another holder is `E_LOCKED`, in the store's words. With no lock file,
+    /// or one that cannot be opened, there is no guard.
+    pub(crate) fn look(&mut self, project: &Path) -> Result<(), RdyError> {
+        if self.start.is_some() {
+            return Ok(());
+        }
+        let dot = project.join(".rdy");
+        match StartGuard::try_take_existing(&dot) {
+            Ok(ExistingLock::Held(start)) => self.start = Some(start),
+            Ok(ExistingLock::Busy) => {
+                return Err(StoreError::Locked(dot.join(layout::STORE_DIR)).into());
+            }
+            Ok(ExistingLock::Absent) | Err(_) => {}
+        }
+        Ok(())
     }
 }
 
@@ -751,7 +772,24 @@ impl Drop for ProjectEntry {
     }
 }
 
-/// Takes the start lock of the project at `project` once, for an outer entry point. Another
+/// The entry of an open ([`Rdy::open`], a holder's, a follower's): [`ProjectEntry::look`], so it
+/// makes nothing in the project, which a failed load may be taking back. The open looks once more
+/// when its store is open, for a start or a load that made the lock file meanwhile: a single try
+/// with the store lock held, against the usual order, so it can only refuse.
+pub(crate) fn enter_open(project: &Path) -> Result<ProjectEntry, RdyError> {
+    race_point(RacePoint::Entering);
+    let mut entry = ProjectEntry {
+        start: None,
+        new_run: None,
+        new_file: None,
+    };
+    entry.look(project)?;
+    race_point(RacePoint::Looked);
+    Ok(entry)
+}
+
+/// Takes the start lock of the project at `project` once, for an init or a holder's creation,
+/// making its run objects when they are missing. Another
 /// holder (a start, a load, a claimed handoff) is `E_LOCKED`, in the store's words. The run
 /// directory and lock file are made when missing. A run directory that cannot be made (a
 /// read-only project, where no start or load can happen either) leaves the entry to the lock
@@ -830,6 +868,53 @@ pub fn read_only_feature_for_tests() -> rdy_store::format::TestFeature {
         rdy_store::format::FeatureClass::ReadOnlyCompatible,
         rdy_store::kinds::BLOB_CHUNK,
     )
+}
+
+/// A point of the race between an open and a failed load where a test hook runs
+/// ([`with_race_hook_for_tests`]).
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RacePoint {
+    /// An open has not looked at the start lock file yet.
+    Entering,
+    /// An open has looked at the start lock file and found no holder; its store is not open yet.
+    Looked,
+    /// A failed load has removed the run objects it made, and not yet its directories.
+    RunRemoved,
+}
+
+type RaceHook = Box<dyn FnMut(RacePoint)>;
+
+thread_local! {
+    /// This thread's race hook ([`with_race_hook_for_tests`]).
+    static RACE_HOOK: RefCell<Option<RaceHook>> = const { RefCell::new(None) };
+}
+
+/// Test hook: runs `f` with `hook` called at each [`RacePoint`] on this thread. No CLI, MCP,
+/// config or environment path reaches it.
+#[doc(hidden)]
+pub fn with_race_hook_for_tests<T>(
+    hook: impl FnMut(RacePoint) + 'static,
+    f: impl FnOnce() -> T,
+) -> T {
+    struct Off;
+    impl Drop for Off {
+        fn drop(&mut self) {
+            RACE_HOOK.with(|h| *h.borrow_mut() = None);
+        }
+    }
+    RACE_HOOK.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+    let _off = Off;
+    f()
+}
+
+/// Calls this thread's race hook, if any, at `point`.
+pub(crate) fn race_point(point: RacePoint) {
+    let Some(mut hook) = RACE_HOOK.with(|h| h.borrow_mut().take()) else {
+        return;
+    };
+    hook(point);
+    RACE_HOOK.with(|h| *h.borrow_mut() = Some(hook));
 }
 
 /// A point of [`Rdy::complete_upgrade`] where a test hook runs

@@ -10,7 +10,7 @@
 //! publications capture empty canon, no views and the current tags. Its batches log no tension
 //! or suspect moves, and its fsck checks each tag's own history (`StoreReader::check_holder`).
 use crate::config::{Config, ServeSection, SiteConfig};
-use crate::handle::{Context, RootHold, check_start, enter, io};
+use crate::handle::{Context, RootHold, check_start, enter, enter_open, io};
 use crate::pack_load::load_pack_from;
 use crate::{E_BAD_INPUT, E_LIMIT, PackFingerprint, Rdy, RdyError};
 use rdy_model::{Hash, RepoId};
@@ -155,12 +155,15 @@ impl Rdy {
         start: Option<&StartGuard>,
         hold: RootHold,
     ) -> Result<Rdy, RdyError> {
-        // held across the open: start lock before store lock
-        let _entry = match start {
+        // a start lock that stands is held across the open, taken before the store lock
+        let mut entry = match start {
             Some(_) => None,
-            None => Some(enter(root)?),
+            None => Some(enter_open(root)?),
         };
         let store = Rdy::open_store(&root.join(".rdy"), policy, registry, hold)?;
+        if let Some(entry) = &mut entry {
+            entry.look(root)?;
+        }
         if store.mode()? != StoreMode::Holder {
             return Err(is_a_project());
         }

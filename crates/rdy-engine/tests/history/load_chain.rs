@@ -6,6 +6,7 @@
 //! written, even for a moment. Each file's trailer must be the one the pre-pass read, and no
 //! store takes its place before every file passed; a failure restores the target.
 use rdy_engine::dump_stop::DumpStop;
+use rdy_engine::follower::FollowerCore;
 use rdy_engine::load::{
     LoadSummary, PlaceFault, PlaceStep, fail_next_placement_for_tests, load, load_chain,
     with_placement_hook_for_tests,
@@ -32,6 +33,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::mpsc::{Receiver, Sender, channel};
 
 const SECRET: &str = "The launch code is ZEBRA-7731.";
 const ORIGIN: Location = Location {
@@ -1801,6 +1803,401 @@ fn wx8b_failed_installed_check_rolls_back_while_locked() {
         if own_run {
             assert!(!start_held(&to), "the failed load kept the start lock");
         }
+    }
+}
+
+/// What the racing open tells the load's thread.
+enum Racer {
+    /// It stands at its pause point.
+    Paused,
+    /// It ended, with `ok` or its error's code.
+    Ended(String),
+}
+
+/// Where a paused open runs to its end.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Release {
+    /// At a step of the load.
+    At(PlaceStep),
+    /// The undo has removed its run objects, not yet its directories.
+    RunRemoved,
+    /// The load has returned.
+    Over,
+}
+
+/// One of the three opens, as the racer runs it.
+type Opener = fn(&Path) -> Result<(), RdyError>;
+
+fn project_open(to: &Path) -> Result<(), RdyError> {
+    Rdy::open(to).map(drop)
+}
+
+fn holder_open(to: &Path) -> Result<(), RdyError> {
+    Rdy::open_holder(to).map(drop)
+}
+
+fn follower_open(to: &Path) -> Result<(), RdyError> {
+    FollowerCore::open(to).map(drop)
+}
+
+/// An open on its own thread.
+struct Race {
+    from: Receiver<Racer>,
+    go: Sender<()>,
+    ended: Option<String>,
+}
+
+impl Race {
+    /// Starts `open` of `to` and waits until it stands at `pause` or ends.
+    fn start(open: Opener, to: PathBuf, pause: RacePoint) -> Race {
+        let (tell, from) = channel();
+        let (go, wait) = channel::<()>();
+        std::thread::spawn(move || {
+            let paused = tell.clone();
+            let hook = move |point| {
+                if point == pause {
+                    paused.send(Racer::Paused).unwrap();
+                    wait.recv().unwrap();
+                }
+            };
+            let code = with_race_hook_for_tests(hook, || match open(&to) {
+                Ok(()) => "ok".to_string(),
+                Err(e) => e.code.to_string(),
+            });
+            tell.send(Racer::Ended(code)).unwrap();
+        });
+        let ended = match from.recv().expect("the open panicked") {
+            Racer::Paused => None,
+            Racer::Ended(code) => Some(code),
+        };
+        Race { from, go, ended }
+    }
+
+    fn paused(&self) -> bool {
+        self.ended.is_none()
+    }
+
+    /// Lets a paused open run to its end; what it got.
+    fn finish(&mut self) -> String {
+        if self.paused() {
+            self.go.send(()).unwrap();
+            match self.from.recv().expect("the open panicked") {
+                Racer::Ended(code) => self.ended = Some(code),
+                Racer::Paused => panic!("the open paused twice"),
+            }
+        }
+        self.ended.clone().unwrap()
+    }
+}
+
+/// How the open met the load.
+struct Met {
+    /// It stood at its pause point.
+    paused: bool,
+    /// `ok` or its error's code.
+    got: String,
+}
+
+/// Loads `f0` into `to` against one open. The open starts when the load reaches `start` (`None`:
+/// before the load), stops at `pause` unless it ends first, and goes on at `release`. With `fail`
+/// the load fails once its store is installed; else it must pass.
+fn race_a_load(
+    f0: &Path,
+    to: &Path,
+    open: Opener,
+    start: Option<PlaceStep>,
+    pause: RacePoint,
+    release: Release,
+    fail: bool,
+) -> Met {
+    let race: Rc<RefCell<Option<(bool, Race)>>> = Rc::default();
+    let begin = {
+        let (race, to) = (Rc::clone(&race), to.to_path_buf());
+        move || {
+            let r = Race::start(open, to.clone(), pause);
+            *race.borrow_mut() = Some((r.paused(), r));
+        }
+    };
+    let finish = {
+        let race = Rc::clone(&race);
+        move || {
+            race.borrow_mut().as_mut().expect("no open yet").1.finish();
+        }
+    };
+    if start.is_none() {
+        begin();
+    }
+    let go_on = finish.clone();
+    let place = move |step| {
+        if start == Some(step) {
+            begin();
+        }
+        if release == Release::At(step) {
+            go_on();
+        }
+        if fail && step == PlaceStep::Checked {
+            return Err(std::io::Error::other("the load fails"));
+        }
+        Ok(())
+    };
+    let go_on = finish.clone();
+    let undo = move |point| {
+        if point == RacePoint::RunRemoved && release == Release::RunRemoved {
+            go_on();
+        }
+    };
+    let out = with_race_hook_for_tests(undo, || {
+        with_placement_hook_for_tests(place, || load_chain(&[f0.to_path_buf()], to, None))
+    });
+    match out {
+        Ok(_) => assert!(!fail, "{to:?}: the load passed"),
+        Err(e) => assert!(
+            fail && e.message.contains("the load fails"),
+            "{to:?}: {e:?}"
+        ),
+    }
+    let (paused, mut race) = race.take().expect("the open never started");
+    Met {
+        paused,
+        got: race.finish(),
+    }
+}
+
+/// A target and its tree as it began.
+type Target = (PathBuf, BTreeMap<PathBuf, Option<Vec<u8>>>);
+
+/// Targets of a load that fails, each with its tree as it began: a directory with a file of its
+/// own, one with an empty `.rdy`, one with an empty run directory, and one with a run directory,
+/// its start lock and a log.
+fn targets(dir: &Path) -> [Target; 4] {
+    let empty = |name: &str, sub: &Path| {
+        let to = dir.join(name);
+        std::fs::create_dir_all(to.join(sub)).unwrap();
+        let before = tree(&to);
+        (to, before)
+    };
+    [
+        kept_target(dir, "kept"),
+        empty("empty-rdy", Path::new(".rdy")),
+        empty("empty-run", &Path::new(".rdy").join(RUN_DIR)),
+        target_with_run(dir, "own-run"),
+    ]
+}
+
+/// An open that starts as the undo does, and stops before it looks, goes on at `release`: the
+/// target ends as it began, and a target the load made goes whole. The open gets `want`, and
+/// `own` where the target's own start lock stands, which the load holds until it returns.
+fn assert_a_late_open(release: Release, want: &str, own: &str) {
+    let _clock = pin_clock(1_000_000);
+    let t = three();
+    let d = t.dir.path();
+    let run = |to: &Path| {
+        let (start, pause) = (Some(PlaceStep::Undoing), RacePoint::Entering);
+        let met = race_a_load(&t.f0, to, project_open, start, pause, release, true);
+        assert!(met.paused, "{to:?}: the open never stopped");
+        met.got
+    };
+    for (to, before) in targets(d) {
+        let got = run(&to);
+        assert_eq!(tree(&to), before, "{to:?}: the open got {got}");
+        let want = if to.ends_with("own-run") { own } else { want };
+        assert_eq!(got, want, "{to:?}");
+    }
+    let made = d.join("made");
+    let got = run(&made.join("deeper"));
+    assert!(!made.exists(), "{:?}; the open got {got}", tree(&made));
+    assert_eq!(got, want, "a target the load made");
+}
+
+/// The open meets the load's own lock: it starts as the undo does, finds that lock held and ends
+/// there, E_LOCKED, with nothing made. An open that made run objects after a look from before the
+/// removals left `.rdy/run` here.
+#[test]
+fn wx8b_an_open_that_meets_the_undo_leaves_no_folder() {
+    let _clock = pin_clock(1_000_000);
+    let t = three();
+    let d = t.dir.path();
+    let run = |to: &Path| {
+        let (start, pause) = (Some(PlaceStep::Undoing), RacePoint::Looked);
+        race_a_load(
+            &t.f0,
+            to,
+            project_open,
+            start,
+            pause,
+            Release::RunRemoved,
+            true,
+        )
+    };
+    let check = |to: &Path, met: Met| {
+        assert!(!met.paused, "{to:?}: the open got past the load's lock");
+        assert_eq!(met.got, E_LOCKED, "{to:?}");
+    };
+    for (to, before) in targets(d) {
+        let met = run(&to);
+        assert_eq!(tree(&to), before, "{to:?}: the open got {}", met.got);
+        check(&to, met);
+    }
+    let made = d.join("made");
+    let met = run(&made.join("deeper"));
+    assert!(
+        !made.exists(),
+        "{:?}; the open got {}",
+        tree(&made),
+        met.got
+    );
+    check(&made, met);
+}
+
+/// Targets of the holder's open, which reads no config and so can pass its look before a load
+/// begins. A project's open cannot: it needs a store to stand first.
+fn holder_targets(dir: &Path) -> [Target; 3] {
+    let [kept, empty_rdy, empty_run, _] = targets(dir);
+    [kept, empty_rdy, empty_run]
+}
+
+/// The issue's interleaving: the open looks, the load runs and takes back what it made, then the
+/// open goes on. It makes nothing, so the target ends as it began.
+#[test]
+fn wx8b_an_open_that_looked_before_the_load_makes_nothing() {
+    let _clock = pin_clock(1_000_000);
+    let t = three();
+    for (n, release) in [
+        Release::RunRemoved,
+        Release::At(PlaceStep::Undone),
+        Release::Over,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let d = t.dir.path().join(format!("release{n}"));
+        let run = |to: &Path| {
+            let pause = RacePoint::Looked;
+            let met = race_a_load(&t.f0, to, holder_open, None, pause, release, true);
+            assert!(met.paused, "{to:?} {release:?}: the open never stopped");
+            met.got
+        };
+        for (to, before) in holder_targets(&d) {
+            let got = run(&to);
+            assert_eq!(tree(&to), before, "{to:?} {release:?}: the open got {got}");
+            assert_eq!(got, E_STORE_FORMAT, "{to:?} {release:?}");
+        }
+        let made = d.join("made");
+        let got = run(&made.join("deeper"));
+        assert!(!made.exists(), "{:?}; the open got {got}", tree(&made));
+        assert_eq!(got, E_STORE_FORMAT, "a target the load made, {release:?}");
+    }
+}
+
+/// The same open going on while a load that passes holds its locks: it is E_LOCKED and the load
+/// ends as it would alone. An open that judged the run objects from its early look removed the
+/// load's start lock as it was refused, and the load failed.
+#[test]
+fn wx8b_an_open_that_looked_before_the_load_is_locked_while_it_lasts() {
+    let _clock = pin_clock(1_000_000);
+    let t = three();
+    for (n, step) in [PlaceStep::Renamed, PlaceStep::Reopened, PlaceStep::Checked]
+        .into_iter()
+        .enumerate()
+    {
+        for (to, _) in holder_targets(&t.dir.path().join(format!("step{n}"))) {
+            let (pause, release) = (RacePoint::Looked, Release::At(step));
+            let met = race_a_load(&t.f0, &to, holder_open, None, pause, release, false);
+            assert!(met.paused, "{to:?} {step:?}: the open never stopped");
+            assert_eq!(met.got, E_LOCKED, "{to:?} {step:?}");
+            let r = Rdy::open(&to).unwrap();
+            r.fsck().unwrap();
+            r.close().unwrap();
+        }
+    }
+}
+
+#[test]
+fn wx8b_an_open_between_the_run_and_rdy_removals_finds_no_store() {
+    assert_a_late_open(Release::RunRemoved, E_STORE_FORMAT, E_LOCKED);
+}
+
+#[test]
+fn wx8b_an_open_after_the_removals_finds_no_store() {
+    let release = Release::At(PlaceStep::Undone);
+    assert_a_late_open(release, E_STORE_FORMAT, E_LOCKED);
+}
+
+/// An open that passed its project check before the undo finds no store; one that starts after
+/// the load finds no project.
+#[test]
+fn wx8b_an_open_after_the_load_finds_no_store() {
+    assert_a_late_open(Release::Over, E_STORE_FORMAT, E_STORE_FORMAT);
+    let d = tempfile::tempdir().unwrap();
+    let (to, _) = kept_target(d.path(), "after");
+    assert_eq!(Rdy::open(&to).err().unwrap().code, E_NO_PROJECT);
+}
+
+/// An open makes no start lock, so it looks once more with its store open: a start that took the
+/// lock meanwhile refuses it.
+#[test]
+fn wx8b_an_open_looks_again_for_a_start_once_its_store_is_open() {
+    let t = three();
+    let d = t.dir.path();
+    let project = d.join("loaded");
+    load(&t.f0, &project).unwrap();
+    let follower = d.join("follower");
+    rdy_engine::follower::seed(&t.f0, &follower).unwrap();
+    let holder = d.join("holder");
+    Rdy::create_holder(&holder, RepoId([7; 16]))
+        .unwrap()
+        .close()
+        .unwrap();
+    let opens: [(PathBuf, Opener); 3] = [
+        (project, project_open),
+        (follower, follower_open),
+        (holder, holder_open),
+    ];
+    for (to, open) in opens {
+        let file = to.join(".rdy").join(RUN_DIR).join(START_LOCK_FILE);
+        assert!(!file.exists(), "{file:?} stands before the open");
+        let mut race = Race::start(open, to.clone(), RacePoint::Looked);
+        assert!(race.paused(), "{to:?}: the open never stopped");
+        let start = StartGuard::try_take(&to.join(".rdy")).unwrap().unwrap();
+        assert_eq!(race.finish(), E_LOCKED, "{to:?}");
+        drop(start);
+        open(&to).unwrap();
+    }
+}
+
+/// D-BHHAH: "A read-only open never takes it". With no start lock file and another holder of the
+/// root lock, a read-only store and a follower open and make nothing.
+#[test]
+fn wx8b_a_read_only_open_and_a_follower_open_under_a_held_root_lock() {
+    let t = three();
+    let d = t.dir.path();
+    let read_only = d.join("read-only");
+    Rdy::init(&read_only, "rdy-standard")
+        .unwrap()
+        .close()
+        .unwrap();
+    {
+        // known only here: the opens below meet a feature this rdy may only read
+        let _known = read_only_feature_for_tests();
+        let mut r = Rdy::open(&read_only).unwrap();
+        r.store_mut()
+            .put_blob(b"uses the read-only feature")
+            .unwrap();
+        r.seal_open().unwrap();
+        r.close().unwrap();
+    }
+    assert!(Rdy::open(&read_only).unwrap().is_read_only());
+    let follower = d.join("follower");
+    rdy_engine::follower::seed(&t.f0, &follower).unwrap();
+    let opens: [(PathBuf, Opener); 2] = [(read_only, project_open), (follower, follower_open)];
+    for (to, open) in opens {
+        let run = to.join(".rdy").join(RUN_DIR);
+        let _ = std::fs::remove_file(run.join(START_LOCK_FILE));
+        let _root = RootLock::try_take(&canonical_root(&to)).unwrap().unwrap();
+        let before = tree(&to.join(".rdy"));
+        open(&to).unwrap_or_else(|e| panic!("{to:?}: {e:?}"));
+        assert!(!run.join(START_LOCK_FILE).exists(), "{to:?}");
+        assert_eq!(tree(&to.join(".rdy")).len(), before.len(), "{to:?}");
     }
 }
 

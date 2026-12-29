@@ -96,7 +96,7 @@ fn read_record(root: &Path) -> Option<Record> {
 /// Replaces the record of the project at `root`: the bytes of the record file that stands,
 /// truncated and written in place. It makes no name: no file, no temporary file, no rename. A
 /// daemon's start made the file (`StartGuard::make_record_file`); with none there (a delete
-/// removed it, or an open, a load or a host that embeds rdy made the run state) nothing is
+/// removed it, or an init, a load or a host that embeds rdy made the run state) nothing is
 /// written. Not synced, and not atomic: a reader that meets the write part way reads an empty or
 /// torn file, which is no record and costs a full reconcile, never a wrong one. Only while the
 /// project stands as a running daemon keeps it (D-122E5 with df3); a delete that lists the run
@@ -263,7 +263,8 @@ pub(crate) fn discard_record(rdy_dir: &Path) -> io::Result<()> {
 }
 
 /// Removes the record from the run directory `run`: an entry point that made the run directory
-/// removes it as it ends (`handle::ProjectEntry`), so a direct open or init leaves no run state.
+/// removes it as it ends (`handle::ProjectEntry`), so a direct init leaves no run state (an open
+/// makes none).
 pub(crate) fn remove_record_in(run: &Path) {
     let _ = std::fs::remove_file(run.join(RECORD_FILE));
 }
