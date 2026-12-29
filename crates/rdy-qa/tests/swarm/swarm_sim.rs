@@ -3674,11 +3674,6 @@ fn ck10_swarm_never_lands_an_accepted_current_verdict() {
     let accepted = rig.last("accept_check_verdict");
     assert_eq!(accepted.outcome, Met::Ok, "{accepted:?}");
     let facts = accepted.check.clone().unwrap();
-    let h1 = version_hash(rig.dir(), &v1);
-    assert_eq!(
-        facts.answer.as_deref(),
-        Some(format!("accept_verdict:{review}:{h1}").as_str())
-    );
     assert_eq!(facts.review.as_deref(), Some(review.as_str()));
     assert_eq!(facts.version.as_deref(), Some(v1.as_str()));
     rig.person(vec![land.clone()], std::slice::from_ref(&v1));
@@ -3694,7 +3689,11 @@ fn ck10_swarm_never_lands_an_accepted_current_verdict() {
     assert_eq!(rig.last("land").outcome, Met::Ok, "{:?}", rig.last("land"));
     rig.stop();
     let (_, stored) = rig_checks(&rig);
-    let h2 = version_hash(rig.dir(), &v2);
+    let (h1, h2) = (version_hash(rig.dir(), &v1), version_hash(rig.dir(), &v2));
+    assert_eq!(
+        facts.answer.as_deref(),
+        Some(format!("accept_verdict:{review}:{h1}").as_str())
+    );
     assert_eq!(
         stored.accepted,
         BTreeSet::from([format!("accept_verdict:{review}:{h1}")])
@@ -3737,11 +3736,6 @@ fn ck10_swarm_never_lands_an_accepted_current_verdict() {
     rig.person(vec![PersonAct::AcceptCheckVerdict], &[]);
     let accepted = rig.last("accept_check_verdict");
     assert_eq!(accepted.outcome, Met::Ok, "{accepted:?}");
-    let (h1, h2) = (version_hash(rig.dir(), &v1), version_hash(rig.dir(), &v2));
-    assert_eq!(
-        accepted.check.as_ref().unwrap().answer.as_deref(),
-        Some(format!("accept_verdict:{review}:{h2}").as_str())
-    );
     rig.person(vec![land.clone()], std::slice::from_ref(&v2));
     assert_eq!(
         rig.last("land").outcome,
@@ -3752,7 +3746,12 @@ fn ck10_swarm_never_lands_an_accepted_current_verdict() {
     assert_eq!(rig.last("land").outcome, Met::Ok, "{:?}", rig.last("land"));
     rig.stop();
     let (_, stored) = rig_checks(&rig);
+    let (h1, h2) = (version_hash(rig.dir(), &v1), version_hash(rig.dir(), &v2));
     let h3 = version_hash(rig.dir(), &v3);
+    assert_eq!(
+        accepted.check.as_ref().unwrap().answer.as_deref(),
+        Some(format!("accept_verdict:{review}:{h2}").as_str())
+    );
     assert_eq!(
         stored.accepted,
         BTreeSet::from([format!("accept_verdict:{review}:{h2}")])

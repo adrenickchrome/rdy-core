@@ -4,7 +4,7 @@
 //! never from a tension (Review Focus 2). Each oracle reads a copy of the project, with no daemon,
 //! so a reopen that logs a batch never changes what another oracle reads.
 use super::journal::{Entry, Outcome};
-use crate::daemon::{human_command, short_tempdir};
+use crate::daemon::{exited, human_command, short_tempdir};
 use crate::fixtures::output_within;
 use rdy_engine::tensions::{TensionStatus, tension_label};
 use rdy_engine::{EventKind, Rdy};
@@ -17,31 +17,54 @@ use std::time::Duration;
 /// A command's hang guard, not a speed check.
 const CLI_BUDGET: Duration = Duration::from_secs(120);
 
-/// Copies the tree `from` to `to` (which must not exist): directories, files and links. A socket or another special file is left out: it means nothing without its process.
+/// Copies the tree `from` to `to` (which must not exist): directories, files and links. A socket or another special file is left out: it means nothing without its process. An error keeps its kind and names the step and the path that failed.
 pub fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
-    std::fs::create_dir(to)?;
-    for entry in std::fs::read_dir(from)? {
-        let entry = entry?;
+    std::fs::create_dir(to).map_err(failed("create directory", to))?;
+    for entry in std::fs::read_dir(from).map_err(failed("list", from))? {
+        let entry = entry.map_err(failed("list", from))?;
         let (src, dst) = (entry.path(), to.join(entry.file_name()));
-        let kind = entry.file_type()?;
+        let kind = entry
+            .file_type()
+            .map_err(failed("read the type of", &src))?;
         if kind.is_dir() {
             copy_tree(&src, &dst)?;
         } else if kind.is_file() {
             // a live store holds a byte-range lock on some platforms that refuses a plain copy;
             // the seam reads the bytes the way a kill would leave them
             if std::fs::copy(&src, &dst).is_err() {
-                std::fs::write(&dst, crate::platform::read_live_file(&src)?)?;
+                let bytes = crate::platform::read_live_file(&src).map_err(failed("read", &src))?;
+                std::fs::write(&dst, bytes).map_err(failed("write", &dst))?;
             }
         } else if kind.is_symlink() {
-            crate::platform::copy_link(&src, &dst)?;
+            crate::platform::copy_link(&src, &dst).map_err(failed("copy the link", &src))?;
         }
     }
     Ok(())
 }
 
+/// An error of [`copy_tree`]'s `step` at `path`, of the same kind.
+fn failed<'a>(step: &'a str, path: &'a Path) -> impl FnOnce(std::io::Error) -> std::io::Error + 'a {
+    move |e| std::io::Error::new(e.kind(), format!("{step} {}: {e}", path.display()))
+}
+
+/// The pid in the `daemon.pid` of the project at `dir`, if it parses and that process is alive
+/// (the check of `Served::daemon_pid`).
+fn running_daemon(dir: &Path) -> Option<u32> {
+    let bytes = std::fs::read(rdy_daemon::RunDir::of_project(dir).pid_file()).ok()?;
+    let pid = rdy_daemon::sys::parse_pid_record(&bytes)?.pid();
+    (crate::platform::process_running(pid) && !exited(pid)).then_some(pid)
+}
+
 /// A copy of the project at `dir`, in a new short temporary directory: the guard that removes
-/// it, and its path.
+/// it, and its path. Panics if the project's daemon still runs: it writes and renames files in
+/// the background, so a copy could miss a file it had already listed.
 pub fn copy_of(dir: &Path) -> (tempfile::TempDir, PathBuf) {
+    if let Some(pid) = running_daemon(dir) {
+        panic!(
+            "cannot copy {}: its daemon, pid {pid}, still runs",
+            dir.display()
+        );
+    }
     let keep = short_tempdir();
     let to = keep.path().join("p");
     copy_tree(dir, &to).unwrap_or_else(|e| panic!("cannot copy {}: {e}", dir.display()));
@@ -786,6 +809,43 @@ mod tests {
         );
         assert!(new_blocking_canon(&after, &before).is_empty());
     }
+
+    /// A project whose daemon runs is not copied; the pid file here names this process.
+    #[test]
+    fn copy_of_refuses_a_project_whose_daemon_runs() {
+        let keep = tempfile::tempdir().expect("tempdir");
+        let dir = keep.path();
+        let run = rdy_daemon::RunDir::of_project(dir);
+        std::fs::create_dir_all(run.path()).unwrap();
+        let record = rdy_daemon::sys::own_pid_record().expect("this process's record");
+        std::fs::write(run.pid_file(), record).unwrap();
+
+        let refused = std::panic::catch_unwind(|| copy_of(dir)).expect_err("a refusal");
+        let text = refused.downcast_ref::<String>().expect("a panic message");
+        assert!(text.contains(&dir.display().to_string()), "{text}");
+        assert!(
+            text.contains(&format!("pid {}", std::process::id())),
+            "{text}"
+        );
+
+        std::fs::remove_file(run.pid_file()).unwrap();
+        let (_copy, to) = copy_of(dir);
+        assert!(rdy_daemon::RunDir::of_project(&to).path().is_dir());
+    }
+
+    #[test]
+    fn an_error_of_copy_tree_names_the_path() {
+        let keep = tempfile::tempdir().expect("tempdir");
+        let (from, to) = (keep.path().join("from"), keep.path().join("to"));
+        std::fs::create_dir(&from).unwrap();
+        std::fs::create_dir(&to).unwrap();
+        let e = copy_tree(&from, &to).expect_err("the target exists");
+        assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists, "{e}");
+        let text = e.to_string();
+        assert!(text.contains("create directory"), "{text}");
+        assert!(text.contains(&to.display().to_string()), "{text}");
+    }
+
     /// wx31b: a copy of the project keeps each link as a link of the same target, made through
     /// the platform's link seam: a directory alias and a file link, never the content they name.
     #[test]
