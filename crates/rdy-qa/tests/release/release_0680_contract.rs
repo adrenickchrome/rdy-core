@@ -24,8 +24,12 @@ const PREDECESSOR_SHA: &str = "ae12effedbadf18ebc3c09c47bd1fbd77a7ccadefe15e889e
 /// This release's fixture, which every selector names.
 const SELECTED: &str = "rdy-0680-v1.json";
 
-/// The current successor, selected by the CLI and release capture.
+/// The successor of [`SELECTED`].
 const SUCCESSOR: &str = "rdy-0700-v1.json";
+
+/// The wire fixtures recaptured after this release: their files are no longer the copies whose
+/// digest this release's fixture captured.
+const RECAPTURED_LATER: [&str; 1] = ["sync-client-wire-v2.json"];
 
 /// The source file of each current-fixture selector, from the workspace root.
 const SELECTORS: [&str; 3] = [
@@ -311,6 +315,7 @@ fn r68011_contract_0680_names_its_predecessor() {
         .chain(["ae3-v1.json"])
         .chain(["rdy-0720-v1.json"])
         .chain(["rdy-0740-v1.json"])
+        .chain(["rdy-0750-v1.json"])
         .collect();
     want.sort();
     assert_eq!(
@@ -321,8 +326,9 @@ fn r68011_contract_0680_names_its_predecessor() {
 
 /// r68011: the leaf delta of the captured build from [`PREDECESSOR`] is exactly the closed set
 /// [`RELEASE_DELTA`]: no leaf is removed or renamed, each changed leaf is a text in both
-/// fixtures, and every top-level row of the predecessor is there, in order. Each added wire
-/// digest is this build's; every other row is compared with this build by ok14.
+/// fixtures, and every top-level row of the predecessor is there, in order. Each changed wire
+/// digest is this build's, but for [`RECAPTURED_LATER`]; ok14 compares the current fixture with
+/// this build.
 #[test]
 fn r68011_contract_0680_matches_the_build() {
     let found = delta(PREDECESSOR, SELECTED);
@@ -355,6 +361,11 @@ fn r68011_contract_0680_matches_the_build() {
         .filter(|p| p.starts_with("/sync/fixture_digests/"))
     {
         let name = path.rsplit('/').next().unwrap();
+        if RECAPTURED_LATER.contains(&name) {
+            // the file moved since: the frozen fixture keeps this digest, and
+            // `r68011_cursor_fixture_digest_matches_engine` pins the engine to the file
+            continue;
+        }
         let file = std::fs::read(wire.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(
             now["sync"]["fixture_digests"][name].as_str(),
@@ -386,8 +397,8 @@ fn const_str<'s>(source: &'s str, name: &str) -> &'s str {
 /// r68011: the four wire fixtures the hub's pull cursor changed are the ones the engine's wire
 /// test includes and pins: the engine reads each from this crate's fixture folder, its pinned
 /// sha256 is that file's, and the captured digest of the file in the fixture is its length and
-/// hash. Every older wire digest of the predecessor is kept as it was, and so is every digest the
-/// cursor left alone.
+/// hash, but for [`RECAPTURED_LATER`]. Every older wire digest of the predecessor is kept as it
+/// was, and so is every digest the cursor left alone.
 #[test]
 fn r68011_cursor_fixture_digest_matches_engine() {
     let engine = std::fs::read_to_string(root().join("crates/rdy-engine/tests/hub_sync_wire.rs"))
@@ -409,11 +420,13 @@ fn r68011_cursor_fixture_digest_matches_engine() {
             "{name} is the file the engine pins ({constant})"
         );
         let captured = now["sync"]["fixture_digests"][name].as_str();
-        assert_eq!(
-            captured,
-            Some(format!("{} {}", file.len(), Hash::of(&file)).as_str()),
-            "{name} is captured as this build's file"
-        );
+        if !RECAPTURED_LATER.contains(&name) {
+            assert_eq!(
+                captured,
+                Some(format!("{} {}", file.len(), Hash::of(&file)).as_str()),
+                "{name} is captured as this build's file"
+            );
+        }
         assert_ne!(
             captured,
             was["sync"]["fixture_digests"][name].as_str(),

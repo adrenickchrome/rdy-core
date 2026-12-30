@@ -351,6 +351,7 @@ fn r6302_successor_keeps_every_frozen_fixture() {
         .chain(["ae3-v1.json"])
         .chain(["rdy-0720-v1.json"])
         .chain(["rdy-0740-v1.json"])
+        .chain(["rdy-0750-v1.json"])
         .collect();
     want.sort();
     assert_eq!(

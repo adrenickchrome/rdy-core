@@ -175,7 +175,7 @@
           "profile": null,
           "published_tags": [],
           "quarantine_seconds": 86400,
-          "rdy": "0.67.0",
+          "rdy": "0.74.0",
           "repo_id": "397fd4b98bae3dfed53504ef0e4f9d91",
           "stream_read": [
             2,
@@ -183,7 +183,8 @@
           ],
           "stream_write": [
             2,
-            4
+            4,
+            5
           ],
           "views": [],
           "zstd": true
@@ -194,7 +195,7 @@
       "request": {
         "body": {
           "actor": "agent:ana/claude",
-          "rdy": "0.67.0",
+          "rdy": "0.74.0",
           "run": "run-ana",
           "site": null,
           "stream_read": [
@@ -223,10 +224,10 @@
         "body": {
           "args": {
             "client": "0.1.0",
-            "version": "0.67.0"
+            "version": "0.74.0"
           },
           "code": "E_HUB_RDY_TOO_OLD",
-          "fix": "install rdy 0.67.0 from rdy's official download",
+          "fix": "install rdy 0.74.0 from rdy's official download",
           "issues": [],
           "key": "publish-rdy-is-older-than-this-install",
           "message": "rdy 0.1.0 is older than this install takes",
@@ -281,7 +282,7 @@
       "request": {
         "body": {
           "actor": "agent:ana/claude",
-          "rdy": "0.67.0",
+          "rdy": "0.74.0",
           "run": "run-ana",
           "site": null,
           "stream_read": [
@@ -1897,7 +1898,7 @@
               "tensions": {},
               "version": "0.1.0"
             },
-            "rdy": "0.67.0",
+            "rdy": "0.74.0",
             "theme": "rdy-standard",
             "title": "Publish"
           },
@@ -3256,7 +3257,7 @@
               "tensions": {},
               "version": "0.1.0"
             },
-            "rdy": "0.67.0",
+            "rdy": "0.74.0",
             "theme": "rdy-standard",
             "title": "Publish"
           },
@@ -3322,7 +3323,7 @@
           "pack": null,
           "pack_reason": "mismatch",
           "propose": null,
-          "rdy": "0.67.0",
+          "rdy": "0.74.0",
           "render_source": {
             "hash": "1e10876e20cd6f1e3d57c20bbd2e73ab0ecff4c58c2f7654ff27ca7f2a2a6618",
             "kind": 4
@@ -3382,7 +3383,7 @@
           "profile": null,
           "published_tags": [],
           "quarantine_seconds": 86400,
-          "rdy": "0.67.0",
+          "rdy": "0.74.0",
           "repo_id": "397fd4b98bae3dfed53504ef0e4f9d91",
           "stream_read": [
             2,
@@ -3390,7 +3391,8 @@
           ],
           "stream_write": [
             2,
-            4
+            4,
+            5
           ],
           "views": [
             {
@@ -3412,7 +3414,7 @@
       "request": {
         "body": {
           "actor": "agent:ana/claude",
-          "rdy": "0.67.0",
+          "rdy": "0.74.0",
           "run": "run-ana",
           "site": null,
           "stream_read": [
@@ -3446,42 +3448,52 @@
           "cursor": "ATl_1LmLrj3-1TUE7w5PnZHO7LktcFhko94m1jL38DQ9SFdeHx1u-7JIvKDzd4BYtQAAAAClEgAAAAAAACDtHrMGJ88wBoM8hsNp1CXd27KJWcgAnYGIHmf7J7q-",
           "keys": [
             {
+              "bytes": 70,
               "hash": "1d69d935c5cb2198d1a09a737374e2cf902f7457acf56dd1b4d78fcf3b1ce085",
               "kind": 1
             },
             {
+              "bytes": 116,
               "hash": "8d57a4a3e26e9420275400f991394e27ce49a849682247a2d5627a3f75ead314",
               "kind": 1
             },
             {
+              "bytes": 78,
               "hash": "9ff2e1ceb6dc443baddf52dc896f32e785e54d8c3724f3160e1a54071a8e0186",
               "kind": 1
             },
             {
+              "bytes": 231,
               "hash": "ba4e999a7e150b925a1fc4d2e7f6043527d42898584d9050ff1eb51981d75dc4",
               "kind": 2
             },
             {
+              "bytes": 113,
               "hash": "311a999057a7b504a2c55f2a52a4523b63fa4f9d8f3e86b0ba8d63ca4f259159",
               "kind": 3
             },
             {
+              "bytes": 1159,
               "hash": "c72552646263467f3dc652c60feaeace867c518016472d25e24b57cc46c28562",
               "kind": 25
             },
             {
+              "bytes": 237,
               "hash": "1e10876e20cd6f1e3d57c20bbd2e73ab0ecff4c58c2f7654ff27ca7f2a2a6618",
               "kind": 4
             },
             {
+              "bytes": 103,
               "hash": "90c34e742f40597ecd01325665a6bb29b8783a7fd0d196081bb02ebb8beadcfa",
               "kind": 9
             },
             {
+              "bytes": 559,
               "hash": "7102d8e5d504a7d0241d34fb15b720086b498a270ce3d8ce3da8f656f9ceb01f",
               "kind": 11
             },
             {
+              "bytes": 226,
               "hash": "a02030c98e4dc46831f8cc9ef5c7311b27b8ddb2176db0fccce354f2200b1eca",
               "kind": 30
             }
@@ -4948,7 +4960,7 @@
               "tensions": {},
               "version": "0.1.0"
             },
-            "rdy": "0.67.0",
+            "rdy": "0.74.0",
             "theme": "rdy-standard",
             "title": "Publish"
           },
@@ -6226,7 +6238,7 @@
           },
           "pack_reason": null,
           "propose": null,
-          "rdy": "0.67.0",
+          "rdy": "0.74.0",
           "render_source": {
             "hash": "278632dc52b499f6d94b5bf3e95129bdc0aad4d37f7fdec525e8659f611a98be",
             "kind": 4
@@ -7528,7 +7540,7 @@
               "tensions": {},
               "version": "0.1.0"
             },
-            "rdy": "0.67.0",
+            "rdy": "0.74.0",
             "theme": "rdy-standard",
             "title": "Publish"
           },
@@ -9011,7 +9023,7 @@
               "tensions": {},
               "version": "0.1.0"
             },
-            "rdy": "0.67.0",
+            "rdy": "0.74.0",
             "theme": "rdy-standard",
             "title": "Publish"
           },
@@ -10433,7 +10445,7 @@
               "tensions": {},
               "version": "0.1.0"
             },
-            "rdy": "0.67.0",
+            "rdy": "0.74.0",
             "theme": "rdy-standard",
             "title": "Publish"
           },
@@ -11765,7 +11777,7 @@
               "tensions": {},
               "version": "0.1.0"
             },
-            "rdy": "0.67.0",
+            "rdy": "0.74.0",
             "theme": "rdy-standard",
             "title": "Publish"
           },
@@ -13071,7 +13083,7 @@
               "tensions": {},
               "version": "0.1.0"
             },
-            "rdy": "0.67.0",
+            "rdy": "0.74.0",
             "theme": "rdy-standard",
             "title": "Publish"
           },
@@ -14380,7 +14392,7 @@
               "tensions": {},
               "version": "0.1.0"
             },
-            "rdy": "0.67.0",
+            "rdy": "0.74.0",
             "theme": "rdy-standard",
             "title": "Publish"
           },
@@ -14404,10 +14416,10 @@
         "body": {
           "args": {},
           "code": "E_HUB_SHARE_OFF",
-          "fix": "wait until this install offers Share",
+          "fix": "ask RdyHub Support about Share",
           "issues": [],
           "key": "publish-share-off",
-          "message": "this install does not offer Share yet",
+          "message": "RdyHub does not offer Share",
           "request_id": "<request-id>"
         },
         "content_type": "application/json",
@@ -15674,7 +15686,7 @@
               "tensions": {},
               "version": "0.1.0"
             },
-            "rdy": "0.67.0",
+            "rdy": "0.74.0",
             "theme": "rdy-standard",
             "title": "Publish"
           },

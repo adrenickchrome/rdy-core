@@ -6,8 +6,8 @@
 //! the capture.
 //!
 //! The cut adds no command, flag or error, so `cli.tree` is the predecessor's. A later successor
-//! (`release_0740_contract.rs`) changes the tree, so `release_contract.rs`, `rdy-cli`'s
-//! `contract` and `cli_rules` all select it.
+//! (`release_0740_contract.rs`) changes the tree. `release_contract.rs`, `rdy-cli`'s `contract`
+//! and `cli_rules` all select the latest successor (`release_0750_contract.rs`).
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -46,7 +46,7 @@ const AE3_ALLOWED_DELTA: &[&str] = &[
 /// The fixture that the selector in `file` (a path from the workspace root) names now: every
 /// selector names the latest successor.
 pub(crate) fn selected_by(_file: &str) -> &'static str {
-    crate::release_0740_contract::SUCCESSOR
+    crate::release_0750_contract::SUCCESSOR
 }
 
 fn contracts() -> PathBuf {
@@ -108,6 +108,7 @@ fn ae31_successor_starts_from_the_byte_copy_of_the_m5c_fixture() {
             SUCCESSOR,
             crate::release_0720_contract::SUCCESSOR,
             crate::release_0740_contract::SUCCESSOR,
+            crate::release_0750_contract::SUCCESSOR,
         ] {
             if other != selected {
                 assert!(
