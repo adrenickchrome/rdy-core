@@ -1860,6 +1860,63 @@ class Maintenance(Base):
         self.assertEqual((rig.admission()['state'], rig.admission()['epoch']), ('CLOSED', '8'))
         self.assertEqual((rig.current()['admission']['state'], rig.current()['admission']['epoch']), ('CLOSED', '8'))
 
+    def test_rsig5_epoch_two_reopen_writes_the_admission_file_of_the_working_tree(self):
+        # The controller's own planned-maintenance flow, over the epoch 1 CLOSED bytes of the base and the
+        # working tree's policy.json, builds the one document that the reopen publishes. The file on main
+        # must hold exactly those bytes. Nothing here reaches a network, a journal or a key.
+        keys = Path(__file__).resolve().parents[2] / 'release-keys'
+        document = (keys / 'admission.json').read_bytes()
+        policy_bytes = (keys / 'policy.json').read_bytes()
+        policy = json.loads(policy_bytes)
+        closed = (b'{"draining_holder":null,"epoch":"1","fingerprint":"SHA256:Tj8hfra0U07asaeSZkt1b5e1HGJ+w8vMzLrn+G6/+/M",'
+                  b'"genesis_sha256":"2fae5c6348aa5c7d8ca98ac59949c7429feecfe62a903d306cd06bba075aefc9",'
+                  b'"key_arn":"arn:aws:kms:us-east-2:682024900233:key/f3f465c1-a1b7-4bc0-8d00-e08b9d55923e",'
+                  b'"policy_commit":"3d9b7676976ccc9a981f3d77bc7aeb2982a365ad",'
+                  b'"policy_sha256":"c61eb3978c6182b64d92084d6e8df989ac7a4ec0e6f579f8a04b28df7d1ebc2a",'
+                  b'"repository_id":"1403751388","schema":1,"signer_workflow_sha":"3dac36753d9512773f91a2650c79e2805941ecbd",'
+                  b'"state":"CLOSED","table_id":"af57a2fb-5706-4799-9f68-abbf27147099",'
+                  b'"trust_sha256":"1a0c5c409fbcd02026369e81877ae75858fea3b2e4d29792d72fa4bbd1d3bc55"}\n')
+        policy_commit = '50902361c59a72592f631bc6a1fbc338dedb50b2'
+        floor_commit = 'f' * 40          # the main commit that holds the CLOSED record
+        mirror_floor = HEAD              # an ancestor of it
+        rig = Rig()
+        w = rig.w
+        enrollment = dataclasses.replace(
+            rig.enrollment, table_id='af57a2fb-5706-4799-9f68-abbf27147099',
+            genesis_sha256='2fae5c6348aa5c7d8ca98ac59949c7429feecfe62a903d306cd06bba075aefc9')
+        w.commits[floor_commit] = (mirror_floor,)
+        w.put(floor_commit, ADMISSION, closed)
+        w.put(policy_commit, 'release-keys/policy.json', policy_bytes)
+        w.refs['heads/main'] = ('commit', floor_commit)
+        value = json.loads(closed)
+        rig.table.items[CURRENT_KEY] = canon({'schema': 1, 'revision': '1', 'admission': value,
+                                              'admission_sha256': sha(closed), 'admission_commit_floor': mirror_floor})
+        update = CONTROLLER.ApprovedUpdate(
+            signer_workflow_sha=policy['signer_workflow_sha'], key_arn=policy['key_arn'],
+            fingerprint=policy['fingerprint'], policy_commit=policy_commit, policy_sha256=sha(policy_bytes),
+            trust_sha256=policy['records_sha256'])
+        writer = FakeWriter(w)
+        run = CONTROLLER.Maintenance(rig.git, writer, CONTROLLER.Journal(rig.table, enrollment), enrollment, rig.clock)
+        run.close()
+        run.acquire_lane()
+        run.prove_drained(census(rig, jobs=(), issuers=()))
+        run.apply_update(update)
+        run.verify_readback(update)
+        run.reopen()
+        # GitHub got exactly the bytes of the file on main, written once.
+        self.assertEqual(writer.commits, [document])
+        self.assertEqual(sha(document), '54cc0a62f1cea29391843e18d3f964c0750c7298237736b99b67d6e5b8b69805')
+        # The journal mirror holds that document, with the CLOSED commit as its floor and the epoch 2 fence at 1.
+        current = rig.current()
+        self.assertEqual(canon(current['admission']), document)
+        self.assertEqual((current['admission_sha256'], current['admission_commit_floor'], current['revision']),
+                         (sha(document), floor_commit, '2'))
+        self.assertEqual(rig.table.items[('FENCE#' + str(REPO_ID) + '#2', 'COUNTER')], rig.fence_body('2', '1'))
+        admission = json.loads(document)
+        self.assertEqual((admission['epoch'], admission['state'], admission['draining_holder']), ('2', 'ACTIVE', None))
+        # The trust digest is the records file of the working tree.
+        self.assertEqual(sha((keys / 'records.txt').read_bytes()), admission['trust_sha256'])
+
 
 class Publication(Base):
     def published(self, rig):
