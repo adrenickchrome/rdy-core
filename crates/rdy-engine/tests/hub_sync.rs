@@ -621,15 +621,15 @@ fn scc8_hub_refusals_use_publish_mapping() {
             "the hub's fix"
         )
     );
-    let share_off = r#"{"code":"E_HUB_SHARE_OFF","message":"this install does not offer Share yet","fix":"wait until this install offers Share","issues":[],"request_id":"req_0043"}"#;
+    let share_off = r#"{"code":"E_HUB_SHARE_OFF","message":"RdyHub does not offer Share","fix":"ask RdyHub Support about Share","issues":[],"request_id":"req_0043"}"#;
     let x = served(Reply::json(403, share_off), "write");
     assert_eq!(
         (x.code, x.message.as_str(), x.fix.as_str()),
         (
             E_UPSTREAM_REFUSED,
             "the hub refused the request with E_HUB_SHARE_OFF: \
-             this install does not offer Share yet",
-            "wait until this install offers Share"
+             RdyHub does not offer Share",
+            "ask RdyHub Support about Share"
         )
     );
     // the requests carried the sync media type

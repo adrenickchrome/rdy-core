@@ -46,7 +46,7 @@ const ACCESS: &str = "rdyh_a_0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcd2F6gYf";
 const FIXTURE: &[u8] = include_bytes!("../../rdy-qa/fixtures/sync/sync-client-wire-v1.json");
 const FIXTURE_SHA256: &str = "528c089621be86f2e6ff5705366b18f0e8a803a7f562556385e6743b167a3cbd";
 const FIXTURE_V2: &[u8] = include_bytes!("../../rdy-qa/fixtures/sync/sync-client-wire-v2.json");
-const FIXTURE_V2_SHA256: &str = "e21e2ade45014cccb5727579ff40c17f16c567dc61d14dc33055aa82d8169147";
+const FIXTURE_V2_SHA256: &str = "0c4d2f19b16d9db61dcd4cb2431e55664766b1637633212e563a12472a1ef82e";
 /// rdyhub's fixture v3a (d6c1bded): the held write reply and the held outcomes.
 const FIXTURE_V3A: &[u8] = include_bytes!("../../rdy-qa/fixtures/sync/sync-client-wire-v3a.json");
 const FIXTURE_V3A_SHA256: &str = "1c9411835e338c95fab56d51f6df9cafe7616a00a0eb296396ca15006e615b7b";
@@ -535,12 +535,18 @@ fn fixture_v2_steps() {
         k["request"]["body"]
     );
     let page = r.unwrap();
-    let order: Vec<ObjectKey> = k["reply"]["body"]["keys"]
-        .as_array()
-        .unwrap()
+    let listed = k["reply"]["body"]["keys"].as_array().unwrap();
+    // each listed key also gives its record's size, which the page keeps beside the keys
+    let order: Vec<ObjectKey> = listed
         .iter()
-        .map(key_of)
+        .map(|k| key_of(&without(k, "bytes")))
         .collect();
+    let sizes: BTreeMap<ObjectKey, u64> = order
+        .iter()
+        .zip(listed)
+        .map(|(key, k)| (*key, k["bytes"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(page.bytes, sizes);
     let mut sorted = order.clone();
     sorted.sort();
     assert_ne!(order, sorted, "the fixture's page is in export order");
@@ -698,8 +704,8 @@ fn fixture_v2_steps() {
         (
             E_UPSTREAM_REFUSED,
             "the hub refused the request with E_HUB_SHARE_OFF: \
-             this install does not offer Share yet",
-            "wait until this install offers Share"
+             RdyHub does not offer Share",
+            "ask RdyHub Support about Share"
         )
     );
 
@@ -4346,8 +4352,8 @@ fn r1263_a_url_clone_shows_an_unknown_refusal_and_leaves_the_target() {
             (
                 E_UPSTREAM_REFUSED,
                 "the hub refused the request with E_HUB_SHARE_OFF: \
-                 this install does not offer Share yet",
-                "wait until this install offers Share"
+                 RdyHub does not offer Share",
+                "ask RdyHub Support about Share"
             ),
             "{x:?}"
         );

@@ -660,7 +660,7 @@ fn scc10_contract_delta_is_exactly_the_owned_leaves() {
 /// The sha256 of each wire fixture, in one place: a recapture of a wire fixture moves its digest
 /// here.
 const WIRE_V1_SHA: &str = "528c089621be86f2e6ff5705366b18f0e8a803a7f562556385e6743b167a3cbd";
-const WIRE_V2_SHA: &str = "e21e2ade45014cccb5727579ff40c17f16c567dc61d14dc33055aa82d8169147";
+const WIRE_V2_SHA: &str = "0c4d2f19b16d9db61dcd4cb2431e55664766b1637633212e563a12472a1ef82e";
 const WIRE_V3A_SHA: &str = "1c9411835e338c95fab56d51f6df9cafe7616a00a0eb296396ca15006e615b7b";
 const WIRE_V5_SHA: &str = "cddf08298930e2cb3479ff3d51834ba5b85462145fbad7aa76e844854ce361ac";
 
@@ -812,6 +812,7 @@ fn scc10_predecessor_fixtures_keep_their_bytes() {
         .chain(["ae3-v1.json"])
         .chain(["rdy-0720-v1.json"])
         .chain(["rdy-0740-v1.json"])
+        .chain(["rdy-0750-v1.json"])
         .collect();
     want.sort();
     assert_eq!(

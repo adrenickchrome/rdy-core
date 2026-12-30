@@ -12,6 +12,7 @@ mod release_0680_contract;
 mod release_0700_contract;
 mod release_0720_contract;
 mod release_0740_contract;
+mod release_0750_contract;
 mod release_ae3_contract;
 mod release_contract;
 mod release_dark_figure_formats;

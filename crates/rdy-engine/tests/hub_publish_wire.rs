@@ -1320,8 +1320,8 @@ fn refused_state(status: u16, body: &str) -> RdyError {
 fn r1263_an_unknown_lead_code_shows_the_hubs_code_message_and_fix() {
     let body = error_body(
         "E_HUB_SHARE_OFF",
-        "this install does not offer Share yet",
-        "wait until this install offers Share",
+        "RdyHub does not offer Share",
+        "ask RdyHub Support about Share",
         "[]",
         "",
     );
@@ -1331,8 +1331,8 @@ fn r1263_an_unknown_lead_code_shows_the_hubs_code_message_and_fix() {
         (
             E_UPSTREAM_REFUSED,
             "the hub refused the request with E_HUB_SHARE_OFF: \
-             this install does not offer Share yet",
-            "wait until this install offers Share"
+             RdyHub does not offer Share",
+            "ask RdyHub Support about Share"
         )
     );
     assert_eq!(e.issues.len(), 1, "{e:?}");

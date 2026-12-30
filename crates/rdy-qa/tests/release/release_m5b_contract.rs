@@ -532,6 +532,7 @@ fn wck9_old_packs_formats_and_contract_hashes_stay_equal() {
         .chain(["ae3-v1.json"])
         .chain(["rdy-0720-v1.json"])
         .chain(["rdy-0740-v1.json"])
+        .chain(["rdy-0750-v1.json"])
         .collect();
     want.sort();
     assert_eq!(
