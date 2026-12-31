@@ -226,7 +226,11 @@ def workflow_jobs(text):
 def artifact_zip(path, members):
     with zipfile.ZipFile(path, 'w') as z:
         for name, data in members:
-            z.writestr(name, data)
+            # a fixed member time: equal members give equal bytes, whenever they are written
+            info = zipfile.ZipInfo(name, date_time=(2026, 11, 8, 0, 0, 0))
+            info.compress_type = z.compression
+            info.external_attr = 0o600 << 16
+            z.writestr(info, data)
     data = path.read_bytes()
     return 'sha256:' + sha(data)
 
@@ -1504,6 +1508,20 @@ class agi6_Candidate(Fixture):
         requirements = (ROOT / 'tests/ci/requirements-release-producers.txt').read_text()
         self.assertEqual(re.findall(r'(?m)^tomli==.*?(?= \\$)', requirements),
                          ['tomli==2.2.1 ; python_version < "3.11"'])
+
+    def test_fac1582_artifact_zip_does_not_depend_on_the_clock(self):
+        # A test that builds its inputs twice wants equal records, so equal members must give an equal zip.
+        import unittest.mock as mock
+        members = [('archive.tar.gz', b'archive'), ('build.json', b'{}\n')]
+        built = []
+        with mock.patch.dict(os.environ):
+            os.environ.pop('SOURCE_DATE_EPOCH', None)  # Python can take the member time from it, not the clock
+            for number, now in enumerate((1800000000.0, 1800000004.0)):
+                path = self.tmp / ('clock-%d.zip' % number)
+                with mock.patch('time.time', return_value=now):
+                    digest = artifact_zip(path, members)
+                built.append((digest, path.read_bytes()))
+        self.assertEqual(built[0], built[1])
 
     # R690G: every selected native candidate starts clean at S. No compiled output, fingerprint, build-script
     # output or compiler cache from anywhere but the job's own new target enters the signed archive's build.
