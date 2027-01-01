@@ -7,7 +7,8 @@
 //!   pair's first claim goes to the front of the queue; a proposal that chooses a set member,
 //!   and a set winner's later proposal, go right after the queued first claims.
 //! - When the furthest agent reaches `kill_at`, the run kills the daemon (`kill -9`) and opens the
-//!   gate: the next client starts a new daemon.
+//!   gate: the next client starts a new daemon. The kill is done before any agent may enter the
+//!   step after `kill_at` (`advance`).
 //! - The freeze (no actor runs): each agent reads its inbox with `ack: true` until `more` is
 //!   false; the relay reads the open and the dismissed tensions; the daemon stops; the project is
 //!   copied to `frozen`.
@@ -533,6 +534,16 @@ fn tail(journal: &[Entry]) -> String {
     )
 }
 
+/// Runs a due `kill`, whole, and only then publishes `slowest`, the step every agent has
+/// reached. An agent enters step `k + 1` only once `progress` is `k`, so no agent is past the
+/// kill step while the daemon dies.
+fn advance(progress: &AtomicUsize, slowest: usize, kill: Option<impl FnOnce()>) {
+    if let Some(kill) = kill {
+        kill();
+    }
+    progress.store(slowest, Ordering::SeqCst);
+}
+
 fn run_with(cfg: &Config, s: Script, journal: &Journal, m3: M3Hooks) -> Outcome {
     let journal = journal.clone();
     let p = project::build(cfg);
@@ -607,15 +618,16 @@ fn run_with(cfg: &Config, s: Script, journal: &Journal, m3: M3Hooks) -> Outcome 
             .collect();
         let slowest = at_step.iter().copied().min().unwrap_or(cfg.steps);
         let furthest = at_step.iter().copied().max().unwrap_or(cfg.steps);
-        progress.store(slowest, Ordering::SeqCst);
-        if let Some(k) = kill_at
-            && furthest >= k
-        {
+        let due = kill_at.is_some_and(|k| furthest >= k);
+        if due {
+            kill_at = None;
+        }
+        let kill = due.then_some(|| {
             gate.killing();
             p.served.kill9();
             gate.restarted();
-            kill_at = None;
-        }
+        });
+        advance(&progress, slowest, kill);
         // a person that stopped (a failure) holds no agent back: the run then fails with its text
         if person.is_finished() {
             person_done.store(usize::MAX, Ordering::SeqCst);
@@ -2486,6 +2498,23 @@ mod tests {
                 assert!(due(j, steps, len) < k, "act {j} is due by step {k}");
             }
         }
+    }
+
+    /// FAC-1608: the progress that lets an agent enter the step after the kill step is published
+    /// only after the kill.
+    #[test]
+    fn sg5_a_due_kill_runs_before_the_progress_is_published() {
+        let progress = AtomicUsize::new(24);
+        let mut seen = None;
+        advance(
+            &progress,
+            25,
+            Some(|| seen = Some(progress.load(Ordering::SeqCst))),
+        );
+        assert_eq!(seen, Some(24), "the progress the kill sees, kill step 25");
+        assert_eq!(progress.load(Ordering::SeqCst), 25);
+        advance(&progress, 26, None::<fn()>);
+        assert_eq!(progress.load(Ordering::SeqCst), 26);
     }
 
     #[test]
