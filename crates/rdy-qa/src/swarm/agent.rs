@@ -1147,7 +1147,8 @@ pub fn spawn_m3(
 
 /// `spawn`, with the run's `hooks`: a wait before each step (a run keeps its agents within a
 /// step of each other, sg5, so a reviewer still runs when a writer creates the claim it judges)
-/// and the run's landing checks.
+/// and the run's landing checks. A scenario starts on the daemon that runs now: an agent that has
+/// not reconnected since the kill does so first.
 pub(crate) fn spawn_paced(
     p: &SwarmProject,
     cfg: &Config,
@@ -1186,11 +1187,14 @@ pub(crate) fn spawn_paced(
             }
             a.link.step = step;
             a.act(act);
-            if a.link.take_recovered() {
-                a.resume = true;
-                a.resync();
-            }
+            a.after_recovery();
             for sc in hooks.m3.at(i, step) {
+                // an agent that has made no call since the kill still holds the dead daemon's
+                // connection, and the kill's loss would cut the scenario's first call
+                if a.link.epoch < a.link.gate.epoch() {
+                    a.link.recover();
+                    a.after_recovery();
+                }
                 let watch = a.watch.clone();
                 m3::run(
                     &mut a.link,
@@ -1200,10 +1204,7 @@ pub(crate) fn spawn_paced(
                     &hooks.m3,
                     &mut a.report,
                 );
-                if a.link.take_recovered() {
-                    a.resume = true;
-                    a.resync();
-                }
+                a.after_recovery();
             }
         }
         a.report.last_cursor = a.last_cursor.clone();
@@ -1275,6 +1276,15 @@ impl Agent {
 
     fn name(&self) -> String {
         spell(self.i)
+    }
+
+    /// When the link reconnected since this was last asked: the next inbox read is the resume
+    /// read, and the agent reads what its view still holds (`resync`).
+    fn after_recovery(&mut self) {
+        if self.link.take_recovered() {
+            self.resume = true;
+            self.resync();
+        }
     }
 
     /// After a kill the agent does not know whether the view op in flight (an undo, an exclude,
@@ -3217,7 +3227,9 @@ impl Agent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::swarm::m3::M3_FIXTURE;
     use crate::swarm::project;
+    use crate::swarm::script::{M3_MAX_CALLS, Route, Scenario};
 
     fn block(id: &str, text: &str) -> Value {
         json!({"id": id, "text": [{"text": text}]})
@@ -3587,5 +3599,80 @@ mod tests {
                 briefed.seen
             );
         }
+    }
+
+    /// FAC-1608: the daemon is killed between an agent's steps, and the agent's next act makes no
+    /// call. The scenario of that step still runs whole on the restarted daemon: no setup call
+    /// of it is cut by the kill.
+    #[test]
+    fn sg5_a_scenario_after_the_kill_runs_on_the_restarted_daemon() {
+        let cfg = Config {
+            seed: 15,
+            agents: 2,
+            steps: 12,
+            kill_at: Some(0),
+        };
+        let p = Arc::new(project::build(&cfg));
+        let journal = Journal::new();
+        let gate = Arc::new(KillGate::with_kill());
+        let pace: Pace = {
+            let (p, gate) = (p.clone(), gate.clone());
+            Arc::new(move |step| {
+                if step == 1 {
+                    gate.killing();
+                    p.served.kill9();
+                    gate.restarted();
+                }
+            })
+        };
+        let (subject, slot) = Route::MovedCard.subject();
+        let moved = Scenario {
+            route: Route::MovedCard,
+            subject,
+            slot,
+            agent: 0,
+            step: 1,
+            partner: None,
+            person: Route::MovedCard.needs_person(),
+            max_calls: M3_MAX_CALLS,
+        };
+        let hooks = AgentHooks {
+            pace: Some(pace),
+            m3: M3Hooks {
+                scenarios: vec![moved],
+                before_call: None,
+            },
+            ..AgentHooks::default()
+        };
+        // the agent has included nothing, so the exclude skips and makes no call
+        let acts = vec![
+            Act::Read {
+                target: Pick::Seed(0),
+            },
+            Act::Exclude { forced: false },
+        ];
+        spawn_paced(&p, &cfg, 0, acts, journal.clone(), gate.clone(), hooks)
+            .join()
+            .unwrap_or_else(|e| std::panic::resume_unwind(e));
+        assert_eq!(gate.epoch(), 1, "the daemon was killed");
+        let entries = journal.entries();
+        let skipped: Vec<&Entry> = entries.iter().filter(|e| e.act == "exclude").collect();
+        assert_eq!(skipped.len(), 1, "{entries:#?}");
+        assert_eq!(skipped[0].outcome, Outcome::Skipped, "{entries:#?}");
+        let cut: Vec<&Entry> = entries
+            .iter()
+            .filter(|e| e.act == M3_FIXTURE && e.outcome == Outcome::Lost)
+            .collect();
+        assert!(cut.is_empty(), "the kill cut a setup call: {cut:#?}");
+        let attempts: Vec<&Outcome> = entries
+            .iter()
+            .filter(|e| e.act == "m3_moved_card")
+            .map(|e| &e.outcome)
+            .collect();
+        assert_eq!(
+            attempts,
+            [&Outcome::Refused("E_PROPOSAL_MOVED".into()), &Outcome::Ok],
+            "{entries:#?}"
+        );
     }
 }

@@ -1238,7 +1238,9 @@ fn m3_reserved(cfg: &Config) -> Vec<usize> {
 
 /// The forced M3 scenarios of `cfg`: a pure function of it, with a draw of its own, so every
 /// act of `script` stays as it was. A script that holds the forced check sequences holds each
-/// route once. A scenario comes after the kill, so the seeded kill does not cut it, and never on
+/// route once. A scenario's step is after the kill step, and the seeded kill does not cut it: the
+/// run kills the daemon before any agent enters that step (`run::advance`), and an agent that has
+/// not reconnected since does so before the scenario (`agent::spawn_paced`). It is never on
 /// a step of the forced advice sequence. `Vec::new()` for a script too short for them.
 pub fn m3_scenarios(cfg: &Config) -> Vec<Scenario> {
     if advice_steps(cfg).is_none() {
